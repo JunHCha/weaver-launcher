@@ -5,7 +5,8 @@ needs the LLM (call revision, drafting, approval) is reported as
 ``waiting_llm`` and retried when the gate is re-probed.
 """
 
-from collections.abc import Mapping
+import contextlib
+from collections.abc import Iterator, Mapping
 
 from pydantic import BaseModel
 
@@ -16,6 +17,7 @@ from weaver.llm.errors import (
     AuthenticationError,
     BudgetExceeded,
     InsufficientCredit,
+    RateLimited,
     UsageLimited,
 )
 from weaver.llm.keys import KeyUnavailable, resolve_api_key
@@ -62,25 +64,30 @@ class GatedLlm:
     def generate_json[T: BaseModel](
         self, task: str, system: str, user: str, schema: type[T]
     ) -> T:
-        try:
+        with self._observed():
             return self._target().generate_json(task, system, user, schema)
-        except (
-            AuthenticationError,
-            BudgetExceeded,
-            InsufficientCredit,
-            UsageLimited,
-        ) as error:
-            self.gate.disable(error.code)
-            raise
 
     def generate_text(self, task: str, system: str, user: str) -> str:
-        try:
+        with self._observed():
             return self._target().generate_text(task, system, user)
+
+    @contextlib.contextmanager
+    def _observed(self) -> Iterator[None]:
+        """Report the outcome of one real call to the gate."""
+        try:
+            yield
         except (
             AuthenticationError,
             BudgetExceeded,
             InsufficientCredit,
             UsageLimited,
         ) as error:
+            if isinstance(error, UsageLimited):
+                self.gate.note_limit(error.code)
             self.gate.disable(error.code)
             raise
+        except RateLimited as error:
+            self.gate.note_limit(error.code)
+            raise
+        else:
+            self.gate.note_success()
