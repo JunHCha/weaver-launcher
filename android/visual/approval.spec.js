@@ -23,7 +23,7 @@ async function bundled(page, snapshot = fixture) {
     window.sent = [];
     window.ApprovalNative = {postMessage(raw) {
       const m = JSON.parse(raw); window.sent.push(m);
-      queueMicrotask(() => window.approvalPanel.receive({...m,ok:true,payload:snapshot}));
+      queueMicrotask(() => window.ApprovalNative.onmessage({data:JSON.stringify({...m,ok:true,payload:snapshot})}));
     }};
   },snapshot);
   await page.goto(`${origin}/assets/approvals/index.html#screen-test`);

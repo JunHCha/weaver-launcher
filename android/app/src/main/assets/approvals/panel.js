@@ -4,6 +4,7 @@
   const panel = document.getElementById('panel');
   const status = document.getElementById('status');
   const screenInstanceId = decodeURIComponent(location.hash.slice(1));
+  const requestPrefix = crypto.randomUUID();
   let nextRequest = 0, stateVersion = -1, generation = null;
   let rows = [];
   const requests = new Map();
@@ -14,7 +15,7 @@
     return el;
   }
   function command(type, payload = {}) {
-    const requestId = `request-${++nextRequest}`;
+    const requestId = `${requestPrefix}-${++nextRequest}`;
     requests.set(requestId, type);
     try {
       if (!window.ApprovalNative) throw new Error('unavailable');
@@ -86,5 +87,6 @@
   }});
   window.addEventListener('error', () => { status.textContent = '패널을 표시하지 못했어요'; });
   window.addEventListener('unhandledrejection', () => { status.textContent = '작업을 완료하지 못했어요'; });
+  if (window.ApprovalNative) window.ApprovalNative.onmessage = event => window.approvalPanel.receive(event.data);
   command('ready');
 })();
