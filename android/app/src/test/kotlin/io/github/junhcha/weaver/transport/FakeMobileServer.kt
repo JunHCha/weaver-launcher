@@ -1,3 +1,7 @@
+/**
+ * Mobile scenarios use server-validated wire fixtures over loopback TLS. Only the remote server is fake:
+ * callers keep the production HTTP adapter, codecs and stores, and can observe requests or inject faults.
+ */
 package io.github.junhcha.weaver.transport
 
 import com.sun.net.httpserver.HttpExchange
@@ -18,7 +22,20 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 
 /** One recorded case of `schema/mobile/fixtures/<group>.json`: the request the phone must send and the exact response. */
-class FixtureCase(val key: String, raw: JsonObject) {
+class FixtureCase(val key: String, private val raw: JsonObject) {
+    /** The same case without a request-body expectation (headers and path are still checked). */
+    fun withoutRequestBody(): FixtureCase {
+        val req = raw.getValue("request").jsonObject
+        return FixtureCase(key, JsonObject(raw + ("request" to JsonObject(req - "body"))))
+    }
+    fun derived(request: ((JsonElement) -> JsonElement)? = null, response: (JsonElement) -> JsonElement): FixtureCase {
+        val req = raw.getValue("request").jsonObject
+        val res = raw.getValue("response").jsonObject
+        return FixtureCase(key, JsonObject(raw + mapOf(
+            "request" to if (request == null) req else JsonObject(req + ("body" to request(req.getValue("body")))),
+            "response" to JsonObject(res + ("body" to response(res.getValue("body")))),
+        )))
+    }
     val method = (raw["request"]!!.jsonObject["method"] as JsonPrimitive).content
     val path = (raw["request"]!!.jsonObject["path"] as JsonPrimitive).content
     val query: Map<String, String> = (raw["request"]!!.jsonObject["query"] as? JsonObject)?.mapValues { (it.value as JsonPrimitive).content }.orEmpty()
@@ -64,6 +81,8 @@ class FakeMobileServer(
     leaf: String = "ip:127.0.0.1", val pki: TestPki = TestPki.default,
 ) : AutoCloseable {
     private val json = Json { ignoreUnknownKeys = true }
+    private val executor = Executors.newCachedThreadPool()
+    private val delays = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val server: HttpsServer
     val port: Int get() = server.address.port
     val url: String get() = "https://127.0.0.1:$port"
@@ -84,6 +103,31 @@ class FakeMobileServer(
     val bodies = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
     val mismatches = java.util.Collections.synchronizedList(mutableListOf<String>())
     val seenAuth = java.util.Collections.synchronizedList(mutableListOf<String?>())
+    data class Request(val method: String, val path: String, val query: Map<String, String>,
+                       val headers: Map<String, List<String>>, val body: String) {
+        val route: String get() = "$method $path"
+    }
+    private val recorded = java.util.Collections.synchronizedList(mutableListOf<Request>())
+    fun recordedRequests(): List<Request> = synchronized(recorded) { recorded.toList() }
+    fun verifyRequests(vararg expected: String) {
+        check(recordedRequests().map { it.route } == expected.toList()) {
+            "expected requests ${expected.toList()}, got ${recordedRequests().map { it.route }}"
+        }
+        verifyNoMismatches()
+    }
+    fun verifyNoMismatches() { check(mismatches.isEmpty()) { mismatches.joinToString("\n") } }
+
+    /** A reusable script, including fixture-derived malformed items. The final answer per route repeats. */
+    data class Scenario(val cases: List<FixtureCase>) {
+        constructor(vararg names: String) : this(names.map { ContractFixtures[it] })
+    }
+    fun serve(scenario: Scenario) = scenario.cases.forEach { scripted.getOrPut(route(it)) { mutableListOf() }.add(it) }
+
+    /** Delay a response on this path suffix; request recording still happens before the delay. */
+    fun delayResponse(suffix: String, milliseconds: Long) {
+        require(milliseconds >= 0)
+        delays[suffix] = milliseconds
+    }
 
     private fun route(case: FixtureCase) = "${case.method} ${case.path}"
 
@@ -94,15 +138,7 @@ class FakeMobileServer(
 
     /** Like [serveDerived], and the request body the phone must send is changed by [request] too. */
     fun serveDerived(name: String, request: ((JsonElement) -> JsonElement)?, change: (JsonElement) -> JsonElement) {
-        val base = ContractFixtures[name]
-        val raw = JsonObject(mapOf(
-            "request" to JsonObject(mapOf("method" to JsonPrimitive(base.method), "path" to JsonPrimitive(base.path),
-                "query" to JsonObject(base.query.mapValues { JsonPrimitive(it.value) }),
-                "headers" to JsonObject(base.requestHeaders.mapValues { JsonPrimitive(it.value) })) +
-                (base.requestBody?.takeIf { request != null }?.let { mapOf("body" to request!!(it)) } ?: emptyMap())),
-            "response" to JsonObject(mapOf("status" to JsonPrimitive(base.status), "headers" to JsonObject(base.responseHeaders.mapValues { JsonPrimitive(it.value) }),
-                "body" to change(base.responseBody!!)))))
-        val case = FixtureCase(name, raw)
+        val case = ContractFixtures[name].let { if (request == null) it.withoutRequestBody() else it }.derived(request, change)
         scripted.getOrPut(route(case)) { mutableListOf() }.add(case)
     }
 
@@ -110,16 +146,18 @@ class FakeMobileServer(
     fun reset(vararg names: String) = names.forEach { n -> ContractFixtures[n].let { scripted.remove(route(it)); consumed.remove(route(it)); lastPage.remove(route(it)) } }
     /** Answer every request whose path ends with [suffix] with the fixture error [name] (e.g. "errors.scope_denied"). */
     fun failWith(suffix: String, name: String) { failing[suffix] = ContractFixtures[name] }
-    fun clearFailures() = failing.clear()
+    fun clearFailures() { failing.clear(); delays.clear() }
     fun count(substring: String) = requests.count { it.contains(substring) }
 
     /** `capabilities.capabilities` with the server's transports/features changed (the server config is what changes them). */
     private var capabilityOverride: JsonObject? = null
-    fun capabilities(transports: Map<String, String>? = null, features: Map<String, Boolean>? = null, serverId: String? = null) {
+    fun capabilities(transports: Map<String, String>? = null, features: Map<String, Boolean>? = null, serverId: String? = null,
+                     feedKinds: Set<String>? = null) {
         val base = (capabilityOverride ?: ContractFixtures["capabilities.capabilities"].responseBody) as JsonObject
         if (serverId != null) this.serverId = serverId
         capabilityOverride = JsonObject(base.toMutableMap().also { m ->
             if (serverId != null) m["server_id"] = JsonPrimitive(serverId)
+            if (feedKinds != null) m["feed_kinds"] = kotlinx.serialization.json.JsonArray(feedKinds.sorted().map(::JsonPrimitive))
             if (transports != null) m["transports"] = JsonObject((base["transports"] as JsonObject).toMutableMap().also { t -> transports.forEach { (k, v) -> t[k] = JsonPrimitive(v) } })
             if (features != null) m["features"] = JsonObject((base["features"] as JsonObject).toMutableMap().also { t -> features.forEach { (k, v) -> t[k] = JsonPrimitive(v) } })
         })
@@ -134,12 +172,12 @@ class FakeMobileServer(
         val context = SSLContext.getInstance("TLS").apply { init(keys.keyManagers, null, null) }
         server = HttpsServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
         server.httpsConfigurator = HttpsConfigurator(context)
-        server.executor = Executors.newCachedThreadPool()
+        server.executor = executor
         server.createContext("/") { exchange -> try { handle(exchange) } catch (error: Throwable) { exchange.close() } }
         server.start()
     }
 
-    override fun close() = server.stop(0)
+    override fun close() { server.stop(0); executor.shutdownNow() }
 
     private fun queryOf(raw: String?): Map<String, String> = raw.orEmpty().split('&').filter { it.isNotEmpty() }.associate {
         val (k, v) = (it.split('=', limit = 2) + "").take(2)
@@ -162,7 +200,9 @@ class FakeMobileServer(
         val method = x.requestMethod
         val query = queryOf(x.requestURI.rawQuery)
         val body = x.requestBody.readBytes()
+        recorded += Request(method, path, query, x.requestHeaders.mapValues { it.value.toList() }, body.decodeToString())
         requests.add("$method $path"); queries.add("$method $path" to query); bodies.add("$method $path" to body.decodeToString())
+        delays.entries.firstOrNull { path.endsWith(it.key) }?.let { Thread.sleep(it.value) }
         val auth = x.requestHeaders.getFirst("Authorization"); seenAuth.add(auth)
         if (auth != "Bearer $token") return fixtureError(x, "errors.invalid_token")
         failing.entries.firstOrNull { path.endsWith(it.key) }?.let { return reply(x, it.value) }
