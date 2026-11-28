@@ -32,9 +32,10 @@ internal fun listPaneWidth(width: Dp): Dp = (width * 0.38f)
 @Composable
 fun TwoPane(list: @Composable () -> Unit, detail: (@Composable () -> Unit)?, emptyDetail: String, wide: Boolean? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val paneWidth = listPaneWidth(maxWidth)
         if (wide ?: isWide(maxWidth, maxHeight)) {
             Row(Modifier.fillMaxSize()) {
-                Box(Modifier.width(listPaneWidth(maxWidth)).fillMaxHeight().drawBehind { drawLine(WeaverTokens.line, Offset(size.width, 0f), Offset(size.width, size.height), 1.dp.toPx()) }) { list() }
+                Box(Modifier.width(paneWidth).fillMaxHeight().drawBehind { drawLine(WeaverTokens.line, Offset(size.width, 0f), Offset(size.width, size.height), 1.dp.toPx()) }) { list() }
                 Box(Modifier.weight(1f).fillMaxHeight().testTag("two-pane-detail")) {
                     if (detail != null) detail()
                     else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Muted(emptyDetail) }

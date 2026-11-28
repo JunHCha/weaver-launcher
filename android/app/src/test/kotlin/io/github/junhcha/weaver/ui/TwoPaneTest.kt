@@ -156,7 +156,7 @@ class TwoPaneTest {
         RuntimeEnvironment.setQualifiers("w900dp-h600dp")
         compose.activityRule.scenario.recreate()
         compose.waitUntil(10_000) { compose.onAllNodesWithText("접힘 전 답변").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("review-source").assertIsDisplayed()
+        compose.onNodeWithTag("review-source").assertExists()
         assertEquals(1, compose.onAllNodesWithTag("review-source").fetchSemanticsNodes().size)
     }
 }

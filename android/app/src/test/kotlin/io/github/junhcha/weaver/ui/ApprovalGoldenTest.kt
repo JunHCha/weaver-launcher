@@ -1,0 +1,55 @@
+/** Approval panel remains visually stable at folded and expanded widths. */
+package io.github.junhcha.weaver.ui
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.activity.compose.setContent
+import androidx.compose.material3.Surface
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import java.io.File
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [36])
+class ApprovalGoldenTest {
+    @get:Rule val compose = createAndroidComposeRule<androidx.activity.ComponentActivity>()
+
+    @Test @Config(qualifiers = "w412dp-h900dp-mdpi")
+    fun folded() = compare("folded") { ApprovalPanelPreview() }
+
+    @Test @Config(qualifiers = "w412dp-h900dp-mdpi")
+    fun risky() = compare("risky") { ApprovalRiskPreview() }
+
+    @Test @Config(qualifiers = "w900dp-h900dp-mdpi")
+    fun expanded() = compare("expanded") { ApprovalExpandedPreview() }
+
+    private fun compare(name: String, content: @androidx.compose.runtime.Composable () -> Unit) {
+        compose.activity.setContent { Surface { content() } }
+        compose.waitForIdle()
+        val view = compose.activity.window.decorView
+        val actual = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        view.draw(android.graphics.Canvas(actual))
+        val dir = File(System.getProperty("weaver.designDir")).parentFile.resolve("android/app/src/test/resources/approval-goldens")
+        val file = dir.resolve("$name.png")
+        if (System.getenv("WEAVER_WRITE_APPROVAL_GOLDENS") == "1") {
+            dir.mkdirs()
+            file.outputStream().use { actual.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            return
+        }
+        val expected = requireNotNull(BitmapFactory.decodeFile(file.path)) { "Missing golden: $file" }
+        assertEquals("width", expected.width, actual.width)
+        assertEquals("height", expected.height, actual.height)
+        val expectedPixels = IntArray(expected.width * expected.height)
+        val actualPixels = IntArray(actual.width * actual.height)
+        expected.getPixels(expectedPixels, 0, expected.width, 0, 0, expected.width, expected.height)
+        actual.getPixels(actualPixels, 0, actual.width, 0, 0, actual.width, actual.height)
+        assertEquals("changed pixels", 0, expectedPixels.indices.count { expectedPixels[it] != actualPixels[it] })
+    }
+}
