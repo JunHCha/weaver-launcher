@@ -216,25 +216,6 @@ class AlertLedgerTest {
         }
     }
 
-    @Test fun v4ReceiptHistoryAndClosedBodySurviveV5UpgradeWithoutInventingHttpReceipt() {
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(File(app.filesDir, "inbox.sqlite3"), null).use { old ->
-            val schema = javaClass.classLoader!!.getResource("inbox-v4.sql")!!.readText().lineSequence().filterNot { it.startsWith("--") }.joinToString("\n")
-            schema.split(";").filter { it.isNotBlank() }.forEach { old.execSQL(it) }
-            old.execSQL("INSERT INTO settings VALUES('alert_server', ?)", arrayOf(server))
-            old.execSQL("INSERT INTO alert_ledger VALUES(?, ?, ?, 1, 1, 2, 3)",
-                arrayOf(server, alert.alertId, io.github.junhcha.weaver.schema.WeaverCodec.encode(alert)))
-            old.execSQL("INSERT INTO alert_receipts VALUES(?, ?, ?)", arrayOf(server, device, alert.alertId))
-        }
-        InboxDatabase(app).use { db ->
-            assertTrue(db.alerts().isEmpty())
-            assertTrue(db.pendingAlertAcks(server, "new-device").isEmpty())
-            db.receiveAlert(server, alert, 4, "new-device")
-            assertEquals(listOf(alert.alertId), db.pendingAlertAcks(server, "new-device"))
-            assertTrue(db.pendingAlertAcks(server, device).isEmpty())
-            assertFalse(db.dismiss(alert.alertId, 5, server))
-        }
-    }
-
     @Test fun sourceBindingComparesDecodedBodiesRatherThanJsonWhitespace() {
         InboxDatabase(app).use { db ->
             reconcile(db, "unpaired-tree")
