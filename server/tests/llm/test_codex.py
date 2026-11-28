@@ -157,6 +157,30 @@ def test_subscription_limit_messages(setup, cli_usage_message, stderr):
     assert cli_usage_message not in json.dumps(setup[1].records())
 
 
+@pytest.mark.parametrize("garbled", [b"", b"\nnot json"])
+@pytest.mark.parametrize(
+    "stderr,message,error",
+    [
+        (b"", "internal error", LlmError),
+        (b"", "You've hit your usage limit", UsageLimited),
+        (b"weekly limit", "internal error", UsageLimited),
+    ],
+)
+def test_failed_run_classifies_only_error_text(setup, garbled, stderr, message, error):
+    events = [
+        {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": "weekly limit, usage limit"},
+        },
+        {"type": "turn.failed", "error": {"message": message}},
+    ]
+    stdout = "\n".join(map(json.dumps, events)).encode() + garbled
+    client = client_for(setup, FakeRunner(RunResult(1, stdout, stderr), output=None))
+    with pytest.raises(LlmError) as caught:
+        client.generate_text("test.call", "s", "u")
+    assert type(caught.value) is error
+
+
 @pytest.mark.parametrize(
     "result,output,error",
     [

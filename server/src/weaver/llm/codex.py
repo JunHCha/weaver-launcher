@@ -293,18 +293,17 @@ class CodexCliClient(ClaudeCliClient):
                 if res.overflow:
                     raise LlmError()
                 completed = False
-                failure = ""
+                garbled = False
+                # Only error text is classified; other stdout holds model output.
+                failures: list[str] = []
                 for line in res.stdout.splitlines():
                     try:
                         event = json.loads(line)
                     except (ValueError, RecursionError):
-                        if res.returncode != 0:
-                            raise _classify(
-                                res.stderr.decode("utf-8", "replace")
-                                + res.stdout.decode("utf-8", "replace"),
-                                None,
-                            ) from None
-                        raise LlmError() from None
+                        if res.returncode == 0:
+                            raise LlmError() from None
+                        garbled = True
+                        continue
                     if not isinstance(event, dict):
                         raise LlmError()
                     if event.get("type") == "turn.completed":
@@ -319,7 +318,10 @@ class CodexCliClient(ClaudeCliClient):
                             record["usage"].append(usage)
                             attempt["usage"] = usage
                     if event.get("type") in {"turn.failed", "error"}:
-                        failure += json.dumps(event)
+                        error = event.get("error")
+                        if isinstance(error, dict):
+                            error = error.get("message")
+                        failures.append(f"{event.get('message') or ''} {error or ''}")
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") in {
                         "command_execution",
@@ -328,10 +330,11 @@ class CodexCliClient(ClaudeCliClient):
                         "file_change",
                     }:
                         raise LlmError()  # Fail closed if tool policy regresses.
-                if res.returncode != 0 or failure:
-                    raise _classify(
-                        failure + res.stderr.decode("utf-8", "replace"), None
-                    )
+                if res.returncode != 0 or failures:
+                    stderr = res.stderr.decode("utf-8", "replace")
+                    raise _classify("\n".join([*failures, stderr]), None)
+                if garbled:
+                    raise LlmError()
                 if not completed:
                     raise MissingOutput()
                 if not output.exists():

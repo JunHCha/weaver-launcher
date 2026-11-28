@@ -266,6 +266,23 @@ def _probe(binary: str, environ: Mapping[str, str], runner: Runner) -> CliStatus
     return CliStatus(False, "claude_not_logged_in")
 
 
+# A reset or retry phrase is a subscription limit only when a time follows it.
+_WHEN = (
+    r"(?:\d{1,2}(?::\d{2})?\s*[ap]\.?m\b|\d{1,2}:\d{2}|\d{4}-\d{2}-\d{2}|"
+    r"\d+\s*(?:s|m|h|d|sec(?:ond)?s?|min(?:ute)?s?|h(?:ou)?rs?|days?|weeks?)\b|"
+    r"(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|satur|sat|sun)(?:day)?\b|"
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"\.?\s+\d|tomorrow\b)"
+)
+_USAGE_LIMIT = re.compile(
+    r"usage limit|limit reached|quota|"
+    r"hit your (?:[\w-]+ ){0,2}?(?:usage|\d+[- ]hour|weekly|session|daily) limit|"
+    r"\b(?:weekly|\d+[- ]hour) limit\b|"
+    rf"\b(?:try again at|resets(?: at| in| on)?)\s+{_WHEN}"
+)
+
+
 def _classify(text: str, status: object) -> LlmError:
     """Map a CLI failure to a stable code; ``text`` is inspected, never kept."""
     lowered = text.lower()
@@ -274,12 +291,7 @@ def _classify(text: str, status: object) -> LlmError:
         lowered,
     ):
         return AuthenticationError()
-    if re.search(
-        r"usage limit|limit reached|quota|hit your[^\n]{0,80}\blimit\b|"
-        r"\b(?:weekly|\d+[- ]hour) limit\b|\btry again at\b|"
-        r"\bresets\s+(?:at\b|in\b|\d|tomorrow\b)",
-        lowered,
-    ):
+    if _USAGE_LIMIT.search(lowered):
         return UsageLimited()
     if status == 429 or re.search(r"rate limit|too many requests", lowered):
         return RateLimited()

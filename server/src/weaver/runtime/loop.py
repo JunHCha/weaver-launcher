@@ -216,6 +216,8 @@ class Runtime[S: HasSourceId]:
         self._last_limit_at: float | None = None
         self._limit_retry_at: float | None = None
         self._subscription_rate_failures = 0
+        self._successes_at_limit = gate.successes
+        self._limits_noted = 0
         self.resumes = 0
         self.consecutive_failures = 0
         self._last_run: dict[str, float] = {}
@@ -281,7 +283,8 @@ class Runtime[S: HasSourceId]:
         try:
             self._recheck_llm()
             was_available = self.gate.available
-            self.scanner.scan_once()
+            with self._observing_limits():  # Verdicts are applied here
+                self.scanner.scan_once()
             self._process_sources(stop)
             if not stop.is_set():
                 self.publisher.publish()
@@ -447,8 +450,6 @@ class Runtime[S: HasSourceId]:
                 else 0,
             )
         else:
-            if outcome == "done" and self.gate.available:
-                self._subscription_rate_failures = 0
             if (
                 outcome == "waiting_llm"
                 and self._subscription_cli
@@ -516,58 +517,75 @@ class Runtime[S: HasSourceId]:
             if last is not None and now - last < task.interval_seconds:
                 continue
             self._last_run[task.name] = now
-            try:
-                task.run()
-            except Interrupted:
-                return
-            except LlmTimeout:
-                if task.name == "wiki":
-                    self._wiki_timeout_failures += 1
-                    delay = min(
-                        task.interval_seconds
-                        * 2.0 ** min(self._wiki_timeout_failures, 20),
-                        MAX_RETRY_BACKOFF_SECONDS,
+            with self._observing_limits():
+                try:
+                    task.run()
+                except Interrupted:
+                    return
+                except LlmTimeout:
+                    if task.name == "wiki":
+                        self._wiki_timeout_failures += 1
+                        delay = min(
+                            task.interval_seconds
+                            * 2.0 ** min(self._wiki_timeout_failures, 20),
+                            MAX_RETRY_BACKOFF_SECONDS,
+                        )
+                        self._wiki_timeout_until = self.clock() + delay
+                        logger.warning("Wiki timeout; retry in %.0fs", delay)
+                    else:
+                        logger.warning("maintenance timeout")
+                except PolicyBlocked:
+                    logger.warning("maintenance waiting: %s policy_blocked", task.name)
+                except WikiTimeoutBudgetExceeded:
+                    pass  # The CLI guard logs once per day, before reserving a call.
+                except (*_LLM_OFF, RateLimited) as error:
+                    if isinstance(error, (UsageLimited, RateLimited)):
+                        self._note_limit(error.code)
+                    if task.name == "wiki":
+                        if isinstance(error, RateLimited):
+                            self._wiki_rate_failures += 1
+                        self.gate.disable(error.code)
+                        self._last_llm_check = self.clock()
+                    logger.warning("maintenance failed: %s %s", task.name, error.code)
+                except Exception as error:
+                    reason = (
+                        " validation_failed" if isinstance(error, ValueError) else ""
                     )
-                    self._wiki_timeout_until = self.clock() + delay
-                    logger.warning("Wiki timeout; retry in %.0fs", delay)
+                    logger.error(
+                        "maintenance failed: %s %s%s",
+                        task.name,
+                        type(error).__name__,
+                        reason,
+                    )
                 else:
-                    logger.warning("maintenance timeout")
-            except PolicyBlocked:
-                logger.warning("maintenance waiting: %s policy_blocked", task.name)
-            except WikiTimeoutBudgetExceeded:
-                pass  # The CLI guard logs once per day, before reserving a call.
-            except (*_LLM_OFF, RateLimited) as error:
-                if isinstance(error, (UsageLimited, RateLimited)):
-                    self._note_limit(error.code)
-                if task.name == "wiki":
-                    if isinstance(error, RateLimited):
-                        self._wiki_rate_failures += 1
-                    self.gate.disable(error.code)
-                    self._last_llm_check = self.clock()
-                logger.warning("maintenance failed: %s %s", task.name, error.code)
-            except Exception as error:
-                reason = " validation_failed" if isinstance(error, ValueError) else ""
-                logger.error(
-                    "maintenance failed: %s %s%s",
-                    task.name,
-                    type(error).__name__,
-                    reason,
-                )
-            else:
-                if task.name == "wiki":
-                    self._subscription_rate_failures = 0
-                    self._wiki_rate_failures = 0
-                    self._wiki_timeout_failures = 0
-                    self._wiki_timeout_until = 0.0
+                    if task.name == "wiki":
+                        self._wiki_rate_failures = 0
+                        self._wiki_timeout_failures = 0
+                        self._wiki_timeout_until = 0.0
 
     # ---- status ------------------------------------------------------------------
 
+    @contextlib.contextmanager
+    def _observing_limits(self) -> Iterator[None]:
+        """Record a limit the block hit but handled without raising it here."""
+        hits, noted = self.gate.limits, self._limits_noted
+        try:
+            yield
+        finally:
+            if self.gate.limits != hits and self._limits_noted == noted:
+                self._note_limit(self.gate.last_limit)
+
     def _note_limit(self, reason: str) -> None:
         # Store only a stable reason code, never the provider's response text.
+        self._limits_noted += 1
         self._last_limit_reason = reason
         self._last_limit_at = self.clock()
         self._limit_retry_at = None
         if self._subscription_cli and reason == RateLimited.code:
+            # Only a real call that succeeded since the last 429 resets the backoff.
+            if self.gate.successes != self._successes_at_limit:
+                self._successes_at_limit = self.gate.successes
+                self._subscription_rate_failures = 0
             self._subscription_rate_failures += 1
 
     @staticmethod

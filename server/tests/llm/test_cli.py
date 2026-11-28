@@ -234,6 +234,23 @@ def test_subscription_limit_messages(tmp_path, fake_claude, cli_usage_message, s
 @pytest.mark.parametrize(
     "message,status,error",
     [
+        (
+            "API Error: 500 internal error. Please try again at a later time.",
+            None,
+            LlmError,
+        ),
+        ("Server is overloaded, try again at a later moment", None, LlmError),
+        (
+            "stream disconnected: the peer resets in the middle of the response",
+            None,
+            LlmError,
+        ),
+        ("connection resets at TLS handshake", None, LlmError),
+        ("websocket resets 3 times; giving up", None, LlmError),
+        ("You hit your context length limit for this model", None, LlmError),
+        ("You've hit your session limit", 429, UsageLimited),
+        ("You've hit your daily limit", 429, UsageLimited),
+        ("Your limit resets on Monday", 429, UsageLimited),
         ("rate limit exceeded", 429, RateLimited),
         ("too many requests", None, RateLimited),
         ("temporary overload", 429, RateLimited),

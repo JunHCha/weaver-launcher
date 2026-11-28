@@ -1,5 +1,6 @@
 """Resident loop lifecycle with fake workers: no Syncthing, LLM or launchd."""
 
+import contextlib
 import json
 import logging
 import os
@@ -559,6 +560,7 @@ def test_subscription_limits_preserve_attempts_and_recover_after_backoff(
         assert len(probes) == index + 1
         clock.now += 1
     processor.outcomes["src_a"] = "done"
+    llm.note_success()  # as GatedLlm does when the real call returns
     runtime._tick(stop)
     assert counts(tmp_path) == {"done": 1}
     assert "src_a" in runtime.ledger.final_ids()
@@ -626,6 +628,127 @@ def test_processor_skipping_on_limited_gate_spends_no_attempt(tmp_path, backend,
     assert [progress[sid].attempts for sid in ("src_a", "src_b")] == [0, 0]
 
 
+class ScriptedLlm:
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+
+    def generate_text(self, task, system, user):
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+def llm_status_of(tmp_path):
+    return json.loads((tmp_path / "runtime-status.json").read_text())["llm"]
+
+
+def recheck_delay(tmp_path, clock):
+    value = llm_status_of(tmp_path)["next_recheck_at"]
+    return datetime.fromisoformat(value).timestamp() - clock.now
+
+
+@pytest.mark.parametrize("real_call", [False, True])
+def test_only_a_successful_llm_call_resets_rate_backoff(tmp_path, real_call):
+    from weaver.runtime.pipeline import GatedLlm
+
+    llm = gate()
+    client = GatedLlm(ScriptedLlm("ok"), llm)
+
+    class Processor(FakeProcessor):
+        def process(self, source, stop):
+            if source.source_id == "src_ok":
+                if real_call:
+                    client.generate_text("t.x", "s", "u")
+                return "done"
+            raise RateLimited()
+
+    sources = FakeSources([FakeSource("src_a")])
+    runtime, stop, _, clock = make(
+        tmp_path,
+        sources=sources,
+        processor=Processor(),
+        gate=llm,
+        llm_backend="claude_cli",
+        # An empty Wiki job succeeds without calling the LLM.
+        maintenance=[MaintenanceTask("wiki", 0, lambda: None)],
+    )
+    runtime._tick(stop)
+    clock.now += 300
+    sources.items.insert(0, FakeSource("src_ok"))
+    runtime._tick(stop)
+    assert recheck_delay(tmp_path, clock) == (300 if real_call else 600)
+
+
+def test_swallowed_usage_limit_keeps_reason_and_hourly_recheck(tmp_path):
+    from weaver.runtime.pipeline import GatedLlm
+
+    llm = gate()
+    client = GatedLlm(ScriptedLlm(UsageLimited()), llm)
+
+    def wiki():
+        # WikiJob: feedback defers its limit, then the compiler calls again.
+        with contextlib.suppress(UsageLimited):
+            client.generate_text("wiki.feedback", "s", "u")
+        client.generate_text("wiki.compile", "s", "u")
+
+    runtime, stop, _, clock = make(
+        tmp_path,
+        gate=llm,
+        llm_backend="claude_cli",
+        maintenance=[MaintenanceTask("wiki", 0, wiki)],
+    )
+    runtime._tick(stop)
+    status = llm_status_of(tmp_path)
+    assert status["reason"] == UsageLimited.code
+    assert status["last_limit_reason"] == UsageLimited.code
+    assert recheck_delay(tmp_path, clock) == 3600
+
+
+@pytest.mark.parametrize("error", [RateLimited(), UsageLimited()])
+def test_limit_during_verdict_apply_is_reported(tmp_path, error):
+    from weaver.runtime.pipeline import GatedLlm
+
+    llm = gate()
+    client = GatedLlm(ScriptedLlm(error), llm)
+
+    def apply(_scans):
+        with contextlib.suppress(type(error)):  # VerdictIngest handles it
+            client.generate_text("loom.reextract", "s", "u")
+
+    runtime, stop, _, clock = make(
+        tmp_path,
+        scanner=FakeScanner(on_scan=[apply]),
+        gate=llm,
+        llm_backend="claude_cli",
+    )
+    runtime._tick(stop)
+    status = llm_status_of(tmp_path)
+    assert status["last_limit_reason"] == error.code
+    assert datetime.fromisoformat(status["last_limit_at"]).timestamp() == clock.now
+
+
+def test_waiting_source_resumes_after_restart(tmp_path):
+    sources = FakeSources([FakeSource("src_a")])
+    first, stop, _, _ = make(
+        tmp_path,
+        sources=sources,
+        processor=FakeProcessor({"src_a": RateLimited()}),
+        llm_backend="claude_cli",
+    )
+    first.ledger.record("src_a", "retry", attempts=19)
+    first._tick(stop)
+    held = first.ledger.progress()["src_a"]
+    assert (held.status, held.attempts) == ("waiting_llm", 19)
+    processor = FakeProcessor()
+    second, stop, _, _ = make(
+        tmp_path, sources=sources, processor=processor, llm_backend="claude_cli"
+    )
+    second._tick(stop)
+    assert processor.seen == ["src_a"]
+    assert counts(tmp_path) == {"done": 1}
+
+
 def test_api_rate_limit_retains_source_retry_and_exposes_schedule(tmp_path):
     runtime, stop, _, clock = make(
         tmp_path,
@@ -671,8 +794,8 @@ def test_subscription_wiki_rate_limit_uses_shared_backoff(tmp_path, backend):
     assert datetime.fromisoformat(status["next_recheck_at"]).timestamp() == (
         clock.now + 600
     )
-    # Wiki success also resets the shared Source/Wiki backoff.
-    runtime.maintenance = [MaintenanceTask("wiki", 0, lambda: None)]
+    # A Wiki call that succeeds also resets the shared Source/Wiki backoff.
+    runtime.maintenance = [MaintenanceTask("wiki", 0, runtime.gate.note_success)]
     clock.now += 600
     runtime._tick(stop)
     runtime.maintenance = [MaintenanceTask("wiki", 0, limited)]
