@@ -82,6 +82,7 @@ class ApprovalAdapterBridgeTest {
         val reply = Json.parseToJsonElement(bridge.receive(request)).jsonObject
         assertEquals("STALE_SCREEN", reply.getValue("error").jsonObject.getValue("code").jsonPrimitive.content)
         transport.edit().remove("token").commit()
+        Unit
     }
 
 }

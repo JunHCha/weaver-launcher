@@ -83,9 +83,11 @@
     if (!restored) {
       restored = true;
       const state = snapshot.uiState || {};
-      const y = Number(state.scrollAnchor);
-      if (Number.isFinite(y) && y >= 0 && y <= 1000000) window.scrollTo(0, y);
-      if (state.focusTarget) Array.from(panel.querySelectorAll('button.ap')).find(button => button.dataset.packageId === state.focusTarget)?.focus({preventScroll:true});
+      document.fonts.ready.then(() => {
+        if (state.focusTarget) Array.from(panel.querySelectorAll('button.ap')).find(button => button.dataset.packageId === state.focusTarget)?.focus({preventScroll:true});
+        const y = Number(state.scrollAnchor);
+        if (Number.isFinite(y) && y >= 0 && y <= 1000000) window.scrollTo(0, y);
+      }).catch(() => {});
     }
     status.textContent = snapshot.stale ? '오래된 정보입니다. 새로고침해 주세요' : (snapshot.error ? '승인 목록을 불러오지 못했어요' : '');
   }
