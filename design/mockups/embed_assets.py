@@ -48,6 +48,8 @@ for weight in WEIGHTS:
             "@font-face{font-family:'IBM Plex Sans KR';font-style:normal;font-display:swap;"
             f"font-weight:{weight};src:url(data:font/woff2;base64,{data}) format('woff2');"
             f"unicode-range:{spec}}}\n")
-text = inject(text, "FONTS", "".join(faces))
+notice = ("/* IBM Plex Sans KR subset, Copyright 2018 IBM Corp., SIL Open Font License 1.1, "
+          "full text: design/mockups/OFL-IBM-Plex-Sans-KR.txt */\n")
+text = inject(text, "FONTS", notice + "".join(faces))
 HTML.write_text(text)
 print(f"embedded {len(faces)} font slices, {HTML.stat().st_size // 1024} KiB")
