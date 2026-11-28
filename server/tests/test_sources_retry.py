@@ -14,6 +14,7 @@ from weaver.archive import ArchiveStore
 from weaver.config import load_config
 from weaver.llm.errors import UsageLimited
 from weaver.llm.ledger import Ledger
+from weaver.runtime import source_retry
 from weaver.runtime.gate import LlmGate, LlmStatus
 from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.loop import EXIT_ALREADY_RUNNING, InstanceLock, Runtime
@@ -32,7 +33,7 @@ def data(tmp_path):
     settings = load_config(config, init_directories=True)
     archive = ArchiveStore(settings.archive_root)
     runtime = RuntimeLedger(settings.state_root / "runtime.sqlite3")
-    with sqlite3.connect(settings.archive_root / "index.sqlite3") as db:
+    with closing(sqlite3.connect(settings.archive_root / "index.sqlite3")) as db, db:
         for i in range(40):
             sid = f"src_{i:03}"
             db.execute(
@@ -59,7 +60,7 @@ def data(tmp_path):
                     next_attempt_at=99999999999,
                     error_class="RateLimited",
                 )
-    with sqlite3.connect(settings.state_root / "summary.sqlite3") as db:
+    with closing(sqlite3.connect(settings.state_root / "summary.sqlite3")) as db, db:
         db.execute("CREATE TABLE packages (package TEXT)")
         db.execute(
             "INSERT INTO packages VALUES (?)", (json.dumps({"source_id": "src_037"}),)
@@ -134,6 +135,112 @@ def test_lock_refuses_apply_but_allows_preview(data):
         assert "Reset these Sources" not in result.output
         assert invoke(data).exit_code == 0
     assert data[3].counts() == {"done": 1, "failed": 38}
+
+
+def test_apply_reselects_targets_after_acquiring_lock(data, monkeypatch):
+    ledger = data[3]
+    assert "Eligible Sources: 37" in invoke(data).output
+    acquire = InstanceLock.__enter__
+
+    def change_then_acquire(lock):
+        # The server finishes a Source just before it stops.
+        ledger.record("src_000", "done")
+        return acquire(lock)
+
+    monkeypatch.setattr(InstanceLock, "__enter__", change_then_acquire)
+    result = invoke(data, "--apply", input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "Eligible Sources: 36" in result.output
+    assert "src_000" not in result.output
+    assert ledger.counts() == {"done": 2, "failed": 1, "retry": 36}
+
+
+def test_preview_of_stopped_server_creates_no_files(data):
+    _, settings, _, _ = data
+
+    def files():
+        return {
+            path: path.read_bytes()
+            for root in (settings.state_root, settings.archive_root)
+            for path in root.rglob("*")
+            if path.is_file()
+        }
+
+    before = files()
+    for name in ("runtime.sqlite3", "index.sqlite3"):
+        assert any(
+            path.name == name and content[18:20] == b"\x02\x02"
+            for path, content in before.items()
+        )
+    assert [p.name for p in before if p.name.endswith(("-wal", "-shm"))] == []
+    result = invoke(data)
+    assert "Eligible Sources: 37" in result.output, result.output
+    assert files() == before
+
+
+def test_preview_rereads_when_writer_appears_during_immutable_read(data, monkeypatch):
+    fetch = source_retry._fetch
+    changed = []
+
+    def fetch_then_write(path, options, sql):
+        rows = fetch(path, options, sql)
+        if path.name == "runtime.sqlite3" and not changed:
+            assert "immutable=1" in options
+            changed.append(True)
+            data[3].record("src_000", "done")
+        return rows
+
+    monkeypatch.setattr(source_retry, "_fetch", fetch_then_write)
+    assert "Eligible Sources: 36" in invoke(data).output
+
+
+@pytest.mark.parametrize(
+    "raw", ["not json", "{}", "[]", '{"source_id": []}', None, b"\xff"]
+)
+def test_damaged_package_row_is_counted_and_skipped(data, raw):
+    with sqlite3.connect(data[1].state_root / "summary.sqlite3") as db:
+        db.execute("INSERT INTO packages VALUES (?)", (raw,))
+    result = invoke(data)
+    assert result.exit_code == 0, result.output
+    assert "Unreadable package rows: 1 skipped (rowid 2)" in result.output
+    assert "Eligible Sources: 37" in result.output
+
+
+def test_preview_explains_each_excluded_source_id(data):
+    _, settings, _, ledger = data
+    ledger.record("src_001", "waiting_llm")
+    ledger.record("src_002", "failed", error_class="Other")
+    ledger.record("src_ghost", "failed", error_class="RateLimited")
+    with sqlite3.connect(settings.archive_root / "index.sqlite3") as db:
+        db.execute("UPDATE sources SET source_json='{}' WHERE source_id='src_003'")
+    expected = {
+        "src_typo": "no runtime record",
+        "src_039": "no runtime record",
+        "src_038": "done",
+        "src_037": "has a review package",
+        "src_001": "status is waiting_llm, not failed",
+        "src_002": "error class is Other, not RateLimited",
+        "src_ghost": "not in archive index",
+        "src_003": "unreadable archive row",
+        "src_030": "captured_at outside --since/--until",
+        "src_005": "over --limit",
+    }
+    args = [arg for sid in ["src_004", *expected] for arg in ("--source-id", sid)]
+    result = invoke(
+        data,
+        *args,
+        "--error-class",
+        "RateLimited",
+        "--until",
+        "2026-11-27T00:00:00Z",
+        "--limit",
+        "1",
+    )
+    assert result.exit_code == 0, result.output
+    assert "Eligible Sources: 1 " in result.output
+    for sid, reason in expected.items():
+        assert f"Excluded {sid}: {reason}\n" in result.output
+    assert "Excluded src_004" not in result.output
 
 
 def test_preview_sees_committed_live_wal_and_apply_limit(data):

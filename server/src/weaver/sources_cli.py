@@ -73,6 +73,8 @@ def retry(
 
     def select() -> "list[RetryTarget]":
         unreadable: list[str] = []
+        unreadable_packages: list[str] = []
+        excluded: dict[str, str] = {}
         targets = select_targets(
             settings.state_root,
             settings.archive_root,
@@ -83,9 +85,18 @@ def retry(
             source_ids=tuple(source_ids or ()),
             limit=limit,
             unreadable=unreadable,
+            unreadable_packages=unreadable_packages,
+            excluded=excluded,
         )
         for source_id in unreadable:
             typer.echo(f"Skipped unreadable archive row: {source_id}")
+        if unreadable_packages:
+            typer.echo(
+                f"Unreadable package rows: {len(unreadable_packages)} skipped"
+                f" ({', '.join(unreadable_packages)}); their Sources are not protected."
+            )
+        for source_id, reason in excluded.items():
+            typer.echo(f"Excluded {source_id}: {reason}")
         return targets
 
     try:
