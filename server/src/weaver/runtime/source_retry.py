@@ -7,6 +7,7 @@ A closed WAL database is read without creating its -wal/-shm files.
 
 import json
 import sqlite3
+from collections.abc import Collection
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -38,7 +39,7 @@ def _fetch(path: Path, options: str, sql: str) -> list[tuple[Any, ...]]:
         return db.execute(sql).fetchall()
 
 
-def _query(path: Path, sql: str) -> list[tuple[Any, ...]]:
+def query_readonly(path: Path, sql: str) -> list[tuple[Any, ...]]:
     """Read without writing; mode=ro alone creates -wal/-shm on a closed WAL DB.
 
     immutable=1 ignores locks and the WAL, so its result is used only if no
@@ -71,6 +72,7 @@ def select_targets(
     unreadable: list[str] | None = None,
     unreadable_packages: list[str] | None = None,
     excluded: dict[str, str] | None = None,
+    approved: Collection[str] = (),
 ) -> list[RetryTarget]:
     """Return eligible rows in archive arrival order; dates use captured_at.
 
@@ -80,6 +82,7 @@ def select_targets(
     and their IDs are appended to ``unreadable``.
     Damaged package rows are skipped and described in ``unreadable_packages``;
     they cannot protect a Source because its ID is unknown.
+    ``approved`` Sources have a Fabric Thread and are never selected.
     ``excluded`` receives the reason for each requested ID that was not selected.
     """
     if status not in {"failed", "retry", "waiting_llm", "done"}:
@@ -92,7 +95,7 @@ def select_targets(
     eligible: dict[str, str | None] = {}
     runtime = state_root / "runtime.sqlite3"
     if runtime.exists():
-        for sid, current, error in _query(
+        for sid, current, error in query_readonly(
             runtime, "SELECT source_id, status, error_class FROM sources"
         ):
             if source_ids and sid not in reasons:
@@ -105,9 +108,15 @@ def select_targets(
                 reasons[sid] = f"error class is {error or '(none)'}, not {error_class}"
             else:
                 eligible[sid] = error
+    for sid in approved:
+        if sid in eligible:
+            del eligible[sid]
+            reasons[sid] = "has a Fabric Thread"
     summary = state_root / "summary.sqlite3"
     if eligible and summary.exists():
-        for rowid, raw in _query(summary, "SELECT rowid, package FROM packages"):
+        for rowid, raw in query_readonly(
+            summary, "SELECT rowid, package FROM packages"
+        ):
             try:
                 sid = json.loads(raw)["source_id"]
                 if not isinstance(sid, str):
@@ -122,7 +131,7 @@ def select_targets(
     targets: list[RetryTarget] = []
     if eligible:
         reasons.update(dict.fromkeys(eligible, "not in archive index"))
-        for sid, raw in _query(
+        for sid, raw in query_readonly(
             archive_root / INDEX_NAME,
             "SELECT source_id, source_json FROM sources ORDER BY rowid",
         ):
