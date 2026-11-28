@@ -61,7 +61,7 @@ class PhoneScreensTest {
         compose.onNodeWithText("마감 오늘 · 받은 요청 · 한지우").assertIsDisplayed()
         compose.onNodeWithText("새로 반영됨").assertIsDisplayed()
         compose.onNodeWithText("VPN 장비는 2주 뒤 교체로 확정").assertIsDisplayed()
-        compose.onNodeWithText("11/18 (수)").assertIsDisplayed()
+        compose.onNodeWithText("11월 18일 수 · 09:00").assertIsDisplayed()
         // Not due yet, finished, or old: none of these belong on 지금.
         compose.onNodeWithText("방화벽 룰 3건 반영 요청").assertDoesNotExist()
         compose.onNodeWithText("VPN 계정 만료 연장").assertDoesNotExist()
@@ -70,9 +70,9 @@ class PhoneScreensTest {
 
     @Test fun statusStripIsNotAButtonAndSettingsButtonOpensSettings() {
         show()
-        compose.onNodeWithText("검토 대기").assertIsDisplayed()
+        compose.onNodeWithText("정지").assertIsDisplayed()
         compose.onNodeWithText("처리 중").assertIsDisplayed()
-        compose.onNodeWithText("중지").assertIsDisplayed()
+        compose.onNodeWithText("마지막 동기화 없음").assertIsDisplayed()
         compose.onNodeWithTag("status-strip").assertHasNoClickAction()
         compose.onNodeWithText("수집·설정").performClick()
         assertEquals(1, settingsOpened)

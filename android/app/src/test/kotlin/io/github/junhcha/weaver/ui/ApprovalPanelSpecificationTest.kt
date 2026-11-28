@@ -18,12 +18,15 @@ class ApprovalPanelSpecificationTest {
 
     @Test fun answersPreviewAndApproveShareOneScreen() {
         var input: ApprovalInput? = null
-        compose.setContent { WeaverTheme { ApprovalReviewContent(ApprovalPreviewFixtures.normal, onApprove = { value, _ -> input = value }) } }
+        var confirmed: Boolean? = null
+        compose.setContent { WeaverTheme { ApprovalReviewContent(ApprovalPreviewFixtures.normal, onApprove = { value, confirmation -> input = value; confirmed = confirmation }) } }
         compose.onNodeWithText("승인").assertIsNotEnabled()
         compose.onNodeWithText("맞음").performClick()
         compose.onNodeWithText("11/18 수 13:30–14:00").assertIsDisplayed()
         compose.onNodeWithText("승인").assertIsDisplayed().performClick()
         assertEquals(listOf("맞음"), input!!.answers)
+        assertEquals(false, confirmed)
+        compose.onNodeWithText("한 번 더 확인").assertDoesNotExist()
     }
 
     @Test fun explicitRiskRequiresSecondConfirmation() {

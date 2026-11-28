@@ -57,6 +57,7 @@ private val document = DocumentView(
 private fun MockupNow() {
     NowScreen(view = null, counts = StatusCounts(2, 1, 0), now = at, connected = true, onOpenSettings = {},
         approvalContent = { ApprovalListContent(ApprovalPreviewFixtures.rows) },
+        lastSyncAt = Instant.parse("2026-11-20T09:22:00Z").toEpochMilli(),
         results = { NowResults(tasks, today, around, {}, {}, {}, SeoulZone, at) })
 }
 
@@ -70,6 +71,18 @@ fun ApprovalMockupGolden(expanded: Boolean) {
                         detail = if (expanded) ({ DocumentScreen(document, {}, {}, {}, focus = "b1") }) else null,
                         emptyDetail = "승인 대기")
                 }
+                BottomTabs(PhoneTab.NOW) {}
+            }
+        }
+    }
+}
+
+@Composable
+fun ApprovalReviewGolden() {
+    WeaverTheme {
+        Surface {
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f)) { ApprovalReviewContent(ApprovalPreviewFixtures.normal, onClose = {}) }
                 BottomTabs(PhoneTab.NOW) {}
             }
         }

@@ -6,6 +6,8 @@ import android.graphics.BitmapFactory
 import androidx.activity.compose.setContent
 import androidx.compose.material3.Surface
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -24,6 +26,9 @@ class ApprovalGoldenTest {
     @Test @Config(qualifiers = "w412dp-h1224dp-mdpi")
     fun folded() = compare("folded") { ApprovalMockupGolden(expanded = false) }
 
+    @Test @Config(qualifiers = "w412dp-h760dp-mdpi")
+    fun review() = compare("review") { ApprovalReviewGolden() }
+
     @Test @Config(qualifiers = "w412dp-h900dp-mdpi")
     fun risky() = compare("risky") { ApprovalRiskPreview() }
 
@@ -33,6 +38,7 @@ class ApprovalGoldenTest {
     private fun compare(name: String, content: @androidx.compose.runtime.Composable () -> Unit) {
         compose.activity.setContent { Surface { content() } }
         compose.waitForIdle()
+        if (name == "review") { compose.onNodeWithText("맞음").performClick(); compose.waitForIdle() }
         val view = compose.activity.window.decorView
         val actual = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
         view.draw(android.graphics.Canvas(actual))

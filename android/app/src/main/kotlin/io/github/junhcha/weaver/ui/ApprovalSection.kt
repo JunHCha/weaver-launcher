@@ -1,6 +1,7 @@
 package io.github.junhcha.weaver.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,6 +42,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.junhcha.weaver.inbox.InboxDatabase
 import io.github.junhcha.weaver.inbox.InboxRuntime
 import io.github.junhcha.weaver.phone.SeoulZone
@@ -109,8 +111,8 @@ fun ApprovalListContent(
     if (rows.isEmpty() && !showEmpty) return
     val waiting = rows.filter { it.pendingReject == null }
     Column(Modifier.fillMaxWidth().testTag("approval-section"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("승인 대기 ${waiting.size}", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("승인 대기 ${waiting.size}", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = WeaverTokens.indigo)
             Text("‹ 밀어서 거절", style = MaterialTheme.typography.bodySmall, color = WeaverTokens.muted)
         }
         if (rows.isEmpty()) Muted("승인 대기 중인 문서가 없습니다")
@@ -155,12 +157,12 @@ private fun ApprovalRowView(row: ApprovalRow, onReview: () -> Unit, onReject: ()
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(row.meta, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = WeaverTokens.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     row.badge?.let {
-                        Text(it, Modifier.background(WeaverTokens.selected, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
-                            style = MaterialTheme.typography.bodySmall, color = WeaverTokens.indigo)
+                        Text(it, Modifier.border(1.dp, WeaverTokens.request.color, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp),
+                            style = MaterialTheme.typography.labelSmall, color = WeaverTokens.request.color)
                     }
                 }
             }
-            Box(Modifier.fillMaxWidth().padding(end = 10.dp), contentAlignment = Alignment.CenterEnd) { Text("«", color = WeaverTokens.muted, style = MaterialTheme.typography.bodySmall) }
+            Box(Modifier.fillMaxWidth().padding(end = 10.dp), contentAlignment = Alignment.CenterEnd) { Text("‹‹", color = WeaverTokens.muted, style = MaterialTheme.typography.bodySmall.copy(fontSize = 14.sp, letterSpacing = (-1).sp)) }
         }
     }
 }
