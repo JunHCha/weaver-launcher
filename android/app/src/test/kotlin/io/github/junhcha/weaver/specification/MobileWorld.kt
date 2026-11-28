@@ -37,7 +37,7 @@ class MobileWorld(val context: Context, scenario: FakeMobileServer.Scenario) : A
             listOf("courier.sqlite3", "inbox.sqlite3").forEach { context.deleteDatabase(it); File(context.filesDir, it).delete() }
             AppStorage.exchangeDir(context).deleteRecursively()
             TransportRuntime.secretBox = { ReverseBox() }
-            TransportRuntime.apiFactory = { HttpsMobileApi(it, connectTimeoutMs = 1000, readTimeoutMs = 1000) }
+            TransportRuntime.apiFactory = { HttpsMobileApi(it, connectTimeoutMs = 10_000, readTimeoutMs = 10_000) }
             val factory = object : WorkerFactory() {
                 override fun createWorker(appContext: Context, workerClassName: String, workerParameters: WorkerParameters): ListenableWorker =
                     object : Worker(appContext, workerParameters) { override fun doWork(): Result = Result.success() }

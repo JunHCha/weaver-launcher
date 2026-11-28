@@ -23,10 +23,10 @@ import kotlinx.serialization.json.jsonObject
 
 /** One recorded case of `schema/mobile/fixtures/<group>.json`: the request the phone must send and the exact response. */
 class FixtureCase(val key: String, private val raw: JsonObject) {
-    /** The same case without a request-body expectation (headers and path are still checked). */
+    /** The same case without a request-body expectation (`body` and `body_text`; headers and path are still checked). */
     fun withoutRequestBody(): FixtureCase {
         val req = raw.getValue("request").jsonObject
-        return FixtureCase(key, JsonObject(raw + ("request" to JsonObject(req - "body"))))
+        return FixtureCase(key, JsonObject(raw + ("request" to JsonObject(req - "body" - "body_text"))))
     }
     fun derived(request: ((JsonElement) -> JsonElement)? = null, response: (JsonElement) -> JsonElement): FixtureCase {
         val req = raw.getValue("request").jsonObject
@@ -82,7 +82,7 @@ class FakeMobileServer(
 ) : AutoCloseable {
     private val json = Json { ignoreUnknownKeys = true }
     private val executor = Executors.newCachedThreadPool()
-    private val delays = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val delays = java.util.concurrent.ConcurrentHashMap<String, Pair<java.util.concurrent.CountDownLatch, Long>>()
     private val server: HttpsServer
     val port: Int get() = server.address.port
     val url: String get() = "https://127.0.0.1:$port"
@@ -123,10 +123,10 @@ class FakeMobileServer(
     }
     fun serve(scenario: Scenario) = scenario.cases.forEach { scripted.getOrPut(route(it)) { mutableListOf() }.add(it) }
 
-    /** Delay a response on this path suffix; request recording still happens before the delay. */
+    /** Hold a response on this path suffix until [milliseconds] pass, [clearFailures] or [close]; request recording still happens before the delay. */
     fun delayResponse(suffix: String, milliseconds: Long) {
         require(milliseconds >= 0)
-        delays[suffix] = milliseconds
+        delays[suffix] = java.util.concurrent.CountDownLatch(1) to milliseconds
     }
 
     private fun route(case: FixtureCase) = "${case.method} ${case.path}"
@@ -146,7 +146,8 @@ class FakeMobileServer(
     fun reset(vararg names: String) = names.forEach { n -> ContractFixtures[n].let { scripted.remove(route(it)); consumed.remove(route(it)); lastPage.remove(route(it)) } }
     /** Answer every request whose path ends with [suffix] with the fixture error [name] (e.g. "errors.scope_denied"). */
     fun failWith(suffix: String, name: String) { failing[suffix] = ContractFixtures[name] }
-    fun clearFailures() { failing.clear(); delays.clear() }
+    fun clearFailures() { failing.clear(); releaseDelays() }
+    private fun releaseDelays() { delays.values.forEach { it.first.countDown() }; delays.clear() }
     fun count(substring: String) = requests.count { it.contains(substring) }
 
     /** `capabilities.capabilities` with the server's transports/features changed (the server config is what changes them). */
@@ -177,7 +178,7 @@ class FakeMobileServer(
         server.start()
     }
 
-    override fun close() { server.stop(0); executor.shutdownNow() }
+    override fun close() { releaseDelays(); server.stop(0); executor.shutdownNow() }
 
     private fun queryOf(raw: String?): Map<String, String> = raw.orEmpty().split('&').filter { it.isNotEmpty() }.associate {
         val (k, v) = (it.split('=', limit = 2) + "").take(2)
@@ -202,7 +203,7 @@ class FakeMobileServer(
         val body = x.requestBody.readBytes()
         recorded += Request(method, path, query, x.requestHeaders.mapValues { it.value.toList() }, body.decodeToString())
         requests.add("$method $path"); queries.add("$method $path" to query); bodies.add("$method $path" to body.decodeToString())
-        delays.entries.firstOrNull { path.endsWith(it.key) }?.let { Thread.sleep(it.value) }
+        delays.entries.firstOrNull { path.endsWith(it.key) }?.let { it.value.first.await(it.value.second, java.util.concurrent.TimeUnit.MILLISECONDS) }
         val auth = x.requestHeaders.getFirst("Authorization"); seenAuth.add(auth)
         if (auth != "Bearer $token") return fixtureError(x, "errors.invalid_token")
         failing.entries.firstOrNull { path.endsWith(it.key) }?.let { return reply(x, it.value) }

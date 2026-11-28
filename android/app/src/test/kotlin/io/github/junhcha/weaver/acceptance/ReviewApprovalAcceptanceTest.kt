@@ -73,6 +73,8 @@ class ReviewApprovalAcceptanceTest {
             val verdict = io.github.junhcha.weaver.schema.WeaverCodec.json.decodeFromString<io.github.junhcha.weaver.schema.Verdict>(verdicts.single().body)
             assertEquals(Fx.verdict, verdict)
             val paths = world.server.recordedRequests().map { it.path }
+            listOf("/mobile/v1/changes", "/mobile/v1/reviews", "/mobile/v1/reviews/${ReviewScenario.badPackage}/revisions/1",
+                "/mobile/v1/reviews/${Fx.pkg}/revisions/1").forEach { assertTrue("$it was requested", it in paths) }
             assertTrue(paths.indexOf("/mobile/v1/changes") < paths.indexOf("/mobile/v1/reviews"))
             assertTrue(paths.indexOf("/mobile/v1/reviews/${ReviewScenario.badPackage}/revisions/1") < paths.indexOf("/mobile/v1/reviews/${Fx.pkg}/revisions/1"))
         }

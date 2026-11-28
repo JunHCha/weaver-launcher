@@ -48,12 +48,14 @@ class MobileHarnessContractTest {
     @Test fun delayedResponseTimesOutAndCanBeRetriedWithoutLosingTheRequestRecord() {
         FakeMobileServer().use { server ->
             server.serve(FakeMobileServer.Scenario("reviews.list"))
-            val api = HttpsMobileApi(FakeMobileServer.pairing(server), connectTimeoutMs = 10_000, readTimeoutMs = 1500)
-            api.capabilities() // Establish TLS before injecting the read delay.
-            server.delayResponse("/reviews", 5000)
-            assertThrows(UnreachableException::class.java) { api.reviews() }
+            val pairing = FakeMobileServer.pairing(server)
+            val impatient = HttpsMobileApi(pairing, connectTimeoutMs = 10_000, readTimeoutMs = 300)
+            val patient = HttpsMobileApi(pairing, connectTimeoutMs = 10_000, readTimeoutMs = 10_000)
+            impatient.capabilities() // Establish TLS before injecting the read delay.
+            server.delayResponse("/reviews", 10_000)
+            assertThrows(UnreachableException::class.java) { impatient.reviews() }
             server.clearFailures()
-            assertEquals(Fx.pkg, api.reviews().single().packageId)
+            assertEquals(Fx.pkg, patient.reviews().single().packageId)
             server.verifyRequests("GET /mobile/v1/capabilities", "GET /mobile/v1/reviews", "GET /mobile/v1/reviews")
         }
     }
