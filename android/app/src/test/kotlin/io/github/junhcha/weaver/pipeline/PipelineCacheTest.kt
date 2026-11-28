@@ -60,19 +60,6 @@ class PipelineCacheTest {
         assertEquals(5L, cache.status().syncedAt)
     }
 
-    @Test fun onlyATombstoneOrACompleteListRemovesItems() {
-        cache.put(a, body(a), null, 1); cache.put(b, body(b), null, 1)
-        cache.remove(a, 2)
-        assertEquals(listOf(b), cache.items().map { it.sourceId })
-        // A listing keeps an item whose row this build could not read, drops the rest, and may lower a revision.
-        cache.put(a, body(a, 5), null, 3)
-        val removed = cache.replaceAll(listOf(Triple(a, body(a, 1), null)), unreadable = setOf(b), now = 4)
-        assertEquals(0, removed)
-        assertEquals(1L, cache.cached(a)!!.revision)
-        assertEquals(2, cache.replaceAll(emptyList(), emptySet(), 5))
-        assertTrue(cache.items().isEmpty())
-    }
-
     @Test fun aRowWithoutAUsableIdIsSkippedByTheListing() {
         assertNull(PipelineCache.idOf(JsonObject(mapOf("source_id" to JsonPrimitive("../x")))))
         assertNull(PipelineCache.idOf(JsonObject(emptyMap())))

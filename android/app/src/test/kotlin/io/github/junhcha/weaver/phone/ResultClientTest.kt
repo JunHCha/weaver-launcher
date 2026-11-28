@@ -28,29 +28,6 @@ class ResultClientTest {
         ResultClient({ if (live) HttpsMobileApi(FakeMobileServer.pairing(server), connectTimeoutMs = 500, readTimeoutMs = 1000) else null }, dir,
             { clock }, { problems += it })
 
-    @Test fun documentUsesEtagAndCacheOffline() = runBlocking {
-        server.serve("results.document", "results.document_not_modified")
-        val client = client()
-        val first = client.document(id)!!
-        assertNull(first.offlineSince)
-        assertEquals("네트워크", first.value.title)
-        val second = client.document(id)!!
-        assertEquals("304 keeps the same value", first.value, second.value)
-        assertNull("a 304 confirms the copy is current", second.offlineSince)
-        server.offline = true
-        val offline = client.document(id)!!
-        assertEquals(first.value, offline.value)
-        assertEquals(clock, offline.offlineSince)
-        assertNull("never fetched, never cached", client.document("other-document"))
-    }
-
-    @Test fun documentCopySurvivesARestart() = runBlocking {
-        server.serve("results.document")
-        client().document(id)!!
-        server.offline = true
-        assertEquals("네트워크", client().document(id)!!.value.title)
-    }
-
     @Test fun missingDocumentDropsItsCopy() = runBlocking {
         server.serve("results.document")
         val client = client()

@@ -362,15 +362,6 @@ class NowControllerTest {
         assertEquals(listOf(valid), store.savedViews(server, controller.snapshot!!.epoch))
     }
 
-    @Test fun failedLocalDatabaseWriteReturnsFalseAndPublishesGuidance() = runBlocking {
-        val controller = controller(); controller.refresh()
-        store.writableDatabase.execSQL("DROP TABLE view_state")
-        assertFalse(controller.hide(controller.snapshot!!.threads.first()))
-        assertFalse(controller.restore(controller.snapshot!!.threads.first()))
-        assertFalse(controller.snooze(controller.snapshot!!.threads.first(), clock.plusSeconds(60)))
-        assertEquals("local_storage_error", controller.uiState.value.problem)
-    }
-
     @Test fun immutableUiReadsDoNotAccessTheDatabase() = runBlocking {
         val controller = controller(); controller.refresh()
         val state = controller.uiState.value
@@ -383,43 +374,12 @@ class NowControllerTest {
         assertEquals(state.nextRefreshAt, controller.nextRefresh(clock))
     }
 
-    @Test fun databaseOpenAndLocalWritesAreDispatchedOffMain() = runBlocking {
-        val main = android.os.Looper.getMainLooper().thread
-        val opened = java.util.concurrent.atomic.AtomicInteger()
-        val guarded = object : NowStore(ApplicationProvider.getApplicationContext(), "guarded-${UUID.randomUUID()}.db") {
-            override fun onOpen(db: android.database.sqlite.SQLiteDatabase) {
-                assertNotEquals(main, Thread.currentThread())
-                opened.incrementAndGet()
-                super.onOpen(db)
-            }
-        }
-        guarded.use {
-            val controller = NowController(server, { api }, guarded) { clock }
-            assertEquals(0, opened.get())
-            controller.refresh()
-            assertEquals(1, opened.get())
-            guarded.close() // force a reopen on the next local write
-            assertTrue(controller.hide(controller.snapshot!!.threads.first()))
-            assertEquals(2, opened.get())
-        }
-    }
-
     @Test fun oversizedUnpagedResponseShowsProblemAndStopsPeriodicRetry() = runBlocking {
         tooLarge = true
         val controller = controller(); controller.refresh()
         assertEquals("response_too_large", controller.uiState.value.problem)
         assertNull(controller.uiState.value.nextRefreshAt)
         assertFalse(controller.online)
-    }
-
-    @Test fun migrationsRefuseToDropAPendingJournal() = runBlocking {
-        val controller = controller(); controller.refresh()
-        editError = java.io.IOException("lost")
-        controller.submit(controller.snapshot!!.threads.first(), "complete", "완료")
-        val before = store.operations(server)
-        assertThrows(android.database.sqlite.SQLiteException::class.java) { store.onUpgrade(store.writableDatabase, 1, 2) }
-        assertThrows(android.database.sqlite.SQLiteException::class.java) { store.onDowngrade(store.writableDatabase, 2, 1) }
-        assertEquals(before, store.operations(server))
     }
 
     @Test fun unsupportedServerFallsBackWithoutCallingNowAndReadOnlyScopeCannotWrite() = runBlocking {

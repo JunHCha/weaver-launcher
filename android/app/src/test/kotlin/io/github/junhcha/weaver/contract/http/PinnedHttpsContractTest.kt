@@ -1,3 +1,7 @@
+/**
+ * Requests use the paired CA, server name and bearer token; invalid identities,
+ * unsafe schemes and server errors are rejected or classified at the HTTP boundary.
+ */
 package io.github.junhcha.weaver.transport
 
 import kotlinx.serialization.json.JsonPrimitive
@@ -5,7 +9,7 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 
-class HttpsMobileApiTest {
+class PinnedHttpsContractTest {
     private val servers = mutableListOf<FakeMobileServer>()
     private fun server(leaf: String = "ip:127.0.0.1", pki: TestPki = TestPki.default) =
         FakeMobileServer(leaf = leaf, pki = pki).also { it.serve("capabilities.capabilities"); servers += it }
