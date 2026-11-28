@@ -15,5 +15,5 @@ class ApprovalWebSecurityTest {
     @Test fun file_access_is_blocked() = assertFalse(approvalAssetAllowed(Uri.parse("file:///android_asset/approvals/index.html")))
     @Test fun content_provider_access_is_blocked() = assertFalse(approvalAssetAllowed(Uri.parse("content://private/approvals/index.html")))
     @Test fun other_apk_assets_are_not_exposed() = assertFalse(approvalAssetAllowed(Uri.parse("https://appassets.androidplatform.net/assets/private.json")))
-    @Test fun_encoded_traversal_is_not_a_bundled_resource() = assertFalse(approvalAssetAllowed(Uri.parse("https://appassets.androidplatform.net/assets/approvals/%2e%2e/private.json")))
+    @Test fun encoded_traversal_is_not_a_bundled_resource() = assertFalse(approvalAssetAllowed(Uri.parse("https://appassets.androidplatform.net/assets/approvals/%2e%2e/private.json")))
 }
