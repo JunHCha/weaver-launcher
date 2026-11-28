@@ -14,11 +14,11 @@ css = re.search(r"<style>(.*?)</style>", html, re.S)[1]
 css = re.sub(r"/\* FONTS:BEGIN.*?/\* FONTS:END \*/", "", css, flags=re.S)
 font = ROOT / "web/node_modules/@fontsource/ibm-plex-sans-kr"
 font_css = ""
-for weight in (400, 600):
+for weight in (400,):
     source = (font / f"{weight}.css").read_text()
-    for name in re.findall(r"url\(\./files/(.*?)\)", source):
+    for name in re.findall(r"url\(\./files/(.*?\.woff2)\)", source):
         (DEST / "fonts").mkdir(exist_ok=True)
         shutil.copyfile(font / "files" / name, DEST / "fonts" / name)
-    font_css += source.replace("./files/", "./fonts/")
+    font_css += re.sub(r", url\(\./files/[^)]*\.woff\) format\('woff'\)", "", source).replace("./files/", "./fonts/")
 (DEST / "panel.css").write_text(css + font_css + "\nbody{padding:0;background:var(--bg)}\n.ap .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n")
 shutil.copyfile(ROOT / "design/mockups/OFL-IBM-Plex-Sans-KR.txt", DEST / "OFL-IBM-Plex-Sans-KR.txt")
