@@ -17,7 +17,7 @@ object ApprovalPreviewFixtures {
     val normal = ApprovalDocument(review, ApprovalPreview("캘린더에 이렇게 등록돼요", review.title, "11/18 수 13:30–14:00"))
     val risky = ApprovalDocument(review.copy(packageId = "approval-v4-risk", title = "가상은행 펌뱅킹 1호기 원복", questions = listOf(Question("원복 대상은 1호기뿐이 맞나요?", "대상 확인", listOf("맞음", "다름", "모르겠음")))),
         ApprovalPreview("캘린더에 이렇게 등록돼요", "펌뱅킹 1호기 원복 작업", "11/21 토 22:00–22:30"), RiskInfo("승인하면 외부 업체에 작업 요청이 전송돼요."))
-    val rows = listOf(ApprovalRow(review.packageId, 1, review.title, "가온 · 통화 · 11/18", null, true, null),
+    val rows = listOf(ApprovalRow(review.packageId, 1, "다라설비 UPS 정기점검 방문", "가온 · 통화 · 11/18", null, true, null),
         ApprovalRow(risky.review.packageId, 1, risky.review.title, "공유 메모 · 11/19", "다시 확인", true, null))
 }
 

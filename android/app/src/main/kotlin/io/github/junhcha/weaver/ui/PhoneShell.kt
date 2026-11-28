@@ -413,7 +413,7 @@ fun List<MapItem>.statusCounts() = StatusCounts(count { it.needsReview }, count 
 private fun Loading() = Muted("불러오는 중", Modifier.padding(16.dp))
 
 @Composable
-private fun BottomTabs(current: PhoneTab, onSelect: (PhoneTab) -> Unit) {
+internal fun BottomTabs(current: PhoneTab, onSelect: (PhoneTab) -> Unit) {
     Row(
         Modifier.fillMaxWidth().height(52.dp).background(WeaverTokens.surface)
             .border(1.dp, WeaverTokens.line, androidx.compose.ui.graphics.RectangleShape).testTag("bottom-tabs"),

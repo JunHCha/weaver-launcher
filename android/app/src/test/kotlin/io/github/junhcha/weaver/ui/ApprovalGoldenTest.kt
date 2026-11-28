@@ -21,14 +21,14 @@ import org.robolectric.annotation.GraphicsMode
 class ApprovalGoldenTest {
     @get:Rule val compose = createAndroidComposeRule<androidx.activity.ComponentActivity>()
 
-    @Test @Config(qualifiers = "w412dp-h900dp-mdpi")
-    fun folded() = compare("folded") { ApprovalPanelPreview() }
+    @Test @Config(qualifiers = "w412dp-h1224dp-mdpi")
+    fun folded() = compare("folded") { ApprovalMockupGolden(expanded = false) }
 
     @Test @Config(qualifiers = "w412dp-h900dp-mdpi")
     fun risky() = compare("risky") { ApprovalRiskPreview() }
 
-    @Test @Config(qualifiers = "w900dp-h900dp-mdpi")
-    fun expanded() = compare("expanded") { ApprovalExpandedPreview() }
+    @Test @Config(qualifiers = "w900dp-h1245dp-mdpi")
+    fun expanded() = compare("expanded") { ApprovalMockupGolden(expanded = true) }
 
     private fun compare(name: String, content: @androidx.compose.runtime.Composable () -> Unit) {
         compose.activity.setContent { Surface { content() } }

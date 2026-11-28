@@ -45,6 +45,7 @@ internal fun NowScreen(
     counterparts: Map<String, String> = emptyMap(),
     /** Server results (tasks and cards) in place of the Thread based sections; null keeps those. */
     results: (@Composable () -> Unit)? = null,
+    approvalContent: (@Composable () -> Unit)? = null,
 ) {
     val today = now.atZone(zone).toLocalDate()
     Column(Modifier.fillMaxSize().testTag("now-screen")) {
@@ -59,7 +60,7 @@ internal fun NowScreen(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            ApprovalSection(onReview, counterparts, zone)
+            if (approvalContent != null) approvalContent() else ApprovalSection(onReview, counterparts, zone)
             when {
                 results != null -> results()
                 view == null -> Muted("불러오는 중")
