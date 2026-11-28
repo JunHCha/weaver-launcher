@@ -118,8 +118,9 @@ class ApprovalSectionTest {
     }
 
     @Test fun sectionHiddenWhenEmpty() {
-        val (context, p) = prepare()
-        InboxRuntime.submitted(context, p.packageId, p.revision)
+        val (context, _) = prepare()
+        val tree = context.getSharedPreferences("courier", Context.MODE_PRIVATE).getString("tree", "")!!
+        InboxDatabase(context).use { it.reconcile(emptyList(), emptyList(), emptySet(), 2L, tree, false) }
         InboxRuntime.refresh(context)
         show()
         compose.waitForIdle()
