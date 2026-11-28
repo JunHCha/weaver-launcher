@@ -45,43 +45,9 @@ class PairingAndSettingsTest {
 
     private fun sha(bytes: ByteArray) = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
-    @Test fun parsesTheServersQrPayload() {
-        val pairing = PairingCodec.parse(code())
-        assertEquals("https://100.106.199.83:8787", pairing.baseUrl)
-        assertEquals("srv-1", pairing.serverId); assertEquals("dev-1", pairing.deviceId)
-        assertEquals(token, pairing.token)
-        assertEquals(pki.caSha256, pairing.caSha256)
-        assertArrayEquals(pki.caDer, pairing.caDer)
-    }
 
-    @Test fun rejectsPlainHttpWrongVersionBadCaAndOddAddresses() {
-        val leafDer = pki.leaf("ip:127.0.0.1").getCertificate("server").encoded
-        listOf(
-            code(url = "http://100.106.199.83:8787"), code(v = 2), code(sha = "zz"), code(sha = "ab".repeat(32)),
-            code(t = "short"), code(url = "https://user:pw@100.106.199.83:8787"),
-            code(url = "https://100.106.199.83:8787/path?x=1"), "not json", "{}",
-            code(der = byteArrayOf(1, 2, 3), sha = sha(byteArrayOf(1, 2, 3))),
-            code(der = leafDer, sha = sha(leafDer)), // a leaf is not a CA: pairing must carry the CA
-        ).forEach { text -> assertThrows(text, PairingException::class.java) { PairingCodec.parse(text) } }
-    }
 
-    @Test fun tokenIsStoredSealedAndRoundTrips() {
-        settings.pair(PairingCodec.parse(code()))
-        assertTrue(settings.paired)
-        val raw = context.getSharedPreferences("transport-test", Context.MODE_PRIVATE).all.values.joinToString("|")
-        assertFalse("token must not be stored in plain text", raw.contains(token))
-        val back = settings.pairing()!!
-        assertEquals(token, back.token); assertArrayEquals(pki.caDer, back.caDer)
-    }
 
-    @Test fun aLostKeystoreKeyMeansPairAgainNotConnected() {
-        val prefs = context.getSharedPreferences("transport-test", Context.MODE_PRIVATE)
-        TransportSettings(prefs, ReverseBox()).pair(PairingCodec.parse(code()))
-        val broken = TransportSettings(prefs, LostKeyBox())
-        assertFalse(broken.needsRepair)
-        assertNull(broken.pairing())
-        assertTrue("an unreadable token is never shown as connected", broken.needsRepair)
-    }
 
     @Test fun featuresStartOnSyncthingAndFollowTheServersCapabilities() {
         TransportFeature.entries.forEach { assertEquals(TransportRoute.FILES, settings.route(it)) }

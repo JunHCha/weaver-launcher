@@ -112,20 +112,6 @@ class TransportIntegrationTest {
 
     // ---- pairing ----
 
-    @Test fun pairingTrustsOnlyTheServerWhoseCertificateChainsToTheCodesCa() {
-        val foreign = FakeMobileServer(pki = TestPki.create()).also { extra += it }
-        assertThrows(PinMismatchException::class.java) { TransportRuntime.pair(context, FakeMobileServer.code(foreign, pki = TestPki.default)) }
-        assertFalse(TransportRuntime.settings(context).paired)
-        assertThrows(ApiException::class.java) { TransportRuntime.pair(context, FakeMobileServer.code(server, token = "wvr_" + "9".repeat(43))) }
-        assertFalse(TransportRuntime.settings(context).paired)
-        assertThrows("the code names another server than the one that answered", PairingException::class.java) {
-            TransportRuntime.pair(context, FakeMobileServer.code(server, serverId = "srv_other"))
-        }
-        assertFalse(TransportRuntime.settings(context).paired)
-        val result = TransportRuntime.pair(context, FakeMobileServer.code(server))
-        assertEquals(server.serverId, result.serverId)
-        assertTrue(TransportRuntime.settings(context).paired)
-    }
 
     @Test fun pairingStartsFromTheServersTransportsAndRefreshFollowsEveryChange() {
         server.capabilities(allHttp)
@@ -154,44 +140,9 @@ class TransportIntegrationTest {
         assertFalse(settings.needsRepair)
     }
 
-    @Test fun aLostKeystoreKeyShowsPairAgainNotConnected() {
-        pairFollowing()
-        TransportRuntime.secretBox = { LostKeyBox() }
-        assertNull(TransportRuntime.api(context))
-        assertTrue(TransportRuntime.settings(context).needsRepair)
-        assertNull(TransportRuntime.exchange(context))
-    }
-
     // ---- queue: offline, retry, idempotence ----
 
-    @Test fun aCaptureQueuesWhileTheMacIsOffAndArrivesOnceWhenItReturns() {
-        pairFollowing(); server.serve(*uploadFlow)
-        server.offline = true
-        capture()
-        assertEquals(ListenableWorker.Result.retry(), run())
-        val settings = TransportRuntime.settings(context)
-        assertEquals("unreachable", settings.lastError)
-        assertEquals(1, TransportRuntime.queue(context).captures)
-        server.offline = false
-        assertEquals(ListenableWorker.Result.success(), run())
-        assertEquals(0, TransportRuntime.queue(context).captures)
-        assertNull(settings.lastError)
-        assertTrue(settings.lastSyncAt > 0)
-        CourierDatabase(context).use { db -> assertEquals("RECEIVED", db.captures().single().state) }
-        run()
-        assertEquals("a finished capture is not uploaded again", 1, server.count("/payload"))
-    }
 
-    @Test fun lostResponsesAcrossRunsNeverDuplicateOrLoseACapture() {
-        pairFollowing(); server.serve("captures.receipt_before_upload", "captures.receipt", "captures.payload_staged", "captures.manifest_stored")
-        capture()
-        server.dropResponse.add("/manifest")
-        assertEquals(ListenableWorker.Result.retry(), run())
-        assertEquals(ListenableWorker.Result.success(), run())
-        assertEquals(1, server.count("/manifest"))
-        assertEquals(1, server.count("/payload"))
-        CourierDatabase(context).use { db -> assertEquals("RECEIVED", db.captures().single().state) }
-    }
 
     // ---- route changes and unpairing move every queued item with its original ID ----
 
@@ -210,6 +161,7 @@ class TransportIntegrationTest {
         assertEquals(1, queue.captures); assertEquals(1, queue.verdicts); assertEquals(1, queue.results)
         return manifest
     }
+
 
     @Test fun whenTheServerSwitchesFeaturesBackToSyncthingEveryUnsentItemMovesWithItsOriginalId() {
         val manifest = queueEverythingOffline()

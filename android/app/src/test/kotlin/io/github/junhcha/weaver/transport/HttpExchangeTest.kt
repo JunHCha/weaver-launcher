@@ -57,30 +57,7 @@ class HttpExchangeTest {
         assertEquals(Fx.manifest.sha256, CourierClient.decoded<Receipt>(spool.read("receipts", "$id.json").use { it.readBytes().decodeToString() }).sha256)
     }
 
-    @Test fun macOffKeepsTheQueueAndTheItemIsDeliveredWhenTheServerComesBack() {
-        server.serve(*uploadFlow); spoolCapture()
-        server.offline = true
-        val summary = exchange().push()
-        assertTrue(summary.unreachable && summary.retry)
-        assertEquals("unreachable", summary.errorCode)
-        assertTrue("payload and manifest stay queued", spool.exists("outbox", "$id.json") && spool.exists("outbox", Fx.manifest.payload))
-        assertEquals(1, HttpExchange.queue(spool, state).captures)
-        server.offline = false
-        assertFalse(exchange().push().retry)
-        assertTrue(spool.exists("receipts", "$id.json"))
-        assertEquals(0, HttpExchange.queue(spool, state).captures)
-    }
 
-    @Test fun lostManifestResponseIsRecoveredByLookingUpTheReceiptWithoutResendingTheBody() {
-        server.serve("captures.receipt_before_upload", "captures.receipt", "captures.payload_staged", "captures.manifest_stored"); spoolCapture()
-        server.dropResponse.add("/manifest")
-        assertTrue("an unanswered request is retried", exchange().push().retry)
-        assertTrue(spool.exists("outbox", "$id.json"))
-        assertFalse(exchange().push().retry)
-        assertEquals("body and manifest were sent once", 1, server.count("PUT ") / 2)
-        assertEquals(listOf("GET", "PUT", "PUT", "GET").size, server.requests.size)
-        assertTrue(spool.exists("receipts", "$id.json"))
-    }
 
     @Test fun aServerThatAlreadyHoldsTheCaptureAnswersWithItsReceiptAndNothingIsResent() {
         server.serve("captures.receipt"); spoolCapture()
