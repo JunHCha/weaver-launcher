@@ -11,7 +11,7 @@ interface ApprovalPanelPort {
 data class ApprovalCommand(val type: String, val payload: JsonObject)
 
 /** One host screen generation; retained across renderer recreation, discarded on pairing change. */
-class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPanelPort) {
+class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPanelPort, private val isCurrent: () -> Boolean = { true }) {
     private val replies = LinkedHashMap<String, Pair<String, String>>()
     private val json = Json
 
@@ -25,7 +25,7 @@ class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPan
         if (!identifier(requestId)) return error("INVALID_MESSAGE")
         if (message.keys != setOf("bridgeVersion", "requestId", "screenInstanceId", "type", "payload")) return error("INVALID_MESSAGE")
         if (message["bridgeVersion"] != JsonPrimitive(1)) return error("UNSUPPORTED_VERSION")
-        if (message.string("screenInstanceId") != screenInstanceId) return error("STALE_SCREEN")
+        if (message.string("screenInstanceId") != screenInstanceId || !isCurrent()) return error("STALE_SCREEN")
         val type = message.string("type") ?: return error("INVALID_MESSAGE")
         val payload = message["payload"] as? JsonObject ?: return error("INVALID_MESSAGE")
         val permitted = when (type) {

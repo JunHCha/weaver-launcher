@@ -59,3 +59,13 @@ test('bridge failure remains visible without crashing the panel', async ({page})
   await expect(page.locator('#status')).toHaveText('패널 연결을 확인해 주세요');
   await expect(page.locator('.ap')).toHaveCount(2);
 });
+test('restores focus and scroll from native state after a viewport change', async ({page}) => {
+  const rows = Array.from({length:20}, (_, i) => ({...fixture.rows[0], packageId:`row-${i}`}));
+  await page.setViewportSize({width:412,height:190});
+  await bundled(page, {...fixture, rows, uiState:{scrollAnchor:'500',focusTarget:'row-8'}});
+  await expect(page.locator('[data-package-id="row-8"]')).toBeFocused();
+  expect(await page.evaluate(() => window.scrollY)).toBe(500);
+  await page.setViewportSize({width:342,height:190});
+  await expect(page.locator('[data-package-id="row-8"]')).toBeFocused();
+  await expect.poll(() => page.evaluate(() => window.sent.some(m => m.type === 'saveUiState' && m.payload.focusTarget === 'row-8'))).toBe(true);
+});

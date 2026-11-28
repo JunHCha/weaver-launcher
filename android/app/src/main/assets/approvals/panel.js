@@ -6,7 +6,13 @@
   const screenInstanceId = decodeURIComponent(location.hash.slice(1));
   const requestPrefix = crypto.randomUUID();
   let nextRequest = 0, stateVersion = -1, generation = null;
-  let rows = [];
+  let rows = [], restored = false, saveTimer;
+  function saveUiState() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => command("saveUiState", {scrollAnchor:String(Math.round(window.scrollY)), focusTarget:document.activeElement?.dataset?.packageId || ""}), 100);
+  }
+  window.addEventListener("scroll", saveUiState, {passive:true});
+  document.addEventListener("focusin", saveUiState);
   const requests = new Map();
   function node(tag, className, text) {
     const el = document.createElement(tag);
@@ -49,6 +55,7 @@
       const wrapper = node('div','swipe');
       wrapper.append(node('div','under','거절'));
       const button = node('button','ap');
+      button.dataset.packageId = row.packageId;
       button.append(node('div','t',row.title));
       const meta = node('div','m'); meta.append(node('span','',row.meta));
       if (row.badge) meta.append(node('span','badge',row.badge));
@@ -72,6 +79,13 @@
       button.onkeydown = event => { if (event.key === 'Delete' && row.readable) action('scheduleReject',row,{commandId:crypto.randomUUID()}); };
       button.setAttribute('aria-description','눌러 검토. 왼쪽으로 밀어 거절. 검토 화면에도 거절 버튼이 있습니다.');
       wrapper.append(button); panel.append(wrapper);
+    }
+    if (!restored) {
+      restored = true;
+      const state = snapshot.uiState || {};
+      const y = Number(state.scrollAnchor);
+      if (Number.isFinite(y) && y >= 0 && y <= 1000000) window.scrollTo(0, y);
+      if (state.focusTarget) Array.from(panel.querySelectorAll('button.ap')).find(button => button.dataset.packageId === state.focusTarget)?.focus({preventScroll:true});
     }
     status.textContent = snapshot.stale ? '오래된 정보입니다. 새로고침해 주세요' : (snapshot.error ? '승인 목록을 불러오지 못했어요' : '');
   }

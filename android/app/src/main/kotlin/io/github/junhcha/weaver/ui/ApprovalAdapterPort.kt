@@ -12,12 +12,14 @@ internal class ApprovalAdapterPort(
     private val generation: String,
     private val openReview: (String) -> Unit,
     private val changed: () -> Unit,
+    private val readUiState: () -> JsonObject = { JsonObject(emptyMap()) },
+    private val saveUiState: (JsonObject) -> Unit = {},
 ) : ApprovalPanelPort {
     private var version = 0L
     override suspend fun snapshot(): JsonObject {
         val rows = adapter.snapshot(counterparts, zone).rows
         return buildJsonObject {
-            put("stateVersion", ++version); put("generation", generation)
+            put("stateVersion", ++version); put("generation", generation); put("uiState", readUiState())
             putJsonArray("rows") { rows.forEach { row -> add(buildJsonObject {
                 put("packageId", row.packageId); put("revision", row.revision)
                 put("title", row.title); put("meta", row.meta); put("badge", row.badge); put("readable", row.readable)
@@ -41,7 +43,7 @@ internal class ApprovalAdapterPort(
                 check(adapter.undoReject(entry)); changed()
             }
             "refreshApprovals" -> { adapter.refresh(); changed() }
-            "saveUiState" -> Unit
+            "saveUiState" -> saveUiState(p)
             else -> error("unsupported")
         }
         return buildJsonObject { put("accepted", true) }

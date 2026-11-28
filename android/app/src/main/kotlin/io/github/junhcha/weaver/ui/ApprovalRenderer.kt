@@ -1,5 +1,6 @@
 package io.github.junhcha.weaver.ui
 
+import android.content.SharedPreferences
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,6 +18,7 @@ import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.Json
 
 @Composable
 internal fun ApprovalRenderer(onReview: (String) -> Unit, counterparts: Map<String, String>, zone: ZoneId, fallback: @Composable () -> Unit) {
@@ -27,11 +29,28 @@ internal fun ApprovalRenderer(onReview: (String) -> Unit, counterparts: Map<Stri
     val changes by adapter.changes.collectAsState()
     val currentReview by rememberUpdatedState(onReview)
     var refresh by remember { mutableIntStateOf(0) }
-    val generation = remember { UUID.randomUUID().toString() }
-    val port = remember(adapter, counterparts, zone, generation) {
-        ApprovalAdapterPort(adapter, counterparts, zone, generation, { currentReview(it) }, { refresh++ })
+    val transportPrefs = remember(context) { context.getSharedPreferences("transport", android.content.Context.MODE_PRIVATE) }
+    val courierPrefs = remember(context) { context.getSharedPreferences("courier", android.content.Context.MODE_PRIVATE) }
+    var pairingEpoch by remember { mutableIntStateOf(0) }
+    DisposableEffect(transportPrefs, courierPrefs) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key in setOf("token", "server_id", "device_id", "url", "tree")) pairingEpoch++
+        }
+        transportPrefs.registerOnSharedPreferenceChangeListener(listener)
+        courierPrefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { transportPrefs.unregisterOnSharedPreferenceChangeListener(listener); courierPrefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    val bridge = remember(port) { ApprovalBridge(generation, port) }
+    val pairingStamp = remember(pairingEpoch) { approvalPairingStamp(transportPrefs, courierPrefs) }
+    val generation = remember(pairingEpoch) { UUID.randomUUID().toString() }
+    var uiState by rememberSaveable(pairingEpoch) { mutableStateOf("{}") }
+    val port = remember(adapter, counterparts, zone, generation) {
+        ApprovalAdapterPort(adapter, counterparts, zone, generation, { currentReview(it) }, { refresh++ },
+            { runCatching { Json.parseToJsonElement(uiState) as JsonObject }.getOrDefault(JsonObject(emptyMap())) },
+            { uiState = it.toString() })
+    }
+    val bridge = remember(port) { ApprovalBridge(generation, port) {
+        pairingStamp == approvalPairingStamp(transportPrefs, courierPrefs)
+    } }
     var snapshot by remember(port) { mutableStateOf<JsonObject?>(null) }
     LaunchedEffect(port, changes, refresh, web) {
         if (web) runCatching { port.snapshot() }.onSuccess { snapshot = it }.onFailure { failed = true }
@@ -56,3 +75,7 @@ internal fun ApprovalRenderer(onReview: (String) -> Unit, counterparts: Map<Stri
         }
     }
 }
+
+internal fun approvalPairingStamp(transport: SharedPreferences, courier: SharedPreferences): List<String?> =
+    listOf(transport.getString("token", null), transport.getString("server_id", null),
+        transport.getString("device_id", null), transport.getString("url", null), courier.getString("tree", null))

@@ -3,6 +3,10 @@ package io.github.junhcha.weaver.contract
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import io.github.junhcha.weaver.approval.ApprovalAdapter
+import io.github.junhcha.weaver.approval.ApprovalInput
+import io.github.junhcha.weaver.specification.MobileWorld
+import io.github.junhcha.weaver.specification.ReviewScenario
+import io.github.junhcha.weaver.ui.approvalPairingStamp
 import io.github.junhcha.weaver.ui.ApprovalAdapterPort
 import io.github.junhcha.weaver.ui.ApprovalBridge
 import java.time.ZoneId
@@ -37,4 +41,47 @@ class ApprovalAdapterBridgeTest {
         assertTrue(first.getValue("rows") is JsonArray)
         assertTrue(second.getValue("stateVersion").jsonPrimitive.long > first.getValue("stateVersion").jsonPrimitive.long)
     }
+    @Test fun rejected_review_can_be_undone_and_approved() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        MobileWorld(context, ReviewScenario.pendingWithUnreadablePackage()).use { world ->
+            world.pairForReviews(); world.synchronize()
+            runBlocking {
+                val adapter = ApprovalAdapter(context)
+                val row = adapter.snapshot().rows.first { it.readable }
+                val port = ApprovalAdapterPort(adapter, emptyMap(), ZoneId.of("Asia/Seoul"), "generation", {}, {})
+                val bridge = ApprovalBridge("screen", port)
+                fun request(type: String, id: String, extra: JsonObject) = buildJsonObject {
+                    put("bridgeVersion", 1); put("requestId", id); put("screenInstanceId", "screen"); put("type", type)
+                    put("payload", buildJsonObject { put("packageId", row.packageId); put("expectedRevision", row.revision); extra.forEach { (k,v) -> put(k,v) } })
+                }.toString()
+                val reject = Json.parseToJsonElement(bridge.receive(request("scheduleReject", "one", buildJsonObject { put("commandId", "command") }))).jsonObject
+                assertTrue(reject.getValue("ok").jsonPrimitive.boolean)
+                val pending = adapter.snapshot().rows.first { it.packageId == row.packageId }.pendingReject!!
+                val undo = Json.parseToJsonElement(bridge.receive(request("undoReject", "two", buildJsonObject { put("undoId", pending.fireAt.toString()) }))).jsonObject
+                assertTrue(undo.getValue("ok").jsonPrimitive.boolean)
+                assertNull(adapter.snapshot().rows.first { it.packageId == row.packageId }.pendingReject)
+                val document = adapter.getReview(row.packageId, row.revision).document
+                val answers = document.review.questions.map { it.choices.first() }
+                val record = adapter.submit(document, ApprovalInput(answers, document.review.draftBody))
+                assertEquals(row.packageId, record.verdict.packageId)
+            }
+        }
+    }
+
+    @Test fun a_pairing_change_invalidates_even_a_previously_cached_request() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val transport = context.getSharedPreferences("transport", Context.MODE_PRIVATE)
+        val courier = context.getSharedPreferences("courier", Context.MODE_PRIVATE)
+        transport.edit().putString("token", "sealed-before").commit()
+        val stamp = approvalPairingStamp(transport, courier)
+        val port = ApprovalAdapterPort(ApprovalAdapter(context), emptyMap(), ZoneId.of("Asia/Seoul"), "generation", {}, {})
+        val bridge = ApprovalBridge("screen", port) { stamp == approvalPairingStamp(transport, courier) }
+        val request = """{"bridgeVersion":1,"requestId":"same","screenInstanceId":"screen","type":"ready","payload":{}}"""
+        assertTrue(Json.parseToJsonElement(bridge.receive(request)).jsonObject.getValue("ok").jsonPrimitive.boolean)
+        transport.edit().putString("token", "sealed-after").commit()
+        val reply = Json.parseToJsonElement(bridge.receive(request)).jsonObject
+        assertEquals("STALE_SCREEN", reply.getValue("error").jsonObject.getValue("code").jsonPrimitive.content)
+        transport.edit().remove("token").commit()
+    }
+
 }
