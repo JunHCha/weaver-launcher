@@ -1,15 +1,46 @@
 """Source maintenance commands; preview is always the default."""
 
 from collections import Counter
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated
 
 import typer
 
 if TYPE_CHECKING:
+    from weaver.config import ServerConfig
+    from weaver.runtime.source_reprocess import Plan
     from weaver.runtime.source_retry import RetryTarget
 
 sources_cli = typer.Typer(add_completion=False, help="Inspect and recover Sources.")
+
+ConfigOption = Annotated[str | None, typer.Option("--config")]
+ApplyOption = Annotated[bool, typer.Option("--apply")]
+ErrorClassOption = Annotated[str | None, typer.Option("--error-class")]
+StatusOption = Annotated[str, typer.Option("--status")]
+SinceOption = Annotated[
+    str | None, typer.Option("--since", help="Inclusive captured_at, ISO timezone")
+]
+UntilOption = Annotated[
+    str | None, typer.Option("--until", help="Exclusive captured_at, ISO timezone")
+]
+SourceIdOption = Annotated[list[str] | None, typer.Option("--source-id")]
+LimitOption = Annotated[int | None, typer.Option("--limit", min=1)]
+AllowPackagesOption = Annotated[
+    bool,
+    typer.Option(
+        "--allow-unreadable-packages",
+        help="Apply despite unreadable package rows, after checking them",
+    ),
+]
+AllowThreadsOption = Annotated[
+    bool,
+    typer.Option(
+        "--allow-unreadable-threads",
+        help="Apply despite unreadable Fabric rows, after checking them",
+    ),
+]
 
 
 def _date(value: str | None) -> datetime | None:
@@ -42,47 +73,23 @@ def _preview(targets: "list[RetryTarget]", limit: int | None) -> None:
         typer.echo(f"  {target.source_id}")
 
 
-@sources_cli.command("retry")
-def retry(
-    config: Annotated[str | None, typer.Option("--config")] = None,
-    apply: Annotated[bool, typer.Option("--apply")] = False,
-    error_class: Annotated[str | None, typer.Option("--error-class")] = None,
-    status: Annotated[str, typer.Option("--status")] = "failed",
-    since: Annotated[
-        str | None, typer.Option("--since", help="Inclusive captured_at, ISO timezone")
-    ] = None,
-    until: Annotated[
-        str | None, typer.Option("--until", help="Exclusive captured_at, ISO timezone")
-    ] = None,
-    source_ids: Annotated[list[str] | None, typer.Option("--source-id")] = None,
-    limit: Annotated[int | None, typer.Option("--limit", min=1)] = None,
-    allow_unreadable_packages: Annotated[
-        bool,
-        typer.Option(
-            "--allow-unreadable-packages",
-            help="Apply despite unreadable package rows, after checking them",
-        ),
-    ] = False,
-) -> None:
-    """Preview eligible Sources; --apply also requires interactive confirmation.
+def _selector(
+    settings: "ServerConfig",
+    unreadable_packages: list[str],
+    *,
+    status: str,
+    error_class: str | None,
+    since: str | None,
+    until: str | None,
+    source_ids: list[str] | None,
+    limit: int | None,
+) -> "Callable[..., list[RetryTarget]]":
+    """Selection shared by retry and reprocess; reports what it left out."""
+    from weaver.runtime.source_retry import select_targets
 
-    Stop the server before applying. Completed Sources and any Source with a
-    review package are excluded. Unreadable package rows make --apply refuse,
-    because their Sources cannot be excluded. LLM daily limits remain in force
-    after restart.
-    """
-    import sqlite3
-
-    from weaver.app import _load
-    from weaver.runtime import EXIT_ALREADY_RUNNING, AlreadyRunning, InstanceLock
-    from weaver.runtime.source_retry import reset_targets, select_targets
-
-    settings = _load(config)
     start, end = _date(since), _date(until)
 
-    unreadable_packages: list[str] = []
-
-    def select() -> "list[RetryTarget]":
+    def select(approved: Collection[str] = ()) -> "list[RetryTarget]":
         unreadable: list[str] = []
         unreadable_packages.clear()
         excluded: dict[str, str] = {}
@@ -98,6 +105,7 @@ def retry(
             unreadable=unreadable,
             unreadable_packages=unreadable_packages,
             excluded=excluded,
+            approved=approved,
         )
         for source_id in unreadable:
             typer.echo(f"Skipped unreadable archive row: {source_id}")
@@ -110,7 +118,70 @@ def retry(
             typer.echo(f"Excluded {source_id}: {reason}")
         return targets
 
+    return select
+
+
+def _refuse(rows: str, risk: str, option: str) -> None:
+    typer.echo(
+        f"Error: refusing to apply with unreadable {rows} rows; {risk}."
+        f" Check those rows, then use {option}.",
+        err=True,
+    )
+    raise typer.Exit(1)
+
+
+@contextmanager
+def _errors(action: str) -> Iterator[None]:
+    import sqlite3
+
+    from weaver.runtime import EXIT_ALREADY_RUNNING, AlreadyRunning
+
     try:
+        yield
+    except AlreadyRunning:
+        typer.echo(f"Error: stop the Weaver server before applying {action}.", err=True)
+        raise typer.Exit(EXIT_ALREADY_RUNNING) from None
+    except (ValueError, OSError, sqlite3.Error) as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(1) from None
+
+
+@sources_cli.command("retry")
+def retry(
+    config: ConfigOption = None,
+    apply: ApplyOption = False,
+    error_class: ErrorClassOption = None,
+    status: StatusOption = "failed",
+    since: SinceOption = None,
+    until: UntilOption = None,
+    source_ids: SourceIdOption = None,
+    limit: LimitOption = None,
+    allow_unreadable_packages: AllowPackagesOption = False,
+) -> None:
+    """Preview eligible Sources; --apply also requires interactive confirmation.
+
+    Stop the server before applying. Completed Sources and any Source with a
+    review package are excluded. Unreadable package rows make --apply refuse,
+    because their Sources cannot be excluded. LLM daily limits remain in force
+    after restart.
+    """
+    from weaver.app import _load
+    from weaver.runtime import InstanceLock
+    from weaver.runtime.source_retry import reset_targets
+
+    settings = _load(config)
+    unreadable_packages: list[str] = []
+    select = _selector(
+        settings,
+        unreadable_packages,
+        status=status,
+        error_class=error_class,
+        since=since,
+        until=until,
+        source_ids=source_ids,
+        limit=limit,
+    )
+    with _errors("retries"):
         if not apply:
             _preview(select(), limit)
             typer.echo("Preview only. Use --apply to reset runtime progress.")
@@ -119,21 +190,123 @@ def retry(
             targets = select()
             _preview(targets, limit)
             if unreadable_packages and not allow_unreadable_packages:
-                typer.echo(
-                    "Error: refusing to apply with unreadable package rows; a Source"
-                    " with a review package could be reset. Check those rows, then"
-                    " use --allow-unreadable-packages.",
-                    err=True,
+                _refuse(
+                    "package",
+                    "a Source with a review package could be reset",
+                    "--allow-unreadable-packages",
                 )
-                raise typer.Exit(1)
             if not targets:
                 return
             typer.confirm("Reset these Sources for retry?", abort=True)
             count = reset_targets(settings.state_root, targets)
             typer.echo(f"Reset {count} Sources. Start the server to process them.")
-    except AlreadyRunning:
-        typer.echo("Error: stop the Weaver server before applying retries.", err=True)
-        raise typer.Exit(EXIT_ALREADY_RUNNING) from None
-    except (ValueError, OSError, sqlite3.Error) as error:
-        typer.echo(f"Error: {error}", err=True)
-        raise typer.Exit(1) from None
+
+
+def _preview_plan(plan: "Plan", limit: int | None) -> None:
+    from weaver.runtime.source_reprocess import estimate_llm_calls
+
+    _preview(plan.targets, limit)
+    typer.echo(f"runtime.sqlite3 sources rows to reset: {len(plan.runtime)}")
+    typer.echo(f"spinner.sqlite3 results rows to delete: {len(plan.spinner)}")
+    typer.echo(f"pipeline.sqlite3 items rows to delete: {len(plan.pipeline)}")
+    typer.echo(f"pipeline projection files to delete: {len(plan.projections)}")
+    low, high = estimate_llm_calls(plan)
+    count = str(low) if low == high else f"{low}..{high}"
+    typer.echo(
+        f"Estimated LLM calls to rebuild review documents: {count}"
+        " (excluding retries, approval and Wiki)"
+    )
+
+
+@sources_cli.command("reprocess")
+def reprocess(
+    config: ConfigOption = None,
+    apply: ApplyOption = False,
+    error_class: ErrorClassOption = None,
+    status: StatusOption = "failed",
+    since: SinceOption = None,
+    until: UntilOption = None,
+    source_ids: SourceIdOption = None,
+    limit: LimitOption = None,
+    allow_unreadable_packages: AllowPackagesOption = False,
+    allow_unreadable_threads: AllowThreadsOption = False,
+) -> None:
+    """Discard derived artifacts so Sources are processed again from Spinner.
+
+    Previews by default. --apply needs a stopped server, backs up what it will
+    change under state_root/backups and asks for confirmation; declining deletes
+    that backup. Completed
+    Sources and Sources with a review package or a Fabric Thread are excluded.
+    Unreadable package or Fabric rows make --apply refuse.
+    """
+    from weaver.app import _load
+    from weaver.runtime import InstanceLock
+    from weaver.runtime import source_reprocess as service
+
+    settings = _load(config)
+    unreadable_packages: list[str] = []
+    unreadable_threads: list[str] = []
+    select = _selector(
+        settings,
+        unreadable_packages,
+        status=status,
+        error_class=error_class,
+        since=since,
+        until=until,
+        source_ids=source_ids,
+        limit=limit,
+    )
+
+    def plan_now() -> "Plan":
+        unreadable_threads.clear()
+        approved = service.approved_sources(settings.state_root, unreadable_threads)
+        if unreadable_threads:
+            typer.echo(
+                f"Unreadable Fabric rows: {len(unreadable_threads)} skipped"
+                f" ({', '.join(unreadable_threads)}); their Sources are not protected."
+            )
+        return service.build_plan(
+            settings.state_root, settings.courier.proposals, select(approved)
+        )
+
+    with _errors("reprocess"):
+        if not apply:
+            _preview_plan(plan_now(), limit)
+            typer.echo("Preview only. Use --apply to back up, delete and reset.")
+            return
+        with InstanceLock(settings.state_root / "weaver.lock"):
+            plan = plan_now()
+            _preview_plan(plan, limit)
+            if unreadable_packages and not allow_unreadable_packages:
+                _refuse(
+                    "package",
+                    "a Source with a review package could be reprocessed",
+                    "--allow-unreadable-packages",
+                )
+            if unreadable_threads and not allow_unreadable_threads:
+                _refuse(
+                    "Fabric",
+                    "a Source with an approved Thread could be reprocessed",
+                    "--allow-unreadable-threads",
+                )
+            if not plan.targets:
+                return
+            backup = service.back_up(settings.state_root, plan)
+            typer.echo(f"Backup: {backup}")
+            try:
+                typer.confirm(
+                    "Delete these artifacts and reset the Sources?", abort=True
+                )
+            except BaseException:  # declined, EOF or interrupt: nothing applied
+                service.discard_backup(backup)
+                typer.echo(f"거절, 백업 삭제: {backup}")
+                raise
+            try:
+                done = service.apply(settings.state_root, plan)
+            except service.ReprocessError as error:
+                typer.echo(f"Error: {error}", err=True)
+                typer.echo(f"Backup: {backup}", err=True)
+                raise typer.Exit(1) from None
+            for line in done:
+                typer.echo(line)
+            typer.echo("Start the server to process these Sources again.")

@@ -40,6 +40,10 @@ CALL_SUMMARY_PROMPT = (
 )
 
 
+# Longer Scripts need a correction call before the summary call.
+REVISION_THRESHOLD = 30000
+
+
 class DraftResponse(BaseModel):
     """Unbounded model output; the wire package caps questions separately."""
 
@@ -70,7 +74,7 @@ class SummaryDrafts:
         proposals: Path,
         *,
         state_root: Path,
-        revision_threshold: int = 30000,
+        revision_threshold: int = REVISION_THRESHOLD,
         publish_files: bool = True,
     ) -> None:
         if revision_threshold < 1:

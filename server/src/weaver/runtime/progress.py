@@ -50,6 +50,11 @@ def package_title(package: ReviewPackage, fallback: str) -> str:
     )
 
 
+# Highest revision of each item that `sources reprocess` discarded.
+REVISION_FLOORS = (
+    "CREATE TABLE IF NOT EXISTS revision_floors "
+    "(source_id TEXT PRIMARY KEY, revision INTEGER NOT NULL)"
+)
 SUMMARY_LIMIT = 120
 TAG_LIMIT = 8
 
@@ -143,6 +148,7 @@ class PipelineJournal:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS items (source_id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
             )
+            db.execute(REVISION_FLOORS)
         self.path.chmod(0o600)
 
     def get(self, source_id: str) -> PipelineItem:
@@ -179,6 +185,15 @@ class PipelineJournal:
             updated_at=received_at,
         )
         with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            # A discarded item's revision stays below the new one: phones ignore
+            # an observation that is not newer than the copy they keep.
+            floor = db.execute(
+                "SELECT revision FROM revision_floors WHERE source_id=?",
+                (item.source_id,),
+            ).fetchone()
+            if floor is not None:
+                item = item.model_copy(update={"revision": floor[0] + 1})
             db.execute(
                 "INSERT OR IGNORE INTO items VALUES (?, ?)",
                 (item.source_id, item.model_dump_json()),
