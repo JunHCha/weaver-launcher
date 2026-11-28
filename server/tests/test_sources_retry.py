@@ -206,6 +206,22 @@ def test_damaged_package_row_is_counted_and_skipped(data, raw):
     assert "Eligible Sources: 37" in result.output
 
 
+def test_apply_refuses_unreadable_package_rows_unless_allowed(data):
+    _, settings, _, ledger = data
+    with closing(sqlite3.connect(settings.state_root / "summary.sqlite3")) as db, db:
+        db.execute("INSERT INTO packages VALUES ('not json')")
+    result = invoke(data, "--apply", input="y\n")
+    assert result.exit_code == 1, result.output
+    assert "Unreadable package rows: 1 skipped" in result.output
+    assert "refusing to apply" in result.output
+    assert "Reset these Sources" not in result.output
+    assert ledger.counts() == {"done": 1, "failed": 38}
+    result = invoke(data, "--apply", "--allow-unreadable-packages", input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "Reset 37 Sources" in result.output
+    assert ledger.counts() == {"done": 1, "failed": 1, "retry": 37}
+
+
 def test_preview_explains_each_excluded_source_id(data):
     _, settings, _, ledger = data
     ledger.record("src_001", "waiting_llm")

@@ -56,11 +56,20 @@ def retry(
     ] = None,
     source_ids: Annotated[list[str] | None, typer.Option("--source-id")] = None,
     limit: Annotated[int | None, typer.Option("--limit", min=1)] = None,
+    allow_unreadable_packages: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unreadable-packages",
+            help="Apply despite unreadable package rows, after checking them",
+        ),
+    ] = False,
 ) -> None:
     """Preview eligible Sources; --apply also requires interactive confirmation.
 
     Stop the server before applying. Completed Sources and any Source with a
-    review package are excluded. LLM daily limits remain in force after restart.
+    review package are excluded. Unreadable package rows make --apply refuse,
+    because their Sources cannot be excluded. LLM daily limits remain in force
+    after restart.
     """
     import sqlite3
 
@@ -71,9 +80,11 @@ def retry(
     settings = _load(config)
     start, end = _date(since), _date(until)
 
+    unreadable_packages: list[str] = []
+
     def select() -> "list[RetryTarget]":
         unreadable: list[str] = []
-        unreadable_packages: list[str] = []
+        unreadable_packages.clear()
         excluded: dict[str, str] = {}
         targets = select_targets(
             settings.state_root,
@@ -107,6 +118,14 @@ def retry(
         with InstanceLock(settings.state_root / "weaver.lock"):
             targets = select()
             _preview(targets, limit)
+            if unreadable_packages and not allow_unreadable_packages:
+                typer.echo(
+                    "Error: refusing to apply with unreadable package rows; a Source"
+                    " with a review package could be reset. Check those rows, then"
+                    " use --allow-unreadable-packages.",
+                    err=True,
+                )
+                raise typer.Exit(1)
             if not targets:
                 return
             typer.confirm("Reset these Sources for retry?", abort=True)
