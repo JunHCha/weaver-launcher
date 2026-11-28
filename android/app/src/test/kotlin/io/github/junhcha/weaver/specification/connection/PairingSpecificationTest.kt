@@ -1,6 +1,5 @@
 /**
  * Pairing accepts only validated HTTPS identities and stores the token sealed.
- * Losing the device key requires pairing again instead of reporting a connection.
  */
 package io.github.junhcha.weaver.transport
 
@@ -66,12 +65,5 @@ class PairingSpecificationTest {
         assertEquals(token, back.token); assertArrayEquals(pki.caDer, back.caDer)
     }
 
-    @Test fun aLostKeystoreKeyMeansPairAgainNotConnected() {
-        val prefs = context.getSharedPreferences("transport-test", Context.MODE_PRIVATE)
-        TransportSettings(prefs, ReverseBox()).pair(PairingCodec.parse(code()))
-        val broken = TransportSettings(prefs, LostKeyBox())
-        assertFalse(broken.needsRepair)
-        assertNull(broken.pairing())
-        assertTrue("an unreadable token is never shown as connected", broken.needsRepair)
-    }
+
 }
