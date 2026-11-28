@@ -118,7 +118,9 @@ class ApprovalSectionTest {
     }
 
     @Test fun sectionHiddenWhenEmpty() {
-        prepare()
+        val (context, p) = prepare()
+        InboxRuntime.submitted(context, p.packageId, p.revision)
+        InboxRuntime.refresh(context)
         show()
         compose.waitForIdle()
         compose.onNodeWithTag("approval-section").assertDoesNotExist()

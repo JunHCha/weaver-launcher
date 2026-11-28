@@ -108,7 +108,7 @@ internal fun NowScreen(
 @Composable
 private fun StatusStrip(counts: StatusCounts, syncAt: Long?, zone: java.time.ZoneId) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 8.dp).testTag("status-strip"),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("status-strip").padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         StatusCell("처리 중", counts.processing)
