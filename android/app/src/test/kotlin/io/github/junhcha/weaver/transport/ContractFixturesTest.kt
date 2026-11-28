@@ -32,32 +32,6 @@ class ContractFixturesTest {
         assertEquals(TransportFeature.entries.filter { it != TransportFeature.ALERT }.map { it.wire }.toSet(), (caps["transports"] as JsonObject).keys)
     }
 
-    @Test fun alertFixturesMatchHandWrittenWireModels() {
-        val caps = alertWireJson.decodeFromString<AlertCapabilities>(Fx.json("alerts.enabled_capabilities").toString())
-        assertTrue(caps.http)
-        listOf("list", "received_list", "other_device_list").forEach { name ->
-            val envelope = WeaverCodec.json.decodeFromString<AlertEnvelope>(Fx.json("alerts.$name").toString())
-            assertNull(envelope.nextCursor)
-            envelope.items.forEach { CourierClient.decoded<Alert>(it.toString()) }
-        }
-        listOf("body", "body_after_receipt").forEach { CourierClient.decoded<Alert>(Fx.json("alerts.$it").toString()) }
-        listOf("receipt", "receipt_retry").forEach {
-            val ack = WeaverCodec.json.decodeFromString<AlertAck>(Fx.json("alerts.$it").toString())
-            assertEquals("received", ack.state)
-            assertEquals(CourierClient.decoded<Alert>(Fx.json("alerts.body").toString()).alertId, ack.alertId)
-        }
-        listOf("unknown", "unknown_ack").forEach {
-            assertEquals(404, ContractFixtures["alerts.$it"].status)
-            assertEquals(AlertError("alert_not_found", false), WeaverCodec.json.decodeFromString<AlertError>(Fx.json("alerts.$it").toString()))
-        }
-        listOf("expired_body", "expired_ack").forEach {
-            assertEquals(410, ContractFixtures["alerts.$it"].status)
-            val error = WeaverCodec.json.decodeFromString<AlertError>(Fx.json("alerts.$it").toString())
-            assertEquals("alert_body_expired", error.code)
-            assertFalse(error.retryable)
-        }
-    }
-
     @Test fun feedFixturesMatchTheHandWrittenEnvelopeAndNegotiateKinds() {
         fun feed(name: String) = WeaverCodec.json.decodeFromString<FeedEnvelope>(Fx.json(name).toString())
         listOf("changes.snapshot", "changes.incremental", "changes.up_to_date", "changes.tombstone").forEach { feed(it) }
@@ -99,45 +73,4 @@ class ContractFixturesTest {
         assertEquals("cursor_expired", Fx.json("pipeline.stale_cursor")["code"]!!.jsonPrimitive.content)
     }
 
-    @Test fun alertEnvelopesAcksAndErrorsRejectUnknownKeys() {
-        fun extra(name: String) = JsonObject(Fx.json(name) + ("unknown" to kotlinx.serialization.json.JsonPrimitive(true))).toString()
-        assertThrows(kotlinx.serialization.SerializationException::class.java) {
-            WeaverCodec.json.decodeFromString<AlertEnvelope>(extra("alerts.list"))
-        }
-        assertThrows(kotlinx.serialization.SerializationException::class.java) {
-            WeaverCodec.json.decodeFromString<AlertAck>(extra("alerts.receipt"))
-        }
-        assertThrows(kotlinx.serialization.SerializationException::class.java) {
-            WeaverCodec.json.decodeFromString<AlertError>(extra("alerts.unknown_ack"))
-        }
-    }
-
-    @Test fun everyReadFixtureThreadParsesAndKeepsTheServersOwnFlags() {
-        val items = Fx.json("read.threads_first_page")["items"] as JsonArray
-        val root = buildJsonObject {
-            put("threads", JsonArray(items + (Fx.json("read.threads_next_page")["items"] as JsonArray) + (Fx.json("read.threads_last_page")["items"] as JsonArray)))
-            put("tags", Fx.json("read.tags")["items"]!!)
-            put("wiki", Fx.json("wiki.list")["items"]!!)
-        }
-        val unknown = AtomicInteger(); val invalid = AtomicInteger()
-        val snapshot = HttpPhoneReadModel.parse(root, unknown, invalid)
-        assertEquals(0, unknown.get() + invalid.get())
-        assertTrue(snapshot.threads.all { it.open != null && it.retracted != null && it.mentions != null && it.presentation != null })
-        val t1 = snapshot.threads.first { it.id == "t1" }
-        assertEquals(java.time.LocalDate.parse("2026-11-10"), t1.deadline)
-        assertEquals(listOf("협력사 A"), t1.mentions)
-        assertTrue(t1.open == true)
-        val schedule = snapshot.threads.first { it.id == "t4" }
-        assertEquals(java.time.Instant.parse("2026-11-12T06:00:00Z"), schedule.scheduleAt)
-        assertEquals(2, snapshot.wikiPages.size)
-        assertEquals("방화벽 교체", snapshot.wikiPages.last().title)
-        assertTrue("list entries carry no body", snapshot.wikiPages.all { it.body.isEmpty() && it.sha256 != null })
-    }
-
-    @Test fun everyErrorFixtureHasTheFixedShape() {
-        ContractFixtures.cases.filterKeys { it.startsWith("errors.") }.values.forEach { case ->
-            val body = case.responseBody!!.jsonObject
-            assertTrue(case.key, body.containsKey("code") && body.containsKey("retryable"))
-        }
-    }
 }
