@@ -47,7 +47,7 @@ internal fun ReviewScreen(id: String, onBack: () -> Unit, onSubmitted: () -> Uni
             Text("‹ 지금")
         }
         HorizontalDivider()
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp)) {
+        Column(Modifier.weight(1f)) {
             KeepReviewState(id) {
                 ReviewPanel(
                     id,

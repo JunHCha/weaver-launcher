@@ -1,6 +1,7 @@
 package io.github.junhcha.weaver.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -31,6 +32,7 @@ internal fun KindCard(modifier: Modifier = Modifier, kind: String? = null, conte
     Surface(
         modifier = modifier.fillMaxWidth(), color = kindBackground(style),
         contentColor = WeaverTokens.ink,
+        border = BorderStroke(1.dp, WeaverTokens.line),
         shape = RoundedCornerShape(WeaverTokens.number("radius.card").dp),
     ) {
         Column(Modifier.drawBehind {

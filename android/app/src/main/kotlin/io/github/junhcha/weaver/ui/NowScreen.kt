@@ -98,19 +98,19 @@ private fun StatusStrip(counts: StatusCounts) {
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("status-strip"),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        StatusCell("검토 대기", counts.waitingReview, Modifier.weight(1f))
-        StatusCell("처리 중", counts.processing, Modifier.weight(1f))
-        StatusCell("중지", counts.stopped, Modifier.weight(1f))
+        StatusCell("검토 대기", counts.waitingReview, Modifier)
+        StatusCell("처리 중", counts.processing, Modifier)
+        StatusCell("중지", counts.stopped, Modifier)
     }
 }
 
 @Composable
 private fun StatusCell(label: String, count: Int, modifier: Modifier) {
     Surface(
-        modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(WeaverTokens.number("radius.card").dp),
+        modifier, shape = RoundedCornerShape(999.dp),
         color = WeaverTokens.surface, border = BorderStroke(1.dp, WeaverTokens.line),
     ) {
-        Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("$count", style = MaterialTheme.typography.labelLarge, color = WeaverTokens.ink)
             Text(label, Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium, color = WeaverTokens.muted)
         }

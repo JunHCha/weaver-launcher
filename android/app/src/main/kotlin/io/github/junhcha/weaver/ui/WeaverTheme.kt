@@ -6,6 +6,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.Font
+import io.github.junhcha.weaver.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -34,8 +36,13 @@ internal val weaverColorScheme = lightColorScheme(
     surfaceContainerHighest = WeaverTokens.bg,
 )
 
+internal val plexSansKr = FontFamily(
+    Font(R.font.ibm_plex_sans_kr_regular, FontWeight.Normal),
+    Font(R.font.ibm_plex_sans_kr_semibold, FontWeight.SemiBold),
+)
+
 private fun tokenText(size: String, weight: String = "regular") = TextStyle(
-    fontFamily = FontFamily.SansSerif,
+    fontFamily = plexSansKr,
     fontSize = WeaverTokens.number("typography.size.$size").sp,
     lineHeight = (WeaverTokens.number("typography.size.$size") * WeaverTokens.number("typography.lineHeight.body")).sp,
     fontWeight = FontWeight(WeaverTokens.number("typography.weight.$weight").toInt()),
@@ -47,7 +54,7 @@ private val weaverTypography = Typography(
     headlineLarge = tokenText("page", "semibold"), headlineMedium = tokenText("page", "semibold"),
     headlineSmall = tokenText("section", "semibold"),
     titleLarge = tokenText("section", "semibold"), titleMedium = tokenText("body", "medium"),
-    titleSmall = tokenText("dense", "medium"),
+    titleSmall = tokenText("title", "semibold"),
     bodyLarge = tokenText("body"), bodyMedium = tokenText("dense"), bodySmall = tokenText("small"),
     labelLarge = tokenText("dense", "medium"), labelMedium = tokenText("small", "medium"),
     labelSmall = tokenText("tiny", "medium"),

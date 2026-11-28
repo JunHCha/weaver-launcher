@@ -180,8 +180,7 @@ class HomeNavigationTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         awaitRow(p)
         compose.onNodeWithTag("approval-row-${p.packageId}").performClick()
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("최종 검토").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("최종 검토").performScrollTo().performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("승인").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("승인").performScrollTo().performClick()
         compose.waitUntil(10_000) { ReviewRuntime.records(context).isNotEmpty() }
         // The refresh wait ends once the item leaves the list or after its 3 second cap.
