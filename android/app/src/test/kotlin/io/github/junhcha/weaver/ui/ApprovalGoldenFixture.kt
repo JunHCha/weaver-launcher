@@ -21,15 +21,18 @@ private val tasks = listOf(
     task("t3", "임시 방화벽 룰 일주일 유효기간 등록", "10번 대역 방화벽 룰", "기한 없음"),
     task("t4", "임시망 임시 계정 삭제", "가나식품 상무 메일 이관", "12/20"),
 )
-private fun card(id: String, title: String, bullets: List<String>, counterpart: String, due: String? = null) =
-    ResultCard(id, "2026-11-20", id, "회사", title, bullets, 1, 1, listOf(counterpart), listOf("통화"), null, due, null, emptyList(), null, false)
+private fun card(id: String, title: String, bullets: List<String>, counterpart: String, due: String? = null,
+    time: String? = null, kind: String = "기록", count: Int = 1) =
+    ResultCard(id, "2026-11-20", id, "회사", title, bullets, 1, count.toLong(), listOf(counterpart), listOf("통화"), null, due, null, emptyList(), null, false,
+        occurredAt = time, kind = kind, channelCounts = mapOf("call" to count.toLong()),
+        sourceChannels = (1..count).associate { "$id-$it" to "call" })
 private val today = listOf(
-    card("mail", "가나식품 상무 메일 이관", listOf("게스트망 접속 키 발급 약속 (10–15분 내)", "임시망 임시 계정 발급 · 12/20 만료"), "이나무"),
-    card("family", "주말 가족 일정", listOf("21일 서준 방문", "지연: 10시 짐 맡김 → 11시 배"), "엄마"),
-    card("epk", "다라설비 유지보수 보류", listOf("확인·등록 요청 완료", "18일 점검 결과 미수신"), "가온"),
+    card("mail", "가나식품 상무 메일 이관", listOf("게스트망 접속 키 발급 약속 (10–15분 내)", "임시망 임시 계정 발급 · 12/20 만료"), "이나무", time = "2026-11-20T16:42:00+09:00", kind = "요청", count = 2),
+    card("family", "주말 가족 일정", listOf("21일 서준 방문", "지연: 10시 짐 맡김 → 11시 배"), "엄마", time = "2026-11-20T13:05:00+09:00", kind = "일정"),
+    card("epk", "다라설비 유지보수 보류", listOf("확인·등록 요청 완료", "18일 점검 결과 미수신"), "가온", time = "2026-11-20T11:20:00+09:00", kind = "결정"),
 )
 private val around = listOf(
-    card("week-family", "지연 짐 맡기기 · 배 출발", emptyList(), "주말 가족 일정", "내일"),
+    card("week-family", "지연 짐 맡기기 · 배 출발", emptyList(), "주말 가족 일정", "내일", kind = "일정"),
     card("health", "건강검진 기한", listOf("미예약 · 안내 센터는 대장내시경 불가"), "2026년 건강검진 예약", "D-10"),
     card("ups", "마바전력 UPS 방문", listOf("출입 미승인으로 카드 발급 막힘", "계단실 개방 결과 미수신"), "가온", "2일 전"),
 )

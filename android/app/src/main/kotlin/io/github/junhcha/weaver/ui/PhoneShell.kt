@@ -109,6 +109,8 @@ fun PhoneShell(
     var logSphere by rememberSaveable { mutableStateOf<String?>(null) }
     var logPerson by rememberSaveable { mutableStateOf<String?>(null) }
     var logKind by rememberSaveable { mutableStateOf<String?>(null) }
+    var logFromDay by rememberSaveable { mutableStateOf<String?>(null) }
+    var logThroughDay by rememberSaveable { mutableStateOf<String?>(null) }
     var area by rememberSaveable { mutableStateOf<String?>(null) }
     var page by rememberSaveable { mutableStateOf<String?>(null) }
     // 영역 tab with server results: the chosen tree node, its open document, the sentence whose evidence is shown and the
@@ -169,10 +171,10 @@ fun PhoneShell(
     val noData = data?.isEmpty == true
     val emptyText = if (noData) "연결된 데이터 없음" else null
 
-    val logFiltered = logSphere != null || logPerson != null || logKind != null
+    val logFiltered = logSphere != null || logPerson != null || logKind != null || logFromDay != null
     fun showLog(filters: SourceFilters) {
         tab = PhoneTab.LOG; page = null
-        logSphere = filters.sphere; logPerson = filters.person; logKind = filters.kind
+        logSphere = filters.sphere; logPerson = filters.person; logKind = filters.kind; logFromDay = filters.fromDay; logThroughDay = filters.throughDay
     }
     /** "로그에서 시간순으로 보기": the 로그 tab filtered by the subject's 생활권 or person (the old 사람 screen without results). */
     fun openLogFor(subject: String) {
@@ -211,7 +213,7 @@ fun PhoneShell(
                 if (evidenceBullet != null) evidenceBullet = null else { nowDocumentId = null; nowDocumentFocus = null }
             }
             tab == PhoneTab.LOG && resultsOn == true && results != null && logFiltered ->
-                BackHandler { logSphere = null; logPerson = null; logKind = null }
+                BackHandler { logSphere = null; logPerson = null; logKind = null; logFromDay = null; logThroughDay = null }
             tab == PhoneTab.LOG && logFilter == LogFilter.PEOPLE && person != null -> BackHandler { person = null }
             tab == PhoneTab.AREAS && (documentId != null || areaPath != null) -> BackHandler {
                 when {
@@ -263,7 +265,11 @@ fun PhoneShell(
                                 onReview = { selectedThread = null; nowDocumentId = null; onReview(it) }, counterparts = counterparts,
                                 results = if (resultsOn == true && results != null) ({
                                     NowResultsContent(results, done, current, nowUi?.snapshot?.zone ?: io.github.junhcha.weaver.phone.SeoulZone,
-                                        resumes + taskChecks, onCheck = ::checkTask, onCard = { openFromNow(it.openTarget()) }, onTask = { openFromNow(it.openTarget()) })
+                                        resumes + taskChecks, onCheck = ::checkTask, onCard = { openFromNow(it.openTarget()) }, onTask = { openFromNow(it.openTarget()) }, onWeek = {
+                                            val day = current.atZone(nowUi?.snapshot?.zone ?: io.github.junhcha.weaver.phone.SeoulZone).toLocalDate()
+                                            val monday = day.minusDays((day.dayOfWeek.value - 1).toLong())
+                                            showLog(SourceFilters(fromDay = monday.toString(), throughDay = monday.plusDays(6).toString()))
+                                        })
                                 }) else null,
                                 handling = controller?.let { host -> { NowHandlingBar(host, { edits++ }, { selectedThread = it.id; if (wide) onCloseReview() }, data?.threads.orEmpty()) } },
                             )
@@ -343,8 +349,8 @@ fun PhoneShell(
                     else if (resultsOn == true && results != null) SourceLog(
                         results, onUsedIn = { open(LinkTarget.Document(it.documentId, it.bulletId ?: it.blockId)) }, onSource = {},
                         zone = nowUi?.snapshot?.zone ?: io.github.junhcha.weaver.phone.SeoulZone,
-                        modifier = Modifier.testTag("log-screen"), initial = SourceFilters(logSphere, logPerson, logKind),
-                        onFilters = { logSphere = it.sphere; logPerson = it.person; logKind = it.kind },
+                        modifier = Modifier.testTag("log-screen"), initial = SourceFilters(logSphere, logPerson, logKind, logFromDay, logThroughDay),
+                        onFilters = { logSphere = it.sphere; logPerson = it.person; logKind = it.kind; logFromDay = it.fromDay; logThroughDay = it.throughDay },
                         wide = wide, reload = resumes,
                     )
                     else if (data == null) Loading() else Column(Modifier.fillMaxSize().testTag("log-screen")) {
@@ -368,7 +374,7 @@ fun PhoneShell(
                 completeError = null
                 if (selected == tab) when (selected) {
                     PhoneTab.AREAS -> { area = null; page = null; areaPath = null; documentId = null; documentFocus = null; evidenceBullet = null }
-                    PhoneTab.LOG -> { person = null; logSphere = null; logPerson = null; logKind = null }
+                    PhoneTab.LOG -> { person = null; logSphere = null; logPerson = null; logKind = null; logFromDay = null; logThroughDay = null }
                     PhoneTab.NOW -> Unit
                 }
                 tab = selected
@@ -415,7 +421,7 @@ private fun Loading() = Muted("불러오는 중", Modifier.padding(16.dp))
 @Composable
 internal fun BottomTabs(current: PhoneTab, onSelect: (PhoneTab) -> Unit) {
     Row(
-        Modifier.fillMaxWidth().height(52.dp).background(WeaverTokens.surface)
+        Modifier.fillMaxWidth().height(56.dp).background(WeaverTokens.surface)
             .border(1.dp, WeaverTokens.line, androidx.compose.ui.graphics.RectangleShape).testTag("bottom-tabs"),
     ) {
         PhoneTab.entries.forEach { tab ->
@@ -426,6 +432,7 @@ internal fun BottomTabs(current: PhoneTab, onSelect: (PhoneTab) -> Unit) {
                     .semantics { role = Role.Tab; selected = on }.testTag("tab-${tab.name}"),
                 contentAlignment = Alignment.Center,
             ) {
+                if (on) Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(3.dp).background(WeaverTokens.indigo))
                 Text(
                     tab.label, style = if (on) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelMedium,
                     color = if (on) WeaverTokens.indigo else WeaverTokens.muted,

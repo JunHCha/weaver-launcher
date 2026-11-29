@@ -80,11 +80,13 @@ internal fun LogThreads(threads: List<PhoneThread>, emptyText: String, zone: Zon
 }
 
 /** The 로그 tab's filters; each one is sent to `/read/sources` as the query of the same name. */
-internal data class SourceFilters(val sphere: String? = null, val person: String? = null, val kind: String? = null) {
+internal data class SourceFilters(val sphere: String? = null, val person: String? = null, val kind: String? = null, val fromDay: String? = null, val throughDay: String? = null) {
     val query: Map<String, String> get() = buildMap {
         sphere?.let { put("sphere", it) }
         person?.let { put("person", it) }
         kind?.let { put("kind", it) }
+        fromDay?.let { put("from_day", it) }
+        throughDay?.let { put("through_day", it) }
     }
 }
 
@@ -179,6 +181,7 @@ internal fun SourceLog(
                         Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        if (filters.fromDay != null) PhoneChip("${filters.fromDay} – ${filters.throughDay} ×", true, { change(filters.copy(fromDay = null, throughDay = null)) })
                         PhoneChip("전체", filters.sphere == null, { change(filters.copy(sphere = null)) }, Modifier.testTag("log-sphere-all"))
                         tree.filter { it.parent == null }.forEach { root ->
                             PhoneChip(root.label, filters.sphere == root.path, { change(filters.copy(sphere = root.path)) }, Modifier.testTag("log-sphere-${root.path}"))

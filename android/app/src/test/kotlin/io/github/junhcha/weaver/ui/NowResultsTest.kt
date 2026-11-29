@@ -152,6 +152,24 @@ class NowResultsTest {
         compose.onNodeWithText("내일").assertIsDisplayed()
     }
 
+    @Test fun sharedSourceIsCountedOnlyOnceAcrossCards() {
+        val first = ResultCard("one", "2026-11-12", "one", "회사", "첫 카드", emptyList(), 0, 1,
+            emptyList(), listOf("통화"), null, null, null, emptyList(), null, false,
+            sourceChannels = mapOf("shared" to "call"))
+        val second = first.copy(cardId = "two", key = "two", headline = "둘째 카드")
+        compose.setContent { WeaverTheme { NowResults(emptyList(), listOf(first, second), emptyList(), {}, {}, {}, zone, now) } }
+        compose.onNodeWithText("통화 1 · 공유 0").assertIsDisplayed()
+    }
+
+    @Test fun weekButtonInvokesNavigation() {
+        var opened = false
+        val card = ResultCard("week", "2026-11-13", "week", "회사", "예정", emptyList(), 0, 0,
+            emptyList(), emptyList(), null, "내일", null, emptyList(), null, false)
+        compose.setContent { WeaverTheme { NowResults(emptyList(), emptyList(), listOf(card), {}, {}, {}, zone, now, { opened = true }) } }
+        compose.onNodeWithText("이번 주 전체 보기 →").performClick()
+        assertTrue(opened)
+    }
+
     @Test fun emptyResultsShowTheEmptyText() {
         server.serveDerived("results.cards_today") { JsonObject(it.jsonObject + ("items" to JsonArray(emptyList()))) }
         server.serveDerived("results.cards_around") { JsonObject(it.jsonObject + ("items" to JsonArray(emptyList()))) }

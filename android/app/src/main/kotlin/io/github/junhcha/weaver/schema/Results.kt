@@ -1,5 +1,7 @@
 package io.github.junhcha.weaver.schema
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -31,6 +33,7 @@ data class LinkTarget(
 }
 
 /** One card of `GET /read/cards`. Unversioned: the read API carries no schema_version. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ResultCard(
     @SerialName("card_id") val cardId: String,
@@ -49,6 +52,10 @@ data class ResultCard(
     @SerialName("thread_ids") val threadIds: List<String>,
     val link: LinkTarget?,
     val reflecting: Boolean,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("occurred_at") val occurredAt: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val kind: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("channel_counts") val channelCounts: Map<String, Long> = emptyMap(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("source_channels") val sourceChannels: Map<String, String> = emptyMap(),
 ) {
     init {
         Rules.nonEmpty(cardId, "card_id")
@@ -56,6 +63,10 @@ data class ResultCard(
         Rules.nonEmpty(key, "key")
         Rules.nonEmpty(sphere, "sphere")
         Rules.nonEmpty(headline, "headline")
+        occurredAt?.let { Rules.timestamp(it, "occurred_at") }
+        require(kind == null || kind in setOf("요청", "결정", "일정", "기록")) { "invalid kind" }
+        channelCounts.forEach { (channel, count) -> Rules.nonEmpty(channel, "channel_counts"); Rules.offset(count, "channel_counts") }
+        sourceChannels.forEach { (source, channel) -> Rules.nonEmpty(source, "source_channels"); Rules.nonEmpty(channel, "source_channels") }
         require(bullets.size <= 2) { "bullets holds at most 2" }
         bullets.forEach { Rules.nonEmpty(it, "bullets") }
         Rules.offset(people, "people")
