@@ -84,4 +84,19 @@ class ApprovalBridgeContractTest {
         assertTrue(Json.parseToJsonElement(cancellable.receive(raw)).jsonObject.getValue("ok").jsonPrimitive.boolean)
     }
 
+    @Test fun repeated_ui_state_saves_do_not_exhaust_mutation_capacity() {
+        repeat(513) { index ->
+            val reply = receive(message("saveUiState", buildJsonObject { put("scrollAnchor", index.toString()) }, id = "state-$index"))
+            assertTrue(reply.getValue("ok").jsonPrimitive.boolean)
+        }
+        val reject = buildJsonObject { put("packageId", "p1"); put("expectedRevision", 2); put("commandId", "reject-1") }
+        assertTrue(receive(message("scheduleReject", reject, id = "reject" )).getValue("ok").jsonPrimitive.boolean)
+    }
+    @Test fun non_cached_request_ids_cannot_be_reused_for_different_commands() {
+        receive(message("saveUiState", buildJsonObject { put("scrollAnchor", "5") }))
+        val reply = receive(message("refreshApprovals"))
+        assertEquals("REQUEST_ID_REUSED", reply.getValue("error").jsonObject.getValue("code").jsonPrimitive.content)
+    }
+    @Test fun approval_is_not_a_bridge_command() = assertCode("UNSUPPORTED_COMMAND", message("approve", target()))
+
 }

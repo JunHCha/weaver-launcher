@@ -70,7 +70,9 @@ internal fun ApprovalRenderer(onReview: (String) -> Unit, counterparts: Map<Stri
             Text(if (web) "승인 패널: WebView → Compose" else "승인 패널: Compose → WebView")
         }
         if (BuildConfig.DEBUG && web && !failed) {
-            ApprovalWebView(bridge, snapshot, Modifier.fillMaxWidth().height(280.dp), onFailure = { failed = true })
+            key(bridge) {
+                ApprovalWebView(bridge, snapshot, Modifier.fillMaxWidth().height(280.dp), onFailure = { failed = true })
+            }
         } else {
             if (BuildConfig.DEBUG && web && failed) Text("WebView를 사용할 수 없어 Compose로 표시합니다")
             fallback()

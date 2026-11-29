@@ -6,6 +6,7 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebSettings
 import android.webkit.WebViewClient
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -61,16 +62,7 @@ fun ApprovalWebView(bridge: ApprovalBridge, snapshot: JsonObject?, modifier: Mod
     AndroidView(modifier = modifier, factory = { context ->
         WebView(context).apply {
             view = this
-            settings.apply {
-                javaScriptEnabled = true
-                allowFileAccess = false
-                allowContentAccess = false
-                blockNetworkLoads = true
-                domStorageEnabled = false
-                mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                javaScriptCanOpenWindowsAutomatically = false
-                setSupportMultipleWindows(false)
-            }
+            configureApprovalWebSettings(settings)
             val loader = WebViewAssetLoader.Builder()
                 .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context)).build()
             webViewClient = object : WebViewClient() {
@@ -106,3 +98,17 @@ fun ApprovalWebView(bridge: ApprovalBridge, snapshot: JsonObject?, modifier: Mod
 }
 
 private fun denied() = WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(byteArrayOf()))
+
+@Suppress("DEPRECATION")
+internal fun configureApprovalWebSettings(settings: WebSettings) = settings.apply {
+    javaScriptEnabled = true
+    allowFileAccess = false
+    allowContentAccess = false
+    allowFileAccessFromFileURLs = false
+    allowUniversalAccessFromFileURLs = false
+    blockNetworkLoads = true
+    domStorageEnabled = false
+    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    javaScriptCanOpenWindowsAutomatically = false
+    setSupportMultipleWindows(false)
+}

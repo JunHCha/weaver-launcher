@@ -14,6 +14,7 @@ data class ApprovalCommand(val type: String, val payload: JsonObject)
 /** One host screen generation; retained across renderer recreation, discarded on pairing change. */
 class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPanelPort, private val isCurrent: () -> Boolean = { true }) {
     private val replies = LinkedHashMap<String, Pair<String, String>>()
+    private val requestIds = mutableMapOf<String, String>()
     private val json = Json
 
     suspend fun receive(raw: String): String {
@@ -38,9 +39,12 @@ class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPan
             else -> return error("UNSUPPORTED_COMMAND")
         }
         if (!permitted) return error("INVALID_PAYLOAD")
-        replies[requestId]?.let { (previous, reply) -> return if (previous == raw) reply else error("REQUEST_ID_REUSED") }
+        if (requestIds[requestId]?.let { it != raw } == true) return error("REQUEST_ID_REUSED")
+        val cached = type in setOf("scheduleReject", "undoReject", "openReview")
+        replies[requestId]?.let { return it.second }
         // Never evict a successful mutation and then replay it in this screen generation.
-        if (replies.size >= 512) return error("SCREEN_EXPIRED")
+        if (cached && replies.size >= 512) return error("SCREEN_EXPIRED")
+        requestIds[requestId] = raw
         val reply = try {
             val result = if (type == "ready" || type == "getApprovals") port.snapshot() else port.execute(ApprovalCommand(type, payload))
             response(requestId, true, result)
@@ -49,7 +53,7 @@ class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPan
         } catch (_: Exception) {
             error("COMMAND_FAILED") // No raw exception, body, path, URL or credential in JS.
         }
-        replies[requestId] = raw to reply
+        if (cached) replies[requestId] = raw to reply
         return reply
     }
 
