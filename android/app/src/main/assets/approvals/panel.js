@@ -28,6 +28,15 @@
       window.ApprovalNative.postMessage(JSON.stringify({bridgeVersion:1, requestId, screenInstanceId, type, payload}));
     } catch (_) { requests.delete(requestId); status.textContent = '패널 연결을 확인해 주세요'; }
   }
+  let lastHeight = 0;
+  function reportHeight() {
+    const height = Math.ceil(document.body.getBoundingClientRect().bottom + window.scrollY);
+    if (height > 0 && height <= 20000 && height !== lastHeight) {
+      lastHeight = height;
+      command("reportHeight", {height});
+    }
+  }
+  new ResizeObserver(reportHeight).observe(document.body);
   function action(type, row, extra = {}) {
     command(type, {packageId:row.packageId, expectedRevision:row.revision, ...extra});
   }
@@ -90,6 +99,7 @@
       }).catch(() => {});
     }
     status.textContent = snapshot.stale ? '오래된 정보입니다. 새로고침해 주세요' : (snapshot.error ? '승인 목록을 불러오지 못했어요' : '');
+    reportHeight();
   }
   window.approvalPanel = Object.freeze({receive(raw) {
     try {

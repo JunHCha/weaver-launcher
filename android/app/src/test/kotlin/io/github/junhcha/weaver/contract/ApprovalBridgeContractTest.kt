@@ -97,6 +97,21 @@ class ApprovalBridgeContractTest {
         val reply = receive(message("refreshApprovals"))
         assertEquals("REQUEST_ID_REUSED", reply.getValue("error").jsonObject.getValue("code").jsonPrimitive.content)
     }
+    private fun height(value: JsonElement) = buildJsonObject { put("height", value) }
+    @Test fun panel_height_is_rounded_to_dp() {
+        assertTrue(receive(message("reportHeight", height(JsonPrimitive(321.6)))).getValue("ok").jsonPrimitive.boolean)
+        assertEquals(322, bridge.contentHeight)
+    }
+    @Test fun negative_height_is_rejected() = assertCode("INVALID_PAYLOAD", message("reportHeight", height(JsonPrimitive(-1))))
+    @Test fun nan_height_is_rejected() = assertCode("INVALID_PAYLOAD", message("reportHeight", height(JsonPrimitive(Double.NaN))))
+    @Test fun string_height_is_rejected() = assertCode("INVALID_PAYLOAD", message("reportHeight", height(JsonPrimitive("100"))))
+    @Test fun excessive_height_is_rejected() = assertCode("INVALID_PAYLOAD", message("reportHeight", height(JsonPrimitive(20001))))
+    @Test fun stale_screen_cannot_report_height() = assertCode("STALE_SCREEN", message("reportHeight", height(JsonPrimitive(100)), screen="previous"))
+    @Test fun repeated_height_reports_do_not_exhaust_mutation_capacity() {
+        repeat(513) { assertTrue(receive(message("reportHeight", height(JsonPrimitive(100)), id="height-$it")).getValue("ok").jsonPrimitive.boolean) }
+        val reject = buildJsonObject { put("packageId", "p1"); put("expectedRevision", 2); put("commandId", "reject-1") }
+        assertTrue(receive(message("scheduleReject", reject, id="reject")).getValue("ok").jsonPrimitive.boolean)
+    }
     @Test fun approval_is_not_a_bridge_command() = assertCode("UNSUPPORTED_COMMAND", message("approve", target()))
 
 }

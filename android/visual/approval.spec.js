@@ -69,3 +69,15 @@ test('restores focus and scroll from native state after a viewport change', asyn
   await expect(page.locator('[data-package-id="row-8"]')).toBeFocused();
   await expect.poll(() => page.evaluate(() => window.sent.some(m => m.type === 'saveUiState' && m.payload.focusTarget === 'row-8'))).toBe(true);
 });
+
+test('reported height contains every approval row', async ({page}) => {
+  const rows = Array.from({length:39}, (_, i) => ({...fixture.rows[0], packageId:`row-${i}`, title:`Approval ${i + 1}`}));
+  await bundled(page, {...fixture, rows});
+  await expect(page.locator('.ap')).toHaveCount(39);
+  await expect.poll(() => page.evaluate(() => window.sent.filter(m => m.type === 'reportHeight').at(-1)?.payload.height || 0)).toBeGreaterThan(190);
+  const height = await page.evaluate(() => window.sent.filter(m => m.type === 'reportHeight').at(-1).payload.height);
+  await page.setViewportSize({width:412, height});
+  const last = page.locator('[data-package-id="row-38"]');
+  await expect(last).toBeInViewport();
+  expect(await last.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(height);
+});

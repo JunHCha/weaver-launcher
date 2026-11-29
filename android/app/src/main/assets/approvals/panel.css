@@ -279,3 +279,5 @@ src:url('./fonts/ibm-plex-sans-kr-subset.woff2') format('woff2');font-display:sw
 
 body{padding:0;background:var(--bg)}
 .ap .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+html{overflow:hidden}

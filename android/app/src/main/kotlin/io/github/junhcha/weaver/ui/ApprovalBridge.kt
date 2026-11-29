@@ -1,5 +1,8 @@
 package io.github.junhcha.weaver.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
 
@@ -13,6 +16,8 @@ data class ApprovalCommand(val type: String, val payload: JsonObject)
 
 /** One host screen generation; retained across renderer recreation, discarded on pairing change. */
 class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPanelPort, private val isCurrent: () -> Boolean = { true }) {
+    var contentHeight by mutableIntStateOf(280)
+        private set
     private val replies = LinkedHashMap<String, Pair<String, String>>()
     private val requestIds = mutableMapOf<String, String>()
     private val json = Json
@@ -32,6 +37,7 @@ class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPan
         val payload = message["payload"] as? JsonObject ?: return error("INVALID_MESSAGE")
         val permitted = when (type) {
             "ready", "getApprovals", "refreshApprovals" -> payload.isEmpty()
+            "reportHeight" -> height(payload) != null
             "openReview" -> packageRevision(payload, setOf("packageId", "expectedRevision"))
             "scheduleReject" -> packageRevision(payload, setOf("packageId", "expectedRevision", "commandId")) && identifier(payload.string("commandId"))
             "undoReject" -> packageRevision(payload, setOf("packageId", "expectedRevision", "undoId")) && identifier(payload.string("undoId"))
@@ -46,7 +52,11 @@ class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPan
         if (cached && replies.size >= 512) return error("SCREEN_EXPIRED")
         requestIds[requestId] = raw
         val reply = try {
-            val result = if (type == "ready" || type == "getApprovals") port.snapshot() else port.execute(ApprovalCommand(type, payload))
+            val result = when (type) {
+                "ready", "getApprovals" -> port.snapshot()
+                "reportHeight" -> { contentHeight = height(payload)!!; JsonObject(emptyMap()) }
+                else -> port.execute(ApprovalCommand(type, payload))
+            }
             response(requestId, true, result)
         } catch (cancel: CancellationException) {
             throw cancel
@@ -61,6 +71,13 @@ class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPan
         put("bridgeVersion", 1); put("requestId", id); put("screenInstanceId", screenInstanceId)
         put("ok", ok); put(if (ok) "payload" else "error", data)
     }.toString()
+
+    private fun height(payload: JsonObject): Int? {
+        if (payload.keys != setOf("height")) return null
+        val value = (payload["height"] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull ?: return null
+        if (!value.isFinite() || value <= 0 || value > 20000) return null
+        return kotlin.math.round(value).toInt().coerceAtLeast(1)
+    }
 
     private fun packageRevision(p: JsonObject, keys: Set<String>) = p.keys == keys &&
         identifier(p.string("packageId")) && (p["expectedRevision"] as? JsonPrimitive)?.let { !it.isString && (it.longOrNull ?: -1) >= 0 } == true

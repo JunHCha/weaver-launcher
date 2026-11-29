@@ -24,7 +24,7 @@ import kotlinx.serialization.json.Json
 
 @Composable
 internal fun ApprovalRenderer(onReview: (String) -> Unit, counterparts: Map<String, String>, zone: ZoneId, webContent: @Composable (ApprovalBridge, JsonObject?, () -> Unit) -> Unit = { bridge, snapshot, onFailure ->
-    ApprovalWebView(bridge, snapshot, Modifier.fillMaxWidth().height(280.dp), onFailure)
+    ApprovalWebView(bridge, snapshot, Modifier.fillMaxWidth().height(bridge.contentHeight.dp), onFailure)
 }, fallback: @Composable () -> Unit) {
     var web by remember { mutableStateOf(false) }
     val context = LocalContext.current.applicationContext

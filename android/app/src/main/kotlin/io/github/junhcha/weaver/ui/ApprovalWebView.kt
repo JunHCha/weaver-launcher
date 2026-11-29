@@ -63,6 +63,9 @@ fun ApprovalWebView(bridge: ApprovalBridge, snapshot: JsonObject?, modifier: Mod
         WebView(context).apply {
             view = this
             configureApprovalWebSettings(settings)
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = WebView.OVER_SCROLL_NEVER
             val loader = WebViewAssetLoader.Builder()
                 .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context)).build()
             webViewClient = object : WebViewClient() {
