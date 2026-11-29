@@ -85,6 +85,7 @@ class ApprovalSectionTest {
 
     private fun prepare(): Pair<Context, ReviewPackage> {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        io.github.junhcha.weaver.approval.ApprovalAdapter.resetForTests()
         val factory = object : WorkerFactory() {
             override fun createWorker(appContext: Context, workerClassName: String, workerParameters: WorkerParameters): ListenableWorker =
                 object : Worker(appContext, workerParameters) { override fun doWork(): Result = Result.success() }

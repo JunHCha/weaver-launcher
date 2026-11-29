@@ -49,6 +49,7 @@ class ReviewPanelTest {
 
     private fun prepare(transform: (ReviewPackage) -> ReviewPackage = { it }): Pair<Context, ReviewPackage> {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        io.github.junhcha.weaver.approval.ApprovalAdapter.resetForTests()
         val factory = object : WorkerFactory() {
             override fun createWorker(appContext: Context, workerClassName: String, workerParameters: WorkerParameters): ListenableWorker =
                 if (workerClassName == RejectWorker::class.java.name) RejectWorker(appContext, workerParameters)
@@ -99,7 +100,8 @@ class ReviewPanelTest {
         try {
             render { ReviewPanel(p.packageId) {} }
             compose.waitForIdle()
-            compose.onNodeWithTag("review-reject").assertExists().assertIsNotEnabled()
+            compose.onNodeWithText(p.draftBody).assertExists()
+            compose.onNodeWithTag("review-reject").assertDoesNotExist()
         } finally {
             release.countDown()
             holder.join(5_000)

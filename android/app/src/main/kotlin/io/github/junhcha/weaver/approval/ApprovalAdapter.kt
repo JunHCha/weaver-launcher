@@ -60,6 +60,10 @@ class ApprovalAdapter(context: Context) {
         val snapshots: StateFlow<ApprovalSnapshot> = lastSnapshot
         @Volatile private var previewStates: Map<String, ApprovalReviewState> = emptyMap()
         fun cachedReview(packageId: String): ApprovalReviewState? = previewStates[packageId]
+        internal fun resetForTests() {
+            previewStates = emptyMap()
+            lastSnapshot.value = ApprovalSnapshot(emptyList())
+        }
     }
 
     suspend fun snapshot(counterparts: Map<String, String> = emptyMap(), zone: ZoneId = ZoneId.of("Asia/Seoul")): ApprovalSnapshot =

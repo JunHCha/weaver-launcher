@@ -61,13 +61,21 @@ fun ReviewPanel(
         } while (isActive)
     }
     val fresh = state
-    val p = pinned ?: cached?.document?.review
-    if (p == null) {
-        val row = ApprovalAdapter.snapshots.value.rows.firstOrNull { it.packageId == id }
-        Column { row?.let { Text(it.title); if (it.meta.isNotEmpty()) Text(it.meta) }; Text(error ?: "불러오는 중") }
+    val approvals by ApprovalAdapter.snapshots.collectAsState()
+    if (fresh == null || pinned == null) {
+        val row = approvals.rows.firstOrNull { it.packageId == id }
+        Column {
+            val preview = cached?.document?.preview
+            if (preview != null) {
+                Text(preview.title)
+                Text(preview.body)
+            } else row?.let { Text(it.title); if (it.meta.isNotEmpty()) Text(it.meta) }
+            Text(error ?: "불러오는 중")
+        }
         return
     }
-    val document = (fresh?.document ?: cached?.document)?.withPinnedReview(p) ?: run { Text(error ?: "불러오는 중"); return }
+    val p = pinned
+    val document = fresh.document.withPinnedReview(p)
     val enabled = !busy && fresh?.document?.review == p && fresh.record == null && fresh.pending == null
     fun command(block: suspend () -> Unit) {
         if (busy) return
