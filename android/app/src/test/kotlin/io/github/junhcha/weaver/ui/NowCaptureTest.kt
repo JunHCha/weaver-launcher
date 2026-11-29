@@ -31,7 +31,7 @@ class NowCaptureTest {
     fun changes() = captureContent("changes") {
         val item = { n: Int -> io.github.junhcha.weaver.inbox.InboxDatabase.AlertItem("alt_" + n.toString().padStart(26, '0'), "wiki:page1", "wiki-overwrite",
             "원래 메시지", "2026-11-29T12:00:00Z", false, "s") }
-        val page = io.github.junhcha.weaver.phone.WikiPage("page1", "사람별 연락", io.github.junhcha.weaver.phone.TagKind.TOPIC, updated = java.time.LocalDate.of(2026, 11, 29), body = "")
+        val page = io.github.junhcha.weaver.phone.WikiPage("page1", "샘플 연락 요약", io.github.junhcha.weaver.phone.TagKind.TOPIC, updated = java.time.LocalDate.of(2026, 11, 29), body = "")
         androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.padding(16.dp), verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
             ApprovalListContent(ApprovalPreviewFixtures.rows)
             ChangeAlertsContent(groupChangeAlerts((1..50).map(item)), listOf(page), emptyList(), {}, {}, {})

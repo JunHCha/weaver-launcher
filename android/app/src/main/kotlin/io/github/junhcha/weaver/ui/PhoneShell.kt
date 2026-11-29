@@ -271,7 +271,7 @@ fun PhoneShell(
                                             showLog(SourceFilters(fromDay = monday.toString(), throughDay = monday.plusDays(6).toString()))
                                         }, selectedDocumentId = if (wide) nowDocumentId else null)
                                 }) else null,
-                                changesContent = { ChangeAlertsSection(data?.wikiPages.orEmpty(), data?.threads.orEmpty(),
+                                changesContent = { ChangeAlertsSection(data != null, data?.wikiPages.orEmpty(), data?.threads.orEmpty(),
                                     onDocument = { id ->
                                         if (resultsOn == true && results != null) openFromNow(LinkTarget.Document(id, null))
                                         else { open(LinkTarget.Page(id)); returnToNow = true }

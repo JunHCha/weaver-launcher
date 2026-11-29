@@ -30,20 +30,57 @@ class ChangeAlertsTest {
         db.reconcile(emptyList(), changes, emptySet(), 1L, "test", false)
         val groups = groupChangeAlerts(db.alerts())
         assertEquals(1, groups.size)
-        val page = WikiPage("page1", "사람별 연락", TagKind.TOPIC, updated = LocalDate.of(2026, 11, 29), body = "")
+        val page = WikiPage("page1", "샘플 연락 요약", TagKind.TOPIC, updated = LocalDate.of(2026, 11, 29), body = "")
         var opened: String? = null
         compose.activity.setContent {
             WeaverTheme { ChangeAlertsContent(groups, listOf(page), emptyList(), { opened = it }, {}, { group ->
-                group.items.forEach { db.dismiss(it.alertId, 2L, it.serverId) }
+                db.dismissAll(group.items, 2L)
             }) }
         }
-        compose.onAllNodesWithText("사람별 연락").assertCountEquals(1)
+        compose.onAllNodesWithText("샘플 연락 요약").assertCountEquals(1)
         compose.onNodeWithText("50회", substring = true).assertExists()
-        compose.onNodeWithText("사람별 연락").performClick()
+        compose.onNodeWithText("샘플 연락 요약").performClick()
         assertEquals("page1", opened)
         compose.onNodeWithText("확인").performClick()
         assertTrue(db.alerts().isEmpty())
         db.close()
+    }
+
+    private fun alert(n: Int, pkg: String, thread: String, at: String = "2026-11-29T12:00:00Z") =
+        InboxDatabase.AlertItem("alt_" + n.toString().padStart(26, '0'), pkg, thread, "서버 원문 $n", at, false, "s")
+
+    private fun render(groups: List<ChangeAlertGroup>, pages: List<WikiPage>, onDocument: (String) -> Unit = {}) =
+        compose.activity.setContent { WeaverTheme { ChangeAlertsContent(groups, pages, emptyList(), onDocument, {}, {}) } }
+
+    @Test fun missingDocumentShowsFixedTextAndOnlyConfirms() {
+        var opened: String? = null
+        render(groupChangeAlerts(listOf(alert(1, "wiki:gone", "wiki-overwrite"))), emptyList()) { opened = it }
+        compose.onNodeWithText("삭제되었거나 아직 불러오지 못한 문서의 변경이에요. 확인하면 사라져요").performClick()
+        assertNull(opened)
+        compose.onNodeWithText("서버 원문 1").assertDoesNotExist()
+        compose.onNodeWithText("확인").assertExists()
+    }
+
+    @Test fun onlyOverwriteAlertsSayTheEditWasReverted() {
+        val page = WikiPage("page1", "샘플 연락 요약", TagKind.TOPIC, updated = LocalDate.of(2026, 11, 29), body = "")
+        render(groupChangeAlerts(listOf(alert(1, "wiki:page1", "wiki-updated"))), listOf(page))
+        compose.onNodeWithText("문서가 바뀌었어요. 내용을 확인해 주세요.").assertExists()
+        compose.onNodeWithText("직접 수정한 내용이 되돌려졌어요", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun anAlertWithAnUnreadableTimeIsSkippedWithoutHidingOthers() {
+        val groups = groupChangeAlerts(listOf(alert(1, "wiki:page1", "wiki-overwrite", "어제쯤"), alert(2, "wiki:page2", "wiki-overwrite", "2026-11-29T21:00:00+09:00")))
+        assertEquals(listOf("wiki:page2"), groups.map { it.latest.packageId })
+    }
+
+    @Test fun differentDocumentsStayAsSeparateRows() {
+        val pages = listOf("page1" to "샘플 연락 요약", "page2" to "샘플 일정 정리").map { (id, title) ->
+            WikiPage(id, title, TagKind.TOPIC, updated = LocalDate.of(2026, 11, 29), body = "") }
+        val groups = groupChangeAlerts(listOf(alert(1, "wiki:page1", "wiki-overwrite").copy(message = "같은 문장"), alert(2, "wiki:page2", "wiki-overwrite").copy(message = "같은 문장")))
+        assertEquals(2, groups.size)
+        render(groups, pages)
+        compose.onNodeWithText("샘플 연락 요약").assertExists()
+        compose.onNodeWithText("샘플 일정 정리").assertExists()
     }
 
     @Test fun settingsDoesNotShowDuplicateLists() {

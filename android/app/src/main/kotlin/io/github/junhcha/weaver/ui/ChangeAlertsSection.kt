@@ -35,23 +35,30 @@ import io.github.junhcha.weaver.inbox.InboxRuntime
 import io.github.junhcha.weaver.phone.PhoneThread
 import io.github.junhcha.weaver.phone.WikiPage
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal data class ChangeAlertGroup(val items: List<InboxDatabase.AlertItem>) {
-    val latest get() = items.maxBy { Instant.parse(it.createdAt) }
+internal data class ChangeAlertGroup(val items: List<InboxDatabase.AlertItem>, val latestAt: Instant) {
+    val latest get() = items.first { alertInstant(it) == latestAt }
 }
 
+private fun alertInstant(alert: InboxDatabase.AlertItem): Instant? =
+    runCatching { OffsetDateTime.parse(alert.createdAt).toInstant() }.getOrNull()
+
+/** An alert with an unreadable time is skipped, so one bad row cannot take down the now tab. */
 internal fun groupChangeAlerts(alerts: List<InboxDatabase.AlertItem>): List<ChangeAlertGroup> =
-    alerts.groupBy { listOf(it.serverId, it.packageId, it.threadId, it.message) }
-        .values.map { ChangeAlertGroup(it) }.sortedByDescending { Instant.parse(it.latest.createdAt) }
+    alerts.filter { alertInstant(it) != null }
+        .groupBy { listOf(it.serverId, it.packageId, it.threadId, it.message) }
+        .values.map { items -> ChangeAlertGroup(items, items.maxOf { alertInstant(it)!! }) }.sortedByDescending { it.latestAt }
 
 /** Changes stay visible until the user explicitly acknowledges every alert in the group. */
 @Composable
-internal fun ChangeAlertsSection(pages: List<WikiPage>, threads: List<PhoneThread>, onDocument: (String) -> Unit, onThread: (String) -> Unit) {
+internal fun ChangeAlertsSection(loaded: Boolean, pages: List<WikiPage>, threads: List<PhoneThread>, onDocument: (String) -> Unit, onThread: (String) -> Unit) {
+    if (!loaded) return // pages are still loading: a missing page now would be mistaken for a deleted one
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     val version by InboxRuntime.changes.collectAsState()
@@ -61,9 +68,7 @@ internal fun ChangeAlertsSection(pages: List<WikiPage>, threads: List<PhoneThrea
     }
     ChangeAlertsContent(groupChangeAlerts(alerts), pages, threads, onDocument, onThread) { group ->
         scope.launch(Dispatchers.IO) {
-            group.items.forEach { alert ->
-                InboxRuntime.dismissAlert(context, alert.alertId, serverId = alert.serverId)
-            }
+            InboxRuntime.dismissAlerts(context, group.items)
         }
     }
 }
@@ -80,11 +85,11 @@ internal fun ChangeAlertsContent(groups: List<ChangeAlertGroup>, pages: List<Wik
             val page = pages.firstOrNull { it.id == document }
             val thread = if (document == null) threads.firstOrNull { it.id == alert.threadId } else null
             val open: (() -> Unit)? = when {
-                document != null -> ({ onDocument(document) })
+                document != null -> if (page != null) ({ onDocument(document) }) else null
                 thread != null -> ({ onThread(thread.id) })
                 else -> null
             }
-            val time = Instant.parse(alert.createdAt).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
+            val time = group.latestAt.atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
             val when_ = if (group.items.size > 1) "$time · ${group.items.size}회" else time
             Surface(Modifier.fillMaxWidth(), color = WeaverTokens.surface, shape = RoundedCornerShape(WeaverTokens.number("radius.row").dp),
                 border = BorderStroke(1.dp, WeaverTokens.line)) {
@@ -96,12 +101,16 @@ internal fun ChangeAlertsContent(groups: List<ChangeAlertGroup>, pages: List<Wik
                         when {
                             page != null -> {
                                 Text(page.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("직접 수정한 내용이 되돌려졌어요. 고칠 내용은 피드백으로 보내 주세요.", style = MaterialTheme.typography.bodySmall)
+                                Text(if (alert.threadId == "wiki-overwrite") "직접 수정한 내용이 되돌려졌어요. 고칠 내용은 피드백으로 보내 주세요." else "문서가 바뀌었어요. 내용을 확인해 주세요.", style = MaterialTheme.typography.bodySmall)
                             }
                             thread != null -> {
                                 Text(thread.content, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val at = thread.scheduleAt?.atZone(ZoneId.systemDefault())?.format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
                                 Text(if (at != null) "일정이 $at(으)로 바뀌었어요. 일정을 확인해 주세요." else "일정이 바뀌었어요. 일정을 확인해 주세요.", style = MaterialTheme.typography.bodySmall)
+                            }
+                            document != null -> {
+                                Text("확인할 문서", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("삭제되었거나 아직 불러오지 못한 문서의 변경이에요. 확인하면 사라져요", style = MaterialTheme.typography.bodySmall)
                             }
                             else -> Text(alert.message, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }

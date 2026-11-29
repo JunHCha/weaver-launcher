@@ -180,6 +180,18 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
     /** Close only locally; the ledger keeps the body and replays adapter cleanup. */
     fun dismiss(alertId: String, now: Long, serverId: String = alertServer()): Boolean = ledger().close(serverId, alertId, now)
 
+    /** Closes every alert of a merged row in one transaction, so a group is confirmed completely or not at all. */
+    fun dismissAll(items: List<AlertItem>, now: Long): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var changed = false
+            items.forEach { changed = ledger().close(it.serverId, it.alertId, now) || changed }
+            db.setTransactionSuccessful()
+            return changed
+        } finally { db.endTransaction() }
+    }
+
     fun reviews(newestRevisionFirst: Boolean = false): List<ReviewItem> = readableDatabase.rawQuery(
         """SELECT package_id, revision, summary, stage, revised, notified_revision FROM reviews
             WHERE state='$ACTIVE' ORDER BY ${if (newestRevisionFirst) "changed_at" else "first_seen"} ${if (newestRevisionFirst) "DESC" else "ASC"}, package_id ASC""", null,
