@@ -25,7 +25,7 @@ class ChangeAlertsTest {
     @Test fun repeatedChangesOpenTheDocumentAndConfirmEveryOccurrence() {
         val context = compose.activity.applicationContext
         java.io.File(context.filesDir, "inbox.sqlite3").delete()
-        val changes = (1..50).map { n -> Alert(2, "alt_" + n.toString(16).padStart(32, '0'), "wiki:page1", "wiki-overwrite", "원래 메시지", "2026-11-29T12:00:00Z") }
+        val changes = (1..50).map { n -> Alert(2, "alt_" + n.toString().padStart(26, '0'), "wiki:page1", "wiki-overwrite", "원래 메시지", "2026-11-29T12:00:00Z") }
         val db = InboxDatabase(context)
         db.reconcile(emptyList(), changes, emptySet(), 1L, "test", false)
         val groups = groupChangeAlerts(db.alerts())
