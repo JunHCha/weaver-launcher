@@ -17,6 +17,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.platform.LocalContext
+import io.github.junhcha.weaver.transport.TransportSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -45,21 +51,28 @@ internal fun NowScreen(
     counterparts: Map<String, String> = emptyMap(),
     /** Server results (tasks and cards) in place of the Thread based sections; null keeps those. */
     results: (@Composable () -> Unit)? = null,
+    approvalContent: (@Composable () -> Unit)? = null,
+    lastSyncAt: Long? = null,
 ) {
-    val today = now.atZone(zone).toLocalDate()
+    val localNow = now.atZone(zone)
+    val today = localNow.toLocalDate()
+    val context = LocalContext.current.applicationContext
+    val syncAt by produceState<Long?>(lastSyncAt, context, now, lastSyncAt) {
+        if (lastSyncAt == null) value = withContext(Dispatchers.IO) { TransportSettings.of(context).lastSyncAt }
+    }
     Column(Modifier.fillMaxSize().testTag("now-screen")) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("지금", style = MaterialTheme.typography.titleLarge, color = WeaverTokens.indigo)
-            Muted("${today.shortDate()} (${today.dayOfWeekKo()})", Modifier.weight(1f).padding(start = 8.dp))
+            Muted("${today.monthValue}월 ${today.dayOfMonth}일 ${today.dayOfWeekKo()} · %02d:%02d".format(localNow.hour, localNow.minute), Modifier.weight(1f).padding(start = 8.dp))
             TextButton(onClick = onOpenSettings, Modifier.defaultMinSize(minHeight = 48.dp)) { Text("수집·설정") }
         }
-        StatusStrip(counts)
+        StatusStrip(counts, syncAt, zone)
         handling?.invoke()
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            ApprovalSection(onReview, counterparts, zone)
+            if (approvalContent != null) approvalContent() else ApprovalSection(onReview, counterparts, zone)
             when {
                 results != null -> results()
                 view == null -> Muted("불러오는 중")
@@ -93,26 +106,28 @@ internal fun NowScreen(
 }
 
 @Composable
-private fun StatusStrip(counts: StatusCounts) {
+private fun StatusStrip(counts: StatusCounts, syncAt: Long?, zone: java.time.ZoneId) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("status-strip"),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("status-strip").padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        StatusCell("검토 대기", counts.waitingReview, Modifier.weight(1f))
-        StatusCell("처리 중", counts.processing, Modifier.weight(1f))
-        StatusCell("중지", counts.stopped, Modifier.weight(1f))
+        StatusCell("처리 중", counts.processing)
+        StatusCell("정지", counts.stopped)
+        val sync = syncAt?.takeIf { it > 0 }?.let { Instant.ofEpochMilli(it).atZone(zone) }
+        val label = sync?.let { "마지막 동기화 %02d:%02d".format(it.hour, it.minute) } ?: "마지막 동기화 없음"
+        StatusCell(label)
     }
 }
 
 @Composable
-private fun StatusCell(label: String, count: Int, modifier: Modifier) {
+private fun StatusCell(label: String, count: Int? = null) {
     Surface(
-        modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(WeaverTokens.number("radius.card").dp),
+        shape = RoundedCornerShape(999.dp),
         color = WeaverTokens.surface, border = BorderStroke(1.dp, WeaverTokens.line),
     ) {
-        Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("$count", style = MaterialTheme.typography.labelLarge, color = WeaverTokens.ink)
-            Text(label, Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium, color = WeaverTokens.muted)
+        Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = MaterialTheme.typography.labelMedium, color = WeaverTokens.muted)
+            count?.let { Text(" $it", style = MaterialTheme.typography.labelMedium, color = WeaverTokens.muted) }
         }
     }
 }

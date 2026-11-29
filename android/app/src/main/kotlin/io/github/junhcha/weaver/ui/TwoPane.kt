@@ -9,13 +9,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-/** Unfolded landscape foldables and tablets get two panes; everything else keeps the single-column phone layout. */
-fun isWide(maxWidth: Dp, maxHeight: Dp): Boolean = maxWidth >= 840.dp && maxWidth > maxHeight
+/** Two columns only when the list and minimum document fit, independent of orientation. */
+@Suppress("UNUSED_PARAMETER")
+fun isWide(maxWidth: Dp, maxHeight: Dp): Boolean = maxWidth >= WeaverTokens.number("layout.expandMin").dp &&
+    maxWidth >= (WeaverTokens.number("layout.listMin") + WeaverTokens.number("layout.docMin")).dp
+
+internal fun listPaneWidth(width: Dp): Dp = (width * 0.38f)
+    .coerceIn(WeaverTokens.number("layout.listMin").dp, WeaverTokens.number("layout.listMax").dp)
 
 /**
  * Wide: list (42%) | divider | detail (58%), with [emptyDetail] while nothing is selected.
@@ -25,11 +32,11 @@ fun isWide(maxWidth: Dp, maxHeight: Dp): Boolean = maxWidth >= 840.dp && maxWidt
 @Composable
 fun TwoPane(list: @Composable () -> Unit, detail: (@Composable () -> Unit)?, emptyDetail: String, wide: Boolean? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val paneWidth = listPaneWidth(maxWidth)
         if (wide ?: isWide(maxWidth, maxHeight)) {
             Row(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(0.42f).fillMaxHeight()) { list() }
-                Box(Modifier.width(1.dp).fillMaxHeight().background(WeaverTokens.line))
-                Box(Modifier.weight(0.58f).fillMaxHeight().testTag("two-pane-detail")) {
+                Box(Modifier.width(paneWidth).fillMaxHeight().drawBehind { drawLine(WeaverTokens.line, Offset(size.width, 0f), Offset(size.width, size.height), 1.dp.toPx()) }) { list() }
+                Box(Modifier.weight(1f).fillMaxHeight().testTag("two-pane-detail")) {
                     if (detail != null) detail()
                     else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Muted(emptyDetail) }
                 }

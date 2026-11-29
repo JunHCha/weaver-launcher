@@ -1,3 +1,4 @@
+/** Review decisions, drafts and navigation remain safe across submission, retries and recreation. */
 package io.github.junhcha.weaver.review
 
 import android.content.Context
@@ -95,10 +96,8 @@ class ReviewPanelTest {
         compose.onNodeWithText("문서 검토").performScrollTo().performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithText("선택 질문").fetchSemanticsNodes().isNotEmpty() }
         assertTrue(compose.onAllNodesWithText("요약 문장", substring = true).fetchSemanticsNodes().isNotEmpty())
-        compose.onNodeWithText("요약 본문").assertExists()
-        compose.onNodeWithText("최종 검토").assertIsNotEnabled()
+        compose.onNodeWithTag("review-approve").assertIsNotEnabled()
         compose.onNodeWithText("선택 둘").performScrollTo().performClick()
-        compose.onNodeWithText("최종 검토").performScrollTo().performClick()
         compose.onNodeWithText("승인").performScrollTo().performClick()
         compose.waitUntil(10_000) { ReviewRuntime.records(context).isNotEmpty() }
         val verdict = ReviewRuntime.records(context).single().verdict
@@ -111,9 +110,10 @@ class ReviewPanelTest {
             Question("언제 만나나요?", "이유", listOf("오늘", "내일", "모레"), "다음 주 목요일에 만나요"))) }
         render { ReviewPanel(p.packageId) {} }
         compose.waitUntil(10_000) { compose.onAllNodesWithText("직접 답변 1").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("전체 원문 보기").performScrollTo().performClick()
         compose.onNodeWithText("다음 주 목요일에 만나요").assertExists()
         compose.onNodeWithText("직접 답변 1").performScrollTo().performTextReplacement("다음 주 목요일 오후")
-        compose.onNodeWithText("최종 검토").performScrollTo().performClick()
+        compose.onNodeWithText("본문·피드백 수정").performScrollTo().performClick()
         compose.onNodeWithText("추가 피드백 (선택)").performScrollTo().performTextReplacement("장소는 추후 확정")
         compose.onNodeWithText("승인").performScrollTo().performClick()
         compose.waitUntil(10_000) { ReviewRuntime.records(context).isNotEmpty() }
@@ -125,9 +125,9 @@ class ReviewPanelTest {
     @Test fun feedbackAndEditedSummaryAreSubmittedTogether() {
         val (context, p) = prepare { it.copy(questions = emptyList()) }
         render { ReviewPanel(p.packageId) {} }
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("요약 본문").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("요약 본문").performTextReplacement("사람이 수정한 요약")
-        compose.onNodeWithText("최종 검토").performScrollTo().performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("본문·피드백 수정").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("본문·피드백 수정").performScrollTo().performClick()
+        compose.onNodeWithText("요약 본문").performScrollTo().performTextReplacement("사람이 수정한 요약")
         compose.onNodeWithText("추가 피드백 (선택)").performScrollTo().performTextReplacement("날짜를 더 확인해 주세요")
         compose.onNodeWithText("수정 제출").performScrollTo().performClick()
         compose.waitUntil(10_000) { ReviewRuntime.records(context).isNotEmpty() }
@@ -140,9 +140,9 @@ class ReviewPanelTest {
     @Test fun rejectAndEditNeedTheirOwnInputAndQueueOneVerdict() {
         val (context, p) = prepare { it.copy(questions = emptyList()) }
         render { ReviewPanel(p.packageId) {} }
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("최종 검토").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("본문·피드백 수정").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("확인할 질문 없음").assertExists()
-        compose.onNodeWithText("최종 검토").performScrollTo().performClick()
+        compose.onNodeWithText("본문·피드백 수정").performScrollTo().performClick()
         compose.onNodeWithText("요약 본문").performScrollTo().performTextReplacement("고친 본문")
         compose.onNodeWithText("수정 제출").performScrollTo().performClick()
         compose.waitUntil(10_000) { ReviewRuntime.records(context).isNotEmpty() }
@@ -216,6 +216,7 @@ class ReviewPanelTest {
         var submitted = 0
         render { ReviewPanel(p.packageId, onSubmitted = { submitted++ }) {} }
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("review-reject").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("본문·피드백 수정").performScrollTo().performClick()
         compose.onNodeWithText("요약 본문").performScrollTo().performTextReplacement("쓰던 본문")
         compose.onNodeWithTag("review-reject").performScrollTo().performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("review-undo").fetchSemanticsNodes().isNotEmpty() }
@@ -223,7 +224,7 @@ class ReviewPanelTest {
         compose.onNodeWithTag("review-undo").performScrollTo().performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("review-reject").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(1, submitted)
-        compose.onNodeWithText("쓰던 본문").assertExists()
+        compose.onNodeWithText("요약 본문").assertTextContains("쓰던 본문")
     }
 
     @Test fun undoCancelsPendingReject() {
@@ -274,9 +275,11 @@ class ReviewPanelTest {
         compose.onNodeWithTag("approval-row-${p.packageId}").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithText(p.questions.single().question).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText(choice).performScrollTo().performClick()
-        compose.onNodeWithText("✓ $choice").assertExists()
         compose.activityRule.scenario.recreate()
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("✓ $choice").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText(choice).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("review-approve").assertIsEnabled().performClick()
+        compose.waitUntil(10_000) { ReviewRuntime.records(context).isNotEmpty() }
+        assertEquals(listOf(choice), ReviewRuntime.records(context).single().verdict.answers)
     }
 
     private fun pipelineModel() =
@@ -310,14 +313,15 @@ class ReviewPanelTest {
     private fun submitFromDestination(action: Verdict.Action) {
         val (context, p) = prepare { it.copy(questions = emptyList()) }
         openNowReview(p)
-        if (action == Verdict.Action.EDIT)
-            compose.onNodeWithText("요약 본문").performTextReplacement("전용 화면에서 수정한 요약")
-        compose.onNodeWithText("최종 검토").performScrollTo().performClick()
+        if (action == Verdict.Action.EDIT) {
+            compose.onNodeWithText("본문·피드백 수정").performScrollTo().performClick()
+            compose.onNodeWithText("요약 본문").performScrollTo().performTextReplacement("전용 화면에서 수정한 요약")
+        }
         val label = when (action) {
             Verdict.Action.APPROVE -> "승인"
             else -> "수정 제출"
         }
-        compose.onNodeWithText(label).performScrollTo().performClick()
+        compose.onNodeWithText(label).performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("review-screen").fetchSemanticsNodes().isEmpty() }
         compose.onNodeWithTag("now-screen").assertExists()
         compose.onNodeWithTag("approval-row-${p.packageId}").assertDoesNotExist()
@@ -337,8 +341,7 @@ class ReviewPanelTest {
     }
 
     private fun submitApproval() {
-        compose.onNodeWithText("최종 검토").performScrollTo().performClick()
-        compose.onNodeWithText("승인").performScrollTo().performClick()
+        compose.onNodeWithText("승인").performClick()
         val context = ApplicationProvider.getApplicationContext<Context>()
         compose.waitUntil(10_000) { ReviewRuntime.records(context).isNotEmpty() }
         compose.waitForIdle()
@@ -414,7 +417,6 @@ class ReviewPanelTest {
     @Test fun submittingConsumesSystemBackAndDisablesTopBackUntilQueued() {
         val (context, p) = prepare { it.copy(questions = emptyList()) }
         openNowReview(p)
-        compose.onNodeWithText("최종 검토").performScrollTo().performClick()
         val acquired = CountDownLatch(1)
         val release = CountDownLatch(1)
         val blocker = thread {
@@ -425,7 +427,7 @@ class ReviewPanelTest {
         }
         try {
             assertTrue(acquired.await(10, TimeUnit.SECONDS))
-            compose.onNodeWithText("승인").performScrollTo().performClick()
+            compose.onNodeWithText("승인").performClick()
             compose.onNodeWithText("‹ 지금").assertIsNotEnabled().performClick()
             compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
             compose.onNodeWithTag("review-screen").assertExists()
@@ -450,8 +452,8 @@ class ReviewPanelTest {
         compose.waitUntil(10_000) {
             compose.onAllNodesWithText("문서를 읽을 수 없습니다. 최신 문서를 확인하세요.").fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithText("최신 문서를 다시 확인하세요").assertExists()
-        compose.onNodeWithText("최종 검토").assertIsNotEnabled()
+        compose.onNodeWithTag("review-approve").assertDoesNotExist()
+        assertTrue(ReviewRuntime.records(context).isEmpty())
     }
 
     @After fun stopWork() {

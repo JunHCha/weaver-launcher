@@ -58,8 +58,7 @@ class ReviewApprovalAcceptanceTest {
             } } }
             awaitText("승인 대기 1")
             compose.onNodeWithTag("approval-row-${Fx.pkg}").performClick()
-            awaitText("최종 검토")
-            compose.onNodeWithText("최종 검토").performScrollTo().performClick()
+            awaitText("승인")
             compose.onNodeWithText("승인", useUnmergedTree = true).performScrollTo().performClick()
             compose.waitUntil(10_000) { MobileWorld.io { ReviewRuntime.records(context).isNotEmpty() } }
             awaitText("답변을 반영하고 있습니다")

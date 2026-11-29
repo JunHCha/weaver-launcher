@@ -1,6 +1,7 @@
 package io.github.junhcha.weaver.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,6 +10,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SwipeToDismissBox
@@ -39,6 +42,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.junhcha.weaver.inbox.InboxDatabase
 import io.github.junhcha.weaver.inbox.InboxRuntime
 import io.github.junhcha.weaver.phone.SeoulZone
@@ -57,10 +61,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-data class ApprovalRow(
-    val packageId: String, val revision: Long, val title: String, val meta: String,
-    val badge: String?, val readable: Boolean, val pendingReject: PendingReject?,
-)
+typealias ApprovalRow = io.github.junhcha.weaver.approval.ApprovalRow
 
 /** Rows still waiting on the human. A package with a sent or applied record is done; only failed sends stay. */
 fun approvalRows(
@@ -70,81 +71,66 @@ fun approvalRows(
     pending: List<PendingReject>,
     counterparts: Map<String, String>,
     zone: ZoneId,
-): List<ApprovalRow> = reviews.mapNotNull { item ->
-    val p = packages[item.packageId]
-    val record = records.firstOrNull { it.verdict.packageId == item.packageId && it.verdict.revision == item.revision }
-    if (record != null && record.status != ReviewStatus.ERROR && record.status != ReviewStatus.CONFLICT) return@mapNotNull null
-    val collected = p?.stageTimes?.get(Stage.COLLECT)?.let { runCatching { Instant.parse(it).atZone(zone).toLocalDate().shortDate() }.getOrNull() }
-    ApprovalRow(
-        packageId = item.packageId, revision = item.revision,
-        title = p?.reviewTitle() ?: item.summary,
-        meta = listOfNotNull(counterparts[item.packageId], p?.sourceLabel(), collected).joinToString(" · "),
-        badge = when {
-            p == null -> "문서 확인 필요"
-            item.revised -> "다시 확인"
-            record != null -> "전송 오류"
-            else -> null
-        },
-        readable = p != null,
-        pendingReject = pending.firstOrNull { it.packageId == item.packageId && it.revision == item.revision },
-    )
-}
+): List<ApprovalRow> = io.github.junhcha.weaver.approval.approvalRows(reviews, packages, records, pending, counterparts, zone)
 
 /** Top of the "지금" tab: tap opens the review, swiping left rejects with a five second undo. */
 @Composable
 fun ApprovalSection(onReview: (String) -> Unit, counterparts: Map<String, String> = emptyMap(), zone: ZoneId = SeoulZone) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-    val changes by InboxRuntime.changes.collectAsState()
-    var reviews by remember { mutableStateOf(emptyList<InboxDatabase.ReviewItem>()) }
-    var packages by remember { mutableStateOf(emptyMap<String, ReviewPackage?>()) }
-    var records by remember { mutableStateOf(emptyList<ReviewRecord>()) }
-    var pending by remember { mutableStateOf(emptyList<PendingReject>()) }
-    LaunchedEffect(changes) {
-        records = withContext(Dispatchers.IO) { ReviewRuntime.records(context) }
-        pending = withContext(Dispatchers.IO) { ReviewRuntime.pendingRejects(context) }
-        val items = withContext(Dispatchers.IO) { InboxRuntime.reviews(context) }
-        packages = withContext(Dispatchers.IO) {
-            items.associate { item -> item.packageId to runCatching { ReviewRuntime.open(context, item.packageId) }.getOrNull() }
-        }
-        reviews = items
+    val adapter = remember(context) { io.github.junhcha.weaver.approval.ApprovalAdapter(context) }
+    val changes by adapter.changes.collectAsState()
+    var rows by remember { mutableStateOf(emptyList<ApprovalRow>()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(changes, counterparts, zone) {
+        runCatching { adapter.snapshot(counterparts, zone) }
+            .onSuccess { rows = it.rows; error = null }.onFailure { error = "승인 목록을 읽을 수 없습니다" }
     }
-    // Sends each reject once its undo window has passed; undoing or reloading cancels the wait.
+    val pending = rows.mapNotNull { it.pendingReject }
     LaunchedEffect(pending) {
-        pending.forEach { entry ->
-            launch {
-                delay((entry.fireAt - System.currentTimeMillis()).coerceAtLeast(0))
-                withContext(Dispatchers.IO) { ReviewRuntime.flushDueRejects(context, maxOf(System.currentTimeMillis(), entry.fireAt)) }
-            }
-        }
+        pending.forEach { entry -> launch {
+            delay((entry.fireAt - System.currentTimeMillis()).coerceAtLeast(0))
+            try { adapter.flushDueRejects(maxOf(System.currentTimeMillis(), entry.fireAt)) }
+            catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (failure: Exception) { error = "거절 전송을 다시 시도해 주세요" }
+        } }
     }
-    val rows = approvalRows(reviews, packages, records, pending, counterparts, zone)
+    ApprovalListContent(rows, onReview = { onReview(it.packageId) }, onReject = { row ->
+        scope.launch { runCatching { adapter.scheduleReject(row.packageId, row.revision) }
+            .onFailure { error = it.message ?: "거절 예약 실패" } }
+    }, onUndo = { entry -> scope.launch { runCatching { adapter.undoReject(entry) }
+        .onFailure { error = "되돌리기 실패" } } })
+    error?.let { Muted(it) }
+}
+
+/** Pure list renderer shared by previews and the live panel. Empty live lists keep their section hidden. */
+@Composable
+fun ApprovalListContent(
+    rows: List<ApprovalRow>, onReview: (ApprovalRow) -> Unit = {}, onReject: (ApprovalRow) -> Unit = {},
+    onUndo: (PendingReject) -> Unit = {}, showEmpty: Boolean = false, swipeOffset: Float = 0f,
+) {
+    if (rows.isEmpty() && !showEmpty) return
     val waiting = rows.filter { it.pendingReject == null }
-    val rejected = rows.filter { it.pendingReject != null }
-    if (rows.isEmpty()) return
-    fun reject(row: ApprovalRow) {
-        val p = packages[row.packageId] ?: return
-        scope.launch(Dispatchers.IO) { ReviewRuntime.scheduleReject(context, p) }
-    }
     Column(Modifier.fillMaxWidth().testTag("approval-section"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (waiting.isNotEmpty()) SectionHeading("승인 대기 ${waiting.size}")
-        waiting.forEach { row -> key(row.packageId) { ApprovalRowView(row, onReview = { onReview(row.packageId) }, onReject = { reject(row) }) } }
-        rejected.forEach { row ->
-            key(row.packageId) {
-                var expired by remember { mutableStateOf(false) }
-                val fireAt = row.pendingReject?.fireAt ?: 0L
-                LaunchedEffect(fireAt) {
-                    delay((fireAt - System.currentTimeMillis()).coerceAtLeast(0))
-                    expired = true
-                }
-                RejectToast(row.title, undoable = !expired) { scope.launch(Dispatchers.IO) { ReviewRuntime.cancelReject(context, row.packageId) } }
-            }
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("승인 대기 ${waiting.size}", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = WeaverTokens.indigo)
+            Text("‹ 밀어서 거절", style = MaterialTheme.typography.bodySmall, color = WeaverTokens.muted)
         }
+        if (rows.isEmpty()) Muted("승인 대기 중인 문서가 없습니다")
+        waiting.forEachIndexed { index, row -> key(row.packageId, row.revision) {
+            ApprovalRowView(row, { onReview(row) }, { onReject(row) }, if (index == 0) swipeOffset else 0f)
+        } }
+        rows.filter { it.pendingReject != null }.forEach { row -> key(row.packageId, row.revision) {
+            val entry = row.pendingReject!!
+            var expired by remember(entry) { mutableStateOf(false) }
+            LaunchedEffect(entry) { delay((entry.fireAt - System.currentTimeMillis()).coerceAtLeast(0)); expired = true }
+            RejectToast(row.title, !expired) { onUndo(entry) }
+        } }
     }
 }
 
 @Composable
-private fun ApprovalRowView(row: ApprovalRow, onReview: () -> Unit, onReject: () -> Unit) {
+private fun ApprovalRowView(row: ApprovalRow, onReview: () -> Unit, onReject: () -> Unit, swipeOffset: Float = 0f) {
     // The state outlives recompositions, so it must call the latest row and callback, not the first composed ones.
     val currentRow by rememberUpdatedState(row)
     val currentReject by rememberUpdatedState(onReject)
@@ -155,33 +141,36 @@ private fun ApprovalRowView(row: ApprovalRow, onReview: () -> Unit, onReject: ()
     SwipeToDismissBox(
         state, enableDismissFromStartToEnd = false, enableDismissFromEndToStart = row.readable,
         backgroundContent = {
-            Box(Modifier.fillMaxWidth().background(WeaverTokens.line, RoundedCornerShape(WeaverTokens.number("radius.card").dp)).padding(end = 16.dp), contentAlignment = Alignment.CenterEnd) {
+            Box(Modifier.fillMaxWidth().background(WeaverTokens.line, RoundedCornerShape(WeaverTokens.number("radius.row").dp)).padding(end = 16.dp), contentAlignment = Alignment.CenterEnd) {
                 Text("거절", style = MaterialTheme.typography.labelLarge, color = WeaverTokens.muted)
             }
         },
     ) {
-        KindCard(
-            Modifier.testTag("approval-row-${row.packageId}").defaultMinSize(minHeight = 48.dp)
+        Surface(
+            modifier = Modifier.offset(x = swipeOffset.dp).testTag("approval-row-${row.packageId}").defaultMinSize(minHeight = 48.dp)
                 .clickable(role = Role.Button, onClick = onReview)
                 .semantics { if (row.readable) customActions = listOf(CustomAccessibilityAction("거절") { onReject(); true }) },
+            color = WeaverTokens.surface, shape = RoundedCornerShape(WeaverTokens.number("radius.row").dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, WeaverTokens.line),
         ) {
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(row.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Column(Modifier.drawBehind { drawRect(WeaverTokens.request.color, size = androidx.compose.ui.geometry.Size(WeaverTokens.number("layout.kindBand").dp.toPx(), size.height)) }.padding(start = 15.dp, end = 28.dp, top = 9.dp, bottom = 9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(row.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(row.meta, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = WeaverTokens.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(row.meta, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = WeaverTokens.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     row.badge?.let {
-                        Text(it, Modifier.background(WeaverTokens.selected, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
-                            style = MaterialTheme.typography.labelSmall, color = WeaverTokens.indigo)
+                        Text(it, Modifier.border(1.dp, WeaverTokens.request.color, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp),
+                            style = MaterialTheme.typography.labelSmall, color = WeaverTokens.request.color)
                     }
                 }
             }
+            Box(Modifier.fillMaxWidth().padding(end = 10.dp), contentAlignment = Alignment.CenterEnd) { Text("‹‹", color = WeaverTokens.muted, style = MaterialTheme.typography.bodySmall.copy(fontSize = 14.sp, letterSpacing = (-1).sp)) }
         }
     }
 }
 
 @Composable
 private fun RejectToast(title: String, undoable: Boolean, onUndo: () -> Unit) {
-    Surface(Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = WeaverTokens.ink, shape = RoundedCornerShape(WeaverTokens.number("radius.card").dp)) {
+    Surface(Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = WeaverTokens.ink, shape = RoundedCornerShape(WeaverTokens.number("radius.row").dp)) {
         Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("‘$title’ 거절함 · Fabric·Wiki에 반영 안 함", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = WeaverTokens.surface)
             if (undoable) TextButton(onClick = onUndo, Modifier.defaultMinSize(minHeight = 48.dp)) { Text("되돌리기", color = WeaverTokens.surface) }

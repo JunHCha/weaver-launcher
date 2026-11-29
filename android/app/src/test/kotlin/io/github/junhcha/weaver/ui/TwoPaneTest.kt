@@ -97,9 +97,9 @@ class TwoPaneTest {
     }
 
     @Test fun isWideRule() {
-        assertTrue(isWide(840.dp, 600.dp))
-        assertFalse(isWide(839.dp, 600.dp))
-        assertFalse(isWide(900.dp, 1000.dp))
+        assertTrue(isWide(600.dp, 900.dp))
+        assertFalse(isWide(599.dp, 400.dp))
+        assertTrue(isWide(900.dp, 1000.dp))
     }
 
     @Test @Config(qualifiers = "w900dp-h600dp")
@@ -130,14 +130,14 @@ class TwoPaneTest {
     }
 
     @Test @Config(qualifiers = "w900dp-h600dp")
-    fun wideReviewShowsSourceSideBySide() {
+    fun wideReviewKeepsSourceCollapsedUntilRequested() {
         val p = prepare()
         awaitRow(p)
         compose.onNodeWithTag("approval-row-${p.packageId}").performClick()
-        compose.waitUntil(10_000) { compose.onAllNodesWithTag("review-source").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("review-source").assertIsDisplayed()
-        compose.onNode(hasText("통화 원문 전체") and hasAnyAncestor(hasTestTag("review-source"))).assertIsDisplayed()
-        compose.onNodeWithText("전체 원문 보기").assertDoesNotExist()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("전체 원문 보기").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("통화 원문 전체").assertDoesNotExist()
+        compose.onNodeWithText("전체 원문 보기").performScrollTo().performClick()
+        compose.onNodeWithText("통화 원문 전체").assertExists()
     }
 
     @Test @Config(qualifiers = "w900dp-h600dp")
@@ -156,7 +156,7 @@ class TwoPaneTest {
         RuntimeEnvironment.setQualifiers("w900dp-h600dp")
         compose.activityRule.scenario.recreate()
         compose.waitUntil(10_000) { compose.onAllNodesWithText("접힘 전 답변").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("review-source").assertIsDisplayed()
+        compose.onNodeWithTag("review-source").assertExists()
         assertEquals(1, compose.onAllNodesWithTag("review-source").fetchSemanticsNodes().size)
     }
 }
