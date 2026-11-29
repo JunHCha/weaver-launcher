@@ -21,6 +21,34 @@ object ReviewRuntime {
         check(known == null || p.revision >= known.revision) { "최신 revision의 동기화를 기다리세요" }
         p
     }
+    private data class InboxPackageKey(
+        val route: String,
+        val entries: List<io.github.junhcha.weaver.courier.CourierEntry>,
+        val items: List<io.github.junhcha.weaver.inbox.InboxDatabase.ReviewItem>,
+    )
+    private var inboxPackageKey: InboxPackageKey? = null
+    private var inboxPackages: Map<String, ReviewPackage?> = emptyMap()
+
+    /** One folder listing and one inbox query for the entire approval projection. Caller holds the process lock. */
+    fun openForInbox(context: Context, items: List<io.github.junhcha.weaver.inbox.InboxDatabase.ReviewItem>): Map<String, ReviewPackage?> {
+        if (items.isEmpty()) return emptyMap()
+        val folder = CourierRuntime.routed(context)
+        val entries = folder.list("proposals")
+        val key = InboxPackageKey(folder.identity, entries, items)
+        if (key == inboxPackageKey) return inboxPackages
+        val reviewStore = store(context)
+        val packages = items.associate { item -> item.packageId to runCatching {
+            reviewStore.latest(folder, item.packageId, entries).also {
+                check(it.revision >= item.revision) { "최신 revision의 동기화를 기다리세요" }
+            }
+        }.getOrNull() }
+        // Unreadable files are retried on the next refresh, even if metadata did not change.
+        if (packages.values.all { it != null }) {
+            inboxPackageKey = key
+            inboxPackages = packages
+        } else inboxPackageKey = null
+        return packages
+    }
     fun submit(context: Context, p: ReviewPackage, verdict: Verdict) = synchronized(CourierRuntime.lock) {
         check(open(context, p.packageId) == p) { "새 revision이 도착했습니다. 다시 확인하세요" }
         store(context).queue(CourierRuntime.routed(context), p, verdict)

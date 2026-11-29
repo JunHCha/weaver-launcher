@@ -1,6 +1,11 @@
 package io.github.junhcha.weaver.approval
 
 import android.content.Context
+import android.util.Log
+import android.os.SystemClock
+import io.github.junhcha.weaver.BuildConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import io.github.junhcha.weaver.courier.CourierRuntime
 import io.github.junhcha.weaver.inbox.InboxDatabase
 import io.github.junhcha.weaver.inbox.InboxRuntime
@@ -50,12 +55,26 @@ class ApprovalAdapter(context: Context) {
     private val context = context.applicationContext
     val changes = InboxRuntime.changes
 
+    companion object {
+        private val lastSnapshot = MutableStateFlow(ApprovalSnapshot(emptyList()))
+        val snapshots: StateFlow<ApprovalSnapshot> = lastSnapshot
+    }
+
     suspend fun snapshot(counterparts: Map<String, String> = emptyMap(), zone: ZoneId = ZoneId.of("Asia/Seoul")): ApprovalSnapshot =
-        withContext(Dispatchers.IO) { synchronized(CourierRuntime.lock) {
-            val items = InboxRuntime.reviews(context)
-            val packages = items.associate { it.packageId to runCatching { ReviewRuntime.open(context, it.packageId) }.getOrNull() }
-            ApprovalSnapshot(approvalRows(items, packages, ReviewRuntime.records(context), ReviewRuntime.pendingRejects(context), counterparts, zone))
-        } }
+        withContext(Dispatchers.IO) {
+            val start = SystemClock.elapsedRealtime()
+            synchronized(CourierRuntime.lock) {
+                val acquired = SystemClock.elapsedRealtime()
+                try {
+                    val items = InboxRuntime.reviews(context)
+                    val packages = ReviewRuntime.openForInbox(context, items)
+                    ApprovalSnapshot(approvalRows(items, packages, ReviewRuntime.records(context), ReviewRuntime.pendingRejects(context), counterparts, zone))
+                        .also { lastSnapshot.value = it }
+                } finally {
+                    if (BuildConfig.DEBUG) Log.d("WeaverApproval", "snapshot lockWaitMs=${acquired - start} totalMs=${SystemClock.elapsedRealtime() - start}")
+                }
+            }
+        }
 
     suspend fun getReview(packageId: String, expectedRevision: Long? = null): ApprovalReviewState = withContext(Dispatchers.IO) {
         synchronized(CourierRuntime.lock) {

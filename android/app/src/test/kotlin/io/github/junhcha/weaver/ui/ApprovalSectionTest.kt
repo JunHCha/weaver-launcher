@@ -123,12 +123,52 @@ class ApprovalSectionTest {
         InboxDatabase(context).use { it.reconcile(emptyList(), emptyList(), emptySet(), 2L, tree, false) }
         InboxRuntime.refresh(context)
         show()
-        compose.waitForIdle()
+        compose.waitUntil(10_000) { io.github.junhcha.weaver.approval.ApprovalAdapter.snapshots.value.rows.isEmpty() }
         compose.onNodeWithTag("approval-section").assertDoesNotExist()
     }
 
     private fun awaitRow(p: ReviewPackage) =
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("approval-row-${p.packageId}").fetchSemanticsNodes().isNotEmpty() }
+
+    @Test fun returningToSectionKeepsRowsWhileCourierHoldsLock() {
+        val (_, p) = prepare()
+        show()
+        awaitRow(p)
+        val acquired = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val holder = Thread {
+            synchronized(io.github.junhcha.weaver.courier.CourierRuntime.lock) {
+                acquired.countDown()
+                release.await()
+            }
+        }
+        holder.start()
+        assertTrue(acquired.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        try {
+            show()
+            compose.waitForIdle()
+            compose.onNodeWithTag("approval-row-${p.packageId}").assertExists()
+        } finally {
+            release.countDown()
+            holder.join(5_000)
+        }
+    }
+
+    @Test fun thirtyEightApprovalsLoadWithinBound() {
+        val (context, first) = prepare()
+        val tree = context.getSharedPreferences("courier", Context.MODE_PRIVATE).getString("tree", "")!!
+        val folder = SafCourierFolder(context.contentResolver, android.net.Uri.parse(tree))
+        val packages = (0 until 38).map { index -> first.copy(packageId = first.packageId + "-" + index) }
+        packages.forEach { p -> folder.publish("proposals", "${p.packageId}.r${p.revision}.json") {
+            it.write(WeaverCodec.encode(p).toByteArray())
+        } }
+        InboxDatabase(context).use { it.reconcile(packages, emptyList(), emptySet(), 2L, tree, false) }
+        val started = System.nanoTime()
+        val snapshot = kotlinx.coroutines.runBlocking { io.github.junhcha.weaver.approval.ApprovalAdapter(context).snapshot() }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(38, snapshot.rows.size)
+        assertTrue("38 approvals took ${elapsedMs}ms", elapsedMs < 10_000)
+    }
 
     @Test fun tapOpensReview() {
         val (_, p) = prepare()
