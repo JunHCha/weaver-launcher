@@ -271,6 +271,9 @@ fun PhoneShell(
                                             showLog(SourceFilters(fromDay = monday.toString(), throughDay = monday.plusDays(6).toString()))
                                         }, selectedDocumentId = if (wide) nowDocumentId else null)
                                 }) else null,
+                                changesContent = { ChangeAlertsSection(data?.wikiPages.orEmpty(), data?.threads.orEmpty(),
+                                    onDocument = { openFromNow(LinkTarget.Document(it, null)) },
+                                    onThread = { selectedThread = it; nowDocumentId = null; if (wide) onCloseReview() }) },
                                 handling = controller?.let { host -> { NowHandlingBar(host, { edits++ }, { selectedThread = it.id; if (wide) onCloseReview() }, data?.threads.orEmpty()) } },
                             )
                         },

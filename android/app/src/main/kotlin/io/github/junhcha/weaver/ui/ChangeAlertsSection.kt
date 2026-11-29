@@ -1,0 +1,100 @@
+package io.github.junhcha.weaver.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import io.github.junhcha.weaver.inbox.InboxDatabase
+import io.github.junhcha.weaver.inbox.InboxRuntime
+import io.github.junhcha.weaver.phone.PhoneThread
+import io.github.junhcha.weaver.phone.WikiPage
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal data class ChangeAlertGroup(val items: List<InboxDatabase.AlertItem>) {
+    val latest get() = items.maxBy { Instant.parse(it.createdAt) }
+}
+
+internal fun groupChangeAlerts(alerts: List<InboxDatabase.AlertItem>): List<ChangeAlertGroup> =
+    alerts.groupBy { listOf(it.serverId, it.packageId, it.threadId, it.message) }
+        .values.map { ChangeAlertGroup(it) }.sortedByDescending { Instant.parse(it.latest.createdAt) }
+
+/** Changes stay visible until the user explicitly acknowledges every alert in the group. */
+@Composable
+internal fun ChangeAlertsSection(pages: List<WikiPage>, threads: List<PhoneThread>, onDocument: (String) -> Unit, onThread: (String) -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    val version by InboxRuntime.changes.collectAsState()
+    var alerts by remember { mutableStateOf(emptyList<InboxDatabase.AlertItem>()) }
+    LaunchedEffect(version) {
+        alerts = withContext(Dispatchers.IO) { runCatching { InboxRuntime.alerts(context) }.getOrDefault(emptyList()) }
+    }
+    ChangeAlertsContent(groupChangeAlerts(alerts), pages, threads, onDocument, onThread) { group ->
+        scope.launch(Dispatchers.IO) {
+            group.items.forEach { alert ->
+                InboxRuntime.dismissAlert(context, alert.alertId, serverId = alert.serverId)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ChangeAlertsContent(groups: List<ChangeAlertGroup>, pages: List<WikiPage>, threads: List<PhoneThread>,
+    onDocument: (String) -> Unit, onThread: (String) -> Unit, onConfirm: (ChangeAlertGroup) -> Unit) {
+    if (groups.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("확인할 변경", style = MaterialTheme.typography.titleMedium)
+        groups.forEach { group ->
+            val alert = group.latest
+            val document = InboxRuntime.wikiDocument(alert.packageId)
+            val page = pages.firstOrNull { it.id == document }
+            val thread = if (document == null) threads.firstOrNull { it.id == alert.threadId } else null
+            val open: (() -> Unit)? = when {
+                document != null -> ({ onDocument(document) })
+                thread != null -> ({ onThread(thread.id) })
+                else -> null
+            }
+            KindCard(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(Modifier.weight(1f).then(if (open != null) Modifier.clickable(onClick = open) else Modifier).padding(12.dp)) {
+                        when {
+                            page != null -> {
+                                Text(page.title, style = MaterialTheme.typography.titleSmall)
+                                Text("직접 수정한 내용이 되돌려졌어요. 고칠 내용은 피드백으로 보내 주세요.")
+                            }
+                            thread != null -> {
+                                Text(thread.content, style = MaterialTheme.typography.titleSmall)
+                                val time = thread.scheduleAt?.atZone(ZoneId.systemDefault())?.format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
+                                Text(if (time != null) "일정이 $time(으)로 바뀌었어요. 일정을 확인해 주세요." else "일정이 바뀌었어요. 일정을 확인해 주세요.")
+                            }
+                            else -> Text(alert.message, maxLines = 1)
+                        }
+                        val time = Instant.parse(alert.createdAt).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
+                        Text(if (group.items.size > 1) "$time · ${group.items.size}회" else time, style = MaterialTheme.typography.labelSmall)
+                    }
+                    TextButton(onClick = { onConfirm(group) }) { Text("확인") }
+                }
+            }
+        }
+    }
+}
