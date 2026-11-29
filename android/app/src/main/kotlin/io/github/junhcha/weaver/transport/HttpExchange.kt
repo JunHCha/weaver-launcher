@@ -361,14 +361,22 @@ class HttpExchange(
 
     private fun pushAlertAcks() {
         val ledger = alertLedger ?: return
-        ledger.pending().forEach { id ->
+        ledger.pendingVersions().forEach { (id, occurrences) ->
             item(TransportFeature.ALERT, "ack:$id") {
-                try { api.ackAlert(id) } catch (error: ApiException) {
+                try { api.ackAlert(id, occurrences) } catch (error: ApiException) {
                     if (!((error.status == 410 && error.code == "alert_body_expired") ||
                         (error.status == 404 && error.code == "alert_not_found"))) throw error
                     // Expired on the server: stop retrying this device ack, keep the local body and state.
                 }
-                ledger.acknowledged(id)
+                ledger.acknowledged(id, occurrences)
+            }
+        }
+        ledger.pendingSeen().forEach { (id, occurrences) ->
+            item(TransportFeature.ALERT, "seen:$id") {
+                try { api.seenAlert(id, occurrences) } catch (error: ApiException) {
+                    if (error.status != 409 || error.code != "alert_revision_changed") throw error
+                }
+                ledger.seenSent(id, occurrences)
             }
         }
     }

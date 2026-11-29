@@ -22,7 +22,7 @@ from starlette.exceptions import HTTPException
 
 from weaver.action.courier import ActionCourier
 from weaver.alert.delivery import AlertDelivery
-from weaver.alert.history import AlertBodyExpired
+from weaver.alert.history import AlertBodyExpired, AlertRevisionChanged
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
 from weaver.loom.summary_state import SummaryState
@@ -426,17 +426,31 @@ def create_app(
         )
 
     @router.put("/alerts/{alert_id}/ack")
-    def ack_alert(alert_id: str, who: ReviewScope) -> JSONResponse:
+    def ack_alert(
+        alert_id: str, who: ReviewScope, occurrences: int | None = None
+    ) -> JSONResponse:
         alert_http()
         try:
             received = alerts.ack(
-                who.device.device_id, alert_id, (clock or (lambda: datetime.now(UTC)))()
+                who.device.device_id,
+                alert_id,
+                (clock or (lambda: datetime.now(UTC)))(),
+                occurrences,
             )
         except AlertBodyExpired:
             raise ApiError(410, "alert_body_expired") from None
+        except AlertRevisionChanged:
+            raise ApiError(409, "alert_revision_changed") from None
         if not received:
             raise ApiError(404, "alert_not_found")
         return json_response({"alert_id": alert_id, "state": "received"})
+
+    @router.put("/alerts/{alert_id}/seen")
+    def seen_alert(alert_id: str, who: ReviewScope, occurrences: int) -> JSONResponse:
+        alert_http()
+        if not alerts.see_wiki(alert_id, occurrences):
+            raise ApiError(409, "alert_revision_changed")
+        return json_response({"alert_id": alert_id, "state": "seen"})
 
     # ---- actions ---------------------------------------------------------------
 

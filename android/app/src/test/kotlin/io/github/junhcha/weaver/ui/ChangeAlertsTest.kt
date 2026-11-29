@@ -83,6 +83,16 @@ class ChangeAlertsTest {
         compose.onNodeWithText("샘플 일정 정리").assertExists()
     }
 
+    @Test fun structuredFieldsDescribeTheLatestChange() {
+        val page = WikiPage("page1", "이전 제목", TagKind.TOPIC, updated = LocalDate.of(2026, 11, 29), body = "")
+        val item = alert(1, "wiki:page1", "wiki-overwrite").copy(subjectTitle = "새 제목", occurrences = 4, lastAt = "2026-11-30T12:00:00Z")
+        val groups = groupChangeAlerts(listOf(item))
+        assertEquals(java.time.Instant.parse("2026-11-30T12:00:00Z"), groups.single().latestAt)
+        render(groups, listOf(page))
+        compose.onNodeWithText("새 제목").assertExists()
+        compose.onNodeWithText("4회", substring = true).assertExists()
+    }
+
     @Test fun settingsDoesNotShowDuplicateLists() {
         compose.activity.setContent { WeaverTheme { ToolsScreen() } }
         compose.onNodeWithText("스크립트 미공유 통화").assertDoesNotExist()

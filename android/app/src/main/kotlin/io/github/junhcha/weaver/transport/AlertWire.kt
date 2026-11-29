@@ -35,4 +35,8 @@ interface AlertLedger {
     fun receive(alert: Alert)
     fun pending(): List<String>
     fun acknowledged(alertId: String)
+    fun acknowledged(alertId: String, occurrences: Int) = acknowledged(alertId)
+    fun pendingVersions(): List<Pair<String, Int>> = pending().map { it to 1 }
+    fun pendingSeen(): List<Pair<String, Int>> = emptyList()
+    fun seenSent(alertId: String, occurrences: Int) {}
 }

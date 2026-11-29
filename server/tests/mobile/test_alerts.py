@@ -1,6 +1,7 @@
 """Alert HTTP envelope/receipt contract; dismiss lives only in the phone DB."""
 
 import json
+import sqlite3
 from datetime import timedelta
 
 import pytest
@@ -81,6 +82,63 @@ def test_receipt_is_device_specific_durable_and_not_dismiss(tmp_path):
     seed(other)
     assert other.store.server_id != h.store.server_id
     assert len(other.client.get(BASE, headers=other_headers).json()["items"]) == 1
+
+
+def test_changed_wiki_alert_is_redelivered_and_old_receipt_cannot_hide_it(tmp_path):
+    h = Harness(tmp_path, HTTP)
+    headers = h.pair("review")
+    history = AlertHistory(h.config.state_root / "alerts.sqlite3")
+    first = alert().model_copy(
+        update={
+            "package_id": "wiki:123",
+            "thread_id": "wiki-overwrite",
+            "subject_title": "사람별 연락",
+            "subject_kind": "wiki_page",
+            "wiki_path": "Weaver/사람별 연락.md",
+        }
+    )
+    history.stage_wiki(first)
+    url = f"{BASE}/{first.alert_id}"
+    assert h.client.put(url + "/ack?occurrences=1", headers=headers).status_code == 200
+    second = first.model_copy(update={"alert_id": "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1"})
+    history.stage_wiki(second)
+    assert history.stage_wiki(second).occurrences == 2
+    assert h.client.put(url + "/ack?occurrences=1", headers=headers).status_code == 409
+    assert h.client.get(BASE, headers=headers).json()["items"][0]["occurrences"] == 2
+    assert h.client.put(url + "/seen?occurrences=1", headers=headers).status_code == 409
+    assert h.client.put(url + "/seen?occurrences=2", headers=headers).status_code == 200
+
+
+def test_purging_alert_history_removes_its_wiki_event_mappings(tmp_path):
+    history = AlertHistory(tmp_path / "alerts.sqlite3")
+    first = alert().model_copy(
+        update={"package_id": "wiki:123", "thread_id": "wiki-overwrite"}
+    )
+    second = first.model_copy(update={"alert_id": "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1"})
+    history.stage_wiki(first)
+    history.stage_wiki(second)
+    assert history.see_wiki(first.alert_id, 2)
+    with sqlite3.connect(history.path) as db:
+        db.execute("DELETE FROM alert_log WHERE alert_id=?", (first.alert_id,))
+        assert db.execute("SELECT COUNT(*) FROM wiki_alert_events").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM wiki_alert_seen").fetchone()[0] == 0
+
+
+def test_unseen_wiki_alert_survives_receipt_retention(tmp_path):
+    h = Harness(tmp_path, HTTP)
+    h.pair("review")
+    history = AlertHistory(h.config.state_root / "alerts.sqlite3")
+    item = alert().model_copy(
+        update={"package_id": "wiki:123", "thread_id": "wiki-overwrite"}
+    )
+    history.stage_wiki(item)
+    history.projected(item.alert_id)
+    history.ack(h.device.device_id, item.alert_id, item.created_at)
+    assert (
+        history.collect(1, [h.device.device_id], item.created_at + timedelta(days=90))
+        == 0
+    )
+    assert history.body(item.alert_id) == item
 
 
 def test_scope_route_and_unknown_alert(tmp_path):

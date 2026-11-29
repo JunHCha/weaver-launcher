@@ -22,12 +22,12 @@ from weaver.alert.detector import alert_id_for
 from weaver.fabric.store import Fabric, FabricError
 from weaver.schema import Alert, Thread, ThreadDraft
 from weaver.wiki.layout import block_id, parse_task_marks
-from weaver.wiki.store import WikiStore
+from weaver.wiki.store import WikiStore, _editor_normalized
 
 logger = logging.getLogger(__name__)
 
 CHECK_PREFIX = "wiki-check:"
-MESSAGE = "‘{title}’ 직접 수정은 반영하지 않고 되돌렸어요. 고칠 내용은 피드백 탭으로 보내 주세요"
+MESSAGE = "‘{title}’은 자동으로 만드는 문서라 직접 고친 내용을 되돌렸어요. 바꾸고 싶은 내용은 피드백으로 보내 주세요."
 _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _MARK_ONLY = re.compile(
     r"^(\s*- )\[[ xX]\](.*?)(?: ✅ \d{4}-\d{2}-\d{2})?( \^w-[0-9a-f]{10}\s*)$",
@@ -208,9 +208,21 @@ class CheckboxWatcher:
 
     def on_change(self, path: str, current: bytes | None, baseline: bytes) -> bool:
         """Whether the file may be restored now; alerts once for non-checkbox edits."""
-        if _neutral(_text(current)) == _neutral(_text(baseline)):
+        normalized = _editor_normalized(_neutral(_text(current)).encode())
+        if normalized is not None and normalized == _editor_normalized(
+            _neutral(_text(baseline)).encode()
+        ):
             return True
-        digest = hashlib.sha256(current or b"").hexdigest()
+        try:
+            stat = self.store.path_for(path).stat()
+            modified_ns = stat.st_mtime_ns
+            created = datetime.fromtimestamp(stat.st_mtime, UTC)
+        except (OSError, ValueError):
+            modified_ns = 0
+            created = datetime.fromtimestamp(self.store.clock(), UTC)
+        digest = hashlib.sha256(
+            modified_ns.to_bytes(16, "big", signed=True) + (current or b"")
+        ).hexdigest()
         with closing(sqlite3.connect(self.state_path)) as db, db:
             seen = db.execute(
                 "SELECT 1 FROM discard_alerts WHERE path=? AND digest=?",
@@ -219,20 +231,20 @@ class CheckboxWatcher:
             if seen is None and self.publish_alert is not None:
                 package = "wiki:" + self.store.page_id(path)
                 try:
-                    created = datetime.fromtimestamp(
-                        self.store.path_for(path).stat().st_mtime, UTC
-                    )
-                except (OSError, ValueError):
-                    created = datetime.fromtimestamp(self.store.clock(), UTC)
-                try:
+                    title = self._title(path)
                     self.publish_alert(
                         Alert(
                             schema_version=2,
                             alert_id=alert_id_for(package, "wiki-overwrite", digest),
                             package_id=package,
                             thread_id="wiki-overwrite",
-                            message=MESSAGE.format(title=self._title(path)),
+                            message=MESSAGE.format(title=title),
                             created_at=created,
+                            subject_title=title,
+                            subject_kind="wiki_page",
+                            wiki_path=(
+                                self.store.root.relative_to(self.store.vault) / path
+                            ).as_posix(),
                         )
                     )
                 except Exception:

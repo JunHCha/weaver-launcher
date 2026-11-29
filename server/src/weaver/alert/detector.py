@@ -13,8 +13,8 @@ Policy:
 - Window: the approved schedule must not be past, and it or the new time must
   lie in ``[now, now + horizon)``.
 - At most ``max_alerts`` per package over its lifetime, earliest event first.
-- The message names only the local date and what changed, never titles, names or
-  excerpts.
+- The message names only the local date; the HTTP contract may additionally
+  include the schedule title and the old and new times as structured fields.
 - ``alert_id`` is derived from (package, new Thread, approved Thread, both
   canonical values), so a replay of the same approval is not re-warned.
   ``AlertHistory`` remembers published IDs, so phone deletions are not recreated.
@@ -87,12 +87,14 @@ class ScheduleAlertDetector:
         clock: Callable[[], datetime] | None = None,
         horizon: timedelta = timedelta(days=30),
         max_alerts: int = 3,
+        structured: bool = False,
     ) -> None:
         self.history = history
         self.zone = timezone
         self.clock = clock or (lambda: datetime.now(timezone))
         self.horizon = horizon
         self.max_alerts = max_alerts
+        self.structured = structured
         self._pending: dict[str, Pending] = {}
 
     @classmethod
@@ -100,6 +102,7 @@ class ScheduleAlertDetector:
         return cls(
             AlertHistory(config.state_root / "alerts.sqlite3"),
             timezone=config.time.zone,
+            structured=config.mobile.transport_for("alert") == "http",
         )
 
     def detect(
@@ -148,6 +151,12 @@ class ScheduleAlertDetector:
                 thread_id=thread.thread_id,
                 message=MESSAGE.format(month=local.month, day=local.day),
                 created_at=now,
+                subject_title=(thread.content or "").strip() or None
+                if self.structured
+                else None,
+                subject_kind="schedule" if self.structured else None,
+                schedule_start=new.start if self.structured else None,
+                schedule_previous=old.start if self.structured else None,
             )
             found.append(
                 (

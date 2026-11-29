@@ -30,19 +30,98 @@
     "created_at": {
       "$ref": "#/$defs/Timestamp"
     },
+    "last_at": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "message": {
       "$ref": "#/$defs/NonEmpty"
     },
+    "occurrences": {
+      "default": 1,
+      "maximum": 2147483647,
+      "minimum": 1,
+      "title": "Occurrences",
+      "type": "integer"
+    },
     "package_id": {
       "$ref": "#/$defs/NonEmpty"
+    },
+    "schedule_previous": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "schedule_start": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "schema_version": {
       "const": 2,
       "title": "Schema Version",
       "type": "integer"
     },
+    "subject_kind": {
+      "anyOf": [
+        {
+          "enum": [
+            "wiki_page",
+            "schedule"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Subject Kind"
+    },
+    "subject_title": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NonEmpty"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "thread_id": {
       "$ref": "#/$defs/NonEmpty"
+    },
+    "wiki_path": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NonEmpty"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)\\.)[^\\r\\n]+\\.md$"
     }
   },
   "required": [
