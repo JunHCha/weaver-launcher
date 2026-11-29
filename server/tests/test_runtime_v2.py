@@ -24,8 +24,12 @@ def open_policy():
     )
 
 
-@pytest.mark.parametrize(("count", "batch_calls"), [(5, 1), (37, 8)])
-def test_batch_backlog_creates_one_review_per_source(tmp_path, count, batch_calls):
+@pytest.mark.parametrize(
+    ("count", "batch_calls", "bad_item"), [(5, 1, False), (5, 1, True), (37, 8, False)]
+)
+def test_batch_backlog_creates_one_review_per_source(
+    tmp_path, count, batch_calls, bad_item
+):
     import hashlib
     import json
 
@@ -35,22 +39,32 @@ def test_batch_backlog_creates_one_review_per_source(tmp_path, count, batch_call
 
         def generate_json(self, task, system, user, schema):
             self.tasks.append(task)
+            if task == "loom.summary":
+                return schema.model_validate(
+                    {"script": "정리", "body": "요약", "questions": []}
+                )
             assert task == "loom.summary_batch"
             sources = json.loads(user)["sources"]
-            return schema.model_validate(
+            items = [
                 {
-                    "items": [
-                        {
-                            "source_id": source["source_id"],
-                            "script": source["script"],
-                            "body": "요약",
-                            "questions": [],
-                            "segments": [],
-                        }
-                        for source in sources
-                    ]
+                    "source_id": source["source_id"],
+                    "script": source["script"],
+                    "body": "요약",
+                    "questions": [],
+                    "segments": [],
                 }
-            )
+                for source in sources
+            ]
+            if bad_item:
+                items[0]["questions"] = [
+                    {
+                        "source_excerpt": "다른 원문",
+                        "question": "질문",
+                        "rationale": "근거",
+                        "choices": ["가", "나", "다"],
+                    }
+                ]
+            return schema.model_validate({"items": items})
 
     config_file = tmp_path / "server.toml"
     config_file.write_text(
@@ -86,12 +100,15 @@ def test_batch_backlog_creates_one_review_per_source(tmp_path, count, batch_call
         ReviewPackage.model_validate_json(path.read_bytes())
         for path in config.courier.proposals.glob("*.json")
     ]
-    assert llm.tasks == ["loom.summary_batch"] * batch_calls
+    assert llm.tasks == ["loom.summary_batch"] * batch_calls + (
+        ["loom.summary"] if bad_item else []
+    )
     assert len(packages) == count
     assert len({package.source_id for package in packages}) == count
     assert {package.source_text for package in packages} == {
         f"합성 원문 {i}" for i in range(count)
     }
+    assert len(runtime.ledger.batch_fallback_ids()) == int(bad_item)
 
 
 class FakeLlm:
