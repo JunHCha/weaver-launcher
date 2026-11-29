@@ -72,7 +72,7 @@ internal fun NowScreen(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            ApprovalRenderer(onReview, counterparts, zone) { if (approvalContent != null) approvalContent() else ApprovalSection(onReview, counterparts, zone) }
+            if (approvalContent != null) approvalContent() else ApprovalSection(onReview, counterparts, zone)
             when {
                 results != null -> results()
                 view == null -> Muted("불러오는 중")
