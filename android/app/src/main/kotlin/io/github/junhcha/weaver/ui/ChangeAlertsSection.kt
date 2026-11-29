@@ -1,6 +1,16 @@
 package io.github.junhcha.weaver.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -62,8 +72,8 @@ internal fun ChangeAlertsSection(pages: List<WikiPage>, threads: List<PhoneThrea
 internal fun ChangeAlertsContent(groups: List<ChangeAlertGroup>, pages: List<WikiPage>, threads: List<PhoneThread>,
     onDocument: (String) -> Unit, onThread: (String) -> Unit, onConfirm: (ChangeAlertGroup) -> Unit) {
     if (groups.isEmpty()) return
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("확인할 변경", style = MaterialTheme.typography.titleMedium)
+    Column(Modifier.fillMaxWidth().testTag("change-alerts"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("확인할 변경 ${groups.size}", Modifier.padding(top = 14.dp), style = MaterialTheme.typography.titleSmall, color = WeaverTokens.indigo)
         groups.forEach { group ->
             val alert = group.latest
             val document = InboxRuntime.wikiDocument(alert.packageId)
@@ -74,25 +84,30 @@ internal fun ChangeAlertsContent(groups: List<ChangeAlertGroup>, pages: List<Wik
                 thread != null -> ({ onThread(thread.id) })
                 else -> null
             }
-            KindCard(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column(Modifier.weight(1f).then(if (open != null) Modifier.clickable(onClick = open) else Modifier).padding(12.dp)) {
+            val time = Instant.parse(alert.createdAt).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
+            val when_ = if (group.items.size > 1) "$time · ${group.items.size}회" else time
+            Surface(Modifier.fillMaxWidth(), color = WeaverTokens.surface, shape = RoundedCornerShape(WeaverTokens.number("radius.row").dp),
+                border = BorderStroke(1.dp, WeaverTokens.line)) {
+                Row(Modifier.fillMaxWidth().drawBehind { drawRect(WeaverTokens.indigo, size = Size(WeaverTokens.number("layout.kindBand").dp.toPx(), size.height)) },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
+                        .then(if (open != null) Modifier.clickable(role = Role.Button, onClick = open) else Modifier)
+                        .padding(start = 15.dp, end = 8.dp, top = 9.dp, bottom = 9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         when {
                             page != null -> {
-                                Text(page.title, style = MaterialTheme.typography.titleSmall)
-                                Text("직접 수정한 내용이 되돌려졌어요. 고칠 내용은 피드백으로 보내 주세요.")
+                                Text(page.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("직접 수정한 내용이 되돌려졌어요. 고칠 내용은 피드백으로 보내 주세요.", style = MaterialTheme.typography.bodySmall)
                             }
                             thread != null -> {
-                                Text(thread.content, style = MaterialTheme.typography.titleSmall)
-                                val time = thread.scheduleAt?.atZone(ZoneId.systemDefault())?.format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
-                                Text(if (time != null) "일정이 $time(으)로 바뀌었어요. 일정을 확인해 주세요." else "일정이 바뀌었어요. 일정을 확인해 주세요.")
+                                Text(thread.content, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val at = thread.scheduleAt?.atZone(ZoneId.systemDefault())?.format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
+                                Text(if (at != null) "일정이 $at(으)로 바뀌었어요. 일정을 확인해 주세요." else "일정이 바뀌었어요. 일정을 확인해 주세요.", style = MaterialTheme.typography.bodySmall)
                             }
-                            else -> Text(alert.message, maxLines = 1)
+                            else -> Text(alert.message, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        val time = Instant.parse(alert.createdAt).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
-                        Text(if (group.items.size > 1) "$time · ${group.items.size}회" else time, style = MaterialTheme.typography.labelSmall)
+                        Text(when_, style = MaterialTheme.typography.labelSmall, color = WeaverTokens.muted)
                     }
-                    TextButton(onClick = { onConfirm(group) }) { Text("확인") }
+                    TextButton(onClick = { onConfirm(group) }, Modifier.defaultMinSize(minHeight = 48.dp)) { Text("확인") }
                 }
             }
         }
