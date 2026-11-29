@@ -411,6 +411,22 @@ def test_editor_metadata_does_not_hide_a_real_edit(tmp_path):
     assert len(alerts) == 1
 
 
+def test_non_editor_frontmatter_change_is_restored_and_alerted(tmp_path):
+    _, wiki, _, watcher, alerts = build(tmp_path)
+    file = wiki.root / PATH
+    _, body, digest = wiki.read(PATH)
+    wiki.write(PATH, {"status": "original"}, body, digest, readonly=True)
+    baseline = file.read_text()
+    edited = baseline.replace(
+        'status: "original"', 'status: "changed"\nupdated: 2026-11-29'
+    )
+    assert edited != baseline
+    file.write_text(edited)
+    wiki.restore_readonly(on_change=watcher.on_change)
+    assert file.read_text() == baseline
+    assert len(alerts) == 1
+
+
 def test_editor_metadata_does_not_turn_a_checkbox_tick_into_an_alert(tmp_path):
     _, wiki, _, watcher, alerts = build(tmp_path)
     file = wiki.root / PATH

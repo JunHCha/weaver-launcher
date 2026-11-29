@@ -71,8 +71,9 @@ internal class AlertLedgerStore(private val db: SQLiteDatabase) {
             check(stale || (sameIdentity && (previous == alert ||
                 (previous.threadId == "wiki-overwrite" && alert.occurrences > previous.occurrences)))) { "alert_body_conflict" }
             if (alert.occurrences > previous.occurrences) {
-                db.execSQL("UPDATE alert_ledger SET body=? WHERE server_id=? AND alert_id=?", arrayOf(body, serverId, alert.alertId))
+                db.execSQL("UPDATE alert_ledger SET body=?, closed_at=NULL, read_at=NULL, posted=0 WHERE server_id=? AND alert_id=?", arrayOf(body, serverId, alert.alertId))
                 db.execSQL("DELETE FROM alert_receipts WHERE server_id=? AND alert_id=?", arrayOf(serverId, alert.alertId))
+                db.execSQL("DELETE FROM alert_seen_queue WHERE server_id=? AND alert_id=?", arrayOf(serverId, alert.alertId))
             }
         }
         db.insertWithOnConflict("alert_ledger", null, ContentValues().apply {

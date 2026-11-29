@@ -22,7 +22,7 @@ from starlette.exceptions import HTTPException
 
 from weaver.action.courier import ActionCourier
 from weaver.alert.delivery import AlertDelivery
-from weaver.alert.history import AlertBodyExpired
+from weaver.alert.history import AlertBodyExpired, AlertRevisionChanged
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
 from weaver.loom.summary_state import SummaryState
@@ -439,7 +439,7 @@ def create_app(
             )
         except AlertBodyExpired:
             raise ApiError(410, "alert_body_expired") from None
-        except ValueError:
+        except AlertRevisionChanged:
             raise ApiError(409, "alert_revision_changed") from None
         if not received:
             raise ApiError(404, "alert_not_found")

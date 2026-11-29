@@ -26,6 +26,7 @@ HASH_KEY = "weaver_content_sha256"
 # Obsidian's timestamp plugins update these fields without changing the page.
 # Ignore trailing horizontal whitespace and repeated blank lines too: linters
 # routinely rewrite those on save, but indentation and nonblank text matter.
+# This also ignores Markdown hard-break spaces and blank lines inside code blocks.
 EDITOR_METADATA_KEYS = frozenset({"updated", "created"})
 
 

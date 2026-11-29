@@ -52,6 +52,26 @@ class AlertLedgerTest {
         }
     }
 
+    @Test fun newWikiOccurrenceReopensClosedAlertAndClearsOldConfirmation() {
+        val first = alert.copy(packageId = "wiki:abc", threadId = "wiki-overwrite")
+        val updated = first.copy(occurrences = 2, lastAt = "2026-11-29T12:00:00Z")
+        InboxDatabase(app).use { db ->
+            db.selectAlertSource("http:$server", server)
+            db.receiveAlert(server, first, 100, device)
+            db.markAlertsNotified()
+            assertTrue(db.dismiss(first.alertId, 101, server))
+            assertEquals(listOf(first.alertId to 1), db.pendingSeen(server))
+            db.receiveAlert(server, updated, 102, device)
+            val visible = db.alerts().single()
+            assertEquals(2, visible.occurrences)
+            assertFalse(visible.notified)
+            assertTrue(db.pendingSeen(server).isEmpty())
+            db.readableDatabase.rawQuery("SELECT read_at, closed_at FROM alert_ledger WHERE server_id=? AND alert_id=?", arrayOf(server, first.alertId)).use {
+                assertTrue(it.moveToFirst()); assertTrue(it.isNull(0)); assertTrue(it.isNull(1))
+            }
+        }
+    }
+
     @Test fun rollbackKeepsUnreadBodyAndNeverRevivesClosedOrPostedIds() {
         val closed = alert.copy(alertId = "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1")
         InboxDatabase(app).use { db ->

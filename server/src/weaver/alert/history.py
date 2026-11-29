@@ -20,6 +20,10 @@ class AlertBodyExpired(ValueError):
     """The delivery ID exists, but its retained body has expired."""
 
 
+class AlertRevisionChanged(ValueError):
+    """The acknowledged revision is no longer current."""
+
+
 class AlertHistory:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -53,6 +57,11 @@ class AlertHistory:
             )
             db.execute(
                 "CREATE TABLE IF NOT EXISTS wiki_alert_seen (alert_id TEXT PRIMARY KEY)"
+            )
+            db.execute(
+                "CREATE TRIGGER IF NOT EXISTS alert_log_wiki_cleanup AFTER DELETE ON alert_log "
+                "BEGIN DELETE FROM wiki_alert_events WHERE alert_id=OLD.alert_id; "
+                "DELETE FROM wiki_alert_seen WHERE alert_id=OLD.alert_id; END"
             )
         for suffix in ("-wal", "-shm"):
             with contextlib.suppress(FileNotFoundError):
@@ -306,7 +315,7 @@ class AlertHistory:
                 occurrences is not None
                 and Alert.model_validate_json(row[0]).occurrences != occurrences
             ):
-                raise ValueError("alert_revision_changed")
+                raise AlertRevisionChanged("alert_revision_changed")
             db.execute(
                 "INSERT OR IGNORE INTO alert_ack VALUES (?,?,?)",
                 (device_id, alert_id, now.astimezone(UTC).isoformat()),

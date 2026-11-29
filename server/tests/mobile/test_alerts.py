@@ -1,6 +1,7 @@
 """Alert HTTP envelope/receipt contract; dismiss lives only in the phone DB."""
 
 import json
+import sqlite3
 from datetime import timedelta
 
 import pytest
@@ -106,6 +107,21 @@ def test_changed_wiki_alert_is_redelivered_and_old_receipt_cannot_hide_it(tmp_pa
     assert h.client.get(BASE, headers=headers).json()["items"][0]["occurrences"] == 2
     assert h.client.put(url + "/seen?occurrences=1", headers=headers).status_code == 409
     assert h.client.put(url + "/seen?occurrences=2", headers=headers).status_code == 200
+
+
+def test_purging_alert_history_removes_its_wiki_event_mappings(tmp_path):
+    history = AlertHistory(tmp_path / "alerts.sqlite3")
+    first = alert().model_copy(
+        update={"package_id": "wiki:123", "thread_id": "wiki-overwrite"}
+    )
+    second = first.model_copy(update={"alert_id": "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1"})
+    history.stage_wiki(first)
+    history.stage_wiki(second)
+    assert history.see_wiki(first.alert_id, 2)
+    with sqlite3.connect(history.path) as db:
+        db.execute("DELETE FROM alert_log WHERE alert_id=?", (first.alert_id,))
+        assert db.execute("SELECT COUNT(*) FROM wiki_alert_events").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM wiki_alert_seen").fetchone()[0] == 0
 
 
 def test_unseen_wiki_alert_survives_receipt_retention(tmp_path):
