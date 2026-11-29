@@ -24,7 +24,8 @@ def open_policy():
     )
 
 
-def test_batch_backlog_creates_one_review_per_source(tmp_path):
+@pytest.mark.parametrize(("count", "batch_calls"), [(5, 1), (37, 8)])
+def test_batch_backlog_creates_one_review_per_source(tmp_path, count, batch_calls):
     import hashlib
     import json
 
@@ -61,7 +62,7 @@ def test_batch_backlog_creates_one_review_per_source(tmp_path):
     config = load_config(config_file, init_directories=True)
     llm = BatchLlm()
     runtime = build_runtime(config, plugins=Plugins(client=llm, policy=open_policy()))
-    for i in range(5):
+    for i in range(count):
         cap = "cap_" + str(i).zfill(26)
         data = f"합성 원문 {i}".encode()
         manifest = {
@@ -85,11 +86,11 @@ def test_batch_backlog_creates_one_review_per_source(tmp_path):
         ReviewPackage.model_validate_json(path.read_bytes())
         for path in config.courier.proposals.glob("*.json")
     ]
-    assert llm.tasks == ["loom.summary_batch"]
-    assert len(packages) == 5
-    assert len({package.source_id for package in packages}) == 5
+    assert llm.tasks == ["loom.summary_batch"] * batch_calls
+    assert len(packages) == count
+    assert len({package.source_id for package in packages}) == count
     assert {package.source_text for package in packages} == {
-        f"합성 원문 {i}" for i in range(5)
+        f"합성 원문 {i}" for i in range(count)
     }
 
 

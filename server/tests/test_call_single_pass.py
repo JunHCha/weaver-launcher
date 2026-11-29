@@ -8,6 +8,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from weaver.context import ContextDictionary
+from weaver.llm.policy import LlmPolicy
 from weaver.loom.summary import SummaryDrafts
 from weaver.runtime.gate import LlmGate, LlmStatus
 from weaver.runtime.summary import SummaryProcessor
@@ -134,3 +135,46 @@ def test_invalid_revision_still_summarizes_with_original(tmp_path):
     assert package["source_text"] == SHORT
     assert package["draft_body"] == "요약"
     assert spinner.spin(src).text == SHORT
+
+
+def test_batch_preflight_excludes_policy_denial_and_long_script(tmp_path):
+    class Resolver:
+        def resolve(self, source_id):
+            return ("call", None)
+
+    src = source("call", SHORT)
+    llm = Llm()
+    spinner = Spinner(
+        Store(tmp_path, src, SHORT),
+        tmp_path / "state",
+        configuration_version="t",
+        reviser=LlmReviser(llm),
+        revision_threshold=10,
+    )
+    drafts = SummaryDrafts(
+        llm,
+        ContextDictionary(tmp_path / "state"),
+        tmp_path / "proposals",
+        state_root=tmp_path / "state",
+        revision_threshold=10,
+    )
+    gate = LlmGate(lambda: LlmStatus(True, "ok"))
+    assert (
+        SummaryProcessor(
+            spinner, drafts, gate, policy=LlmPolicy(Resolver())
+        ).prepare_batch(src)
+        is None
+    )
+    assert llm.tasks == []
+
+    drafts.revision_threshold = 30000
+    assert (
+        SummaryProcessor(spinner, drafts, gate, policy=LlmPolicy()).prepare_batch(src)
+        is None
+    )
+    assert llm.tasks == []
+    eligible = SummaryProcessor(
+        spinner, drafts, gate, policy=LlmPolicy(Resolver())
+    ).prepare_batch(src)
+    assert eligible is not None and eligible.call is not None
+    assert llm.tasks == []

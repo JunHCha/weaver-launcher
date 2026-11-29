@@ -163,6 +163,22 @@ def test_whole_failures_fall_back_and_pause_after_two_batches(tmp_path: Path) ->
     assert len(runtime.ledger.batch_fallback_ids()) == 10
 
 
+def test_batch_failure_does_not_consume_source_retry_allowance(tmp_path: Path) -> None:
+    processor = Processor()
+    processor.failure = InvalidJson
+    runtime = make_runtime(
+        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+    )
+    runtime.ledger.record("0", "retry", attempts=2, contract_failures=1)
+    runtime._process_batches(
+        runtime.feed.source_rows(), runtime.ledger.progress(), threading.Event()
+    )
+    progress = runtime.ledger.progress()
+    assert progress["0"].attempts == 2
+    assert progress["0"].contract_failures == 1
+    assert set(progress) == {"0"}
+
+
 def test_limits_keep_batch_and_attempt_allowance(tmp_path: Path) -> None:
     for error in (UsageLimited, RateLimited):
         root = tmp_path / error.__name__
