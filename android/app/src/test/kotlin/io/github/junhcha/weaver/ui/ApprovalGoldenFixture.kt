@@ -22,8 +22,8 @@ private val tasks = listOf(
     task("t4", "임시망 임시 계정 삭제", "가나식품 상무 메일 이관", "12/20"),
 )
 private fun card(id: String, title: String, bullets: List<String>, counterpart: String, due: String? = null,
-    time: String? = null, kind: String = "기록", count: Int = 1) =
-    ResultCard(id, "2026-11-20", id, "회사", title, bullets, 1, count.toLong(), listOf(counterpart), listOf("통화"), null, due, null, emptyList(), null, false,
+    time: String? = null, kind: String = "기록", count: Int = 1, day: String = "2026-11-20") =
+    ResultCard(id, day, id, "회사", title, bullets, 1, count.toLong(), listOf(counterpart), listOf("통화"), null, due, null, emptyList(), LinkTarget(LinkKind.DOCUMENT, id, null, null), false,
         occurredAt = time, kind = kind, channelCounts = mapOf("call" to count.toLong()),
         sourceChannels = (1..count).associate { "$id-$it" to "call" })
 private val today = listOf(
@@ -32,13 +32,13 @@ private val today = listOf(
     card("epk", "다라설비 유지보수 보류", listOf("확인·등록 요청 완료", "18일 점검 결과 미수신"), "가온", time = "2026-11-20T11:20:00+09:00", kind = "결정"),
 )
 private val around = listOf(
-    card("week-family", "지연 짐 맡기기 · 배 출발", emptyList(), "주말 가족 일정", "내일", kind = "일정"),
-    card("health", "건강검진 기한", listOf("미예약 · 안내 센터는 대장내시경 불가"), "2026년 건강검진 예약", "D-10"),
-    card("ups", "마바전력 UPS 방문", listOf("출입 미승인으로 카드 발급 막힘", "계단실 개방 결과 미수신"), "가온", "2일 전"),
+    card("week-family", "지연 짐 맡기기 · 배 출발", emptyList(), "주말 가족 일정", "내일", kind = "일정", day = "2026-11-21"),
+    card("health", "건강검진 기한", listOf("미예약 · 안내 센터는 대장내시경 불가"), "2026년 건강검진 예약", "D-10", kind = "요청", day = "2026-11-30"),
+    card("ups", "마바전력 UPS 방문", listOf("출입 미승인으로 카드 발급 막힘", "계단실 개방 결과 미수신"), "가온", "2일 전", day = "2026-11-18"),
 )
 private fun bullet(id: String, text: String, task: TaskItem? = null) = DocBullet(id, text, emptyList(), task, null, null)
 private val document = DocumentView(
-    "mail", DocumentKind.PROJECT, "mail", "가나식품 상무 메일 이관", "2026-11-20", "회사/infra/oa", listOf(
+    "mail", DocumentKind.PROJECT, "회사/infra/oa", "가나식품 상무 메일 이관", "2026-11-20", "회사/infra/oa", listOf(
         DocSection(DocSectionKind.CURRENT, "현재 상태", listOf(
             bullet("b1", "상무 M365 계정 미이관 → 기존 메일 접근 불가"),
             bullet("b2", "기존 PC에서 PST 내보내기로 결정"),
@@ -56,12 +56,16 @@ private val document = DocumentView(
     ), emptyList(), "이나무", false, "0".repeat(64),
 )
 
+private val evidence = Evidence("mail", "b1", "상무 M365 계정 미이관 → 기존 메일 접근 불가",
+    listOf(EvidenceThread("thread-1", "기록", "상무 M365 계정 미이관 · 기존 메일 접근 불가", "2026-11-20T14:10:00+09:00", "src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "이나무 통화")),
+    listOf(EvidenceSource("src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "이나무 통화", "call", "2026-11-20T14:10:00+09:00", "상무님이 가나식품에서 오셨는데 M365 계정이 아직 이관이 안 돼서 예전 메일을 못 보세요. 그래서 예전 PC에서...", false)))
+
 @Composable
-private fun MockupNow() {
+private fun MockupNow(expanded: Boolean) {
     NowScreen(view = null, counts = StatusCounts(2, 1, 0), now = at, connected = true, onOpenSettings = {},
         approvalContent = { ApprovalListContent(ApprovalPreviewFixtures.rows) },
         lastSyncAt = Instant.parse("2026-11-20T09:22:00Z").toEpochMilli(),
-        results = { NowResults(tasks, today, around, {}, {}, {}, SeoulZone, at) })
+        results = { NowResults(tasks, today, around, {}, {}, {}, SeoulZone, at, selectedDocumentId = if (expanded) "mail" else null) })
 }
 
 @Composable
@@ -70,8 +74,8 @@ fun ApprovalMockupGolden(expanded: Boolean) {
         Surface {
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) {
-                    TwoPane(list = { MockupNow() },
-                        detail = if (expanded) ({ DocumentScreen(document, {}, {}, {}, focus = "b1") }) else null,
+                    TwoPane(list = { MockupNow(expanded) },
+                        detail = if (expanded) ({ Column { DocumentSegments(false, "문서", {}, compact = true); DocumentScreen(document, {}, {}, {}, focus = "b1", inlineEvidenceBullet = "b1", inlineEvidence = { InlineEvidence(EvidenceLoad.Ready(evidence), {}, true) }) } }) else null,
                         emptyDetail = "승인 대기")
                 }
                 BottomTabs(PhoneTab.NOW) {}

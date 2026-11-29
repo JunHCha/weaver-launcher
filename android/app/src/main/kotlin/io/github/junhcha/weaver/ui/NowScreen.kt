@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.junhcha.weaver.phone.Direction
 import io.github.junhcha.weaver.phone.PhoneThread
 import io.github.junhcha.weaver.phone.DueKind
@@ -63,7 +64,7 @@ internal fun NowScreen(
     }
     Column(Modifier.fillMaxSize().background(WeaverTokens.bg).testTag("now-screen")) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("지금", style = MaterialTheme.typography.titleLarge, color = WeaverTokens.ink)
+            Text("지금", style = MaterialTheme.typography.titleLarge.copy(fontSize = 17.sp), color = WeaverTokens.ink)
             Muted("${today.monthValue}월 ${today.dayOfMonth}일 ${today.dayOfWeekKo()} · %02d:%02d".format(localNow.hour, localNow.minute), Modifier.weight(1f).padding(start = 8.dp))
             TextButton(onClick = onOpenSettings, Modifier.defaultMinSize(minHeight = 48.dp)) { Text("수집·설정") }
         }
@@ -109,7 +110,7 @@ internal fun NowScreen(
 @Composable
 private fun StatusStrip(counts: StatusCounts, syncAt: Long?, zone: java.time.ZoneId) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("status-strip").padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().testTag("status-strip").padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         StatusCell("처리 중", counts.processing)

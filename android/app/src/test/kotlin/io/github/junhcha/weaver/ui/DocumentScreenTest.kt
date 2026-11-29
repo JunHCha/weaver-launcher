@@ -104,14 +104,14 @@ class DocumentScreenTest {
         compose.onNodeWithTag("document-log-link").assertHeightIsAtLeast(48.dp)
     }
 
-    private fun showPane(wide: Boolean? = null) {
+    private fun showPane(wide: Boolean? = null, inlineEvidence: Boolean = false) {
         server.serve("results.evidence")
         val results = results()
         compose.setContent {
             MaterialTheme { WeaverTheme {
                 BoxWithConstraints {
                     var bullet by remember { mutableStateOf<String?>(null) }
-                    DocumentPane(ResultFixtures.document, results, bullet, { bullet = it }, {}, {}, null, wide ?: isWide(maxWidth, maxHeight))
+                    DocumentPane(ResultFixtures.document, results, bullet, { bullet = it }, {}, {}, null, wide ?: isWide(maxWidth, maxHeight), inlineEvidence = inlineEvidence)
                 }
             } }
         }
@@ -143,6 +143,14 @@ class DocumentScreenTest {
         val doc = compose.onNodeWithTag("document-screen").fetchSemanticsNode().boundsInRoot
         val evidence = compose.onNodeWithTag("evidence-sheet").fetchSemanticsNode().boundsInRoot
         assertTrue("side by side", doc.right <= evidence.left)
+    }
+
+    @Test fun expandedNowShowsEvidenceWithinTheDocument() {
+        showPane(wide = false, inlineEvidence = true)
+        compose.onNodeWithTag("doc-bullet-b1").performClick()
+        awaitTag("evidence-sheet")
+        compose.onNode(hasTestTag("evidence-sheet") and hasAnyAncestor(hasTestTag("document-screen"))).assertIsDisplayed()
+        compose.onNodeWithTag("evidence-source-src_00000000000000000000000001").assertTextContains("견적 회신", substring = true)
     }
 
     @Test fun unreadableEvidenceSaysSo() {

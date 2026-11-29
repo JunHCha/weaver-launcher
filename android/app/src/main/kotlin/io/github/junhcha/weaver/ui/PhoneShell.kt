@@ -234,7 +234,7 @@ fun PhoneShell(
         fun openFromNow(target: LinkTarget.Document?) {
             if (target == null) return
             selectedThread = null
-            if (wide) { onCloseReview(); nowDocumentId = target.id; nowDocumentFocus = target.bulletId; evidenceBullet = null }
+            if (wide) { onCloseReview(); nowDocumentId = target.id; nowDocumentFocus = target.bulletId; evidenceBullet = target.bulletId }
             else { open(target); returnToNow = true }
         }
         // Wide 지금 shows the thread inline; every other place (and narrow) keeps the bottom sheet.
@@ -269,7 +269,7 @@ fun PhoneShell(
                                             val day = current.atZone(nowUi?.snapshot?.zone ?: io.github.junhcha.weaver.phone.SeoulZone).toLocalDate()
                                             val monday = day.minusDays((day.dayOfWeek.value - 1).toLong())
                                             showLog(SourceFilters(fromDay = monday.toString(), throughDay = monday.plusDays(6).toString()))
-                                        })
+                                        }, selectedDocumentId = if (wide) nowDocumentId else null)
                                 }) else null,
                                 handling = controller?.let { host -> { NowHandlingBar(host, { edits++ }, { selectedThread = it.id; if (wide) onCloseReview() }, data?.threads.orEmpty()) } },
                             )
@@ -287,7 +287,7 @@ fun PhoneShell(
                             nowDocumentId != null && results != null -> ({
                                 DocumentRoute(results, checkNotNull(nowDocumentId), null, evidenceBullet, { evidenceBullet = it }, ::checkTask,
                                     ::openLogFor, nowDocumentFocus, false,
-                                    { nowDocumentId = null; nowDocumentFocus = null; evidenceBullet = null }, resumes + taskChecks, doneIds)
+                                    { nowDocumentId = null; nowDocumentFocus = null; evidenceBullet = null }, resumes + taskChecks, doneIds, inlineEvidence = true)
                             })
                             else -> null
                         },

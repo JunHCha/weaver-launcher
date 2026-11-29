@@ -94,6 +94,27 @@ internal fun EvidenceStatus(load: EvidenceLoad, onFeedback: (String) -> Unit, fe
     }
 }
 
+/** Inline evidence shown below the selected section when a document sits beside 지금. */
+@Composable
+internal fun InlineEvidence(load: EvidenceLoad, onFeedback: (String) -> Unit, feedbackEnabled: Boolean) {
+    if (load !is EvidenceLoad.Ready) { EvidenceStatus(load, onFeedback, feedbackEnabled); return }
+    val evidence = load.evidence
+    Surface(Modifier.fillMaxWidth().testTag("evidence-sheet"), shape = RoundedCornerShape(10.dp),
+        color = WeaverTokens.surface, border = BorderStroke(1.dp, WeaverTokens.line)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Muted("이 문장을 만든 Thread")
+            if (evidence.threads.isEmpty()) Muted("연결된 Thread가 없어요")
+            evidence.threads.forEach { thread ->
+                thread.content?.let { Text("▪  $it", style = MaterialTheme.typography.bodyMedium) }
+                Muted("${thread.occurredAt.take(10)} · ${thread.sourceLabel}")
+            }
+            if (feedbackEnabled) TextButton(onClick = { onFeedback(evidence.bulletId) },
+                Modifier.defaultMinSize(minHeight = 48.dp).testTag("evidence-feedback")) { Text("이 문장이 틀렸어요 → 피드백") }
+            evidence.sources.forEach { EvidenceSourceBlock(it) }
+        }
+    }
+}
+
 /** Phone layout: the evidence in a bottom sheet over the document. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

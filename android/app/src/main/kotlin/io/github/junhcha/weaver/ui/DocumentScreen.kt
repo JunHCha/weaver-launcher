@@ -16,6 +16,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -82,6 +85,8 @@ fun DocumentScreen(
     referencesStale: Boolean = false,
     /** Thread ids of the tasks checked on this phone: their lines show as done. */
     doneIds: Set<String> = emptySet(),
+    inlineEvidenceBullet: String? = null,
+    inlineEvidence: (@Composable () -> Unit)? = null,
 ) {
     val sections = remember(view) { view.sections.filter { it.bullets.isNotEmpty() }.sortedBy { it.kind.rank() } }
     val references = remember(view, extraReferences) { (view.references + extraReferences).distinct() }
@@ -89,13 +94,20 @@ fun DocumentScreen(
         modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp).testTag("document-screen"),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(view.title, style = MaterialTheme.typography.titleLarge, color = WeaverTokens.indigo)
-        val subtitle = listOfNotNull(view.asOf?.let { "$it 기준" }, if (view.reflecting) "반영중" else null).joinToString(" · ")
+        Text(view.title, style = MaterialTheme.typography.titleLarge, color = if (inlineEvidence != null) WeaverTokens.ink else WeaverTokens.indigo)
+        val subtitle = if (inlineEvidence != null) listOfNotNull(view.key, view.logSubject, view.asOf?.let { "$it 기준" }, if (view.reflecting) "반영중" else null).joinToString(" · ")
+            else listOfNotNull(view.asOf?.let { "$it 기준" }, if (view.reflecting) "반영중" else null).joinToString(" · ")
         if (subtitle.isNotEmpty()) Muted(subtitle, Modifier.testTag("document-subtitle"))
         sections.forEach { section ->
             SectionHeading(section.title, emphasis = section.kind == DocSectionKind.CURRENT || section.kind == DocSectionKind.SUMMARY)
             if (section.kind == DocSectionKind.CAUTIONS) CautionLines(section, focus, onEvidence)
-            else section.bullets.forEach { BulletRow(it, focus, doneIds, onEvidence, onTask) }
+            else {
+                val current = inlineEvidence != null && (section.kind == DocSectionKind.CURRENT || section.kind == DocSectionKind.SUMMARY)
+                Column(if (current) Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(WeaverTokens.selected) else Modifier.fillMaxWidth()) {
+                    section.bullets.forEach { bullet -> BulletRow(bullet, focus, doneIds, onEvidence, onTask, current) }
+                }
+                if (section.bullets.any { it.bulletId == inlineEvidenceBullet }) inlineEvidence?.invoke()
+            }
         }
         if (references.isNotEmpty()) {
             SectionHeading("관련 자료")
@@ -117,7 +129,7 @@ fun DocumentScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BulletRow(bullet: DocBullet, focus: String?, doneIds: Set<String>, onEvidence: (String) -> Unit, onTask: (TaskItem) -> Unit) {
+private fun BulletRow(bullet: DocBullet, focus: String?, doneIds: Set<String>, onEvidence: (String) -> Unit, onTask: (TaskItem) -> Unit, current: Boolean = false) {
     val focused = bullet.matches(focus)
     val requester = remember { BringIntoViewRequester() }
     if (focused) LaunchedEffect(focus) { requester.bringIntoView() }
@@ -127,6 +139,7 @@ private fun BulletRow(bullet: DocBullet, focus: String?, doneIds: Set<String>, o
         Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
             .bringIntoViewRequester(requester)
             .background(if (focused) WeaverTokens.selected else androidx.compose.ui.graphics.Color.Transparent)
+            .drawBehind { if (focused && current) drawLine(WeaverTokens.indigo, Offset(1.5.dp.toPx(), 0f), Offset(1.5.dp.toPx(), size.height), 3.dp.toPx()) }
             .clickable(role = Role.Button) { onEvidence(bullet.bulletId) }
             .semantics { if (focused) stateDescription = "강조됨" }
             .padding(vertical = 8.dp, horizontal = 4.dp)
@@ -140,7 +153,7 @@ private fun BulletRow(bullet: DocBullet, focus: String?, doneIds: Set<String>, o
                 .testTag("doc-task-check-${bullet.bulletId}"),
             contentAlignment = Alignment.Center,
         ) { Text(if (checked) "☑" else "☐", Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.bodyLarge, color = WeaverTokens.muted) }
-        else Text("•", Modifier.padding(end = 8.dp).clearAndSetSemantics {}, style = MaterialTheme.typography.bodyLarge, color = WeaverTokens.muted)
+        else if (!current) Text("•", Modifier.padding(end = 8.dp).clearAndSetSemantics {}, style = MaterialTheme.typography.bodyLarge, color = WeaverTokens.muted)
         Text(bullet.text, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
             textDecoration = if (checked) androidx.compose.ui.text.style.TextDecoration.LineThrough else null)
         bullet.label?.let { Muted(it, Modifier.padding(start = 8.dp)) }
@@ -183,18 +196,18 @@ private fun CautionLines(section: DocSection, focus: String?, onEvidence: (Strin
 
 /** `문서 | 피드백` (wide: `근거 | 피드백`): two tabs that switch what is shown; each is a 48dp target with its state read out. */
 @Composable
-private fun DocumentSegments(feedback: Boolean, first: String, onFeedback: (Boolean) -> Unit, modifier: Modifier = Modifier) {
+internal fun DocumentSegments(feedback: Boolean, first: String, onFeedback: (Boolean) -> Unit, modifier: Modifier = Modifier, compact: Boolean = false) {
     Row(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("document-segments"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         listOf(false to first, true to "피드백").forEach { (isFeedback, label) ->
             val on = feedback == isFeedback
             Box(
-                Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
-                    .background(if (on) WeaverTokens.selected else androidx.compose.ui.graphics.Color.Transparent)
+                (if (compact) Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 36.dp).clip(RoundedCornerShape(999.dp)) else Modifier.weight(1f).defaultMinSize(minHeight = 48.dp))
+                    .background(if (on && compact) WeaverTokens.indigo else if (on) WeaverTokens.selected else if (compact) WeaverTokens.bg else androidx.compose.ui.graphics.Color.Transparent)
                     .clickable(role = Role.Tab) { onFeedback(isFeedback) }
                     .semantics { selected = on; stateDescription = if (on) "선택됨" else "선택 안 됨" }
                     .testTag(if (isFeedback) "document-segment-feedback" else "document-segment-document"),
                 contentAlignment = Alignment.Center,
-            ) { Text(label, style = if (on) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelMedium, color = if (on) WeaverTokens.indigo else WeaverTokens.muted) }
+            ) { Text(label, style = if (on) MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold) else MaterialTheme.typography.labelMedium, color = if (on && compact) WeaverTokens.surface else if (on) WeaverTokens.indigo else WeaverTokens.muted) }
         }
     }
 }
@@ -221,6 +234,7 @@ fun DocumentPane(
     feedbackFirst: Boolean = false,
     reload: Int = 0,
     feedbackKey: () -> String = { java.util.UUID.randomUUID().toString() },
+    inlineEvidence: Boolean = false,
 ) {
     val load by produceState<EvidenceLoad>(EvidenceLoad.Loading, view.documentId, bulletId) {
         value = EvidenceLoad.Loading
@@ -240,7 +254,9 @@ fun DocumentPane(
         )
     }
     val document: @Composable (Modifier) -> Unit = { m ->
-        DocumentScreen(view, { onBullet(it) }, onTask, onLog, focus, extraReferences, m, referencesStale, doneIds)
+        DocumentScreen(view, { onBullet(it) }, onTask, onLog, if (inlineEvidence) bulletId else focus, extraReferences, m, referencesStale, doneIds,
+            inlineEvidenceBullet = if (inlineEvidence) bulletId else null,
+            inlineEvidence = if (inlineEvidence) ({ InlineEvidence(load, wrong, canFeedback) }) else null)
     }
     if (wide) {
         Row(Modifier.fillMaxSize()) {
@@ -260,10 +276,10 @@ fun DocumentPane(
         }
     } else {
         Column(Modifier.fillMaxSize()) {
-            if (canFeedback) DocumentSegments(feedbackShown, "문서", { feedbackBullet = null; feedback = it })
+            if (canFeedback) DocumentSegments(feedbackShown, "문서", { feedbackBullet = null; feedback = it }, compact = inlineEvidence)
             Box(Modifier.weight(1f).fillMaxWidth()) { if (feedbackShown) feedbackPane(Modifier) else document(Modifier) }
         }
-        if (bulletId != null && !feedbackShown) EvidenceBottomSheet(load, wrong, { onBullet(null) }, canFeedback)
+        if (bulletId != null && !feedbackShown && !inlineEvidence) EvidenceBottomSheet(load, wrong, { onBullet(null) }, canFeedback)
     }
 }
 
@@ -283,6 +299,7 @@ fun DocumentRoute(
     reload: Int = 0,
     doneIds: Set<String> = emptySet(),
     feedbackFirst: Boolean = false,
+    inlineEvidence: Boolean = false,
 ) {
     val loaded by produceState<DocumentLoad>(DocumentLoad.Loading, results, documentId, reload) {
         value = results.document(documentId)?.let { DocumentLoad.Ready(it) } ?: DocumentLoad.Missing
@@ -291,7 +308,7 @@ fun DocumentRoute(
         value = referencePath?.let { results.references(it) }
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!inlineEvidence) Row(Modifier.fillMaxWidth().padding(end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(
                 onClick = onBack,
                 Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp).semantics { contentDescription = "뒤로" }.testTag("document-back"),
@@ -302,7 +319,10 @@ fun DocumentRoute(
             when (val state = loaded) {
                 DocumentLoad.Loading -> Muted("문서를 불러오는 중이에요", Modifier.padding(16.dp))
                 DocumentLoad.Missing -> Muted("문서를 불러오지 못했어요. 연결을 확인해 주세요.", Modifier.padding(16.dp).testTag("document-missing"))
-                is DocumentLoad.Ready -> DocumentPane(state.cached.value, results, bulletId, onBullet, onTask, onLog, focus, wide, references?.value.orEmpty(), references?.offlineSince != null, doneIds, feedbackFirst, reload)
+                is DocumentLoad.Ready -> {
+                    val actualBullet = if (inlineEvidence) state.cached.value.sections.flatMap { it.bullets }.firstOrNull { it.matches(bulletId) }?.bulletId ?: bulletId else bulletId
+                    DocumentPane(state.cached.value, results, actualBullet, onBullet, onTask, onLog, focus, wide, references?.value.orEmpty(), references?.offlineSince != null, doneIds, feedbackFirst, reload, inlineEvidence = inlineEvidence)
+                }
             }
         }
     }

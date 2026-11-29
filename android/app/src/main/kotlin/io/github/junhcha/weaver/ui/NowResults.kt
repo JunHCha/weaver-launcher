@@ -14,6 +14,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import java.time.LocalDate
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -108,6 +111,7 @@ internal fun NowResultsContent(
     onCard: (ResultCard) -> Unit,
     onTask: (TaskItem) -> Unit,
     onWeek: () -> Unit = {},
+    selectedDocumentId: String? = null,
 ) {
     val tasks by produceState<Cached<List<TaskItem>>?>(null, results, reload) {
         value = results.tasks().also { read ->
@@ -126,7 +130,7 @@ internal fun NowResultsContent(
         return
     }
     loaded.firstNotNullOfOrNull { it.offlineSince }?.let { Muted("저장된 사본", Modifier.testTag("now-results-stale")) }
-    NowResults(visible, today!!.value, around!!.value, onCheck, onCard, onTask, zone, at, onWeek)
+    NowResults(visible, today!!.value, around!!.value, onCheck, onCard, onTask, zone, at, onWeek, selectedDocumentId)
 }
 
 /**
@@ -144,6 +148,7 @@ fun NowResults(
     zone: ZoneId,
     at: Instant = Instant.now(),
     onWeek: () -> Unit = {},
+    selectedDocumentId: String? = null,
 ) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (tasks.isNotEmpty()) Column(Modifier.testTag("now-tasks"), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -156,13 +161,13 @@ fun NowResults(
             val shares = channels.count { it == "공유" }
             val complete = today.all { it.sourceChannels.size.toLong() == it.sources }
             ResultsHeading("오늘 들어온 일", if (complete && calls + shares > 0) "통화 $calls · 공유 $shares" else null)
-            ResultGroup { today.forEachIndexed { index, card -> key(card.cardId) { if (index > 0) ResultDivider(); CardRow(card, false, onCard, zone) } } }
+            ResultGroup { today.forEachIndexed { index, card -> key(card.cardId) { if (index > 0) ResultDivider(); CardRow(card, false, onCard, zone, card.link?.documentId == selectedDocumentId && selectedDocumentId != null) } } }
         }
         if (around.isNotEmpty()) Column(Modifier.testTag("now-around"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val day = at.atZone(zone).toLocalDate()
             ResultsHeading("앞뒤 7일", "${day.minusDays(7).shortDate()} – ${day.plusDays(7).shortDate()}")
             ResultGroup {
-                around.forEachIndexed { index, card -> key(card.cardId) { if (index > 0) ResultDivider(); CardRow(card, true, onCard, zone) } }
+                around.forEachIndexed { index, card -> key(card.cardId) { if (index > 0) ResultDivider(); CardRow(card, true, onCard, zone, card.link?.documentId == selectedDocumentId && selectedDocumentId != null) } }
                 ResultDivider()
                 Text("이번 주 전체 보기 →", Modifier.fillMaxWidth().clickable(onClick = onWeek).defaultMinSize(minHeight = 48.dp).padding(start = 12.dp, top = 14.dp), style = MaterialTheme.typography.labelMedium, color = WeaverTokens.indigo)
             }
@@ -190,7 +195,7 @@ private fun ResultDivider() { Box(Modifier.fillMaxWidth().height(1.dp).backgroun
 @Composable
 private fun ResultsHeading(title: String, trailing: String?) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-        SectionHeading(title, emphasis = true)
+        Text(title, Modifier.padding(top = 12.dp, bottom = 4.dp), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold), color = WeaverTokens.indigo)
         androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
         if (trailing != null) Muted(trailing, Modifier.padding(start = 8.dp, bottom = 4.dp))
     }
@@ -215,7 +220,7 @@ private fun TaskRow(task: TaskItem, onCheck: (TaskItem) -> Unit, onTask: (TaskIt
         ) { Box(Modifier.size(20.dp).border(1.5.dp, WeaverTokens.record.color, RoundedCornerShape(4.dp))) }
         Column(Modifier.weight(1f).clickable(role = Role.Button) { onTask(task) }.defaultMinSize(minHeight = 48.dp).padding(vertical = 6.dp),
             verticalArrangement = Arrangement.Center) {
-            Text(task.content, style = MaterialTheme.typography.bodyLarge)
+            Text(task.content, style = MaterialTheme.typography.bodyMedium)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 task.documentTitle?.let { Muted(it) }
             }
@@ -225,8 +230,9 @@ private fun TaskRow(task: TaskItem, onCheck: (TaskItem) -> Unit, onTask: (TaskIt
 }
 
 @Composable
-private fun CardRow(card: ResultCard, showDue: Boolean, onCard: (ResultCard) -> Unit, zone: ZoneId) {
-    Row(Modifier.fillMaxWidth().testTag("now-card-${card.cardId}").defaultMinSize(minHeight = 48.dp)
+private fun CardRow(card: ResultCard, showDue: Boolean, onCard: (ResultCard) -> Unit, zone: ZoneId, selected: Boolean) {
+    Row(Modifier.fillMaxWidth().background(if (selected) WeaverTokens.selected else androidx.compose.ui.graphics.Color.Transparent)
+        .drawBehind { if (selected) drawLine(WeaverTokens.indigo, Offset(1.5.dp.toPx(), 0f), Offset(1.5.dp.toPx(), size.height), 3.dp.toPx()) }.testTag("now-card-${card.cardId}").defaultMinSize(minHeight = 48.dp)
         .clickable(role = Role.Button) { onCard(card) }.padding(horizontal = 12.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.width(44.dp)) {
@@ -244,7 +250,8 @@ private fun CardRow(card: ResultCard, showDue: Boolean, onCard: (ResultCard) -> 
             }
             card.bullets.take(2).forEach { Text("•  $it", style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis) }
             val channels = card.channelCounts.entries.joinToString(" · ") { (name, count) -> if (count > 1) "${channelLabel(name)} $count" else channelLabel(name) }
-            val meta = listOfNotNull(card.counterparts.takeIf { it.isNotEmpty() }?.joinToString(", "), channels.takeIf { it.isNotEmpty() })
+            val dueDate = if (showDue) runCatching { LocalDate.parse(card.day) }.getOrNull()?.let { "${it.shortDate()} ${it.dayOfWeekKo()}" } else null
+            val meta = listOfNotNull(dueDate, card.counterparts.takeIf { it.isNotEmpty() }?.joinToString(", "), channels.takeIf { !showDue && it.isNotEmpty() })
             if (meta.isNotEmpty()) Muted(meta.joinToString(" · "))
         }
     }
