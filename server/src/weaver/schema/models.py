@@ -2,8 +2,8 @@
 
 Capture files (Manifest, Receipt, Source, Script) carry ``schema_version`` 1.
 Review, Fabric and Alert files carry ``schema_version`` 2; consumers reject any
-other version. All keys are required, including nullable keys. Unknown fields
-fail closed. IDs use canonical uppercase Crockford ULIDs (first digit at most 7).
+other version. Fields without defaults are required, including nullable fields.
+Unknown fields fail closed. IDs use canonical uppercase Crockford ULIDs (first digit at most 7).
 """
 
 import re
@@ -646,7 +646,7 @@ class Alert(Version2):
         default=None, exclude_if=lambda v: v is None
     )
     wiki_path: NonEmpty | None = Field(default=None, exclude_if=lambda v: v is None)
-    occurrences: Annotated[StrictInt, Field(ge=1)] = Field(
+    occurrences: Annotated[StrictInt, Field(ge=1, le=2_147_483_647)] = Field(
         default=1, exclude_if=lambda v: v == 1
     )
     last_at: Timestamp | None = Field(default=None, exclude_if=lambda v: v is None)

@@ -109,6 +109,24 @@ def test_revision_and_etag_follow_pipeline_and_wiki_changes(tmp_path):
     assert kinds_of(added) == [("pipeline", "src_01ARZ3NDEKTSV4RRFFQ69G5FAW", "upsert")]
 
 
+def test_wiki_alert_update_emits_an_alert_feed_hint(tmp_path):
+    h = Harness(tmp_path, BOTH)
+    history = AlertHistory(h.config.state_root / "alerts.sqlite3")
+    first = alert().model_copy(
+        update={"package_id": "wiki:page", "thread_id": "wiki-overwrite"}
+    )
+    history.stage_wiki(first)
+    headers = h.pair("review")
+    cursor = pull(h, headers, kinds="alert").json()["next_cursor"]
+    history.stage_wiki(
+        first.model_copy(update={"alert_id": "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1"})
+    )
+    page = pull(h, headers, cursor, kinds="alert")
+    assert [(item["id"], item["revision"]) for item in page.json()["items"]] == [
+        (first.alert_id, 2)
+    ]
+
+
 def test_expired_alert_body_is_a_tombstone_and_acks_stay_off_the_feed(tmp_path):
     h = Harness(tmp_path, BOTH)
     history, body, _, _ = seed(h)

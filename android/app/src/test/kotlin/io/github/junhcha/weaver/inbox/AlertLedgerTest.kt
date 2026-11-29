@@ -37,10 +37,12 @@ class AlertLedgerTest {
         val first = alert.copy(packageId = "wiki:abc", threadId = "wiki-overwrite", subjectTitle = "사람별 연락", subjectKind = "wiki_page", wikiPath = "Weaver/사람별 연락.md")
         val updated = first.copy(occurrences = 2, lastAt = "2026-11-29T12:00:00Z")
         InboxDatabase(app).use { db ->
+            db.selectAlertSource("http:$server", server)
             db.receiveAlert(server, first, 100, device)
             db.alertAcknowledged(server, device, first.alertId)
             db.receiveAlert(server, updated, 101, device)
             assertEquals(listOf(updated), db.alertBodies(server))
+            assertEquals(2, db.alerts().single().occurrences)
             assertEquals(listOf(first.alertId), db.pendingAlertAcks(server, device))
             db.markAlertRead(server, first.alertId, 102)
             assertEquals(listOf(first.alertId to 2), db.pendingSeen(server))

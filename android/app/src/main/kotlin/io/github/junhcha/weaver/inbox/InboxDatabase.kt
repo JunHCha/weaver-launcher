@@ -122,7 +122,7 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
     )
     data class AlertItem(
         val alertId: String, val packageId: String, val threadId: String,
-        val message: String, val createdAt: String, val notified: Boolean, val serverId: String = "legacy",
+        val message: String, val createdAt: String, val notified: Boolean, val serverId: String = "legacy", val occurrences: Int = 1,
     )
 
     internal fun setting(key: String): String? = readableDatabase.rawQuery(

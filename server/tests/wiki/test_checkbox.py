@@ -400,6 +400,17 @@ def test_server_written_page_is_not_treated_as_an_edit(tmp_path):
     assert alerts == []
 
 
+def test_editor_metadata_does_not_hide_a_real_edit(tmp_path):
+    _, wiki, _, watcher, alerts = build(tmp_path)
+    file = wiki.root / PATH
+    baseline = file.read_text()
+    edited = "---\nupdated: 2026-11-29\n---\n" + baseline.replace("요약", "고친 요약")
+    file.write_text(edited)
+    wiki.restore_readonly(on_change=watcher.on_change)
+    assert file.read_text() == baseline
+    assert len(alerts) == 1
+
+
 def test_linter_whitespace_does_not_restore_or_alert(tmp_path):
     _, wiki, _, watcher, alerts = build(tmp_path)
     file = wiki.root / PATH

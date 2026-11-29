@@ -66,7 +66,11 @@ def staged_alert_publisher(delivery: AlertDelivery) -> Callable[[Alert], None]:
             alert.thread_id == "wiki-overwrite"
             and delivery.config.mobile.transport_for("alert") == "http"
         ):
-            merged = delivery.history.stage_wiki(alert)
+            try:
+                merged = delivery.history.stage_wiki(alert)
+            except AlertBodyExpired:
+                # The same event was already delivered and its body aged out.
+                return
             delivery.publish_alert(merged)
             delivery.history.projected(merged.alert_id)
             return

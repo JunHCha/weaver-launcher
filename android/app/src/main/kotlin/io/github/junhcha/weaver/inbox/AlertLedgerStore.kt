@@ -95,7 +95,7 @@ internal class AlertLedgerStore(private val db: SQLiteDatabase) {
         "SELECT body, posted FROM alert_ledger WHERE server_id=? AND closed_at IS NULL ORDER BY received_at DESC, alert_id DESC", arrayOf(serverId),
     ).use { c -> buildList { while (c.moveToNext()) {
         val a = runCatching { decoded(c.getString(0)) }.getOrNull() ?: continue
-        add(InboxDatabase.AlertItem(a.alertId, a.packageId, a.threadId, a.message, a.createdAt, c.getInt(1) == 1, serverId))
+        add(InboxDatabase.AlertItem(a.alertId, a.packageId, a.threadId, a.message, a.createdAt, c.getInt(1) == 1, serverId, a.occurrences))
     } } }
 
     /** Retain the ID/close tombstone so resynced files cannot resurrect a purged body. */
