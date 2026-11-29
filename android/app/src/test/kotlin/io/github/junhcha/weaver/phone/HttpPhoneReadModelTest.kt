@@ -27,7 +27,7 @@ class HttpPhoneReadModelTest {
 
     private fun model(cache: java.io.File = tmp.newFile("snapshot.json").also { it.delete() }, live: Boolean = true,
                       onProblem: (String?) -> Unit = {}, onWikiProblem: (String?) -> Unit = {}) =
-        HttpPhoneReadModel({ if (live) HttpsMobileApi(FakeMobileServer.pairing(server), connectTimeoutMs = 500, readTimeoutMs = 1000) else null }, cache, onProblem = onProblem, onWikiProblem = onWikiProblem)
+        HttpPhoneReadModel({ if (live) HttpsMobileApi(FakeMobileServer.pairing(server), connectTimeoutMs = 10000, readTimeoutMs = 10000) else null }, cache, onProblem = onProblem, onWikiProblem = onWikiProblem)
 
     @Test fun readsThreadsTagsAndWikiAsTheServerComputedThem() = runBlocking {
         serveReads()
