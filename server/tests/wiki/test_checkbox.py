@@ -411,6 +411,18 @@ def test_editor_metadata_does_not_hide_a_real_edit(tmp_path):
     assert len(alerts) == 1
 
 
+def test_editor_metadata_does_not_turn_a_checkbox_tick_into_an_alert(tmp_path):
+    _, wiki, _, watcher, alerts = build(tmp_path)
+    file = wiki.root / PATH
+    baseline = file.read_text()
+    file.write_text(
+        "---\nupdated: 2026-11-29\n---\n" + baseline.replace("- [ ]", "- [x]")
+    )
+    wiki.restore_readonly(on_change=watcher.on_change)
+    assert file.read_text() == baseline
+    assert alerts == []
+
+
 def test_linter_whitespace_does_not_restore_or_alert(tmp_path):
     _, wiki, _, watcher, alerts = build(tmp_path)
     file = wiki.root / PATH

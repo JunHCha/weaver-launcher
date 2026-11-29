@@ -22,7 +22,7 @@ from weaver.alert.detector import alert_id_for
 from weaver.fabric.store import Fabric, FabricError
 from weaver.schema import Alert, Thread, ThreadDraft
 from weaver.wiki.layout import block_id, parse_task_marks
-from weaver.wiki.store import WikiStore
+from weaver.wiki.store import WikiStore, _editor_normalized
 
 logger = logging.getLogger(__name__)
 
@@ -208,7 +208,10 @@ class CheckboxWatcher:
 
     def on_change(self, path: str, current: bytes | None, baseline: bytes) -> bool:
         """Whether the file may be restored now; alerts once for non-checkbox edits."""
-        if _neutral(_text(current)) == _neutral(_text(baseline)):
+        normalized = _editor_normalized(_neutral(_text(current)).encode())
+        if normalized is not None and normalized == _editor_normalized(
+            _neutral(_text(baseline)).encode()
+        ):
             return True
         try:
             stat = self.store.path_for(path).stat()
