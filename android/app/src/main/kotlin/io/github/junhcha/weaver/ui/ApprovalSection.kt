@@ -90,8 +90,9 @@ fun ApprovalSection(onReview: (String) -> Unit, counterparts: Map<String, String
     LaunchedEffect(pending) {
         pending.forEach { entry -> launch {
             delay((entry.fireAt - System.currentTimeMillis()).coerceAtLeast(0))
-            runCatching { adapter.flushDueRejects(maxOf(System.currentTimeMillis(), entry.fireAt)) }
-                .onFailure { error = "거절 전송을 다시 시도해 주세요" }
+            try { adapter.flushDueRejects(maxOf(System.currentTimeMillis(), entry.fireAt)) }
+            catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (failure: Exception) { error = "거절 전송을 다시 시도해 주세요" }
         } }
     }
     ApprovalListContent(rows, onReview = { onReview(it.packageId) }, onReject = { row ->

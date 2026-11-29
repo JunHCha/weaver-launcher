@@ -10,6 +10,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import kotlin.math.abs
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -56,6 +58,13 @@ class ApprovalGoldenTest {
         val actualPixels = IntArray(actual.width * actual.height)
         expected.getPixels(expectedPixels, 0, expected.width, 0, 0, expected.width, expected.height)
         actual.getPixels(actualPixels, 0, actual.width, 0, 0, actual.width, actual.height)
-        assertEquals("changed pixels", 0, expectedPixels.indices.count { expectedPixels[it] != actualPixels[it] })
+        // Allow small antialiasing differences across font renderers: a pixel differs only if
+        // any channel differs by more than 8/255, and at most 1% of pixels may differ.
+        val changed = expectedPixels.indices.count { i ->
+            listOf(0, 8, 16, 24).any { shift ->
+                abs(((expectedPixels[i] ushr shift) and 255) - ((actualPixels[i] ushr shift) and 255)) > 8
+            }
+        }
+        assertTrue("changed pixels: $changed / ${expectedPixels.size} (limit 1%)", changed.toLong() * 100 <= expectedPixels.size.toLong())
     }
 }

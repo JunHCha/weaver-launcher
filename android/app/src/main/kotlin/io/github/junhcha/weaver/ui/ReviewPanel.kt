@@ -53,7 +53,7 @@ fun ReviewPanel(
     val fresh = state
     val p = pinned
     if (p == null) { Text(error ?: "불러오는 중"); return }
-    val document = ApprovalDocument(p, ApprovalPreview("반영할 본문 미리보기", p.reviewTitle(), p.draftBody))
+    val document = fresh?.document?.withPinnedReview(p) ?: run { Text(error ?: "불러오는 중"); return }
     val enabled = !busy && fresh?.document?.review == p && fresh.record == null && fresh.pending == null
     fun command(block: suspend () -> Unit) {
         if (busy) return
@@ -95,6 +95,8 @@ fun ReviewPanel(
         },
     )
 }
+
+internal fun ApprovalDocument.withPinnedReview(review: ReviewPackage): ApprovalDocument = copy(review = review)
 
 /** One screen: questions, preview, source disclosure and a persistent primary action. */
 @OptIn(ExperimentalLayoutApi::class)

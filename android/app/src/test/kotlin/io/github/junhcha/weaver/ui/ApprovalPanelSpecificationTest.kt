@@ -31,7 +31,8 @@ class ApprovalPanelSpecificationTest {
 
     @Test fun explicitRiskRequiresSecondConfirmation() {
         var submitted = false
-        compose.setContent { WeaverTheme { ApprovalReviewContent(ApprovalPreviewFixtures.risky, onApprove = { _, confirmed -> submitted = confirmed }) } }
+        compose.setContent { WeaverTheme { ApprovalReviewContent(ApprovalPreviewFixtures.risky.withPinnedReview(ApprovalPreviewFixtures.normal.review), onApprove = { _, confirmed -> submitted = confirmed }) } }
+        compose.onNodeWithText(ApprovalPreviewFixtures.risky.preview.title).assertIsDisplayed()
         compose.onNodeWithText("맞음").performClick()
         compose.onNodeWithText("승인").performClick()
         assertFalse(submitted)
