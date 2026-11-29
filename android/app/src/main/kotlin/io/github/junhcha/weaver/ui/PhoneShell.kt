@@ -272,7 +272,10 @@ fun PhoneShell(
                                         }, selectedDocumentId = if (wide) nowDocumentId else null)
                                 }) else null,
                                 changesContent = { ChangeAlertsSection(data?.wikiPages.orEmpty(), data?.threads.orEmpty(),
-                                    onDocument = { openFromNow(LinkTarget.Document(it, null)) },
+                                    onDocument = { id ->
+                                        if (resultsOn == true && results != null) openFromNow(LinkTarget.Document(id, null))
+                                        else { open(LinkTarget.Page(id)); returnToNow = true }
+                                    },
                                     onThread = { selectedThread = it; nowDocumentId = null; if (wide) onCloseReview() }) },
                                 handling = controller?.let { host -> { NowHandlingBar(host, { edits++ }, { selectedThread = it.id; if (wide) onCloseReview() }, data?.threads.orEmpty()) } },
                             )
