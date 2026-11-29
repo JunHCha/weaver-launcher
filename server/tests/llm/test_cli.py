@@ -351,6 +351,36 @@ def test_daily_cap_refuses_without_calling(
     assert ledger.records()[-1]["status"] == "usage_limited"
 
 
+def test_batch_summary_consumes_one_daily_call(
+    tmp_path: Path, fake_claude: Path
+) -> None:
+    from weaver.context import ContextDictionary
+    from weaver.loom.summary_batch import BatchSource, generate_batch
+
+    items = [
+        {
+            "source_id": str(i),
+            "script": "원문",
+            "body": "요약",
+            "questions": [],
+            "segments": [],
+        }
+        for i in range(5)
+    ]
+    client, runner, ledger = make(
+        tmp_path, fake_claude, ok(structured_output={"items": items}), cap=1
+    )
+    result = generate_batch(
+        client,
+        ContextDictionary(tmp_path),
+        [BatchSource(str(i), "원문") for i in range(5)],
+    )
+    assert len(result.accepted) == 5
+    assert len(runner.calls) == 1
+    with ledger._connect() as db:
+        assert db.execute("SELECT calls FROM cli_daily").fetchone()[0] == 1
+
+
 def test_timeouts_still_retryable_until_cap_then_usage_limited(
     tmp_path: Path, fake_claude: Path
 ) -> None:

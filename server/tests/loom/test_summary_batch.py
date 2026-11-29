@@ -120,3 +120,28 @@ def test_validated_response_uses_existing_review_storage(tmp_path: Path) -> None
     assert package.questions[0].source_excerpt == "사과"
     assert drafts.state.load_package("pkg", 1) == (package, script)
     assert (tmp_path / "proposals" / "pkg.r1.json").exists()
+
+
+def test_foreign_segment_is_rejected_for_its_source(tmp_path: Path) -> None:
+    from weaver.loom.call import GalaxyCallParser
+    from weaver.schema import Source
+
+    raw = json.loads(
+        (Path(__file__).parents[3] / "schema/examples/Source.json").read_text()
+    )
+    raw.update(kind="text", channel="call")
+    source = Source.model_validate(raw)
+    script = GalaxyCallParser().parse(source, "나  (00:01)\n사과\n")
+    first = item(source.source_id, "사과")
+    first["segments"] = [{"segment_id": "foreign", "text": "교정"}]
+    llm = FakeLlm([first, item("b", "배")])
+    result = generate_batch(
+        llm,
+        ContextDictionary(tmp_path),
+        [
+            BatchSource(source.source_id, script.text, call=script),
+            BatchSource("b", "배"),
+        ],
+    )
+    assert result.failed == frozenset({source.source_id})
+    assert set(result.accepted) == {"b"}
