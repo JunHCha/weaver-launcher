@@ -645,7 +645,13 @@ class Alert(Version2):
     subject_kind: Literal["wiki_page", "schedule"] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
-    wiki_path: NonEmpty | None = Field(default=None, exclude_if=lambda v: v is None)
+    wiki_path: NonEmpty | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        json_schema_extra={
+            "pattern": r"^(?!/)(?!.*\\)(?!.*//)(?!.*(?:^|/)\.)[^\r\n]+\.md$"
+        },
+    )
     occurrences: Annotated[StrictInt, Field(ge=1, le=2_147_483_647)] = Field(
         default=1, exclude_if=lambda v: v == 1
     )
@@ -656,6 +662,20 @@ class Alert(Version2):
     schedule_previous: Timestamp | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+
+    @field_validator("wiki_path")
+    @classmethod
+    def safe_wiki_path(cls, value: str | None) -> str | None:
+        if value is not None and (
+            value.startswith("/")
+            or "\\" in value
+            or "\n" in value
+            or "\r" in value
+            or any(not p or p.startswith(".") for p in value.split("/"))
+            or not value.endswith(".md")
+        ):
+            raise ValueError("invalid vault-relative page path")
+        return value
 
 
 type PipelineLocation = Literal["spinner", "loom", "user", "fabric", "wiki"]

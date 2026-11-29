@@ -30,7 +30,10 @@ data class Alert(
         Rules.timestamp(createdAt, "created_at")
         subjectTitle?.let { Rules.nonEmpty(it, "subject_title") }
         require(subjectKind == null || subjectKind in setOf("wiki_page", "schedule"))
-        wikiPath?.let { Rules.nonEmpty(it, "wiki_path") }
+        wikiPath?.let { path ->
+            require(path.endsWith(".md") && !path.startsWith("/") && '\\' !in path && '\n' !in path && '\r' !in path &&
+                path.split('/').none { it.isEmpty() || it.startsWith(".") }) { "unsafe wiki path" }
+        }
         require(occurrences >= 1)
         lastAt?.let { Rules.timestamp(it, "last_at") }
         scheduleStart?.let { Rules.timestamp(it, "schedule_start") }

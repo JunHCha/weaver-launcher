@@ -218,7 +218,7 @@ class CheckboxWatcher:
             modified_ns = 0
             created = datetime.fromtimestamp(self.store.clock(), UTC)
         digest = hashlib.sha256(
-            (current or b"") + str(modified_ns).encode()
+            modified_ns.to_bytes(16, "big", signed=True) + (current or b"")
         ).hexdigest()
         with closing(sqlite3.connect(self.state_path)) as db, db:
             seen = db.execute(

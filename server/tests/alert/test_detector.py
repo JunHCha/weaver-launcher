@@ -96,6 +96,12 @@ def test_http_schedule_alert_includes_structured_schedule_details(tmp_path):
     assert notice.schedule_previous == at(10)
 
 
+def test_wiki_alert_rejects_a_path_outside_the_vault(detector):
+    [notice] = detect(detector, schedule(2, at(10, 17)), schedule(1, at(10)))
+    with pytest.raises(ValueError):
+        Alert.model_validate(notice.model_dump() | {"wiki_path": "../private.md"})
+
+
 def test_changed_end_alerts(detector):
     old = schedule(1, at(10), end=at(10, 16))
     assert detect(detector, schedule(2, at(10), end=at(10, 17)), old)

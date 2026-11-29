@@ -120,7 +120,8 @@
           "type": "null"
         }
       ],
-      "default": null
+      "default": null,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)\\.)[^\\r\\n]+\\.md$"
     }
   },
   "required": [
