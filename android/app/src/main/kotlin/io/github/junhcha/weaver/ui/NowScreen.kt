@@ -63,7 +63,7 @@ internal fun NowScreen(
         if (lastSyncAt == null) value = withContext(Dispatchers.IO) { TransportSettings.of(context).lastSyncAt }
     }
     Column(Modifier.fillMaxSize().background(WeaverTokens.bg).testTag("now-screen")) {
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 0.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("지금", style = MaterialTheme.typography.titleLarge.copy(fontSize = 17.sp), color = WeaverTokens.ink)
             Muted("${today.monthValue}월 ${today.dayOfMonth}일 ${today.dayOfWeekKo()} · %02d:%02d".format(localNow.hour, localNow.minute), Modifier.weight(1f).padding(start = 8.dp))
             TextButton(onClick = onOpenSettings, Modifier.defaultMinSize(minHeight = 48.dp)) { Text("수집·설정") }
@@ -71,7 +71,7 @@ internal fun NowScreen(
         StatusStrip(counts, syncAt, zone)
         handling?.invoke()
         Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 4.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (approvalContent != null) approvalContent() else ApprovalSection(onReview, counterparts, zone)

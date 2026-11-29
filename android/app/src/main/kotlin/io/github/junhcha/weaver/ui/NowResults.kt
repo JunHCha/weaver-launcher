@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -155,7 +156,7 @@ fun NowResults(
             ResultsHeading("내 남은 일 ${tasks.size}", "체크하면 완료로 기록")
             ResultGroup { tasks.forEachIndexed { index, task -> key(task.threadId) { if (index > 0) ResultDivider(); TaskRow(task, onCheck, onTask) } } }
         }
-        if (today.isNotEmpty()) Column(Modifier.testTag("now-today"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (today.isNotEmpty()) Column(Modifier.testTag("now-today"), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             val channels = today.flatMap { it.sourceChannels.entries }.associate { it.key to it.value }.values.map(::channelLabel)
             val calls = channels.count { it == "통화" }
             val shares = channels.count { it == "공유" }
@@ -163,13 +164,13 @@ fun NowResults(
             ResultsHeading("오늘 들어온 일", if (complete && calls + shares > 0) "통화 $calls · 공유 $shares" else null)
             ResultGroup { today.forEachIndexed { index, card -> key(card.cardId) { if (index > 0) ResultDivider(); CardRow(card, false, onCard, zone, card.link?.documentId == selectedDocumentId && selectedDocumentId != null) } } }
         }
-        if (around.isNotEmpty()) Column(Modifier.testTag("now-around"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (around.isNotEmpty()) Column(Modifier.testTag("now-around"), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             val day = at.atZone(zone).toLocalDate()
             ResultsHeading("앞뒤 7일", "${day.minusDays(7).shortDate()} – ${day.plusDays(7).shortDate()}")
             ResultGroup {
                 around.forEachIndexed { index, card -> key(card.cardId) { if (index > 0) ResultDivider(); CardRow(card, true, onCard, zone, card.link?.documentId == selectedDocumentId && selectedDocumentId != null) } }
                 ResultDivider()
-                Text("이번 주 전체 보기 →", Modifier.fillMaxWidth().clickable(onClick = onWeek).defaultMinSize(minHeight = 48.dp).padding(start = 12.dp, top = 14.dp), style = MaterialTheme.typography.labelMedium, color = WeaverTokens.indigo)
+                Text("이번 주 전체 보기 →", Modifier.fillMaxWidth().clickable(onClick = onWeek).defaultMinSize(minHeight = 48.dp).padding(start = 12.dp).wrapContentHeight(Alignment.CenterVertically), style = MaterialTheme.typography.labelMedium, color = WeaverTokens.indigo)
             }
         }
     }
@@ -195,17 +196,18 @@ private fun ResultDivider() { Box(Modifier.fillMaxWidth().height(1.dp).backgroun
 @Composable
 private fun ResultsHeading(title: String, trailing: String?) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-        Text(title, Modifier.padding(top = 12.dp, bottom = 4.dp), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold), color = WeaverTokens.indigo)
+        Text(title, Modifier.padding(top = 9.dp, bottom = 4.dp), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold), color = WeaverTokens.indigo)
         androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
         if (trailing != null) Muted(trailing, Modifier.padding(start = 8.dp, bottom = 4.dp))
     }
 }
 
 @Composable
-private fun DueLabel(label: String) {
-    val today = label == "오늘" || label == "내일" || label.startsWith("D-") // indigo and bold: 홍화 is the time thread only
-    Text(label, style = MaterialTheme.typography.labelMedium.let { if (today) it.copy(fontWeight = FontWeight.Bold) else it },
-        color = if (today) WeaverTokens.indigo else WeaverTokens.muted)
+private fun DueLabel(label: String, around: Boolean = false) {
+    // v4: a task due today is the one bold label; around the day, tomorrow and D-n are indigo and plain (홍화 is the time thread only).
+    val emphasized = if (around) label == "내일" || label.startsWith("D-") else label == "오늘"
+    Text(label, style = MaterialTheme.typography.labelMedium.let { if (label == "오늘" && !around) it.copy(fontWeight = FontWeight.Bold) else it },
+        color = if (emphasized) WeaverTokens.indigo else WeaverTokens.muted)
 }
 
 @Composable
@@ -218,14 +220,14 @@ private fun TaskRow(task: TaskItem, onCheck: (TaskItem) -> Unit, onTask: (TaskIt
                 .testTag("task-check-${task.threadId}"),
             contentAlignment = Alignment.Center,
         ) { Box(Modifier.size(20.dp).border(1.5.dp, WeaverTokens.record.color, RoundedCornerShape(4.dp))) }
-        Column(Modifier.weight(1f).clickable(role = Role.Button) { onTask(task) }.defaultMinSize(minHeight = 48.dp).padding(vertical = 6.dp),
+        Column(Modifier.weight(1f).clickable(role = Role.Button) { onTask(task) }.defaultMinSize(minHeight = 48.dp).padding(vertical = 7.5.dp),
             verticalArrangement = Arrangement.Center) {
             Text(task.content, style = MaterialTheme.typography.bodyMedium)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 task.documentTitle?.let { Muted(it) }
             }
         }
-        task.dueLabel?.let { Box(Modifier.padding(horizontal = 12.dp)) { DueLabel(it) } }
+        task.dueLabel?.let { Box(Modifier.padding(start = 4.dp, end = 12.dp)) { DueLabel(it) } }
     }
 }
 
@@ -233,10 +235,10 @@ private fun TaskRow(task: TaskItem, onCheck: (TaskItem) -> Unit, onTask: (TaskIt
 private fun CardRow(card: ResultCard, showDue: Boolean, onCard: (ResultCard) -> Unit, zone: ZoneId, selected: Boolean) {
     Row(Modifier.fillMaxWidth().background(if (selected) WeaverTokens.selected else androidx.compose.ui.graphics.Color.Transparent)
         .drawBehind { if (selected) drawLine(WeaverTokens.indigo, Offset(1.5.dp.toPx(), 0f), Offset(1.5.dp.toPx(), size.height), 3.dp.toPx()) }.testTag("now-card-${card.cardId}").defaultMinSize(minHeight = 48.dp)
-        .clickable(role = Role.Button) { onCard(card) }.padding(horizontal = 12.dp, vertical = 9.dp),
+        .clickable(role = Role.Button) { onCard(card) }.padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.width(44.dp)) {
-            if (showDue) card.dueLabel?.let { DueLabel(it) }
+            if (showDue) card.dueLabel?.let { DueLabel(it, around = true) }
             else card.occurredAt?.let { timestamp ->
                 runCatching { Instant.parse(timestamp).atZone(zone) }.getOrNull()?.let { time -> Muted("%02d:%02d".format(time.hour, time.minute)) }
             }
@@ -248,7 +250,12 @@ private fun CardRow(card: ResultCard, showDue: Boolean, onCard: (ResultCard) -> 
                 Text(card.headline, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (card.reflecting) Text("반영중", Modifier.testTag("now-card-reflecting-${card.cardId}"), style = MaterialTheme.typography.labelSmall, color = WeaverTokens.indigo)
             }
-            card.bullets.take(2).forEach { Text("•  $it", style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            card.bullets.take(2).forEach {
+                Row(verticalAlignment = Alignment.Top) {
+                    Box(Modifier.padding(start = 1.dp, top = 9.dp, end = 11.dp).size(4.dp).background(WeaverTokens.ink, androidx.compose.foundation.shape.CircleShape))
+                    Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
             val channels = card.channelCounts.entries.joinToString(" · ") { (name, count) -> if (count > 1) "${channelLabel(name)} $count" else channelLabel(name) }
             val dueDate = if (showDue) runCatching { LocalDate.parse(card.day) }.getOrNull()?.let { "${it.shortDate()} ${it.dayOfWeekKo()}" } else null
             val meta = listOfNotNull(dueDate, card.counterparts.takeIf { it.isNotEmpty() }?.joinToString(", "), channels.takeIf { !showDue && it.isNotEmpty() })

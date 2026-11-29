@@ -31,7 +31,7 @@ class NowCaptureTest {
         val view = compose.activity.window.decorView
         val actual = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
         view.draw(android.graphics.Canvas(actual))
-        File(System.getProperty("java.io.tmpdir"), "weaver-now-$name.png").outputStream().use {
+        File(System.getenv("WEAVER_NOW_CAPTURE_DIR") ?: System.getProperty("java.io.tmpdir"), "weaver-now-$name.png").outputStream().use {
             actual.compress(Bitmap.CompressFormat.PNG, 100, it)
         }
     }
