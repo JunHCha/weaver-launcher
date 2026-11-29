@@ -3,7 +3,7 @@
 import json
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Protocol
@@ -255,45 +255,73 @@ class SummaryProcessor:
                 source.hints.counterpart,
                 script if source.channel == "call" else None,
             )
-        except (PolicyBlocked, ValueError, OSError):
+        except (PolicyBlocked, ValueError, OSError) as error:
+            logger.warning(
+                "batch ineligible source=%s reason=%s",
+                source.source_id,
+                type(error).__name__,
+            )
             return None
 
     def process_batch(
-        self, sources: list[Source], prepared: list[BatchSource], stop: threading.Event
+        self,
+        sources: list[Source],
+        prepared: list[BatchSource],
+        stop: threading.Event,
+        on_result: Callable[[BatchResult], None],
+        on_save_failure: Callable[[str], None],
     ) -> BatchResult:
         if stop.is_set():
             raise Interrupted()
+        if self.progress is not None:
+            for source in sources:
+                self.progress.begin(source)
+                self.progress.organized(source)
         result = generate_batch(self.drafts.llm, self.drafts.context, prepared)
+        on_result(result)
         if stop.is_set():
             raise Interrupted()
+        saved = {}
+        failed = set(result.failed)
         for source, item in zip(sources, prepared, strict=True):
             response = result.accepted.get(source.source_id)
             if response is None:
                 continue
-            script = self.spinner.spin(source)
-            source_text = script.text
-            if item.call is not None:
-                source_text = self.drafts._apply_revision(
-                    script,
-                    response,
-                    partial(self.spinner.save_revised, source),
+            try:
+                script = self.spinner.spin(source)
+                source_text = script.text
+                if item.call is not None:
+                    source_text = self.drafts._apply_revision(
+                        script,
+                        response,
+                        partial(self.spinner.save_revised, source),
+                        source_text,
+                    )
+                package, _ = self.drafts.save_response(
+                    source.source_id,
                     source_text,
+                    response,
+                    source.hints.counterpart,
+                    source_type=source.channel,
+                    source_occurred_at=source.occurred_at or source.captured_at,
+                    source_time_is_fallback=source.occurred_at is None,
+                    title_suffix=self._review_suffix(source),
                 )
-            package, _ = self.drafts.save_response(
-                source.source_id,
-                source_text,
-                response,
-                source.hints.counterpart,
-                source_type=source.channel,
-                source_occurred_at=source.occurred_at or source.captured_at,
-                source_time_is_fallback=source.occurred_at is None,
-                title_suffix=self._review_suffix(source),
-            )
-            if self.progress is not None:
-                self.progress.observe_package(package)
-            if source.channel == "webex":
-                self._supersede(self._correction_decision(source), source)
-        return result
+                if self.progress is not None:
+                    self.progress.observe_package(package)
+                if source.channel == "webex":
+                    self._supersede(self._correction_decision(source), source)
+            except Exception as error:
+                on_save_failure(source.source_id)
+                failed.add(source.source_id)
+                logger.warning(
+                    "batch save failed source=%s reason=%s",
+                    source.source_id,
+                    type(error).__name__,
+                )
+                continue
+            saved[source.source_id] = response
+        return BatchResult(saved, frozenset(failed), result.whole_failure)
 
     def process(self, source: Source, stop: threading.Event) -> Outcome:
         if self.progress is not None:

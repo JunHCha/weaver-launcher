@@ -5,7 +5,19 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from weaver.llm.errors import InvalidJson, RateLimited, UsageLimited
+import pytest
+
+from weaver.llm.errors import (
+    AuthenticationError,
+    BudgetExceeded,
+    InsufficientCredit,
+    InvalidJson,
+    LlmError,
+    RateLimited,
+    Refusal,
+    TransientError,
+    UsageLimited,
+)
 from weaver.loom.summary_batch import BatchItem, BatchResult, BatchSource
 from weaver.runtime.gate import LlmGate, LlmStatus
 from weaver.runtime.ledger import RuntimeLedger
@@ -49,7 +61,7 @@ class Processor:
         self.singles.append(source.source_id)
         return "done"
 
-    def process_batch(self, sources, prepared, stop):
+    def process_batch(self, sources, prepared, stop, on_result, on_save_failure):
         self.batches.append([s.source_id for s in sources])
         if self.failure:
             raise self.failure()
@@ -71,7 +83,9 @@ class Processor:
                 for sid in ids - failed
             }
         )
-        return BatchResult(accepted, frozenset(ids if whole else failed), whole)
+        result = BatchResult(accepted, frozenset(ids if whole else failed), whole)
+        on_result(result)
+        return result
 
 
 class Scanner:
@@ -202,3 +216,71 @@ def test_limits_keep_batch_and_attempt_allowance(tmp_path: Path) -> None:
             p.attempts == 0 and p.contract_failures == 0
             for p in runtime.ledger.progress().values()
         )
+
+
+@pytest.mark.parametrize(
+    "error", [LlmError, Refusal, TransientError, OSError, ValueError]
+)
+def test_other_batch_errors_fall_back_without_repeating(tmp_path: Path, error) -> None:
+    processor = Processor()
+    processor.failure = error
+    runtime = make_runtime(
+        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+    )
+    for _ in range(3):
+        runtime._process_sources(threading.Event())
+    assert len(processor.batches) == 1
+    assert len(processor.singles) == 5
+    assert len(runtime.ledger.batch_fallback_ids()) == 5
+
+
+@pytest.mark.parametrize(
+    "error", [AuthenticationError, BudgetExceeded, InsufficientCredit]
+)
+def test_gate_errors_wait_without_repeating_batch(tmp_path: Path, error) -> None:
+    processor = Processor()
+    processor.failure = error
+    runtime = make_runtime(
+        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+    )
+    for _ in range(3):
+        runtime._process_sources(threading.Event())
+    assert len(processor.batches) == 1
+    assert processor.singles == []
+    assert runtime.ledger.counts() == {"waiting_llm": 5}
+
+
+def test_api_backend_does_not_batch(tmp_path: Path) -> None:
+    processor = Processor()
+    runtime = make_runtime(
+        tmp_path,
+        [Source(str(i), "call") for i in range(5)],
+        processor,
+        backend="anthropic",
+    )
+    runtime._process_sources(threading.Event())
+    assert processor.batches == []
+    assert len(processor.singles) == 5
+
+
+def test_daily_pause_resets_at_configured_timezone_boundary(tmp_path: Path) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    processor = Processor()
+    runtime = make_runtime(
+        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+    )
+    day = "2026-11-29"
+    runtime.ledger.record_batch_result(day, frozenset(), whole_failure=True)
+    runtime.ledger.record_batch_result(day, frozenset(), whole_failure=True)
+    runtime.clock = lambda: datetime(
+        2026, 11, 29, 23, 59, tzinfo=ZoneInfo("Asia/Seoul")
+    ).timestamp()
+    runtime._process_batches(runtime.feed.source_rows(), {}, threading.Event())
+    assert processor.batches == []
+    runtime.clock = lambda: datetime(
+        2026, 11, 30, 0, 0, tzinfo=ZoneInfo("Asia/Seoul")
+    ).timestamp()
+    runtime._process_batches(runtime.feed.source_rows(), {}, threading.Event())
+    assert len(processor.batches) == 1

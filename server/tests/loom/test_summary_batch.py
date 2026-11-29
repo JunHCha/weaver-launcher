@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 
 from weaver.context import ContextDictionary
@@ -188,7 +189,10 @@ def test_foreign_segment_is_rejected_for_its_source(tmp_path: Path) -> None:
     assert set(result.accepted) == {"b"}
 
 
-def test_identical_parser_segment_ids_cannot_cross_calls(tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_own_id", [False, True])
+def test_identical_parser_segment_ids_cannot_cross_calls(
+    tmp_path: Path, use_own_id: bool
+) -> None:
     from weaver.loom.call import GalaxyCallParser
     from weaver.schema import Source
 
@@ -217,8 +221,10 @@ def test_identical_parser_segment_ids_cannot_cross_calls(tmp_path: Path) -> None
             )
             self.items[0]["segments"] = [
                 {
-                    "segment_id": payload[1]["segments"][0]["segment_id"],
-                    "text": "배 관련 아주 특별한 결정 내용입니다",
+                    "segment_id": payload[0 if use_own_id else 1]["segments"][0][
+                        "segment_id"
+                    ],
+                    "text": "계좌를 당장 해지해 주세요",
                 }
             ]
             return schema.model_validate({"items": self.items})

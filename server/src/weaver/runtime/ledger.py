@@ -95,8 +95,24 @@ class RuntimeLedger:
             ).fetchone()
         return row is not None and row[0] >= 2
 
+    def mark_batch_fallback(self, source_id: str) -> None:
+        with self._connect() as db:
+            db.execute("INSERT OR IGNORE INTO batch_fallback VALUES (?)", (source_id,))
+
+    def clear_batch_fallback(self, source_ids: frozenset[str]) -> None:
+        with self._connect() as db:
+            db.executemany(
+                "DELETE FROM batch_fallback WHERE source_id=?",
+                [(sid,) for sid in source_ids],
+            )
+
     def record_batch_result(
-        self, day: str, failed: frozenset[str], *, whole_failure: bool
+        self,
+        day: str,
+        failed: frozenset[str],
+        *,
+        whole_failure: bool,
+        pending: frozenset[str] = frozenset(),
     ) -> None:
         """Atomically remember fallbacks and update the day's failure streak."""
         with self._connect() as db:
@@ -104,7 +120,7 @@ class RuntimeLedger:
             try:
                 db.executemany(
                     "INSERT OR IGNORE INTO batch_fallback VALUES (?)",
-                    [(source_id,) for source_id in failed],
+                    [(source_id,) for source_id in failed | pending],
                 )
                 db.execute(
                     "INSERT INTO batch_daily VALUES (?, ?) "

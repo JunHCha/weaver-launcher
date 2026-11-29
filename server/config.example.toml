@@ -37,6 +37,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 # CLI built-in/model-provided tools can still apply; this is not an OS read jail.
 # Raw prompts/responses are excluded from the ledger and INFO call summary.
 # Recovery batching threshold (0 disables) and maximum Sources per call (2–20).
+# Batch recovery applies to subscription CLI backends only.
 # batch_summary_min_backlog = 5
 # batch_summary_max_sources = 5
 # Daily call cap protecting the subscription allowance (integer >= 1):

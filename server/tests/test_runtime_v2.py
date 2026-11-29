@@ -25,10 +25,16 @@ def open_policy():
 
 
 @pytest.mark.parametrize(
-    ("count", "batch_calls", "bad_item"), [(5, 1, False), (5, 1, True), (37, 8, False)]
+    ("count", "batch_calls", "bad_item", "save_failure"),
+    [
+        (5, 1, False, False),
+        (5, 1, True, False),
+        (5, 1, False, True),
+        (37, 8, False, False),
+    ],
 )
 def test_batch_backlog_creates_one_review_per_source(
-    tmp_path, count, batch_calls, bad_item
+    tmp_path, count, batch_calls, bad_item, save_failure, monkeypatch
 ):
     import hashlib
     import json
@@ -66,10 +72,22 @@ def test_batch_backlog_creates_one_review_per_source(
             f'{key}_root = "{key}"'
             for key in ("sync", "archive", "vault", "state", "log")
         )
+        + '\n[llm]\nbackend = "claude_cli"\n'
     )
     config = load_config(config_file, init_directories=True)
     llm = BatchLlm()
     runtime = build_runtime(config, plugins=Plugins(client=llm, policy=open_policy()))
+    if save_failure:
+        drafts = runtime.processor.drafts
+        save = drafts.save_response
+        pending = [True]
+
+        def fail_once(*args, **kwargs):
+            if pending.pop() if pending else False:
+                raise OSError("synthetic")
+            return save(*args, **kwargs)
+
+        monkeypatch.setattr(drafts, "save_response", fail_once)
     for i in range(count):
         cap = "cap_" + str(i).zfill(26)
         data = f"합성 원문의 구별 가능한 내용 번호 {i:03d}입니다".encode()
@@ -95,14 +113,14 @@ def test_batch_backlog_creates_one_review_per_source(
         for path in config.courier.proposals.glob("*.json")
     ]
     assert llm.tasks == ["loom.summary_batch"] * batch_calls + (
-        ["loom.summary"] if bad_item else []
+        ["loom.summary"] if bad_item or save_failure else []
     )
     assert len(packages) == count
     assert len({package.source_id for package in packages}) == count
     assert {package.source_text for package in packages} == {
         f"합성 원문의 구별 가능한 내용 번호 {i:03d}입니다" for i in range(count)
     }
-    assert len(runtime.ledger.batch_fallback_ids()) == int(bad_item)
+    assert len(runtime.ledger.batch_fallback_ids()) == int(bad_item or save_failure)
 
 
 class FakeLlm:
