@@ -112,7 +112,9 @@ def test_card_uses_latest_thread_kind_and_distinct_source_metadata(
 ):
     h, headers = setup(tmp_path)
     monkeypatch.setattr(
-        ResultModel, "_channel", lambda self, sid: {SID: "통화", SRC_B: "공유"}.get(sid)
+        ResultModel,
+        "_channel",
+        lambda self, sid: {SID: "call", SRC_B: "share_text"}.get(sid),
     )
     monkeypatch.setattr(
         ResultModel,
@@ -131,8 +133,8 @@ def test_card_uses_latest_thread_kind_and_distinct_source_metadata(
     [card] = cards(h, headers)["items"]
     assert card["kind"] == "일정"
     assert card["occurred_at"] == "2026-11-20T01:00:00Z"
-    assert card["channel_counts"] == {"통화": 1, "공유": 1}
-    assert card["source_channels"] == {SID: "통화", SRC_B: "공유"}
+    assert card["channel_counts"] == {"call": 1, "share_text": 1}
+    assert card["source_channels"] == {SID: "call", SRC_B: "share_text"}
 
 
 def test_card_omits_unavailable_source_metadata(tmp_path):

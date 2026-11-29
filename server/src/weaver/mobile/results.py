@@ -213,18 +213,17 @@ class ResultModel:
         counterparts = list(
             dict.fromkeys(t.counterpart for t in group if t.counterpart)
         )
-        channels = list(
-            dict.fromkeys(
-                c for t in group if (c := self._channel(t.source_id)) is not None
-            )
-        )
         source_ids = list(dict.fromkeys(t.source_id for t in group))
         source_times = [
             (moment, source_id)
             for source_id in source_ids
             if (moment := self._source_time(source_id)) is not None
         ]
-        latest_source = max(source_times, default=None)
+        latest_source = (
+            max(source_times, default=None)
+            if len(source_times) == len(source_ids)
+            else None
+        )
         latest = max(group, key=lambda t: (t.occurred_at, t.seq))
         source_channels = {
             source_id: channel
@@ -251,7 +250,7 @@ class ResultModel:
             people=len(counterparts),
             sources=len({t.source_id for t in group}),
             counterparts=counterparts[:MAX_COUNTERPARTS],
-            channels=channels,
+            channels=list(dict.fromkeys(source_channels.values())),
             due=due.day.isoformat() if due else None,
             due_label=layout.due_label(due.day, today) if due else None,
             due_kind=due.kind if due else None,
