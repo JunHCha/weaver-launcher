@@ -246,6 +246,10 @@ def build_runtime(
         gate=gate,
         interval=interval,
         llm_backend=config.llm.backend,
+        batch_processor=processor,
+        batch_min_backlog=config.llm.batch_summary_min_backlog,
+        batch_max_sources=config.llm.batch_summary_max_sources,
+        timezone=config.time.zone,
         policy_held=backlog.pending,
         publisher=ObservationPublisher(
             fabric,

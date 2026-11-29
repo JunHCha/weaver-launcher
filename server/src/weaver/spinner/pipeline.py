@@ -359,6 +359,10 @@ class Spinner:
                 source, 0, "spin", partial(self._spin_locked, source, reprocess)
             )
 
+    def parse_for_batch(self, source: Source) -> Script:
+        """Read and parse locally without invoking a long-call reviser."""
+        return self._parse(source)
+
     def _spin_locked(self, source: Source, reprocess: bool) -> Script:
         if source.channel == "call":
             if "call" not in self._parsers:

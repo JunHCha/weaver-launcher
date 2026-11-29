@@ -4,13 +4,15 @@ import json
 import logging
 import threading
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
 from weaver.archive import ArchiveStore
 from weaver.fabric import Fabric, ThreadQuery
-from weaver.llm.policy import LlmPolicy, Provenance
+from weaver.llm.policy import LlmPolicy, PolicyBlocked, Provenance, provenance_scope
 from weaver.loom.summary import SummaryDrafts
+from weaver.loom.summary_batch import BatchResult, BatchSource, generate_batch
 from weaver.loom.summary_review import Prepared, SummaryReview
 from weaver.loom.summary_state import SummaryState
 from weaver.schema import Alert, EventSummary, ReviewPackage, Source, Thread, Verdict
@@ -214,6 +216,84 @@ class SummaryProcessor:
         if value.revision > 0:
             suffix += f" 정정 {value.revision}"
         return suffix
+
+    def prepare_batch(self, source: Source) -> BatchSource | None:
+        """Check eligibility locally without consuming an LLM call."""
+        if self.policy is None:
+            return None
+        try:
+            # Webex parsing records the private Space provenance used by policy.
+            script = self.spinner.parse_for_batch(source)
+            if len(script.text) > self.drafts.revision_threshold:
+                return None
+            if (
+                source.channel == "webex"
+                and self._correction_decision(source).action != "review"
+            ):
+                return None
+            with self.drafts.state.connect() as db:
+                rows = db.execute(
+                    "SELECT package FROM packages WHERE revision=1"
+                ).fetchall()
+            if any(
+                ReviewPackage.model_validate_json(raw).source_id == source.source_id
+                for (raw,) in rows
+            ):
+                return None
+            candidates = self.drafts.context.candidates(
+                script.text, source.hints.counterpart
+            )
+            with provenance_scope(
+                [source.source_id],
+                shared=any(entry.source != "contact" for entry in candidates),
+                requester=source.source_id,
+            ):
+                self.policy.prepare("", "")
+            return BatchSource(
+                source.source_id,
+                script.text,
+                source.hints.counterpart,
+                script if source.channel == "call" else None,
+            )
+        except (PolicyBlocked, ValueError, OSError):
+            return None
+
+    def process_batch(
+        self, sources: list[Source], prepared: list[BatchSource], stop: threading.Event
+    ) -> BatchResult:
+        if stop.is_set():
+            raise Interrupted()
+        result = generate_batch(self.drafts.llm, self.drafts.context, prepared)
+        if stop.is_set():
+            raise Interrupted()
+        for source, item in zip(sources, prepared, strict=True):
+            response = result.accepted.get(source.source_id)
+            if response is None:
+                continue
+            script = self.spinner.spin(source)
+            source_text = script.text
+            if item.call is not None:
+                source_text = self.drafts._apply_revision(
+                    script,
+                    response,
+                    partial(self.spinner.save_revised, source),
+                    source_text,
+                )
+            package, _ = self.drafts.save_response(
+                source.source_id,
+                source_text,
+                response,
+                source.hints.counterpart,
+                source_type=source.channel,
+                source_occurred_at=source.occurred_at or source.captured_at,
+                source_time_is_fallback=source.occurred_at is None,
+                title_suffix=self._review_suffix(source),
+            )
+            if self.progress is not None:
+                self.progress.observe_package(package)
+            if source.channel == "webex":
+                self._supersede(self._correction_decision(source), source)
+        return result
 
     def process(self, source: Source, stop: threading.Event) -> Outcome:
         if self.progress is not None:

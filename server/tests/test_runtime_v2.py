@@ -24,6 +24,75 @@ def open_policy():
     )
 
 
+def test_batch_backlog_creates_one_review_per_source(tmp_path):
+    import hashlib
+    import json
+
+    class BatchLlm(FakeLlm):
+        def __init__(self):
+            self.tasks = []
+
+        def generate_json(self, task, system, user, schema):
+            self.tasks.append(task)
+            assert task == "loom.summary_batch"
+            sources = json.loads(user)["sources"]
+            return schema.model_validate(
+                {
+                    "items": [
+                        {
+                            "source_id": source["source_id"],
+                            "script": source["script"],
+                            "body": "요약",
+                            "questions": [],
+                            "segments": [],
+                        }
+                        for source in sources
+                    ]
+                }
+            )
+
+    config_file = tmp_path / "server.toml"
+    config_file.write_text(
+        "\n".join(
+            f'{key}_root = "{key}"'
+            for key in ("sync", "archive", "vault", "state", "log")
+        )
+    )
+    config = load_config(config_file, init_directories=True)
+    llm = BatchLlm()
+    runtime = build_runtime(config, plugins=Plugins(client=llm, policy=open_policy()))
+    for i in range(5):
+        cap = "cap_" + str(i).zfill(26)
+        data = f"합성 원문 {i}".encode()
+        manifest = {
+            "schema_version": 1,
+            "capture_id": cap,
+            "kind": "text",
+            "channel": "share_text",
+            "captured_at": "2026-01-01T00:00:00Z",
+            "occurred_at": None,
+            "payload": cap + ".txt",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+            "hints": {"counterpart": "홍길동"},
+        }
+        (config.courier.outbox / manifest["payload"]).write_bytes(data)
+        (config.courier.outbox / (cap + ".json")).write_text(json.dumps(manifest))
+    runtime._tick(threading.Event())
+    from weaver.schema import ReviewPackage
+
+    packages = [
+        ReviewPackage.model_validate_json(path.read_bytes())
+        for path in config.courier.proposals.glob("*.json")
+    ]
+    assert llm.tasks == ["loom.summary_batch"]
+    assert len(packages) == 5
+    assert len({package.source_id for package in packages}) == 5
+    assert {package.source_text for package in packages} == {
+        f"합성 원문 {i}" for i in range(5)
+    }
+
+
 class FakeLlm:
     model = "fake"
 
