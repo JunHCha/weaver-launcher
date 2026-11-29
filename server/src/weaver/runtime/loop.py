@@ -505,6 +505,9 @@ class Runtime[S: HasSourceId]:
                         )
                     return completed | ids
                 except PolicyBlocked:
+                    logger.warning(
+                        "batch blocked count=%d reason=policy_blocked", len(ids)
+                    )
                     continue
                 except (LlmError, OSError, ValueError) as error:
                     day = (
@@ -518,6 +521,12 @@ class Runtime[S: HasSourceId]:
                         len(ids),
                         type(error).__name__,
                     )
+                    for sid in ids:
+                        logger.warning(
+                            "batch fallback source=%s reason=%s",
+                            sid,
+                            type(error).__name__,
+                        )
                     continue
                 self.ledger.clear_batch_fallback(frozenset(result.accepted))
                 for sid in result.accepted:

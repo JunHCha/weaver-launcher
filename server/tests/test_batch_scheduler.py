@@ -18,8 +18,9 @@ from weaver.llm.errors import (
     TransientError,
     UsageLimited,
 )
+from weaver.llm.policy import PolicyBlocked
 from weaver.loom.summary_batch import BatchItem, BatchResult, BatchSource
-from weaver.runtime.gate import LlmGate, LlmStatus
+from weaver.runtime.gate import LlmGate, LlmStatus, LlmUnavailable
 from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.loop import Runtime
 
@@ -235,7 +236,7 @@ def test_other_batch_errors_fall_back_without_repeating(tmp_path: Path, error) -
 
 
 @pytest.mark.parametrize(
-    "error", [AuthenticationError, BudgetExceeded, InsufficientCredit]
+    "error", [AuthenticationError, BudgetExceeded, InsufficientCredit, LlmUnavailable]
 )
 def test_gate_errors_wait_without_repeating_batch(tmp_path: Path, error) -> None:
     processor = Processor()
@@ -248,6 +249,21 @@ def test_gate_errors_wait_without_repeating_batch(tmp_path: Path, error) -> None
     assert len(processor.batches) == 1
     assert processor.singles == []
     assert runtime.ledger.counts() == {"waiting_llm": 5}
+
+
+def test_policy_blocked_at_batch_call_returns_to_individual_checks(
+    tmp_path: Path,
+) -> None:
+    processor = Processor()
+    processor.failure = PolicyBlocked
+    runtime = make_runtime(
+        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+    )
+    for _ in range(3):
+        runtime._process_sources(threading.Event())
+    assert len(processor.batches) == 1
+    assert len(processor.singles) == 5
+    assert not runtime.ledger.batch_fallback_ids()
 
 
 def test_api_backend_does_not_batch(tmp_path: Path) -> None:
