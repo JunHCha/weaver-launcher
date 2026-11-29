@@ -226,6 +226,21 @@ class AlertLedgerTest {
         }
     }
 
+    @Test fun confirmingAGroupOnlyClosesTheRevisionDisplayedAndQueuesConfirmation() {
+        InboxDatabase(app).use { db ->
+            val wiki = alert.copy(threadId = "wiki-overwrite", occurrences = 1)
+            db.receiveAlert(server, wiki, 1, device)
+            val displayed = InboxDatabase.AlertItem(wiki.alertId, wiki.packageId, wiki.threadId, wiki.message, wiki.createdAt, false, server, 1)
+            db.receiveAlert(server, wiki.copy(occurrences = 2, lastAt = "2026-11-29T12:00:00Z"), 2, device)
+            assertFalse(db.dismissAll(listOf(displayed), 3))
+            assertEquals(2, db.alertBodies(server).single().occurrences)
+            assertTrue(db.pendingSeen(server).isEmpty())
+            assertTrue(db.dismissAll(listOf(displayed.copy(occurrences = 2)), 4))
+            assertEquals(listOf(wiki.alertId to 2), db.pendingSeen(server))
+            assertTrue(db.alertBodies(server).isEmpty())
+        }
+    }
+
     @Test fun preparedButUnpostedNotificationIsNotMarkedPosted() {
         InboxDatabase(app).use { db ->
             reconcile(db, "tree")

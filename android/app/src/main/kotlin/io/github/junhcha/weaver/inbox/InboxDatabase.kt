@@ -122,7 +122,7 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
     )
     data class AlertItem(
         val alertId: String, val packageId: String, val threadId: String,
-        val message: String, val createdAt: String, val notified: Boolean, val serverId: String = "legacy", val occurrences: Int = 1,
+        val message: String, val createdAt: String, val notified: Boolean, val serverId: String = "legacy", val occurrences: Int = 1, val subjectTitle: String? = null, val lastAt: String? = null,
     )
 
     internal fun setting(key: String): String? = readableDatabase.rawQuery(
@@ -217,7 +217,13 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
         db.beginTransaction()
         try {
             var changed = false
-            items.forEach { changed = ledger().close(it.serverId, it.alertId, now) || changed }
+            items.forEach { item ->
+                val store = ledger()
+                if (store.version(item.serverId, item.alertId) == item.occurrences && store.close(item.serverId, item.alertId, now)) {
+                    store.queueSeen(item.serverId, item.alertId)
+                    changed = true
+                }
+            }
             db.setTransactionSuccessful()
             return changed
         } finally { db.endTransaction() }

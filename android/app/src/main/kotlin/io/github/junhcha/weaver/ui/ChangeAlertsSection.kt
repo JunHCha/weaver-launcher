@@ -47,7 +47,7 @@ internal data class ChangeAlertGroup(val items: List<InboxDatabase.AlertItem>, v
 }
 
 private fun alertInstant(alert: InboxDatabase.AlertItem): Instant? =
-    runCatching { OffsetDateTime.parse(alert.createdAt).toInstant() }.getOrNull()
+    runCatching { OffsetDateTime.parse(alert.lastAt ?: alert.createdAt).toInstant() }.getOrNull()
 
 /** An alert with an unreadable time is skipped, so one bad row cannot take down the now tab. */
 internal fun groupChangeAlerts(alerts: List<InboxDatabase.AlertItem>): List<ChangeAlertGroup> =
@@ -90,7 +90,8 @@ internal fun ChangeAlertsContent(groups: List<ChangeAlertGroup>, pages: List<Wik
                 else -> null
             }
             val time = group.latestAt.atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
-            val when_ = if (group.items.size > 1) "$time · ${group.items.size}회" else time
+            val count = group.items.sumOf { it.occurrences }
+            val when_ = if (count > 1) "$time · ${count}회" else time
             Surface(Modifier.fillMaxWidth(), color = WeaverTokens.surface, shape = RoundedCornerShape(WeaverTokens.number("radius.row").dp),
                 border = BorderStroke(1.dp, WeaverTokens.line)) {
                 Row(Modifier.fillMaxWidth().drawBehind { drawRect(WeaverTokens.indigo, size = Size(WeaverTokens.number("layout.kindBand").dp.toPx(), size.height)) },
@@ -100,16 +101,16 @@ internal fun ChangeAlertsContent(groups: List<ChangeAlertGroup>, pages: List<Wik
                         .padding(start = 15.dp, end = 8.dp, top = 9.dp, bottom = 9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         when {
                             page != null -> {
-                                Text(page.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(alert.subjectTitle ?: page.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(if (alert.threadId == "wiki-overwrite") "직접 수정한 내용이 되돌려졌어요. 고칠 내용은 피드백으로 보내 주세요." else "문서가 바뀌었어요. 내용을 확인해 주세요.", style = MaterialTheme.typography.bodySmall)
                             }
                             thread != null -> {
-                                Text(thread.content, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(alert.subjectTitle ?: thread.content, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val at = thread.scheduleAt?.atZone(ZoneId.systemDefault())?.format(DateTimeFormatter.ofPattern("M월 d일 HH:mm"))
                                 Text(if (at != null) "일정이 $at(으)로 바뀌었어요. 일정을 확인해 주세요." else "일정이 바뀌었어요. 일정을 확인해 주세요.", style = MaterialTheme.typography.bodySmall)
                             }
                             document != null -> {
-                                Text("확인할 문서", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(alert.subjectTitle ?: "확인할 문서", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text("삭제되었거나 아직 불러오지 못한 문서의 변경이에요. 확인하면 사라져요", style = MaterialTheme.typography.bodySmall)
                             }
                             else -> Text(alert.message, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
