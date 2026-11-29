@@ -181,7 +181,7 @@ internal fun SourceLog(
                         Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (filters.fromDay != null) PhoneChip("${filters.fromDay} – ${filters.throughDay} ×", true, { change(filters.copy(fromDay = null, throughDay = null)) })
+                        if (filters.fromDay != null) PhoneChip("${filters.fromDay.chipDay()} – ${filters.throughDay.chipDay()} ×", true, { change(filters.copy(fromDay = null, throughDay = null)) })
                         PhoneChip("전체", filters.sphere == null, { change(filters.copy(sphere = null)) }, Modifier.testTag("log-sphere-all"))
                         tree.filter { it.parent == null }.forEach { root ->
                             PhoneChip(root.label, filters.sphere == root.path, { change(filters.copy(sphere = root.path)) }, Modifier.testTag("log-sphere-${root.path}"))
@@ -364,3 +364,6 @@ private fun PickRow(label: String, on: Boolean, modifier: Modifier, onClick: () 
         if (on) Text("✓", color = WeaverTokens.indigo)
     }
 }
+
+/** "11/16" of an ISO day for the week filter chip; the text itself when it is not one. */
+private fun String?.chipDay(): String = this?.let { runCatching { LocalDate.parse(it).shortDate() }.getOrDefault(it) }.orEmpty()

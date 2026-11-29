@@ -128,7 +128,7 @@ class DocumentScreenTest {
         compose.onNodeWithTag("evidence-source-src_00000000000000000000000001")
             .assertTextContains("견적 회신\n장비 목록 수령\n현장 점검")
         compose.onNodeWithText("이 문장을 만든 Thread").assertIsDisplayed()
-        compose.onNodeWithText("원문 · 알 수 없음").assertIsDisplayed()
+        compose.onNodeWithText("원문 · 2026-11-11 알 수 없음 call").assertIsDisplayed()
         // The paired fixture server offers feedback, so the button opens the 피드백 tab (see FeedbackPaneTest).
         compose.waitUntil(10_000) { runCatching { compose.onNodeWithTag("evidence-feedback").assertIsEnabled() }.isSuccess }
     }
@@ -158,5 +158,11 @@ class DocumentScreenTest {
         server.offline = true
         compose.onNodeWithTag("doc-bullet-b1").performClick()
         awaitTag("evidence-unavailable")
+    }
+
+    @Test fun evidenceDayIsTheKoreanDayOfAUtcTimeFromTheServer() {
+        assertEquals("a Korean morning is still the same day", "2026-11-12", evidenceDay("2026-11-11T23:30:00Z"))
+        assertEquals("2026-11-12", evidenceDay("2026-11-12T09:00:00+09:00"))
+        assertEquals("2026-11-12", evidenceDay("2026-11-12"))
     }
 }

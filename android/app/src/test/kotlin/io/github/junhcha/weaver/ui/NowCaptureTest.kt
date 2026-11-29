@@ -26,12 +26,14 @@ class NowCaptureTest {
     fun expanded() = capture("expanded", true)
 
     private fun capture(name: String, expanded: Boolean) {
+        // A capture tool, not a test: it asserts nothing and runs only when WEAVER_NOW_CAPTURE_DIR is set.
+        org.junit.Assume.assumeTrue(System.getenv("WEAVER_NOW_CAPTURE_DIR") != null)
         compose.activity.setContent { Surface { ApprovalMockupGolden(expanded) } }
         compose.waitForIdle()
         val view = compose.activity.window.decorView
         val actual = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
         view.draw(android.graphics.Canvas(actual))
-        File(System.getenv("WEAVER_NOW_CAPTURE_DIR") ?: System.getProperty("java.io.tmpdir"), "weaver-now-$name.png").outputStream().use {
+        File(System.getenv("WEAVER_NOW_CAPTURE_DIR"), "weaver-now-$name.png").outputStream().use {
             actual.compress(Bitmap.CompressFormat.PNG, 100, it)
         }
     }

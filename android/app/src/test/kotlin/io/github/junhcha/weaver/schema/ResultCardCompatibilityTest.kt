@@ -35,4 +35,14 @@ class ResultCardCompatibilityTest {
         ))
         assertEquals("견적 회신", json.decodeFromJsonElement(LegacyResultCard.serializer(), expanded).headline)
     }
+
+    @Test fun currentClientDecodesTheServersSourceMetadataExactly() {
+        val fixture = File(requireNotNull(System.getProperty("weaver.mobileFixtureDir")), "results.json").readText()
+        val first = Json.parseToJsonElement(fixture).jsonObject.getValue("cases").jsonArray.first().jsonObject
+            .getValue("response").jsonObject.getValue("body").jsonObject.getValue("items").jsonArray.first()
+        val card = Json.decodeFromJsonElement(ResultCard.serializer(), first)
+        assertEquals("a UTC Z time as the server writes it", "2026-11-11T23:30:00Z", card.occurredAt)
+        assertEquals(mapOf("call" to 1L), card.channelCounts)
+        assertEquals(mapOf("src_00000000000000000000000001" to "call"), card.sourceChannels)
+    }
 }

@@ -52,7 +52,7 @@ fun EvidenceSheet(evidence: Evidence, onFeedback: (String) -> Unit, feedbackEnab
             ) {
                 Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     t.content?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
-                    Muted("${t.kind} · ${t.sourceLabel} · ${t.occurredAt.take(10)}")
+                    Muted("${t.kind} · ${t.sourceLabel} · ${evidenceDay(t.occurredAt)}")
                 }
             }
         }
@@ -69,7 +69,7 @@ fun EvidenceSheet(evidence: Evidence, onFeedback: (String) -> Unit, feedbackEnab
 internal fun EvidenceSourceBlock(s: io.github.junhcha.weaver.schema.EvidenceSource) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionHeading("원문 · ${s.label}")
-        Muted(listOfNotNull(s.channel, s.occurredAt?.take(10)).joinToString(" · ").ifEmpty { " " })
+        Muted(listOfNotNull(s.channel, s.occurredAt?.let(::evidenceDay)).joinToString(" · ").ifEmpty { " " })
         Surface(
             Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.testTag("evidence-source-${s.sourceId}"),
             shape = RoundedCornerShape(WeaverTokens.number("radius.card").dp), color = WeaverTokens.surface,
@@ -106,7 +106,7 @@ internal fun InlineEvidence(load: EvidenceLoad, onFeedback: (String) -> Unit, fe
             if (evidence.threads.isEmpty()) Muted("연결된 Thread가 없어요")
             evidence.threads.forEach { thread ->
                 thread.content?.let { Text("▪  $it", style = MaterialTheme.typography.bodyMedium) }
-                Muted("${thread.occurredAt.take(10)} · ${thread.sourceLabel}")
+                Muted("${evidenceDay(thread.occurredAt)} · ${thread.sourceLabel}")
             }
             if (feedbackEnabled) TextButton(onClick = { onFeedback(evidence.bulletId) },
                 Modifier.defaultMinSize(minHeight = 48.dp).testTag("evidence-feedback")) { Text("이 문장이 틀렸어요 → 피드백") }
@@ -126,3 +126,7 @@ internal fun EvidenceBottomSheet(load: EvidenceLoad, onFeedback: (String) -> Uni
         }
     }
 }
+
+/** The day of a server time in the phone's zone; the server sends UTC ("Z"), so cutting the text would show the day before in the Korean morning. */
+internal fun evidenceDay(timestamp: String, zone: java.time.ZoneId = io.github.junhcha.weaver.phone.SeoulZone): String =
+    runCatching { java.time.OffsetDateTime.parse(timestamp).toInstant().atZone(zone).toLocalDate().toString() }.getOrDefault(timestamp.take(10))

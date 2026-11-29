@@ -22,14 +22,17 @@ private val tasks = listOf(
     task("t4", "임시망 임시 계정 삭제", "가나식품 상무 메일 이관", "12/20"),
 )
 private fun card(id: String, title: String, bullets: List<String>, counterpart: String, due: String? = null,
-    time: String? = null, kind: String = "기록", count: Int = 1, day: String = "2026-11-20", shared: Int = 0) =
-    ResultCard(id, day, id, "회사", title, bullets, 1, (count + shared).toLong(), listOf(counterpart), listOf("통화"), null, due, null, emptyList(), LinkTarget(LinkKind.DOCUMENT, id, null, null), false,
-        occurredAt = time, kind = kind, channelCounts = mapOf("call" to count.toLong()),
-        sourceChannels = (1..count).associate { "$id-$it" to "call" } + (1..shared).associate { "$id-s$it" to "share_text" })
+    time: String? = null, kind: String = "기록", count: Int = 1, day: String = "2026-11-20", shared: Int = 0): ResultCard {
+    // Like the server: the counts are taken from the distinct sources (call sources first, then shared texts).
+    val sources = (1..count).associate { "$id-$it" to "call" } + (1..shared).associate { "$id-s$it" to "share_text" }
+    return ResultCard(id, day, id, "회사", title, bullets, 1, (count + shared).toLong(), listOf(counterpart), listOf("통화"), null, due, null, emptyList(), LinkTarget(LinkKind.DOCUMENT, id, null, null), false,
+        occurredAt = time, kind = kind, channelCounts = sources.values.groupingBy { it }.eachCount().mapValues { it.value.toLong() },
+        sourceChannels = sources)
+}
 private val today = listOf(
-    card("mail", "가나식품 상무 메일 이관", listOf("게스트망 접속 키 발급 약속 (10–15분 내)", "임시망 임시 계정 발급 · 12/20 만료"), "이나무", time = "2026-11-20T16:42:00+09:00", kind = "요청", count = 2),
-    card("family", "주말 가족 일정", listOf("21일 서준 방문", "지연: 10시 짐 맡김 → 11시 배"), "엄마", time = "2026-11-20T13:05:00+09:00", kind = "일정", shared = 1),
-    card("epk", "다라설비 유지보수 보류", listOf("확인·등록 요청 완료", "18일 점검 결과 미수신"), "가온", time = "2026-11-20T11:20:00+09:00", kind = "결정"),
+    card("mail", "가나식품 상무 메일 이관", listOf("게스트망 접속 키 발급 약속 (10–15분 내)", "임시망 임시 계정 발급 · 12/20 만료"), "이나무", time = "2026-11-20T07:42:00Z", kind = "요청", count = 2),
+    card("family", "주말 가족 일정", listOf("21일 서준 방문", "지연: 10시 짐 맡김 → 11시 배"), "엄마", time = "2026-11-20T04:05:00Z", kind = "일정", shared = 1),
+    card("epk", "다라설비 유지보수 보류", listOf("확인·등록 요청 완료", "18일 점검 결과 미수신"), "가온", time = "2026-11-20T02:20:00Z", kind = "결정"),
 )
 private val around = listOf(
     card("week-family", "지연 짐 맡기기 · 배 출발", emptyList(), "주말 가족 일정", "내일", kind = "일정", day = "2026-11-21"),
@@ -57,7 +60,7 @@ private val document = DocumentView(
 )
 
 private val evidence = Evidence("mail", "b1", "상무 M365 계정 미이관 → 기존 메일 접근 불가",
-    listOf(EvidenceThread("thread-1", "기록", "상무 M365 계정 미이관 · 기존 메일 접근 불가", "2026-11-20T14:10:00+09:00", "src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "이나무 통화")),
+    listOf(EvidenceThread("thread-1", "기록", "상무 M365 계정 미이관 · 기존 메일 접근 불가", "2026-11-19T23:10:00Z", "src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "이나무 통화")),
     listOf(EvidenceSource("src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "이나무 통화", "call", "2026-11-20T14:10:00+09:00", "상무님이 가나식품에서 오셨는데 M365 계정이 아직 이관이 안 돼서 예전 메일을 못 보세요. 그래서 예전 PC에서...", false)))
 
 @Composable
