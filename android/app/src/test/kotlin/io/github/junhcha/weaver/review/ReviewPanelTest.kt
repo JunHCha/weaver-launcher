@@ -87,6 +87,25 @@ class ReviewPanelTest {
         }
     }
 
+    @Test fun cachedReviewIsVisibleWhileCourierHoldsLock() {
+        val (context, p) = prepare()
+        runBlocking { io.github.junhcha.weaver.approval.ApprovalAdapter(context).snapshot() }
+        val acquired = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val holder = thread {
+            synchronized(CourierRuntime.lock) { acquired.countDown(); release.await() }
+        }
+        assertTrue(acquired.await(5, TimeUnit.SECONDS))
+        try {
+            render { ReviewPanel(p.packageId) {} }
+            compose.waitForIdle()
+            compose.onNodeWithTag("review-reject").assertExists().assertIsNotEnabled()
+        } finally {
+            release.countDown()
+            holder.join(5_000)
+        }
+    }
+
     @Test fun freeformAnswersAndFeedbackAreSubmittedTogether() {
         val (context, p) = prepare { it.copy(sourceText = "전체 원문", questions = listOf(
             Question("언제 만나나요?", "이유", listOf("오늘", "내일", "모레"), "다음 주 목요일에 만나요"))) }

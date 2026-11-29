@@ -33,6 +33,16 @@ fun ReviewPanel(
     val context = LocalContext.current.applicationContext
     val adapter = remember(context) { ApprovalAdapter(context) }
     val scope = rememberCoroutineScope()
+    val started = remember(id) { android.os.SystemClock.elapsedRealtime() }
+    val cached = remember(id) { ApprovalAdapter.cachedReview(id) }
+    var loggedFirstDraw by remember(id) { mutableStateOf(false) }
+    androidx.compose.runtime.SideEffect {
+        if (!loggedFirstDraw) {
+            loggedFirstDraw = true
+            if (io.github.junhcha.weaver.BuildConfig.DEBUG) android.util.Log.d("WeaverApproval",
+                "ReviewPanel firstDrawMs=${android.os.SystemClock.elapsedRealtime() - started} cached=${cached != null}")
+        }
+    }
     val changes by adapter.changes.collectAsState()
     var snapshot by rememberSaveable(id, key = "review-snapshot") { mutableStateOf<String?>(null) }
     val pinned = remember(snapshot) { snapshot?.let { runCatching { WeaverCodec.json.decodeFromString<ReviewPackage>(it) }.getOrNull() } }
@@ -51,9 +61,13 @@ fun ReviewPanel(
         } while (isActive)
     }
     val fresh = state
-    val p = pinned
-    if (p == null) { Text(error ?: "불러오는 중"); return }
-    val document = fresh?.document?.withPinnedReview(p) ?: run { Text(error ?: "불러오는 중"); return }
+    val p = pinned ?: cached?.document?.review
+    if (p == null) {
+        val row = ApprovalAdapter.snapshots.value.rows.firstOrNull { it.packageId == id }
+        Column { row?.let { Text(it.title); if (it.meta.isNotEmpty()) Text(it.meta) }; Text(error ?: "불러오는 중") }
+        return
+    }
+    val document = (fresh?.document ?: cached?.document)?.withPinnedReview(p) ?: run { Text(error ?: "불러오는 중"); return }
     val enabled = !busy && fresh?.document?.review == p && fresh.record == null && fresh.pending == null
     fun command(block: suspend () -> Unit) {
         if (busy) return

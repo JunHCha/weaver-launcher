@@ -1,3 +1,4 @@
+/** Approval rows stay visible across refresh and re-entry, including when Courier is busy. */
 package io.github.junhcha.weaver.ui
 
 import android.content.Context
@@ -154,20 +155,38 @@ class ApprovalSectionTest {
         }
     }
 
-    @Test fun thirtyEightApprovalsLoadWithinBound() {
+    @Test fun cachedPreviewChangesWhenRevisionChanges() {
         val (context, first) = prepare()
+        val adapter = io.github.junhcha.weaver.approval.ApprovalAdapter(context)
+        kotlinx.coroutines.runBlocking { adapter.snapshot() }
+        assertEquals(first, io.github.junhcha.weaver.approval.ApprovalAdapter.cachedReview(first.packageId)?.document?.review)
+        val second = first.copy(revision = first.revision + 1, title = "새 문서")
         val tree = context.getSharedPreferences("courier", Context.MODE_PRIVATE).getString("tree", "")!!
         val folder = SafCourierFolder(context.contentResolver, android.net.Uri.parse(tree))
-        val packages = (0 until 38).map { index -> first.copy(packageId = first.packageId + "-" + index) }
-        packages.forEach { p -> folder.publish("proposals", "${p.packageId}.r${p.revision}.json") {
-            it.write(WeaverCodec.encode(p).toByteArray())
-        } }
-        InboxDatabase(context).use { it.reconcile(packages, emptyList(), emptySet(), 2L, tree, false) }
-        val started = System.nanoTime()
-        val snapshot = kotlinx.coroutines.runBlocking { io.github.junhcha.weaver.approval.ApprovalAdapter(context).snapshot() }
-        val elapsedMs = (System.nanoTime() - started) / 1_000_000
-        assertEquals(38, snapshot.rows.size)
-        assertTrue("38 approvals took ${elapsedMs}ms", elapsedMs < 10_000)
+        folder.publish("proposals", "${second.packageId}.r${second.revision}.json") { it.write(WeaverCodec.encode(second).toByteArray()) }
+        InboxDatabase(context).use { it.reconcile(listOf(second), emptyList(), emptySet(), 2L, tree, false) }
+        kotlinx.coroutines.runBlocking { adapter.snapshot() }
+        assertEquals(second, io.github.junhcha.weaver.approval.ApprovalAdapter.cachedReview(first.packageId)?.document?.review)
+    }
+
+    @Test fun thirtyEightApprovalsLoadWithinBound() {
+        val (context, first) = prepare()
+        val prefs = context.getSharedPreferences("transport", Context.MODE_PRIVATE)
+        prefs.edit().putString("token", "fixture").putString("server_id", "test-approval")
+            .putString("route.review", "HTTP").commit()
+        try {
+            val folder = io.github.junhcha.weaver.transport.TransportRuntime.spool(context)
+            val packages = listOf(first) + (1 until 38).map { index -> first.copy(packageId = first.packageId + "-" + index) }
+            packages.forEach { p -> folder.put("proposals", "${p.packageId}.r${p.revision}.json", WeaverCodec.encode(p).toByteArray()) }
+            InboxDatabase(context).use { it.reconcile(packages, emptyList(), emptySet(), 2L, folder.identity, false) }
+            val started = System.nanoTime()
+            val snapshot = kotlinx.coroutines.runBlocking { io.github.junhcha.weaver.approval.ApprovalAdapter(context).snapshot() }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            assertEquals(38, snapshot.rows.size)
+            assertTrue(snapshot.rows.all { it.readable })
+            println("WeaverApproval 38 HTTP approvals snapshot=${elapsedMs}ms")
+            assertTrue("38 approvals took ${elapsedMs}ms", elapsedMs < 10_000)
+        } finally { prefs.edit().clear().commit() }
     }
 
     @Test fun tapOpensReview() {
