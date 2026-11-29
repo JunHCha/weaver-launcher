@@ -283,13 +283,26 @@ class NowControllerTest {
         val entry = raw.getValue("recent").jsonArray.first().jsonObject
         val thread = entry.getValue("thread").jsonObject
         val due = JsonObject(entry.toMutableMap().apply {
-            put("thread", JsonObject(thread.toMutableMap().apply { put("effective_deadline", JsonPrimitive("2026-11-24T12:00:00+09:00")) }))
+            put("thread", JsonObject(thread.toMutableMap().apply { put("effective_deadline", JsonPrimitive("2026-11-23T15:30:00Z")) }))
             put("due_kind", JsonPrimitive("deadline"))
         })
-        change("overdue" to JsonArray(listOf(due)), "recent" to JsonArray(emptyList()))
+        change("timezone" to JsonPrimitive("Asia/Seoul"), "overdue" to JsonArray(listOf(due)), "recent" to JsonArray(emptyList()))
         val controller = controller(); controller.refresh()
         assertTrue(controller.online)
         assertEquals(LocalDate.parse("2026-11-24"), controller.visible()!!.overdue.single().thread.deadline)
+    }
+
+    @Test fun entryBeyondHeadRejectsSnapshotAndKeepsCache() = runBlocking {
+        val controller = controller(); controller.refresh()
+        val cached = controller.snapshot!!
+        editThread { JsonObject(it.toMutableMap().apply {
+            put("seq", JsonPrimitive(cached.head + 1)); put("revision", JsonPrimitive(cached.head + 1))
+        }) }
+        controller.refresh()
+        assertFalse(controller.online)
+        assertEquals("now_unavailable", controller.problem)
+        assertEquals(cached, controller.snapshot)
+        assertEquals(cached, NowSnapshot.parse(store.snapshot(server)!!))
     }
 
     @Test fun pendingBodySurvivesDatabaseReopenAndDuplicateKeyCannotReplaceIt() = runBlocking {

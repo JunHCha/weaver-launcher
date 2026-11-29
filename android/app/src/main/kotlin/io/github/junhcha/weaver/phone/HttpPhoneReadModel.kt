@@ -10,6 +10,7 @@ import java.io.FileOutputStream
 import java.time.Instant
 import java.time.LocalDate
 import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +39,7 @@ class HttpPhoneReadModel(
     /** Reports stable fetch/parse codes and skipped row counts; a clean snapshot reports null. */
     private val onProblem: (String?) -> Unit = {},
     private val onWikiProblem: (String?) -> Unit = {},
+    private val serverZone: () -> ZoneId = { SeoulZone },
 ) : PhoneReadModel {
     @Volatile override var offlineSince: Instant? = null
         private set
@@ -118,7 +120,8 @@ class HttpPhoneReadModel(
         val invalid = java.util.concurrent.atomic.AtomicInteger()
         val invalidTags = java.util.concurrent.atomic.AtomicInteger()
         val invalidPages = java.util.concurrent.atomic.AtomicInteger()
-        val snapshot = parse(root, unknown, invalid, invalidTags, invalidPages)
+        val zone = root.str("timezone")?.let(ZoneId::of) ?: serverZone()
+        val snapshot = parse(root, unknown, invalid, invalidTags, invalidPages, zone)
         val codes = listOf("unknown_thread_kind" to unknown, "invalid_thread" to invalid,
             "invalid_tag" to invalidTags, "invalid_wiki_page" to invalidPages)
             .filter { it.second.get() > 0 }.joinToString(",") { "${it.first}:${it.second.get()}" }
@@ -134,6 +137,7 @@ class HttpPhoneReadModel(
             put("tags", JsonArray(client.tags()))
             put("wiki", all(client::wikiPages))
             put("fetched_at", now().toString())
+            put("timezone", serverZone().id)
         }
     }
 
@@ -156,10 +160,11 @@ class HttpPhoneReadModel(
             invalid: java.util.concurrent.atomic.AtomicInteger = java.util.concurrent.atomic.AtomicInteger(),
             invalidTags: java.util.concurrent.atomic.AtomicInteger = java.util.concurrent.atomic.AtomicInteger(),
             invalidPages: java.util.concurrent.atomic.AtomicInteger = java.util.concurrent.atomic.AtomicInteger(),
+            zone: ZoneId = SeoulZone,
         ): PhoneSnapshot = PhoneSnapshot(
             // A row the phone cannot understand is skipped but counted, so the connection card can say so.
             threads = root["threads"]!!.jsonArray.mapNotNull {
-                try { thread(it.jsonObject) } catch (_: UnknownKind) { unknown.incrementAndGet(); null }
+                try { thread(it.jsonObject, zone) } catch (_: UnknownKind) { unknown.incrementAndGet(); null }
                 catch (_: Exception) { invalid.incrementAndGet(); null }
             },
             tags = root["tags"]!!.jsonArray.mapNotNull {
@@ -192,7 +197,7 @@ class HttpPhoneReadModel(
          * `/read/threads` item: the web Thread plus the server's `presentation`, `open`, `retracted`, `effective_deadline`,
          * `effective_schedule` (an object), `mentions` and the display `source`. Taken as given, never recomputed.
          */
-        fun thread(o: JsonObject): PhoneThread {
+        fun thread(o: JsonObject, zone: ZoneId = SeoulZone): PhoneThread {
             val field = o.str("field")
             val correction = (o["correction"] as? JsonObject)?.let {
                 TagCorrection(it.str("target")!!, it.strings("add"), it.strings("remove"))
@@ -210,7 +215,7 @@ class HttpPhoneReadModel(
                 counterpart = o.str("counterpart"),
                 tags = o.strings("tags"),
                 direction = when (o.str("direction")) { "받음" -> Direction.RECEIVED; "보냄" -> Direction.SENT; else -> null },
-                deadline = deadline?.let(::parseDeadline),
+                deadline = deadline?.let { parseDeadline(it, zone) },
                 scheduleAt = schedule?.str("start")?.let { runCatching { Instant.parse(it) }.getOrNull() },
                 field = field,
                 presentation = when (o.str("presentation")) { "fact" -> Presentation.FACT; "history" -> Presentation.HISTORY; else -> null },
@@ -247,6 +252,6 @@ class HttpPhoneReadModel(
     }
 }
 
-/** A deadline keeps the calendar date written in its own offset, without converting zones. */
-internal fun parseDeadline(value: String): LocalDate =
-    runCatching { LocalDate.parse(value) }.getOrElse { OffsetDateTime.parse(value).toLocalDate() }
+/** Timestamp deadlines use the server calendar day; date-only deadlines remain unchanged. */
+internal fun parseDeadline(value: String, zone: ZoneId): LocalDate =
+    runCatching { LocalDate.parse(value) }.getOrElse { OffsetDateTime.parse(value).atZoneSameInstant(zone).toLocalDate() }

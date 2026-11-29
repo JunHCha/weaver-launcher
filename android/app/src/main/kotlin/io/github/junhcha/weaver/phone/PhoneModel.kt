@@ -159,6 +159,7 @@ object PhoneReadModels {
                 java.io.File(io.github.junhcha.weaver.storage.AppStorage.exchangeDir(app), "http/phone-snapshot-${settings.serverId}.json"),
                 onProblem = { code -> settings.lastReadError = code },
                 onWikiProblem = { code -> settings.lastWikiError = code },
+                serverZone = { nowController?.snapshot?.zone ?: SeoulZone },
             )
             if (!settings.paired) { results = null; doneStore = null; resultsServer = null }
             else if (resultsServer != settings.serverId) {
@@ -175,8 +176,8 @@ object PhoneReadModels {
             else if (nowController?.server != settings.serverId) nowController = NowController(
                 settings.serverId!!, { io.github.junhcha.weaver.transport.TransportRuntime.api(app) }, nowStore,
             )
-            val result = current.snapshot()
             nowController?.refresh()
+            val result = current.snapshot()
             result
         }
     }

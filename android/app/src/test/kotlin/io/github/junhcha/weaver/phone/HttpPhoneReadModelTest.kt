@@ -51,6 +51,19 @@ class HttpPhoneReadModelTest {
         assertEquals("the list has no body; it is fetched when the page opens", "", page.body)
     }
 
+    @Test fun timestampDeadlineUsesServerCalendarDay() = runBlocking {
+        server.serveDerived(pages[0]) { body ->
+            val root = body.jsonObject
+            val items = (root["items"] as JsonArray).toMutableList()
+            items[0] = JsonObject(items[0].jsonObject.toMutableMap().also {
+                it["effective_deadline"] = JsonPrimitive("2026-11-23T15:30:00Z")
+            })
+            JsonObject(root.toMutableMap().also { it["items"] = JsonArray(items) })
+        }
+        server.serve(pages[1], pages[2], "read.tags", "wiki.list")
+        assertEquals(LocalDate.parse("2026-11-24"), model().snapshot().threads.first { it.id == "t1" }.deadline)
+    }
+
     @Test fun requestAmendmentAndRevisionArePreservedFromTheServer() = runBlocking {
         server.serveDerived(pages[0]) { body ->
             val root = body.jsonObject

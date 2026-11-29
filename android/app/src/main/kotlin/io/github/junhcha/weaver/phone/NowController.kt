@@ -31,27 +31,32 @@ data class NowSnapshot(val head: Long, val epoch: String, val zone: ZoneId, val 
             LocalDate.parse(root.getValue("today").jsonPrimitive.content)
             var skipped = 0
             fun entries(key: String) = root.getValue(key).jsonArray.mapNotNull { item ->
-              try {
-                val entry = item.jsonObject
-                val raw = entry.getValue("thread").jsonObject
-                val thread = HttpPhoneReadModel.thread(raw)
-                require(thread.seq in 1..head && raw.getValue("revision").jsonPrimitive.long == thread.revision && thread.revision in thread.seq..head)
-                require(raw.getValue("content").jsonPrimitive.isString)
-                require(thread.open != null && thread.retracted != null && thread.presentation != null)
-                raw.getValue("effective_deadline").let { if (it != JsonNull) parseDeadline(it.jsonPrimitive.content) }
-                raw.getValue("effective_schedule").let { if (it != JsonNull) Instant.parse(it.jsonObject.getValue("start").jsonPrimitive.content) }
-                val kind = when (entry.getValue("due_kind")) {
-                    JsonNull -> null
-                    JsonPrimitive("deadline") -> DueKind.DEADLINE
-                    JsonPrimitive("schedule") -> DueKind.SCHEDULE
-                    else -> error("invalid_due_kind")
+                val parsed = try {
+                    val entry = item.jsonObject
+                    val raw = entry.getValue("thread").jsonObject
+                    val thread = HttpPhoneReadModel.thread(raw, zone)
+                    val revision = raw.getValue("revision").jsonPrimitive.long
+                    require(raw.getValue("content").jsonPrimitive.isString)
+                    require(thread.open != null && thread.retracted != null && thread.presentation != null)
+                    raw.getValue("effective_deadline").let { if (it != JsonNull) parseDeadline(it.jsonPrimitive.content, zone) }
+                    raw.getValue("effective_schedule").let { if (it != JsonNull) Instant.parse(it.jsonObject.getValue("start").jsonPrimitive.content) }
+                    val kind = when (entry.getValue("due_kind")) {
+                        JsonNull -> null
+                        JsonPrimitive("deadline") -> DueKind.DEADLINE
+                        JsonPrimitive("schedule") -> DueKind.SCHEDULE
+                        else -> error("invalid_due_kind")
+                    }
+                    NowEntry(thread, kind) to revision
+                } catch (error: Exception) {
+                    skipped++
+                    Log.w("NowSnapshot", "Skipping invalid $key entry: ${error.javaClass.simpleName}")
+                    null
                 }
-                NowEntry(thread, kind)
-              } catch (error: Exception) {
-                skipped++
-                Log.w("NowSnapshot", "Skipping invalid $key entry: ${error.javaClass.simpleName}")
-                null
-              }
+                parsed?.let { (entry, revision) ->
+                    val thread = entry.thread
+                    require(thread.seq in 1..head && revision == thread.revision && revision in thread.seq..head)
+                    entry
+                }
             }
             val view = NowView(entries("overdue"), entries("due_today"), entries("recent"))
             return NowSnapshot(head, epoch, zone, generated, view, skipped)

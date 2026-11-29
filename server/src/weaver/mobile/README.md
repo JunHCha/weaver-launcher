@@ -30,7 +30,7 @@ uv run --project server pytest server/tests/mobile            # 이후에는 비
 ## 공통 규칙
 
 - **시간**: 응답의 모든 datetime은 UTC이며 `Z`로 끝난다(`2026-11-05T00:00:00Z`). 순간은 보존되고 현지 오프셋은
-  남기지 않는다(일정의 `timezone` 필드는 별도). 마감(`effective_deadline`, deadline `value`)은 `YYYY-MM-DD` 또는 오프셋이 있는 ISO 시각이다.
+  남기지 않는다(일정의 `timezone` 필드는 별도). 마감(`effective_deadline`, deadline `value`)은 `YYYY-MM-DD` 또는 UTC `Z` 시각이다.
   Wiki `frontmatter` 값은 문서 내용이므로 변환하지 않는다.
 - **목록**: 모든 목록 응답은 `{items, next_cursor: string|null}`이고 마지막 페이지의 `next_cursor`는 `null`이다.
   `cursor`는 불투명 문자열이다. 한 번에 주는 목록(`reviews`, `actions`, `tags`, `timeline`, `dictionary`,
@@ -218,7 +218,7 @@ wiki.sqlite3)을 일시적으로 읽지 못하면 그 kind는 갱신을 건너�
 
 - `GET /read/threads?cursor&limit(≤500, 기본 500)` → `{items:[Thread], next_cursor, head}`. seq 순이고
   `cursor`는 불투명하다. Thread는 도메인 Thread 필드에 다음을 더한다: `presentation`(`fact|history`), `open`(미결 요청),
-  `retracted`, `effective_deadline`(날짜 또는 오프셋이 있는 ISO 시각|null), `effective_schedule`(객체|null, 폰이 객체를 읽는다),
+  `retracted`, `effective_deadline`(날짜 또는 UTC `Z` 시각|null), `effective_schedule`(객체|null, 폰이 객체를 읽는다),
   `mentions`(사람·조직 태그 중 counterpart가 아닌 것), `source`(표시 라벨: 통화/카카오는 상대 이름, 음성은 "메모",
   공유는 "공유 텍스트", 보관본이 없으면 "알 수 없음"). `counterpart`·`tags`는 사전의 정식 이름과 태그정정을
   반영한 유효 값이다. 값은 요청 시점의 전체 스냅샷으로 계산하고, 데이터베이스가 바뀔 때까지 같은 스냅샷을 쓰므로
