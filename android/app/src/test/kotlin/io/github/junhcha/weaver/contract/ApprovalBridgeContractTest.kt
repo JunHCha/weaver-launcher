@@ -3,6 +3,7 @@ package io.github.junhcha.weaver.contract
 import io.github.junhcha.weaver.ui.ApprovalBridge
 import io.github.junhcha.weaver.ui.ApprovalCommand
 import io.github.junhcha.weaver.ui.ApprovalPanelPort
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -65,4 +66,22 @@ class ApprovalBridgeContractTest {
         assertEquals("COMMAND_FAILED",reply["error"]!!.jsonObject["code"]!!.jsonPrimitive.content)
         assertFalse(reply.toString().contains("token"))
     }
+    @Test fun cancellation_propagates_and_does_not_cache_a_failure_reply() = runBlocking {
+        var cancelled = true
+        val cancellable = ApprovalBridge("screen-1", object : ApprovalPanelPort {
+            override suspend fun snapshot(): JsonObject {
+                if (cancelled) throw CancellationException("cancelled")
+                return buildJsonObject { put("ready", true) }
+            }
+            override suspend fun execute(command: ApprovalCommand) = buildJsonObject {}
+        })
+        val raw = message("ready")
+        try {
+            cancellable.receive(raw)
+            fail("Cancellation must propagate")
+        } catch (_: CancellationException) { }
+        cancelled = false
+        assertTrue(Json.parseToJsonElement(cancellable.receive(raw)).jsonObject.getValue("ok").jsonPrimitive.boolean)
+    }
+
 }

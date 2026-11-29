@@ -15,6 +15,7 @@ import io.github.junhcha.weaver.BuildConfig
 import io.github.junhcha.weaver.approval.ApprovalAdapter
 import java.time.ZoneId
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
@@ -53,13 +54,14 @@ internal fun ApprovalRenderer(onReview: (String) -> Unit, counterparts: Map<Stri
     } }
     var snapshot by remember(port) { mutableStateOf<JsonObject?>(null) }
     LaunchedEffect(port, changes, refresh, web) {
-        if (web) runCatching { port.snapshot() }.onSuccess { snapshot = it }.onFailure { failed = true }
+        if (web) runCatching { port.snapshot() }.onFailure { if (it is CancellationException) throw it }.onSuccess { snapshot = it }.onFailure { failed = true }
     }
     LaunchedEffect(port, changes, refresh, web) {
         if (web) runCatching { adapter.snapshot(counterparts, zone).rows.mapNotNull { it.pendingReject } }
-            .getOrDefault(emptyList()).forEach { pending -> launch {
+            .onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList()).forEach { pending -> launch {
                 delay((pending.fireAt - System.currentTimeMillis()).coerceAtLeast(0))
                 runCatching { adapter.flushDueRejects(maxOf(System.currentTimeMillis(), pending.fireAt)) }
+                    .onFailure { if (it is CancellationException) throw it }
                 refresh++
             } }
     }

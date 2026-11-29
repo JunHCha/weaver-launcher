@@ -1,5 +1,6 @@
 package io.github.junhcha.weaver.ui
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
 
 /** The sole connection to the shared native approval presenter. No transport credentials cross it. */
@@ -43,6 +44,8 @@ class ApprovalBridge(val screenInstanceId: String, private val port: ApprovalPan
         val reply = try {
             val result = if (type == "ready" || type == "getApprovals") port.snapshot() else port.execute(ApprovalCommand(type, payload))
             response(requestId, true, result)
+        } catch (cancel: CancellationException) {
+            throw cancel
         } catch (_: Exception) {
             error("COMMAND_FAILED") // No raw exception, body, path, URL or credential in JS.
         }
