@@ -80,11 +80,19 @@ fun ApprovalSection(onReview: (String) -> Unit, counterparts: Map<String, String
     val scope = rememberCoroutineScope()
     val adapter = remember(context) { io.github.junhcha.weaver.approval.ApprovalAdapter(context) }
     val changes by adapter.changes.collectAsState()
-    var rows by remember { mutableStateOf(emptyList<ApprovalRow>()) }
+    val snapshot by io.github.junhcha.weaver.approval.ApprovalAdapter.snapshots.collectAsState()
+    val rows = snapshot.rows
+    androidx.compose.runtime.SideEffect {
+        if (io.github.junhcha.weaver.BuildConfig.DEBUG) android.util.Log.d("WeaverApproval", "ApprovalSection recomposed")
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        if (io.github.junhcha.weaver.BuildConfig.DEBUG) android.util.Log.d("WeaverApproval", "ApprovalSection entered composition")
+        onDispose { if (io.github.junhcha.weaver.BuildConfig.DEBUG) android.util.Log.d("WeaverApproval", "ApprovalSection left composition") }
+    }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(changes, counterparts, zone) {
         runCatching { adapter.snapshot(counterparts, zone) }
-            .onSuccess { rows = it.rows; error = null }.onFailure { error = "승인 목록을 읽을 수 없습니다" }
+            .onSuccess { error = null }.onFailure { error = "목록을 새로 읽지 못했어요" }
     }
     val pending = rows.mapNotNull { it.pendingReject }
     LaunchedEffect(pending) {

@@ -14,13 +14,31 @@ import java.util.concurrent.TimeUnit
 /** IO entry points; serializes UI actions and WorkManager with Courier's process lock. */
 object ReviewRuntime {
     private fun store(context: Context) = ReviewStore(File(AppStorage.exchangeDir(context), "reviews"))
+    private fun reviewFolder(context: Context): CourierFolder {
+        val settings = io.github.junhcha.weaver.transport.TransportRuntime.settings(context)
+        return if (settings.route(io.github.junhcha.weaver.transport.TransportFeature.VERDICT) ==
+            io.github.junhcha.weaver.transport.TransportRoute.HTTP)
+            io.github.junhcha.weaver.transport.TransportRuntime.spool(context, settings)
+        else CourierRuntime.routed(context)
+    }
     fun records(context: Context): List<ReviewRecord> = synchronized(CourierRuntime.lock) { store(context).records() }
     fun open(context: Context, id: String): ReviewPackage = synchronized(CourierRuntime.lock) {
-        val p = store(context).latest(CourierRuntime.routed(context), id)
-        val known = InboxRuntime.reviews(context).firstOrNull { it.packageId == id }
+        val fileStart = android.os.SystemClock.elapsedRealtime()
+        val p = store(context).latest(reviewFolder(context), id)
+        val inboxStart = android.os.SystemClock.elapsedRealtime()
+        val known = InboxRuntime.review(context, id)
+        val end = android.os.SystemClock.elapsedRealtime()
+        if (io.github.junhcha.weaver.BuildConfig.DEBUG) android.util.Log.d("WeaverApproval",
+            "open localFileMs=${inboxStart - fileStart} inboxItemMs=${end - inboxStart}")
         check(known == null || p.revision >= known.revision) { "최신 revision의 동기화를 기다리세요" }
         p
     }
+    private val inboxCache = InboxPackageCache()
+
+    /** One folder listing and one inbox query for the entire approval projection. Caller holds the process lock. */
+    fun openForInbox(context: Context, items: List<io.github.junhcha.weaver.inbox.InboxDatabase.ReviewItem>): Map<String, ReviewPackage?> =
+        inboxCache.open(reviewFolder(context), store(context), items, context.filesDir.absolutePath)
+
     fun submit(context: Context, p: ReviewPackage, verdict: Verdict) = synchronized(CourierRuntime.lock) {
         check(open(context, p.packageId) == p) { "새 revision이 도착했습니다. 다시 확인하세요" }
         store(context).queue(CourierRuntime.routed(context), p, verdict)

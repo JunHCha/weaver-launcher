@@ -237,6 +237,12 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
             c.getInt(4) == 1, c.getLong(5)))
     } }
 
+    fun review(packageId: String): ReviewItem? = readableDatabase.rawQuery(
+        """SELECT package_id, revision, summary, stage, revised, notified_revision FROM reviews
+            WHERE state='$ACTIVE' AND package_id=?""", arrayOf(packageId),
+    ).use { c -> if (c.moveToFirst()) ReviewItem(c.getString(0), c.getLong(1), c.getString(2), c.getString(3),
+        c.getInt(4) == 1, c.getLong(5)) else null }
+
     fun alerts(): List<AlertItem> = ledger().items(alertServer())
 
     internal fun markReviewsNotified() {

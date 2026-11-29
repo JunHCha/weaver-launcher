@@ -1,3 +1,4 @@
+/** Approval rows stay visible across refresh and re-entry, including when Courier is busy. */
 package io.github.junhcha.weaver.ui
 
 import android.content.Context
@@ -84,6 +85,7 @@ class ApprovalSectionTest {
 
     private fun prepare(): Pair<Context, ReviewPackage> {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        io.github.junhcha.weaver.approval.ApprovalAdapter.resetForTests()
         val factory = object : WorkerFactory() {
             override fun createWorker(appContext: Context, workerClassName: String, workerParameters: WorkerParameters): ListenableWorker =
                 object : Worker(appContext, workerParameters) { override fun doWork(): Result = Result.success() }
@@ -123,12 +125,91 @@ class ApprovalSectionTest {
         InboxDatabase(context).use { it.reconcile(emptyList(), emptyList(), emptySet(), 2L, tree, false) }
         InboxRuntime.refresh(context)
         show()
-        compose.waitForIdle()
+        compose.waitUntil(10_000) { io.github.junhcha.weaver.approval.ApprovalAdapter.snapshots.value.rows.isEmpty() }
         compose.onNodeWithTag("approval-section").assertDoesNotExist()
+    }
+
+    @Test fun withdrawnApprovalDisappearsAfterBeingShown() {
+        val (context, p) = prepare()
+        show()
+        awaitRow(p)
+        val tree = context.getSharedPreferences("courier", Context.MODE_PRIVATE).getString("tree", "")!!
+        InboxDatabase(context).use { it.reconcile(emptyList(), emptyList(), emptySet(), 2L, tree, false) }
+        InboxRuntime.refresh(context)
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("approval-row-${p.packageId}").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag("approval-section").assertDoesNotExist()
+    }
+
+    @Test fun failedRefreshKeepsPreviousRowsAndShowsMessage() {
+        val (context, p) = prepare()
+        show()
+        awaitRow(p)
+        File(AppStorage.exchangeDir(context), "reviews/broken.review").writeText("invalid")
+        InboxRuntime.refresh(context)
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("목록을 새로 읽지 못했어요").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("approval-row-${p.packageId}").assertExists()
     }
 
     private fun awaitRow(p: ReviewPackage) =
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("approval-row-${p.packageId}").fetchSemanticsNodes().isNotEmpty() }
+
+    @Test fun returningToSectionKeepsRowsWhileCourierHoldsLock() {
+        val (_, p) = prepare()
+        show()
+        awaitRow(p)
+        val acquired = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val holder = Thread {
+            synchronized(io.github.junhcha.weaver.courier.CourierRuntime.lock) {
+                acquired.countDown()
+                release.await()
+            }
+        }
+        holder.start()
+        assertTrue(acquired.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        try {
+            show()
+            compose.waitForIdle()
+            compose.onNodeWithTag("approval-row-${p.packageId}").assertExists()
+        } finally {
+            release.countDown()
+            holder.join(5_000)
+        }
+    }
+
+    @Test fun cachedPreviewChangesWhenRevisionChanges() {
+        val (context, first) = prepare()
+        val adapter = io.github.junhcha.weaver.approval.ApprovalAdapter(context)
+        kotlinx.coroutines.runBlocking { adapter.snapshot() }
+        assertEquals(first, io.github.junhcha.weaver.approval.ApprovalAdapter.cachedReview(first.packageId)?.document?.review)
+        val second = first.copy(revision = first.revision + 1, title = "새 문서")
+        val tree = context.getSharedPreferences("courier", Context.MODE_PRIVATE).getString("tree", "")!!
+        val folder = SafCourierFolder(context.contentResolver, android.net.Uri.parse(tree))
+        folder.publish("proposals", "${second.packageId}.r${second.revision}.json") { it.write(WeaverCodec.encode(second).toByteArray()) }
+        InboxDatabase(context).use { it.reconcile(listOf(second), emptyList(), emptySet(), 2L, tree, false) }
+        kotlinx.coroutines.runBlocking { adapter.snapshot() }
+        assertEquals(second, io.github.junhcha.weaver.approval.ApprovalAdapter.cachedReview(first.packageId)?.document?.review)
+    }
+
+    @Test fun thirtyEightApprovalsLoadWithinBound() {
+        val (context, first) = prepare()
+        val prefs = context.getSharedPreferences("transport", Context.MODE_PRIVATE)
+        prefs.edit().putString("token", "fixture").putString("server_id", "test-approval")
+            .putString("route.review", "HTTP").commit()
+        try {
+            val folder = io.github.junhcha.weaver.transport.TransportRuntime.spool(context)
+            val packages = listOf(first) + (1 until 38).map { index -> first.copy(packageId = first.packageId + "-" + index) }
+            packages.forEach { p -> folder.put("proposals", "${p.packageId}.r${p.revision}.json", WeaverCodec.encode(p).toByteArray()) }
+            InboxDatabase(context).use { it.reconcile(packages, emptyList(), emptySet(), 2L, folder.identity, false) }
+            val started = System.nanoTime()
+            val snapshot = kotlinx.coroutines.runBlocking { io.github.junhcha.weaver.approval.ApprovalAdapter(context).snapshot() }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            assertEquals(38, snapshot.rows.size)
+            assertTrue(snapshot.rows.all { it.readable })
+            println("WeaverApproval 38 HTTP approvals snapshot=${elapsedMs}ms")
+            assertTrue("38 approvals took ${elapsedMs}ms", elapsedMs < 10_000)
+        } finally { prefs.edit().clear().commit() }
+    }
 
     @Test fun tapOpensReview() {
         val (_, p) = prepare()

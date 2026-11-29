@@ -51,9 +51,9 @@ class ReviewStore(private val directory: File) {
     }
 
     /** The newest revision in proposals/, never older than one already seen on this phone. */
-    fun latest(folder: CourierFolder, id: String): ReviewPackage {
+    fun latest(folder: CourierFolder, id: String, entries: List<CourierEntry> = folder.list("proposals")): ReviewPackage {
         requireId(id)
-        val candidates = folder.list("proposals").mapNotNull { entry ->
+        val candidates = entries.mapNotNull { entry ->
             CourierRules.revision.matchEntire(entry.name)?.takeIf { it.groupValues[1] == id }
                 ?.groupValues?.get(2)?.toLongOrNull()?.let { it to entry }
         }

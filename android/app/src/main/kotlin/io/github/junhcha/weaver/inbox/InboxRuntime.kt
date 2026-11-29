@@ -87,6 +87,9 @@ object InboxRuntime {
     fun reviews(context: Context): List<InboxDatabase.ReviewItem> = synchronized(lock) {
         InboxDatabase(context).use { it.reviews() }
     }
+    fun review(context: Context, packageId: String): InboxDatabase.ReviewItem? = synchronized(lock) {
+        InboxDatabase(context).use { it.review(packageId) }
+    }
     fun alerts(context: Context): List<InboxDatabase.AlertItem> = synchronized(lock) {
         InboxDatabase(context).use { it.alerts() }
     }

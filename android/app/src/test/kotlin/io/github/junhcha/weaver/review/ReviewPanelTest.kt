@@ -49,6 +49,7 @@ class ReviewPanelTest {
 
     private fun prepare(transform: (ReviewPackage) -> ReviewPackage = { it }): Pair<Context, ReviewPackage> {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        io.github.junhcha.weaver.approval.ApprovalAdapter.resetForTests()
         val factory = object : WorkerFactory() {
             override fun createWorker(appContext: Context, workerClassName: String, workerParameters: WorkerParameters): ListenableWorker =
                 if (workerClassName == RejectWorker::class.java.name) RejectWorker(appContext, workerParameters)
@@ -84,6 +85,26 @@ class ReviewPanelTest {
     private fun render(content: @androidx.compose.runtime.Composable () -> Unit) {
         compose.runOnUiThread {
             compose.activity.setContent { MaterialTheme { Column(Modifier.verticalScroll(rememberScrollState())) { content() } } }
+        }
+    }
+
+    @Test fun cachedReviewIsVisibleWhileCourierHoldsLock() {
+        val (context, p) = prepare()
+        runBlocking { io.github.junhcha.weaver.approval.ApprovalAdapter(context).snapshot() }
+        val acquired = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val holder = thread {
+            synchronized(CourierRuntime.lock) { acquired.countDown(); release.await() }
+        }
+        assertTrue(acquired.await(5, TimeUnit.SECONDS))
+        try {
+            render { ReviewPanel(p.packageId) {} }
+            compose.waitForIdle()
+            compose.onAllNodesWithText(p.draftBody).assertAny(hasText(p.draftBody))
+            compose.onNodeWithTag("review-reject").assertDoesNotExist()
+        } finally {
+            release.countDown()
+            holder.join(5_000)
         }
     }
 
@@ -273,7 +294,7 @@ class ReviewPanelTest {
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("approval-row-${p.packageId}").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("approval-row-${p.packageId}").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("review-screen").fetchSemanticsNodes().isNotEmpty() &&
-            compose.onAllNodesWithText(p.reviewTitle()).fetchSemanticsNodes().isNotEmpty() }
+            compose.onAllNodesWithTag("review-reject").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("now-screen").assertDoesNotExist()
     }
 
