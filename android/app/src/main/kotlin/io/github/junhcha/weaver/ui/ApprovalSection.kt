@@ -92,7 +92,7 @@ fun ApprovalSection(onReview: (String) -> Unit, counterparts: Map<String, String
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(changes, counterparts, zone) {
         runCatching { adapter.snapshot(counterparts, zone) }
-            .onSuccess { error = null }.onFailure { error = "승인 목록을 읽을 수 없습니다" }
+            .onSuccess { error = null }.onFailure { error = "목록을 새로 읽지 못했어요" }
     }
     val pending = rows.mapNotNull { it.pendingReject }
     LaunchedEffect(pending) {

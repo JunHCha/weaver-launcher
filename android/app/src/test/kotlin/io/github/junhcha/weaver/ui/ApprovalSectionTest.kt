@@ -129,6 +129,27 @@ class ApprovalSectionTest {
         compose.onNodeWithTag("approval-section").assertDoesNotExist()
     }
 
+    @Test fun withdrawnApprovalDisappearsAfterBeingShown() {
+        val (context, p) = prepare()
+        show()
+        awaitRow(p)
+        val tree = context.getSharedPreferences("courier", Context.MODE_PRIVATE).getString("tree", "")!!
+        InboxDatabase(context).use { it.reconcile(emptyList(), emptyList(), emptySet(), 2L, tree, false) }
+        InboxRuntime.refresh(context)
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("approval-row-${p.packageId}").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag("approval-section").assertDoesNotExist()
+    }
+
+    @Test fun failedRefreshKeepsPreviousRowsAndShowsMessage() {
+        val (context, p) = prepare()
+        show()
+        awaitRow(p)
+        File(AppStorage.exchangeDir(context), "reviews/broken.review").writeText("invalid")
+        InboxRuntime.refresh(context)
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("목록을 새로 읽지 못했어요").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("approval-row-${p.packageId}").assertExists()
+    }
+
     private fun awaitRow(p: ReviewPackage) =
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("approval-row-${p.packageId}").fetchSemanticsNodes().isNotEmpty() }
 
