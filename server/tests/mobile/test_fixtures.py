@@ -40,9 +40,7 @@ def test_deadline_timestamp_is_preserved_in_read_contract(generated):
     thread = next(
         e["thread"] for e in cases["now"]["overdue"] if e["thread"]["thread_id"] == "t1"
     )
-    assert (
-        thread["value"] == thread["effective_deadline"] == "2026-11-10T03:00:00Z"
-    )
+    assert thread["value"] == thread["effective_deadline"] == "2026-11-10T03:00:00Z"
 
 
 def test_every_endpoint_and_error_class_is_covered(generated, tmp_path):
