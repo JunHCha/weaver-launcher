@@ -114,6 +114,10 @@ internal class AlertLedgerStore(private val db: SQLiteDatabase) {
         arrayOf(serverId, deviceId, deviceId),
     ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
 
+    fun version(serverId: String, alertId: String): Int? = db.rawQuery(
+        "SELECT body FROM alert_ledger WHERE server_id=? AND alert_id=?", arrayOf(serverId, alertId),
+    ).use { c -> if (c.moveToFirst()) runCatching { decoded(c.getString(0)).occurrences }.getOrNull() else null }
+
     fun acknowledged(serverId: String, deviceId: String, alertId: String) {
         db.execSQL("INSERT OR IGNORE INTO alert_receipts VALUES(?, ?, ?)", arrayOf(serverId, deviceId, alertId))
     }
@@ -121,7 +125,7 @@ internal class AlertLedgerStore(private val db: SQLiteDatabase) {
     fun queueSeen(serverId: String, alertId: String) {
         val body = db.rawQuery("SELECT body FROM alert_ledger WHERE server_id=? AND alert_id=?", arrayOf(serverId, alertId)).use { if (it.moveToFirst()) it.getString(0) else null } ?: return
         if (body.isEmpty()) return
-        val alert = decoded(body)
+        val alert = runCatching { decoded(body) }.getOrNull() ?: return
         if (alert.threadId != "wiki-overwrite") return
         db.execSQL("INSERT OR REPLACE INTO alert_seen_queue VALUES(?, ?, ?)", arrayOf<Any>(serverId, alertId, alert.occurrences))
     }

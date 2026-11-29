@@ -101,10 +101,28 @@ def test_changed_wiki_alert_is_redelivered_and_old_receipt_cannot_hide_it(tmp_pa
     assert h.client.put(url + "/ack?occurrences=1", headers=headers).status_code == 200
     second = first.model_copy(update={"alert_id": "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1"})
     history.stage_wiki(second)
+    assert history.stage_wiki(second).occurrences == 2
     assert h.client.put(url + "/ack?occurrences=1", headers=headers).status_code == 409
     assert h.client.get(BASE, headers=headers).json()["items"][0]["occurrences"] == 2
     assert h.client.put(url + "/seen?occurrences=1", headers=headers).status_code == 409
     assert h.client.put(url + "/seen?occurrences=2", headers=headers).status_code == 200
+
+
+def test_unseen_wiki_alert_survives_receipt_retention(tmp_path):
+    h = Harness(tmp_path, HTTP)
+    h.pair("review")
+    history = AlertHistory(h.config.state_root / "alerts.sqlite3")
+    item = alert().model_copy(
+        update={"package_id": "wiki:123", "thread_id": "wiki-overwrite"}
+    )
+    history.stage_wiki(item)
+    history.projected(item.alert_id)
+    history.ack(h.device.device_id, item.alert_id, item.created_at)
+    assert (
+        history.collect(1, [h.device.device_id], item.created_at + timedelta(days=90))
+        == 0
+    )
+    assert history.body(item.alert_id) == item
 
 
 def test_scope_route_and_unknown_alert(tmp_path):

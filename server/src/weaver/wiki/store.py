@@ -49,9 +49,8 @@ def _editor_normalized(data: bytes) -> str | None:
             if not skip:
                 filtered.append(line)
         lines = (
-            (["---", *filtered, "---"] if any(line.strip() for line in filtered) else [])
-            + lines[end + 1 :]
-        )
+            ["---", *filtered, "---"] if any(line.strip() for line in filtered) else []
+        ) + lines[end + 1 :]
     normalized: list[str] = []
     for line in lines:
         line = line.rstrip(" \t")

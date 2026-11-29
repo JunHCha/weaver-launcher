@@ -82,6 +82,20 @@ def test_changed_start_alerts_without_leaking_content(detector):
     assert re.fullmatch(r"alt_[0-7][0-9A-HJKMNP-TV-Z]{25}", alert.alert_id)
 
 
+def test_http_schedule_alert_includes_structured_schedule_details(tmp_path):
+    detector = ScheduleAlertDetector(
+        AlertHistory(tmp_path / "alerts.sqlite3"),
+        timezone=SEOUL,
+        clock=lambda: NOW,
+        structured=True,
+    )
+    [notice] = detect(detector, schedule(2, at(10, 17)), schedule(1, at(10)))
+    assert notice.subject_kind == "schedule"
+    assert notice.subject_title == SECRET
+    assert notice.schedule_start == at(10, 17)
+    assert notice.schedule_previous == at(10)
+
+
 def test_changed_end_alerts(detector):
     old = schedule(1, at(10), end=at(10, 16))
     assert detect(detector, schedule(2, at(10), end=at(10, 17)), old)

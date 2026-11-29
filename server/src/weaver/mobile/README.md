@@ -140,7 +140,8 @@ scope: `read`, `capture`, `review`, `action`(+실행 폰 1대), `edit`. 표시 �
 |---|---|
 | `GET /alerts` | `{items:[Alert v2], next_cursor:null}`. 이 기기가 아직 영속 수신 ack하지 않은 본문 |
 | `GET /alerts/{id}` | Alert v2 + `ETag`. ack 후에도 보존 기간 동안 조회 가능. 만료 본문은 410 `alert_body_expired`, 없는 ID는 404 `alert_not_found` |
-| `PUT /alerts/{id}/ack` | 본문 없는 멱등 요청 → `{alert_id, state:"received"}`. 만료 본문은 410 `alert_body_expired`, 없는 ID는 404 `alert_not_found` |
+| `PUT /alerts/{id}/ack?occurrences=N` | N번째 본문의 수신을 멱등 확인한다. 이미 갱신되었다면 409 `alert_revision_changed` |
+| `PUT /alerts/{id}/seen?occurrences=N` | Wiki 덮어쓰기 알림의 N번째 본문을 읽었음을 기록한다. 갱신된 본문에는 409 |
 
 본문·History·미완료 게시 기록은 private `state_root/alerts.sqlite3`의 같은 트랜잭션에 먼저 저장한다.
 파일 게시 뒤 marker commit 전에 중단되면 같은 ID/본문으로 재생한다. 실제 존재하는 기존 alert 파일만 이관하며
@@ -154,6 +155,9 @@ Alert HTTP는 새 APK의 로컬 ledger 배포 뒤 `[mobile.features] alert = "ht
 Alert 전송은 review의 경로와 독립이고, `/changes`의 Alert kind는 hint만 싣고 본문·ack는 `/alerts`에 둔다(아래 변경 피드).
 
 수신 ack는 폰 DB commit 성공만 뜻하며 알림 읽음/닫음이나 다른 기기의 수신 상태를 바꾸지 않는다.
+Wiki 덮어쓰기 알림은 같은 페이지의 미확인 발생을 같은 ID에 합치며 `occurrences`와 `last_at`을 갱신한다.
+갱신하면 각 기기의 수신 확인을 비워 다시 전달한다. 한 기기의 읽음 확인은 해당 알림의 집계를 끝내며,
+확인되지 않은 본문은 보존 기간이 지나도 유지한다. files 경로는 새 필드와 갱신 계약을 지원하지 않는다.
 서버는 `(device_id, alert_id)`로 ack를 보관한다. 재페어링의 새 device_id는 기존 ack를 상속하지 않는다.
 HTTP→files에서는 ack된 것도 같은 ID/본문으로 일회 재게시하며, 폰이 `(server_id, alert_id)` ledger로
 이미 닫거나 알림을 게시한 ID를 다시 알리지 않고 읽지 않은 본문을 유지해야 한다.

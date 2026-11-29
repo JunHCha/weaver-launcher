@@ -13,8 +13,8 @@ Policy:
 - Window: the approved schedule must not be past, and it or the new time must
   lie in ``[now, now + horizon)``.
 - At most ``max_alerts`` per package over its lifetime, earliest event first.
-- The message names only the local date and what changed, never titles, names or
-  excerpts.
+- The message names only the local date; the HTTP contract may additionally
+  include the schedule title and the old and new times as structured fields.
 - ``alert_id`` is derived from (package, new Thread, approved Thread, both
   canonical values), so a replay of the same approval is not re-warned.
   ``AlertHistory`` remembers published IDs, so phone deletions are not recreated.

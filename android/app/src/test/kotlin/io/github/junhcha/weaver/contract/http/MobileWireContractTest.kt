@@ -33,6 +33,10 @@ class MobileWireContractTest {
         assertEquals("사람별 연락", wiki.subjectTitle)
         assertEquals(2, wiki.occurrences)
         assertEquals("Weaver/사람별 연락.md", wiki.wikiPath)
+        val legacy = CourierClient.decoded<Alert>(Fx.json("alerts.body").toString())
+        val legacyWire = WeaverCodec.json.parseToJsonElement(WeaverCodec.encode(legacy)).jsonObject
+        assertFalse(legacyWire.containsKey("occurrences"))
+        assertFalse(legacyWire.containsKey("subject_title"))
         listOf("receipt", "receipt_retry").forEach {
             val ack = WeaverCodec.json.decodeFromString<AlertAck>(Fx.json("alerts.$it").toString())
             assertEquals("received", ack.state)

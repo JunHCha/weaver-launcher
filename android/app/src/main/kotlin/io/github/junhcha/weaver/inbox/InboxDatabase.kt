@@ -96,11 +96,17 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
     fun pruneClosedAlerts(now: Long) = ledger().pruneClosed(now)
     fun pendingAlertAcks(serverId: String, deviceId: String): List<String> = ledger().pending(serverId, deviceId)
     fun alertAcknowledged(serverId: String, deviceId: String, alertId: String) = ledger().acknowledged(serverId, deviceId, alertId)
+    fun alertVersion(serverId: String, alertId: String): Int? = ledger().version(serverId, alertId)
     fun alertBodies(serverId: String, activeOnly: Boolean = true): List<Alert> = ledger().bodies(serverId, activeOnly)
 
     fun markAlertRead(serverId: String, alertId: String, now: Long) {
-        writableDatabase.execSQL("UPDATE alert_ledger SET read_at=COALESCE(read_at, ?) WHERE server_id=? AND alert_id=?", arrayOf<Any>(now, serverId, alertId))
-        ledger().queueSeen(serverId, alertId)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE alert_ledger SET read_at=COALESCE(read_at, ?) WHERE server_id=? AND alert_id=?", arrayOf<Any>(now, serverId, alertId))
+            AlertLedgerStore(db).queueSeen(serverId, alertId)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     fun pendingSeen(serverId: String): List<Pair<String, Int>> = readableDatabase.rawQuery("SELECT alert_id, occurrences FROM alert_seen_queue WHERE server_id=?", arrayOf(serverId)).use { c ->
@@ -194,10 +200,15 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
 
     /** Close only locally; the ledger keeps the body and replays adapter cleanup. */
     fun dismiss(alertId: String, now: Long, serverId: String = alertServer()): Boolean {
-        val store = ledger()
-        val closed = store.close(serverId, alertId, now)
-        if (closed) store.queueSeen(serverId, alertId)
-        return closed
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val store = AlertLedgerStore(db)
+            val closed = store.close(serverId, alertId, now)
+            if (closed) store.queueSeen(serverId, alertId)
+            db.setTransactionSuccessful()
+            return closed
+        } finally { db.endTransaction() }
     }
 
     /** Closes every alert of a merged row in one transaction, so a group is confirmed completely or not at all. */

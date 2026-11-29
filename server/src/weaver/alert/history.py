@@ -325,8 +325,10 @@ class AlertHistory:
         removed = 0
         with self._connect() as db:
             rows = db.execute(
-                "SELECT alert_id FROM alert_delivery "
-                "WHERE body IS NOT NULL AND projected=1"
+                "SELECT d.alert_id FROM alert_delivery d JOIN alert_log l USING(alert_id) "
+                "WHERE d.body IS NOT NULL AND d.projected=1 AND "
+                "(l.thread_id != 'wiki-overwrite' OR EXISTS "
+                "(SELECT 1 FROM wiki_alert_seen s WHERE s.alert_id=d.alert_id))"
             ).fetchall()
             for (alert_id,) in rows:
                 receipts = dict(

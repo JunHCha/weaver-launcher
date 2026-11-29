@@ -100,12 +100,11 @@ object TransportRuntime {
         override fun pending(): List<String> = local { it.pendingAlertAcks(serverId, deviceId) }
         override fun acknowledged(alertId: String) { local { it.alertAcknowledged(serverId, deviceId, alertId) } }
         override fun acknowledged(alertId: String, occurrences: Int) { local { db ->
-            if (db.alertBodies(serverId, false).any { it.alertId == alertId && it.occurrences == occurrences })
+            if (db.alertVersion(serverId, alertId) == occurrences)
                 db.alertAcknowledged(serverId, deviceId, alertId)
         } }
         override fun pendingVersions(): List<Pair<String, Int>> = local { db ->
-            val bodies = db.alertBodies(serverId, false).associateBy { it.alertId }
-            db.pendingAlertAcks(serverId, deviceId).mapNotNull { id -> bodies[id]?.let { id to it.occurrences } }
+            db.pendingAlertAcks(serverId, deviceId).mapNotNull { id -> db.alertVersion(serverId, id)?.let { id to it } }
         }
         override fun pendingSeen(): List<Pair<String, Int>> = local { it.pendingSeen(serverId) }
         override fun seenSent(alertId: String, occurrences: Int) { local { it.seenSent(serverId, alertId, occurrences) } }
