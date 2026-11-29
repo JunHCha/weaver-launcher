@@ -59,6 +59,14 @@
     "Offset": {
       "minimum": 0,
       "type": "integer"
+    },
+    "Timestamp": {
+      "format": "date-time",
+      "not": {
+        "pattern": "[\\r\\n]"
+      },
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$",
+      "type": "string"
     }
   },
   "$id": "urn:weaver:schema:ResultCard",
@@ -76,6 +84,16 @@
     },
     "card_id": {
       "$ref": "#/$defs/NonEmpty"
+    },
+    "channel_counts": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Offset"
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonEmpty"
+      },
+      "title": "Channel Counts",
+      "type": "object"
     },
     "channels": {
       "items": {
@@ -137,6 +155,24 @@
     "key": {
       "$ref": "#/$defs/NonEmpty"
     },
+    "kind": {
+      "anyOf": [
+        {
+          "enum": [
+            "요청",
+            "결정",
+            "일정",
+            "기록"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Kind"
+    },
     "link": {
       "anyOf": [
         {
@@ -147,12 +183,33 @@
         }
       ]
     },
+    "occurred_at": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "people": {
       "$ref": "#/$defs/Offset"
     },
     "reflecting": {
       "title": "Reflecting",
       "type": "boolean"
+    },
+    "source_channels": {
+      "additionalProperties": {
+        "$ref": "#/$defs/NonEmpty"
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/NonEmpty"
+      },
+      "title": "Source Channels",
+      "type": "object"
     },
     "sources": {
       "$ref": "#/$defs/Offset"

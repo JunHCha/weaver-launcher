@@ -31,7 +31,9 @@
               "counterparts": [
                 "김철수"
               ],
-              "channels": [],
+              "channels": [
+                "call"
+              ],
               "due": "2026-11-14",
               "due_label": "D-2",
               "due_kind": "deadline",
@@ -44,7 +46,15 @@
                 "bullet_id": "b1",
                 "block_id": null
               },
-              "reflecting": true
+              "reflecting": true,
+              "occurred_at": "2026-11-11T23:30:00Z",
+              "kind": "요청",
+              "channel_counts": {
+                "call": 1
+              },
+              "source_channels": {
+                "src_00000000000000000000000001": "call"
+              }
             },
             {
               "card_id": "b2ba98e05427f94c5094787e",
@@ -58,7 +68,9 @@
               "counterparts": [
                 "이영희"
               ],
-              "channels": [],
+              "channels": [
+                "call"
+              ],
               "due": null,
               "due_label": null,
               "due_kind": null,
@@ -71,7 +83,15 @@
                 "bullet_id": null,
                 "block_id": null
               },
-              "reflecting": true
+              "reflecting": true,
+              "occurred_at": "2026-11-11T23:30:00Z",
+              "kind": "기록",
+              "channel_counts": {
+                "call": 1
+              },
+              "source_channels": {
+                "src_00000000000000000000000001": "call"
+              }
             }
           ],
           "next_cursor": null,
@@ -107,7 +127,9 @@
               "people": 0,
               "sources": 1,
               "counterparts": [],
-              "channels": [],
+              "channels": [
+                "call"
+              ],
               "due": "2026-11-13",
               "due_label": "내일",
               "due_kind": "schedule",
@@ -120,7 +142,15 @@
                 "bullet_id": null,
                 "block_id": null
               },
-              "reflecting": true
+              "reflecting": true,
+              "occurred_at": "2026-11-11T23:30:00Z",
+              "kind": "일정",
+              "channel_counts": {
+                "call": 1
+              },
+              "source_channels": {
+                "src_00000000000000000000000001": "call"
+              }
             },
             {
               "card_id": "fca310cac514d7e6ea82a1c7",
@@ -134,7 +164,9 @@
               "counterparts": [
                 "김철수"
               ],
-              "channels": [],
+              "channels": [
+                "call"
+              ],
               "due": "2026-11-14",
               "due_label": "D-2",
               "due_kind": "deadline",
@@ -147,7 +179,15 @@
                 "bullet_id": "b1",
                 "block_id": null
               },
-              "reflecting": true
+              "reflecting": true,
+              "occurred_at": "2026-11-11T23:30:00Z",
+              "kind": "요청",
+              "channel_counts": {
+                "call": 1
+              },
+              "source_channels": {
+                "src_00000000000000000000000001": "call"
+              }
             }
           ],
           "next_cursor": null,
@@ -453,15 +493,15 @@
               "content": "견적 회신",
               "occurred_at": "2026-11-12T00:00:00Z",
               "source_id": "src_00000000000000000000000001",
-              "source_label": "알 수 없음"
+              "source_label": "2026-11-11 알 수 없음 call"
             }
           ],
           "sources": [
             {
               "source_id": "src_00000000000000000000000001",
-              "label": "알 수 없음",
-              "channel": null,
-              "occurred_at": null,
+              "label": "2026-11-11 알 수 없음 call",
+              "channel": "call",
+              "occurred_at": "2026-11-11T23:30:00Z",
               "text": "견적 회신\n장비 목록 수령\n현장 점검",
               "truncated": false
             }
@@ -505,8 +545,8 @@
           "items": [
             {
               "source_id": "src_00000000000000000000000001",
-              "label": "알 수 없음",
-              "channel": null,
+              "label": "2026-11-11 알 수 없음 call",
+              "channel": "call",
               "occurred_at": "2026-11-10T00:00:00Z",
               "spheres": [
                 "회사"
@@ -526,7 +566,7 @@
                   "content": "견적 회신",
                   "occurred_at": "2026-11-12T00:00:00Z",
                   "source_id": "src_00000000000000000000000001",
-                  "source_label": "알 수 없음"
+                  "source_label": "2026-11-11 알 수 없음 call"
                 },
                 {
                   "thread_id": "card_note",
@@ -534,7 +574,7 @@
                   "content": "장비 목록 수령",
                   "occurred_at": "2026-11-12T00:00:00Z",
                   "source_id": "src_00000000000000000000000001",
-                  "source_label": "알 수 없음"
+                  "source_label": "2026-11-11 알 수 없음 call"
                 },
                 {
                   "thread_id": "card_visit",
@@ -542,7 +582,7 @@
                   "content": "현장 점검",
                   "occurred_at": "2026-11-10T00:00:00Z",
                   "source_id": "src_00000000000000000000000001",
-                  "source_label": "알 수 없음"
+                  "source_label": "2026-11-11 알 수 없음 call"
                 }
               ],
               "used_in": [
@@ -587,8 +627,8 @@
           "items": [
             {
               "source_id": "src_00000000000000000000000001",
-              "label": "알 수 없음",
-              "channel": null,
+              "label": "2026-11-11 알 수 없음 call",
+              "channel": "call",
               "occurred_at": "2026-11-10T00:00:00Z",
               "spheres": [
                 "회사"
@@ -608,7 +648,7 @@
                   "content": "견적 회신",
                   "occurred_at": "2026-11-12T00:00:00Z",
                   "source_id": "src_00000000000000000000000001",
-                  "source_label": "알 수 없음"
+                  "source_label": "2026-11-11 알 수 없음 call"
                 },
                 {
                   "thread_id": "card_note",
@@ -616,7 +656,7 @@
                   "content": "장비 목록 수령",
                   "occurred_at": "2026-11-12T00:00:00Z",
                   "source_id": "src_00000000000000000000000001",
-                  "source_label": "알 수 없음"
+                  "source_label": "2026-11-11 알 수 없음 call"
                 },
                 {
                   "thread_id": "card_visit",
@@ -624,7 +664,7 @@
                   "content": "현장 점검",
                   "occurred_at": "2026-11-10T00:00:00Z",
                   "source_id": "src_00000000000000000000000001",
-                  "source_label": "알 수 없음"
+                  "source_label": "2026-11-11 알 수 없음 call"
                 }
               ],
               "used_in": [

@@ -1,6 +1,7 @@
 package io.github.junhcha.weaver.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -27,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.junhcha.weaver.phone.Direction
 import io.github.junhcha.weaver.phone.PhoneThread
 import io.github.junhcha.weaver.phone.DueKind
@@ -60,16 +62,16 @@ internal fun NowScreen(
     val syncAt by produceState<Long?>(lastSyncAt, context, now, lastSyncAt) {
         if (lastSyncAt == null) value = withContext(Dispatchers.IO) { TransportSettings.of(context).lastSyncAt }
     }
-    Column(Modifier.fillMaxSize().testTag("now-screen")) {
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("지금", style = MaterialTheme.typography.titleLarge, color = WeaverTokens.indigo)
+    Column(Modifier.fillMaxSize().background(WeaverTokens.bg).testTag("now-screen")) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 0.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("지금", style = MaterialTheme.typography.titleLarge.copy(fontSize = 17.sp), color = WeaverTokens.ink)
             Muted("${today.monthValue}월 ${today.dayOfMonth}일 ${today.dayOfWeekKo()} · %02d:%02d".format(localNow.hour, localNow.minute), Modifier.weight(1f).padding(start = 8.dp))
             TextButton(onClick = onOpenSettings, Modifier.defaultMinSize(minHeight = 48.dp)) { Text("수집·설정") }
         }
         StatusStrip(counts, syncAt, zone)
         handling?.invoke()
         Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 4.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (approvalContent != null) approvalContent() else ApprovalSection(onReview, counterparts, zone)
@@ -108,7 +110,7 @@ internal fun NowScreen(
 @Composable
 private fun StatusStrip(counts: StatusCounts, syncAt: Long?, zone: java.time.ZoneId) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("status-strip").padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().testTag("status-strip").padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         StatusCell("처리 중", counts.processing)

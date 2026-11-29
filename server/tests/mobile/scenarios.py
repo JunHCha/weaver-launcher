@@ -622,7 +622,7 @@ def results(tmp: Path) -> Recorder:
     from weaver.context import ContextDictionary
     from weaver.context.tree import TreeNode, node_kind
 
-    from .helpers import thread
+    from .helpers import put_manifest, thread, upload
 
     network, storage = "회사/infra/network", "회사/infra/storage"
     h = Harness(tmp, clock=lambda: NOW)
@@ -633,12 +633,20 @@ def results(tmp: Path) -> Recorder:
             for n in ("회사", "회사/infra", network, storage, "회사/미분류")
         ],
     )
-    headers = h.pair("read", "edit")
+    headers = h.pair("read", "edit", "capture")
     came = datetime(2026, 11, 12, 9, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+    # One archived call: the card shows its channel and a UTC "Z" time (KST morning, still the 12th).
+    upload(h, headers, CAP, BODY)
+    call_source = put_manifest(
+        h,
+        headers,
+        manifest(CAP, BODY, channel="call", occurred_at="2026-11-11T23:30:00Z"),
+    ).json()["source_id"]
     h.fabric.append(
         [
             thread(
                 "card_request",
+                source_id=call_source,
                 kind="요청",
                 direction="받음",
                 content="견적 회신",
@@ -651,6 +659,7 @@ def results(tmp: Path) -> Recorder:
             ),
             thread(
                 "card_note",
+                source_id=call_source,
                 content="장비 목록 수령",
                 counterpart="이영희",
                 tags=[storage],
@@ -659,6 +668,7 @@ def results(tmp: Path) -> Recorder:
             ),
             thread(
                 "card_visit",
+                source_id=call_source,
                 kind="일정",
                 content="현장 점검",
                 tags=[storage],

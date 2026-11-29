@@ -855,6 +855,10 @@ class ResultCard(Contract):
     thread_ids: list[NonEmpty]
     link: LinkTarget | None
     reflecting: StrictBool
+    occurred_at: Timestamp | None = None
+    kind: Literal["요청", "결정", "일정", "기록"] | None = None
+    channel_counts: dict[NonEmpty, Offset] = Field(default_factory=dict)
+    source_channels: dict[NonEmpty, NonEmpty] = Field(default_factory=dict)
 
 
 class TaskItem(Contract):

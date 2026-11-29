@@ -169,7 +169,8 @@ class PhoneScreensTest {
 
     @Test fun statusStripAndBackButtonsMeetTheTouchTargetMinimum() {
         show()
-        compose.onNodeWithTag("status-strip").assertHeightIsAtLeast(48.dp)
+        // v4: the status strip is three small read-only chips (not touch targets); only the settings button must be 48dp.
+        compose.onNodeWithTag("status-strip").assertHasNoClickAction()
         compose.onNodeWithText("수집·설정").assertHeightIsAtLeast(48.dp)
     }
 
