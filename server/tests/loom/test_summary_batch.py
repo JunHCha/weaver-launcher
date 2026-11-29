@@ -7,7 +7,7 @@ import pytest
 from pydantic import BaseModel
 
 from weaver.context import ContextDictionary
-from weaver.llm.policy import _current
+from weaver.llm.policy import LlmPolicy, PolicyBlocked, PolicyClient, _current
 from weaver.loom.summary import DraftResponse, SummaryDrafts
 from weaver.loom.summary_batch import BatchSource, generate_batch
 
@@ -288,3 +288,22 @@ def test_injected_instruction_cannot_use_another_sources_evidence(
         llm, ContextDictionary(tmp_path), [BatchSource("a", a), BatchSource("b", b)]
     )
     assert result.failed == {"a"}
+
+
+def test_policy_checks_all_sources_again_at_call_time(tmp_path: Path) -> None:
+    class Resolver:
+        def resolve(self, source_id):
+            return ("call", None) if source_id == "a" else None
+
+    llm = FakeLlm([])
+    client = PolicyClient(llm, LlmPolicy(Resolver()))
+    with pytest.raises(PolicyBlocked):
+        generate_batch(
+            client,
+            ContextDictionary(tmp_path),
+            [
+                BatchSource("a", "사과 일정은 다음 주 월요일에 확정됩니다"),
+                BatchSource("b", "배 일정은 다음 주 수요일에 확정됩니다"),
+            ],
+        )
+    assert llm.calls == []
