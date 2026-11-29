@@ -13,8 +13,11 @@ from weaver.llm.errors import (
     InsufficientCredit,
     InvalidJson,
     LlmError,
+    LlmTimeout,
+    MissingOutput,
     RateLimited,
     Refusal,
+    SchemaMismatch,
     TransientError,
     UsageLimited,
 )
@@ -220,7 +223,18 @@ def test_limits_keep_batch_and_attempt_allowance(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "error", [LlmError, Refusal, TransientError, OSError, ValueError]
+    "error",
+    [
+        LlmError,
+        Refusal,
+        TransientError,
+        InvalidJson,
+        SchemaMismatch,
+        MissingOutput,
+        LlmTimeout,
+        OSError,
+        ValueError,
+    ],
 )
 def test_other_batch_errors_fall_back_without_repeating(tmp_path: Path, error) -> None:
     processor = Processor()
