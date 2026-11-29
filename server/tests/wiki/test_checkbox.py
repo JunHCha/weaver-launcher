@@ -1,3 +1,5 @@
+"""Protected pages ignore editor metadata and formatting while preserving real edits."""
+
 import os
 import re
 import time
@@ -368,3 +370,23 @@ def test_wiki_job_survives_checkbox_failure(tmp_path):
     except Stop:
         pass
     assert calls == ["restore"]
+
+
+def test_editor_timestamps_do_not_restore_or_alert(tmp_path):
+    _, wiki, _, watcher, alerts = build(tmp_path)
+    file = wiki.root / PATH
+    edited = "---\nupdated: 2026-11-29\ncreated: 2026-11-20\n---\n" + file.read_text()
+    file.write_text(edited)
+    wiki.restore_readonly(on_change=watcher.on_change)
+    assert file.read_text() == edited
+    assert alerts == []
+
+
+def test_linter_whitespace_does_not_restore_or_alert(tmp_path):
+    _, wiki, _, watcher, alerts = build(tmp_path)
+    file = wiki.root / PATH
+    edited = file.read_text().replace("\n", "  \n\n")
+    file.write_text(edited)
+    wiki.restore_readonly(on_change=watcher.on_change)
+    assert file.read_text() == edited
+    assert alerts == []

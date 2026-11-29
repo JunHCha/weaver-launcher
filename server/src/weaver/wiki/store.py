@@ -23,6 +23,41 @@ from weaver.wiki.links import rewrite_links
 
 HASH_KEY = "weaver_content_sha256"
 
+# Obsidian's timestamp plugins update these fields without changing the page.
+# Ignore trailing horizontal whitespace and repeated blank lines too: linters
+# routinely rewrite those on save, but indentation and nonblank text matter.
+EDITOR_METADATA_KEYS = frozenset({"updated", "created"})
+
+
+def _editor_normalized(data: bytes) -> str | None:
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return None
+    if lines and lines[0] == "---":
+        try:
+            end = lines.index("---", 1)
+        except ValueError:
+            return None
+        header = lines[1:end]
+        filtered = []
+        skip = False
+        for line in header:
+            if line and not line[0].isspace():
+                key, sep, _ = line.partition(":")
+                skip = bool(sep and key in EDITOR_METADATA_KEYS)
+            if not skip:
+                filtered.append(line)
+        lines = (["---", *filtered, "---"] if filtered else []) + lines[end + 1 :]
+    normalized: list[str] = []
+    for line in lines:
+        line = line.rstrip(" \t")
+        if line or not normalized or normalized[-1]:
+            normalized.append(line)
+    while normalized and not normalized[-1]:
+        normalized.pop()
+    return "\n".join(normalized)
+
 
 def normalize_path(path: str) -> str:
     """Canonical spelling for wiki keys, git paths, and links."""
@@ -1104,6 +1139,12 @@ class WikiStore:
                     current = target.read_bytes() if target.exists() else None
                     if current == content:
                         continue
+                    if current is not None:
+                        normalized = _editor_normalized(current)
+                        if normalized is not None and normalized == _editor_normalized(
+                            content
+                        ):
+                            continue
                     if on_change is not None:
                         if (
                             current is not None
