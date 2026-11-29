@@ -70,7 +70,7 @@ class ShepherdRuntimeTest {
             ShepherdRuntime.notifyPending(app, db, morning)
             db.markProcessed(db.pendingCalls().first().id)
             ShepherdRuntime.notifyPending(app, db, morning + 1_000)
-            assertEquals("스크립트 미공유 통화 2건", shadowOf(manager).allNotifications.single().extras.getString("android.title"))
+            assertEquals("공유하지 않은 통화 녹음 2건", shadowOf(manager).allNotifications.single().extras.getString("android.title"))
             manager.cancel(30)
             db.markProcessed(db.pendingCalls().first().id)
             ShepherdRuntime.notifyPending(app, db, morning + 2_000)
@@ -105,6 +105,34 @@ class ShepherdRuntimeTest {
             ShepherdRuntime.notifyPending(app, db, morning + 1_000)
             assertEquals("reindexed", db.pendingCalls().single().id)
             assertTrue(shadowOf(manager).allNotifications.isEmpty())
+        }
+    }
+    @Test fun notificationActionDismissesEveryAnnouncedCallAndOnlyNewCallsAlertAgain() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val morning = Instant.parse("2026-11-08T00:00:00Z").toEpochMilli()
+        ShepherdDatabase(app).use { db -> ready(db, 2); ShepherdRuntime.notifyPending(app, db, morning) }
+        val notification = shadowOf(manager).allNotifications.single()
+        assertEquals("공유하지 않은 통화 녹음 2건", shadowOf(notification).contentTitle.toString())
+        val action = notification.actions.single()
+        assertEquals("처리 안 함", action.title.toString())
+        val intent = shadowOf(action.actionIntent).savedIntent
+        assertEquals(ShepherdRuntime.DISMISS_ALL, intent.action)
+        ShepherdActionReceiver().onReceive(app, intent)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        // The receiver finishes on a worker thread; wait for the calls to leave the pending list.
+        val end = System.currentTimeMillis() + 5_000
+        while (ShepherdRuntime.pendingCalls(app).isNotEmpty() && System.currentTimeMillis() < end) Thread.sleep(20)
+        assertTrue(ShepherdRuntime.pendingCalls(app).isEmpty())
+        assertEquals(listOf(CallStatus.DISMISSED, CallStatus.DISMISSED), ShepherdRuntime.calls(app).map { it.status })
+        assertTrue(shadowOf(manager).allNotifications.isEmpty())
+        ShepherdDatabase(app).use { db ->
+            // The same calls scanned again stay dismissed; a new call is announced on the next notification.
+            ready(db, 2)
+            ShepherdRuntime.notifyPending(app, db, morning + 60_000)
+            assertTrue(shadowOf(manager).allNotifications.isEmpty())
+            ready(db, 3)
+            ShepherdRuntime.notifyPending(app, db, morning + 120_000)
+            assertEquals("공유하지 않은 통화 녹음 1건", shadowOf(shadowOf(manager).allNotifications.single()).contentTitle.toString())
         }
     }
     @Test fun reminderOncePerLocalDayAndPermissionDenialDoesNotConsumeNotification() {

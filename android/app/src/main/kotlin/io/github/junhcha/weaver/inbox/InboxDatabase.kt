@@ -91,10 +91,6 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
     fun alertAcknowledged(serverId: String, deviceId: String, alertId: String) = ledger().acknowledged(serverId, deviceId, alertId)
     fun alertBodies(serverId: String): List<Alert> = ledger().bodies(serverId)
 
-    fun markAlertRead(serverId: String, alertId: String, now: Long) {
-        writableDatabase.execSQL("UPDATE alert_ledger SET read_at=COALESCE(read_at, ?) WHERE server_id=? AND alert_id=?", arrayOf<Any>(now, serverId, alertId))
-    }
-
     data class ReviewItem(
         val packageId: String, val revision: Long, val summary: String, val stage: String,
         val revised: Boolean, val notifiedRevision: Long,
@@ -179,6 +175,18 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
 
     /** Close only locally; the ledger keeps the body and replays adapter cleanup. */
     fun dismiss(alertId: String, now: Long, serverId: String = alertServer()): Boolean = ledger().close(serverId, alertId, now)
+
+    /** Closes every alert of a merged row in one transaction, so a group is confirmed completely or not at all. */
+    fun dismissAll(items: List<AlertItem>, now: Long): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var changed = false
+            items.forEach { changed = ledger().close(it.serverId, it.alertId, now) || changed }
+            db.setTransactionSuccessful()
+            return changed
+        } finally { db.endTransaction() }
+    }
 
     fun reviews(newestRevisionFirst: Boolean = false): List<ReviewItem> = readableDatabase.rawQuery(
         """SELECT package_id, revision, summary, stage, revised, notified_revision FROM reviews

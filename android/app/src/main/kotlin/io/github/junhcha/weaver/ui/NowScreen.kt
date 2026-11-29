@@ -55,6 +55,7 @@ internal fun NowScreen(
     results: (@Composable () -> Unit)? = null,
     approvalContent: (@Composable () -> Unit)? = null,
     lastSyncAt: Long? = null,
+    changesContent: (@Composable () -> Unit)? = null,
 ) {
     val localNow = now.atZone(zone)
     val today = localNow.toLocalDate()
@@ -75,6 +76,7 @@ internal fun NowScreen(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (approvalContent != null) approvalContent() else ApprovalSection(onReview, counterparts, zone)
+            changesContent?.invoke()
             when {
                 results != null -> results()
                 view == null -> Muted("불러오는 중")

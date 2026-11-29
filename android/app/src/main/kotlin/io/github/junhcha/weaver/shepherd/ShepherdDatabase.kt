@@ -155,6 +155,17 @@ class ShepherdDatabase(context: Context) : SQLiteOpenHelper(context, "shepherd.s
         put("state", "DISMISSED")
     }, "id=? AND state='UNSHARED'", arrayOf(id)) == 1
 
+    /** Dismisses every given call that is still unshared in one transaction; returns how many changed. */
+    fun dismissAll(ids: Collection<String>): Int {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val changed = ids.count { dismiss(it) }
+            db.setTransactionSuccessful()
+            return changed
+        } finally { db.endTransaction() }
+    }
+
     // ---- auto share (#117): one row per call; no script text, screen text or contact names ----
     internal fun autoShareAttempt(callId: String): AutoShareAttempt? = readableDatabase.rawQuery(
         "SELECT call_id,attempts,last_step,error_type,outcome,updated_at FROM auto_share_attempts WHERE call_id=?",

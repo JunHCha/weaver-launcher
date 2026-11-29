@@ -106,6 +106,13 @@ object InboxRuntime {
         return changed
     }
 
+    /** Confirms a merged group in one transaction, then refreshes and kicks the courier once. */
+    fun dismissAlerts(context: Context, alerts: List<InboxDatabase.AlertItem>, now: Long = System.currentTimeMillis()): Boolean {
+        val changed = runCatching { synchronized(lock) { InboxDatabase(context).use { it.dismissAll(alerts, now) } } }.getOrDefault(false)
+        if (changed) runCatching { refresh(context, now); CourierRuntime.kick(context) }
+        return changed
+    }
+
     /** Update both summary notifications. Also called from ShepherdWorker so the 21:00 reminders share a run. */
     fun refresh(context: Context, now: Long = System.currentTimeMillis()) {
         synchronized(lock) {

@@ -78,7 +78,7 @@ internal class AlertLedgerStore(private val db: SQLiteDatabase) {
     fun items(serverId: String): List<InboxDatabase.AlertItem> = db.rawQuery(
         "SELECT body, posted FROM alert_ledger WHERE server_id=? AND closed_at IS NULL ORDER BY received_at DESC, alert_id DESC", arrayOf(serverId),
     ).use { c -> buildList { while (c.moveToNext()) {
-        val a = decoded(c.getString(0))
+        val a = runCatching { decoded(c.getString(0)) }.getOrNull() ?: continue
         add(InboxDatabase.AlertItem(a.alertId, a.packageId, a.threadId, a.message, a.createdAt, c.getInt(1) == 1, serverId))
     } } }
 

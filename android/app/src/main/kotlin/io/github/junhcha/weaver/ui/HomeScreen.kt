@@ -93,7 +93,6 @@ fun HomeScreen(
     var tools by rememberSaveable { mutableStateOf(false) }
     // A new epoch gives the shell a fresh saved-state key, so an inbox tap lands on 지금 scrolled to the top.
     var phoneEpoch by rememberSaveable { mutableIntStateOf(0) }
-    var pendingCalls by rememberSaveable { mutableStateOf(false) }
     // The document an overwrite alert opened; cleared by any other notification so a later inbox tap lands on 지금.
     var alertDocument by rememberSaveable { mutableStateOf<String?>(null) }
     // Drops the draft with the selection; leaving the review through a fold change keeps it (see LocalReviewStateHolder).
@@ -109,7 +108,7 @@ fun HomeScreen(
     // Notification taps are one-shot: apply them, then tell the activity to drop its flags so recreation or
     // back navigation never replays them. An inbox tap leaves settings and lands on the 지금 tab's approvals.
     LaunchedEffect(showPendingCalls, showInbox, alertPackageId) {
-        if (showPendingCalls) { tools = true; pendingCalls = true }
+        if (showPendingCalls) { tools = false; closeReview(); alertDocument = null; phoneEpoch++ }
         if (showInbox) {
             tools = false
             alertDocument = null
@@ -159,11 +158,11 @@ fun HomeScreen(
                             onSubmitted = { submitted = true },
                         )
                         tools -> {
-                            val closeTools = { tools = false; pendingCalls = false }
+                            val closeTools = { tools = false }
                             BackHandler(onBack = closeTools)
                             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                                 TextButton(onClick = closeTools, Modifier.defaultMinSize(minHeight = 48.dp)) { Text("‹ 지금") }
-                                ToolsScreen(pendingCalls)
+                                ToolsScreen()
                             }
                         }
                         else -> destinations.SaveableStateProvider("phone-$phoneEpoch") {

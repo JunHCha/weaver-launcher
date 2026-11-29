@@ -15,7 +15,6 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import io.github.junhcha.weaver.inbox.InboxDatabase
 import io.github.junhcha.weaver.inbox.InboxRuntime
-import io.github.junhcha.weaver.ui.InboxPanel
 import androidx.test.core.app.ApplicationProvider
 import io.github.junhcha.weaver.MainActivity
 import io.github.junhcha.weaver.courier.*
@@ -86,23 +85,6 @@ class ReviewPanelTest {
         compose.runOnUiThread {
             compose.activity.setContent { MaterialTheme { Column(Modifier.verticalScroll(rememberScrollState())) { content() } } }
         }
-    }
-
-    @Test fun inboxOpensSummaryQuestionsAndQueuesAnswer() {
-        val (context, p) = prepare { it.copy(draftBody = "요약 문장\n숨겨진 본문", questions = listOf(
-            Question("선택 질문", "선택 이유", listOf("선택 하나", "선택 둘", "선택 셋")))) }
-        render { InboxPanel() }
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("문서 검토").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("문서 검토").performScrollTo().performClick()
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("선택 질문").fetchSemanticsNodes().isNotEmpty() }
-        assertTrue(compose.onAllNodesWithText("요약 문장", substring = true).fetchSemanticsNodes().isNotEmpty())
-        compose.onNodeWithTag("review-approve").assertIsNotEnabled()
-        compose.onNodeWithText("선택 둘").performScrollTo().performClick()
-        compose.onNodeWithText("승인").performScrollTo().performClick()
-        compose.waitUntil(10_000) { ReviewRuntime.records(context).isNotEmpty() }
-        val verdict = ReviewRuntime.records(context).single().verdict
-        assertEquals(listOf("선택 둘"), verdict.answers)
-        assertEquals(Verdict.Action.APPROVE, verdict.action)
     }
 
     @Test fun freeformAnswersAndFeedbackAreSubmittedTogether() {

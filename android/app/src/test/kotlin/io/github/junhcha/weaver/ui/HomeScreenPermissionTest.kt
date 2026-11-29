@@ -69,7 +69,7 @@ class HomeScreenPermissionTest {
 
     @Test
     @Config(sdk = [36])
-    fun notificationTapOpensPendingListAndUserCanDismissCall() {
+    fun unsharedCallNotificationTapOpensTheNowTab() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         app.deleteDatabase("shepherd.sqlite3")
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
@@ -88,6 +88,8 @@ class HomeScreenPermissionTest {
         val tapIntent = shadowOf(shadowOf(manager).allNotifications.single().contentIntent).savedIntent
         assertEquals(ShepherdRuntime.OPEN_PENDING, tapIntent.action)
         compose.onNodeWithTag("now-screen").assertExists()
+        compose.onNodeWithText("수집·설정").performClick()
+        compose.onNodeWithTag("now-screen").assertDoesNotExist()
         val originalIntent = compose.activity.intent
         try {
             // Deliver the actual notification intent to the existing activity's callback.
@@ -96,20 +98,12 @@ class HomeScreenPermissionTest {
                     isAccessible = true
                 }.invoke(compose.activity, tapIntent)
             }
-            compose.onNodeWithText("스크립트 미공유 통화").assertExists()
-            compose.onNodeWithText("전체 통화 보기").assertExists()
-            compose.onNodeWithText("처리됨").assertDoesNotExist()
-            compose.waitUntil(5_000) {
-                compose.onAllNodesWithText("처리 안 함").fetchSemanticsNodes().size == 1
-            }
-            compose.onNodeWithText("처리 안 함").performScrollTo().performClick()
-            compose.waitUntil(5_000) { ShepherdRuntime.pendingCalls(app).isEmpty() }
-            // The database can finish before the asynchronous screen refresh.
-            compose.waitUntil(5_000) {
-                compose.onAllNodesWithText("통화 없음").fetchSemanticsNodes().size == 1
-            }
-            compose.onNodeWithText("통화 없음").assertExists()
-            assertTrue(shadowOf(manager).allNotifications.isEmpty())
+            compose.waitForIdle()
+            compose.onNodeWithTag("now-screen").assertExists()
+            compose.onNodeWithText("스크립트 미공유 통화").assertDoesNotExist()
+            compose.onNodeWithText("전체 통화 보기").assertDoesNotExist()
+            // The call stays unshared: opening the now tab neither hides nor processes it.
+            assertEquals(1, ShepherdRuntime.pendingCalls(app).size)
         } finally {
             // ActivityScenario tracks the launch intent when closing the Robolectric activity.
             compose.runOnUiThread { compose.activity.intent = originalIntent }
