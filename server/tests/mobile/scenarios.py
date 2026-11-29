@@ -453,7 +453,7 @@ def changes(tmp: Path) -> Recorder:
 
 def read(tmp: Path) -> Recorder:
     h = Harness(tmp, clock=lambda: NOW)
-    seed_read(h)
+    seed_read(h, deadline="2026-11-10T12:00:00+09:00")
     headers = h.pair("read", "capture")
     # Two archived sources, so Thread.source shows a call partner and "메모".
     from .helpers import put_manifest, thread, upload

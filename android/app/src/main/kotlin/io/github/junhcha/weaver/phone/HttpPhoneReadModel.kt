@@ -9,6 +9,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.time.Instant
 import java.time.LocalDate
+import java.time.OffsetDateTime
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -209,7 +210,7 @@ class HttpPhoneReadModel(
                 counterpart = o.str("counterpart"),
                 tags = o.strings("tags"),
                 direction = when (o.str("direction")) { "받음" -> Direction.RECEIVED; "보냄" -> Direction.SENT; else -> null },
-                deadline = deadline?.let { runCatching { LocalDate.parse(it) }.getOrNull() },
+                deadline = deadline?.let(::parseDeadline),
                 scheduleAt = schedule?.str("start")?.let { runCatching { Instant.parse(it) }.getOrNull() },
                 field = field,
                 presentation = when (o.str("presentation")) { "fact" -> Presentation.FACT; "history" -> Presentation.HISTORY; else -> null },
@@ -245,3 +246,7 @@ class HttpPhoneReadModel(
         }
     }
 }
+
+/** A deadline keeps the calendar date written in its own offset, without converting zones. */
+internal fun parseDeadline(value: String): LocalDate =
+    runCatching { LocalDate.parse(value) }.getOrElse { OffsetDateTime.parse(value).toLocalDate() }

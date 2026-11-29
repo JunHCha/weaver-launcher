@@ -35,7 +35,7 @@
                 ],
                 "counterpart": "이서준",
                 "field": "deadline",
-                "value": "2026-11-10",
+                "value": "2026-11-10T03:00:00Z",
                 "source_id": "src_00000000000000000000000001",
                 "actor": "human",
                 "direction": "받음",
@@ -51,7 +51,7 @@
                 "presentation": "fact",
                 "open": true,
                 "retracted": false,
-                "effective_deadline": "2026-11-10",
+                "effective_deadline": "2026-11-10T03:00:00Z",
                 "effective_schedule": null,
                 "mentions": [
                   "협력사 A"
@@ -213,7 +213,7 @@
               ],
               "counterpart": "이서준",
               "field": "deadline",
-              "value": "2026-11-10",
+              "value": "2026-11-10T03:00:00Z",
               "source_id": "src_00000000000000000000000001",
               "actor": "human",
               "direction": "받음",
@@ -229,7 +229,7 @@
               "presentation": "fact",
               "open": true,
               "retracted": false,
-              "effective_deadline": "2026-11-10",
+              "effective_deadline": "2026-11-10T03:00:00Z",
               "effective_schedule": null,
               "mentions": [
                 "협력사 A"
@@ -701,7 +701,7 @@
           ],
           "counterpart": "이서준",
           "field": "deadline",
-          "value": "2026-11-10",
+          "value": "2026-11-10T03:00:00Z",
           "source_id": "src_00000000000000000000000001",
           "actor": "human",
           "direction": "받음",
@@ -717,7 +717,7 @@
           "presentation": "fact",
           "open": true,
           "retracted": false,
-          "effective_deadline": "2026-11-10",
+          "effective_deadline": "2026-11-10T03:00:00Z",
           "effective_schedule": null,
           "mentions": [
             "협력사 A"
@@ -959,7 +959,7 @@
                 ],
                 "counterpart": "이서준",
                 "field": "deadline",
-                "value": "2026-11-10",
+                "value": "2026-11-10T03:00:00Z",
                 "source_id": "src_00000000000000000000000001",
                 "actor": "human",
                 "direction": "받음",
@@ -975,7 +975,7 @@
                 "presentation": "fact",
                 "open": true,
                 "retracted": false,
-                "effective_deadline": "2026-11-10",
+                "effective_deadline": "2026-11-10T03:00:00Z",
                 "effective_schedule": null,
                 "mentions": [
                   "협력사 A"
@@ -1432,7 +1432,7 @@
                 ],
                 "counterpart": "이서준",
                 "field": "deadline",
-                "value": "2026-11-10",
+                "value": "2026-11-10T03:00:00Z",
                 "source_id": "src_00000000000000000000000001",
                 "actor": "human",
                 "direction": "받음",
@@ -1448,7 +1448,7 @@
                 "presentation": "fact",
                 "open": true,
                 "retracted": false,
-                "effective_deadline": "2026-11-10",
+                "effective_deadline": "2026-11-10T03:00:00Z",
                 "effective_schedule": null,
                 "mentions": [
                   "협력사 A"
