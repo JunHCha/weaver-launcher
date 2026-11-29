@@ -360,6 +360,7 @@ def test_batch_summary_consumes_one_daily_call(
     items = [
         {
             "source_id": str(i),
+            "evidence_quote": f"구별되는 합성 원문 내용 번호 {i:03d}입니다",
             "script": "원문",
             "body": "요약",
             "questions": [],
@@ -373,7 +374,10 @@ def test_batch_summary_consumes_one_daily_call(
     result = generate_batch(
         client,
         ContextDictionary(tmp_path),
-        [BatchSource(str(i), "원문") for i in range(5)],
+        [
+            BatchSource(str(i), f"구별되는 합성 원문 내용 번호 {i:03d}입니다")
+            for i in range(5)
+        ],
     )
     assert len(result.accepted) == 5
     assert len(runner.calls) == 1

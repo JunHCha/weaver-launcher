@@ -61,7 +61,12 @@ class Processor:
             if whole
             else {
                 sid: BatchItem(
-                    source_id=sid, script="원문", body="요약", questions=[], segments=[]
+                    source_id=sid,
+                    script="원문",
+                    body="요약",
+                    questions=[],
+                    segments=[],
+                    evidence_quote="충분히 긴 합성 근거 문장입니다",
                 )
                 for sid in ids - failed
             }
