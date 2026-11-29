@@ -279,6 +279,30 @@ def test_api_backend_does_not_batch(tmp_path: Path) -> None:
     assert len(processor.singles) == 5
 
 
+def test_rate_limit_from_non_subscription_backend_records_retry_backoff(
+    tmp_path: Path,
+) -> None:
+    processor = Processor()
+    runtime = make_runtime(
+        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+    )
+
+    def limit_during_call(sources, prepared, stop, on_result, on_save_failure):
+        processor.batches.append([source.source_id for source in sources])
+        runtime._subscription_cli = False
+        raise RateLimited()
+
+    processor.process_batch = limit_during_call
+    for _ in range(3):
+        runtime._process_sources(threading.Event())
+    assert len(processor.batches) == 1
+    assert runtime.ledger.counts() == {"retry": 5}
+    assert all(
+        value.next_attempt_at > runtime.clock()
+        for value in runtime.ledger.progress().values()
+    )
+
+
 def test_daily_pause_resets_at_configured_timezone_boundary(tmp_path: Path) -> None:
     from datetime import datetime
     from zoneinfo import ZoneInfo
