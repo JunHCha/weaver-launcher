@@ -129,7 +129,7 @@ class AlertLedgerSpecificationTest {
             val real = TransportRuntime.inboxAlertLedger(app, server, device)
             real.receive(alert)
             val crash = object : AlertLedger by real {
-                override fun acknowledged(alertId: String) { throw android.database.sqlite.SQLiteException("simulated crash") }
+                override fun acknowledged(alertId: String, occurrences: Int) { throw android.database.sqlite.SQLiteException("simulated crash") }
             }
             val spool = SpoolFolder(File(app.cacheDir, "ack-crash-spool"))
             val state = TransportState(File(app.cacheDir, "ack-crash-state.json"))
@@ -139,6 +139,8 @@ class AlertLedgerSpecificationTest {
             assertEquals(listOf(alert.alertId), real.pending())
             exchange(real).push()
             assertEquals(2, remote.count("/ack"))
+            val acks = remote.queries.filter { it.first.contains("/ack") }
+            assertEquals(acks.first(), acks.last())
             assertTrue(real.pending().isEmpty())
         }
     }

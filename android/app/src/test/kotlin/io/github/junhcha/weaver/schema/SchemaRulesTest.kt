@@ -10,6 +10,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 /**
@@ -22,6 +23,36 @@ import org.junit.Test
  *    `./gradlew testDebugUnitTest -Dweaver.updateRuleSnapshots=true` (see build.gradle.kts).
  */
 class SchemaRulesTest {
+    private val alert = Alert(2, "alt_01ARZ3NDEKTSV4RRFFQ69G5FAV", "package", "thread", "message", "2026-11-29T12:00:00Z")
+
+    @Test fun alertSubjectTitleMustContainNonWhitespace() {
+        assertThrows(IllegalArgumentException::class.java) { alert.copy(subjectTitle = "  ") }
+    }
+
+    @Test fun alertSubjectKindMustBeKnown() {
+        assertThrows(IllegalArgumentException::class.java) { alert.copy(subjectKind = "unknown") }
+        alert.copy(subjectKind = "wiki_page")
+        alert.copy(subjectKind = "schedule")
+    }
+
+    @Test fun alertWikiPathMustBeSafeAndMarkdown() {
+        listOf("/page.md", "a//b.md", "a/.hidden.md", "a\\b.md", "page.txt", "a\nb.md").forEach {
+            assertThrows(IllegalArgumentException::class.java) { alert.copy(wikiPath = it) }
+        }
+        alert.copy(wikiPath = "folder/page.md")
+    }
+
+    @Test fun alertOccurrencesMustBePositive() {
+        assertThrows(IllegalArgumentException::class.java) { alert.copy(occurrences = 0) }
+        alert.copy(occurrences = Int.MAX_VALUE)
+    }
+
+    @Test fun alertOptionalTimesMustBeTimestamps() {
+        assertThrows(IllegalArgumentException::class.java) { alert.copy(lastAt = "invalid") }
+        assertThrows(IllegalArgumentException::class.java) { alert.copy(scheduleStart = "invalid") }
+        assertThrows(IllegalArgumentException::class.java) { alert.copy(schedulePrevious = "invalid") }
+    }
+
     private fun ints(vararg pairs: Pair<String, Any>): JsonObject = buildJsonObject {
         pairs.forEach { (k, v) ->
             put(k, if (v is Number) JsonPrimitive(v) else if (v is JsonElement) v else JsonPrimitive(v.toString()))
