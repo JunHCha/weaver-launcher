@@ -48,6 +48,12 @@ class AlertHistory:
                 "device_id TEXT NOT NULL, alert_id TEXT NOT NULL, "
                 "received_at TEXT NOT NULL, PRIMARY KEY(device_id, alert_id))"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS wiki_alert_events (event_id TEXT PRIMARY KEY, alert_id TEXT NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS wiki_alert_seen (alert_id TEXT PRIMARY KEY)"
+            )
         for suffix in ("-wal", "-shm"):
             with contextlib.suppress(FileNotFoundError):
                 os.chmod(str(path) + suffix, 0o600)
@@ -136,6 +142,82 @@ class AlertHistory:
                 (alert.alert_id, body, int(projected)),
             )
 
+    def stage_wiki(self, event: Alert) -> Alert:
+        """Merge one independently identified edit into the open page alert."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute(
+                "SELECT alert_id FROM wiki_alert_events WHERE event_id=?",
+                (event.alert_id,),
+            ).fetchone()
+            if prior:
+                row = db.execute(
+                    "SELECT body FROM alert_delivery WHERE alert_id=?", prior
+                ).fetchone()
+                if row is None or row[0] is None:
+                    raise AlertBodyExpired(str(prior[0]))
+                return Alert.model_validate_json(row[0])
+            row = db.execute(
+                "SELECT d.body FROM alert_log l JOIN alert_delivery d USING(alert_id) "
+                "WHERE l.package_id=? AND l.thread_id=? AND d.body IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM wiki_alert_seen s WHERE s.alert_id=l.alert_id) "
+                "ORDER BY l.rowid DESC LIMIT 1",
+                (event.package_id, event.thread_id),
+            ).fetchone()
+            if row:
+                old = Alert.model_validate_json(row[0])
+                updated = old.model_copy(
+                    update={
+                        "occurrences": old.occurrences + 1,
+                        "last_at": max(old.last_at or old.created_at, event.created_at),
+                        "subject_title": old.subject_title or event.subject_title,
+                        "subject_kind": old.subject_kind or event.subject_kind,
+                        "wiki_path": old.wiki_path or event.wiki_path,
+                        "message": event.message,
+                    }
+                )
+                db.execute(
+                    "UPDATE alert_delivery SET body=?, projected=0 WHERE alert_id=?",
+                    (updated.model_dump_json(), old.alert_id),
+                )
+                db.execute("DELETE FROM alert_ack WHERE alert_id=?", (old.alert_id,))
+            else:
+                updated = event
+                db.execute(
+                    "INSERT INTO alert_log VALUES (?,?,?,?,?)",
+                    (
+                        event.alert_id,
+                        event.package_id,
+                        event.thread_id,
+                        event.package_id,
+                        event.created_at.isoformat(),
+                    ),
+                )
+                db.execute(
+                    "INSERT INTO alert_delivery VALUES (?,?,0)",
+                    (event.alert_id, event.model_dump_json()),
+                )
+            db.execute(
+                "INSERT INTO wiki_alert_events VALUES (?,?)",
+                (event.alert_id, updated.alert_id),
+            )
+            return updated
+
+    def see_wiki(self, alert_id: str, occurrences: int) -> bool:
+        """Close only the revision the phone actually displayed."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT body FROM alert_delivery WHERE alert_id=?", (alert_id,)
+            ).fetchone()
+            if row is None or row[0] is None:
+                return False
+            alert = Alert.model_validate_json(row[0])
+            if alert.thread_id != "wiki-overwrite" or alert.occurrences != occurrences:
+                return False
+            db.execute("INSERT OR IGNORE INTO wiki_alert_seen VALUES (?)", (alert_id,))
+            return True
+
     def body(self, alert_id: str) -> Alert | None:
         with self._connect() as db:
             row = db.execute(
@@ -203,9 +285,16 @@ class AlertHistory:
                 "UPDATE alert_delivery SET projected=1 WHERE alert_id=?", (alert_id,)
             )
 
-    def ack(self, device_id: str, alert_id: str, now: datetime) -> bool:
+    def ack(
+        self,
+        device_id: str,
+        alert_id: str,
+        now: datetime,
+        occurrences: int | None = None,
+    ) -> bool:
         """Idempotent receipt only; retain the body and other devices' delivery."""
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT body FROM alert_delivery WHERE alert_id=?", (alert_id,)
             ).fetchone()
@@ -213,6 +302,11 @@ class AlertHistory:
                 return False
             if row[0] is None:
                 raise AlertBodyExpired(alert_id)
+            if (
+                occurrences is not None
+                and Alert.model_validate_json(row[0]).occurrences != occurrences
+            ):
+                raise ValueError("alert_revision_changed")
             db.execute(
                 "INSERT OR IGNORE INTO alert_ack VALUES (?,?,?)",
                 (device_id, alert_id, now.astimezone(UTC).isoformat()),

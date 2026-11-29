@@ -87,12 +87,14 @@ class ScheduleAlertDetector:
         clock: Callable[[], datetime] | None = None,
         horizon: timedelta = timedelta(days=30),
         max_alerts: int = 3,
+        structured: bool = False,
     ) -> None:
         self.history = history
         self.zone = timezone
         self.clock = clock or (lambda: datetime.now(timezone))
         self.horizon = horizon
         self.max_alerts = max_alerts
+        self.structured = structured
         self._pending: dict[str, Pending] = {}
 
     @classmethod
@@ -100,6 +102,7 @@ class ScheduleAlertDetector:
         return cls(
             AlertHistory(config.state_root / "alerts.sqlite3"),
             timezone=config.time.zone,
+            structured=config.mobile.transport_for("alert") == "http",
         )
 
     def detect(
@@ -148,6 +151,12 @@ class ScheduleAlertDetector:
                 thread_id=thread.thread_id,
                 message=MESSAGE.format(month=local.month, day=local.day),
                 created_at=now,
+                subject_title=(thread.content or "").strip() or None
+                if self.structured
+                else None,
+                subject_kind="schedule" if self.structured else None,
+                schedule_start=new.start if self.structured else None,
+                schedule_previous=old.start if self.structured else None,
             )
             found.append(
                 (

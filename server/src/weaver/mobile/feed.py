@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from weaver.action.courier import ActionCourier
-from weaver.alert.history import AlertHistory
+from weaver.alert.history import AlertBodyExpired, AlertHistory
 
 from .pipeline import PipelineReadModel, PipelineUnavailable
 from .reviews import ReviewService, etag
@@ -115,7 +115,17 @@ class FeedProducer:
             retained, _expired = sources.alerts.delivery_ids()
             complete.add("alert")
             for alert_id in retained:
-                want("alert", alert_id, None, None)
+                try:
+                    alert = sources.alerts.body(alert_id)
+                except AlertBodyExpired:
+                    continue
+                if alert is not None:
+                    want(
+                        "alert",
+                        alert_id,
+                        alert.occurrences if alert.occurrences > 1 else None,
+                        None,
+                    )
             # An expired body is no longer served; its hint is withdrawn.
         if "pipeline" in served and sources.pipeline is not None:
             try:

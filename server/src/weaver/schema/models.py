@@ -641,6 +641,21 @@ class Alert(Version2):
     thread_id: NonEmpty
     message: NonEmpty
     created_at: Timestamp
+    subject_title: NonEmpty | None = Field(default=None, exclude_if=lambda v: v is None)
+    subject_kind: Literal["wiki_page", "schedule"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    wiki_path: NonEmpty | None = Field(default=None, exclude_if=lambda v: v is None)
+    occurrences: Annotated[StrictInt, Field(ge=1)] = Field(
+        default=1, exclude_if=lambda v: v == 1
+    )
+    last_at: Timestamp | None = Field(default=None, exclude_if=lambda v: v is None)
+    schedule_start: Timestamp | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    schedule_previous: Timestamp | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 type PipelineLocation = Literal["spinner", "loom", "user", "fabric", "wiki"]

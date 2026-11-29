@@ -94,6 +94,8 @@ interface MobileApi {
     fun alerts(): List<JsonElement>
     fun alertPage(): AlertEnvelope = AlertEnvelope(alerts(), null)
     fun ackAlert(alertId: String)
+    fun ackAlert(alertId: String, occurrences: Int) = ackAlert(alertId)
+    fun seenAlert(alertId: String, occurrences: Int) { throw UnsupportedOperationException() }
     /** 410 alert_body_expired preserves the callers local cache. */
     fun alert(alertId: String): ByteArray = throw UnsupportedOperationException()
     fun actions(): List<JsonElement>
@@ -292,6 +294,15 @@ class HttpsMobileApi(
         val ack = try { io.github.junhcha.weaver.schema.WeaverCodec.json.decodeFromString<AlertAck>(body) }
         catch (_: Exception) { throw InvalidResponseException() }
         if (ack.alertId != alertId) throw InvalidResponseException()
+    }
+    override fun ackAlert(alertId: String, occurrences: Int) {
+        val body = call("PUT", "/alerts/$alertId/ack?occurrences=$occurrences").body.decodeToString()
+        val ack = try { io.github.junhcha.weaver.schema.WeaverCodec.json.decodeFromString<AlertAck>(body) }
+        catch (_: Exception) { throw InvalidResponseException() }
+        if (ack.alertId != alertId) throw InvalidResponseException()
+    }
+    override fun seenAlert(alertId: String, occurrences: Int) {
+        call("PUT", "/alerts/$alertId/seen?occurrences=$occurrences")
     }
     override fun alert(alertId: String): ByteArray = call("GET", "/alerts/$alertId").body
     override fun actions() = items(call("GET", "/actions"))

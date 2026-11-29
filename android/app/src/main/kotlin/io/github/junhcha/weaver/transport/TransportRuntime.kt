@@ -99,6 +99,16 @@ object TransportRuntime {
         override fun receive(alert: Alert) { local { it.receiveAlert(serverId, alert, System.currentTimeMillis(), deviceId) } }
         override fun pending(): List<String> = local { it.pendingAlertAcks(serverId, deviceId) }
         override fun acknowledged(alertId: String) { local { it.alertAcknowledged(serverId, deviceId, alertId) } }
+        override fun acknowledged(alertId: String, occurrences: Int) { local { db ->
+            if (db.alertBodies(serverId, false).any { it.alertId == alertId && it.occurrences == occurrences })
+                db.alertAcknowledged(serverId, deviceId, alertId)
+        } }
+        override fun pendingVersions(): List<Pair<String, Int>> = local { db ->
+            val bodies = db.alertBodies(serverId, false).associateBy { it.alertId }
+            db.pendingAlertAcks(serverId, deviceId).mapNotNull { id -> bodies[id]?.let { id to it.occurrences } }
+        }
+        override fun pendingSeen(): List<Pair<String, Int>> = local { it.pendingSeen(serverId) }
+        override fun seenSent(alertId: String, occurrences: Int) { local { it.seenSent(serverId, alertId, occurrences) } }
     }
 
     /** The paired server's API for reads and tag edits, or null when this phone is not paired (or must pair again). */

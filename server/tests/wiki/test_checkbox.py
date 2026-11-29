@@ -122,13 +122,13 @@ def test_other_edit_alerts_once_then_restores_after_settle(tmp_path):
     wiki.restore_readonly(on_change=watcher.on_change)
     assert file.read_text() == baseline
     (alert,) = alerts
-    assert "피드백 탭으로 보내 주세요" in alert.message
+    assert "피드백으로 보내 주세요" in alert.message
     assert alert.package_id.startswith("wiki:")
     file.write_text(edited)
     os.utime(file, (time.time() - 3600,) * 2)
     wiki.restore_readonly(on_change=watcher.on_change)
     assert file.read_text() == baseline
-    assert len(alerts) == 1
+    assert len(alerts) == 2
 
 
 def test_block_for_unknown_or_resolved_request_ignored(tmp_path):
@@ -252,6 +252,15 @@ def test_staged_alert_publisher_reuses_staged_body(tmp_path):
         def __init__(self):
             self.history = AlertHistory(tmp_path / "alerts.db")
             self.sent = []
+            self.config = type(
+                "Config",
+                (),
+                {
+                    "mobile": type(
+                        "Mobile", (), {"transport_for": lambda self, feature: "files"}
+                    )()
+                },
+            )()
 
         def publish_alert(self, alert):
             if self.history.body(alert.alert_id) != alert:
@@ -382,6 +391,15 @@ def test_editor_timestamps_do_not_restore_or_alert(tmp_path):
     assert alerts == []
 
 
+def test_server_written_page_is_not_treated_as_an_edit(tmp_path):
+    _, wiki, _, watcher, alerts = build(tmp_path)
+    file = wiki.root / PATH
+    original = file.read_bytes()
+    wiki.restore_readonly(on_change=watcher.on_change)
+    assert file.read_bytes() == original
+    assert alerts == []
+
+
 def test_linter_whitespace_does_not_restore_or_alert(tmp_path):
     _, wiki, _, watcher, alerts = build(tmp_path)
     file = wiki.root / PATH
@@ -390,3 +408,49 @@ def test_linter_whitespace_does_not_restore_or_alert(tmp_path):
     wiki.restore_readonly(on_change=watcher.on_change)
     assert file.read_text() == edited
     assert alerts == []
+
+
+def test_real_edits_update_the_unseen_alert_and_restore_the_page(tmp_path):
+    from weaver.alert.history import AlertHistory
+    from weaver.runtime.assemble import staged_alert_publisher
+
+    _, wiki, _, watcher, _ = build(tmp_path)
+
+    class Delivery:
+        def __init__(self):
+            self.history = AlertHistory(tmp_path / "alerts.db")
+            self.config = type(
+                "Config",
+                (),
+                {
+                    "mobile": type(
+                        "Mobile", (), {"transport_for": lambda self, feature: "http"}
+                    )()
+                },
+            )()
+
+        def publish_alert(self, alert):
+            assert self.history.body(alert.alert_id) == alert
+
+    delivery = Delivery()
+    watcher.publish_alert = staged_alert_publisher(delivery)
+    file = wiki.root / PATH
+    baseline = file.read_text()
+    file.write_text(baseline.replace("요약", "첫 수정"))
+    wiki.restore_readonly(on_change=watcher.on_change)
+    assert file.read_text() == baseline
+    (first,) = delivery.history.bodies()
+    assert first.occurrences == 1
+    assert first.subject_kind == "wiki_page"
+    file.write_text(baseline.replace("요약", "다른 수정"))
+    wiki.restore_readonly(on_change=watcher.on_change)
+    assert file.read_text() == baseline
+    (updated,) = delivery.history.bodies()
+    assert updated.alert_id == first.alert_id
+    assert updated.occurrences == 2
+    assert updated.last_at is not None
+    assert not delivery.history.see_wiki(first.alert_id, 1)
+    assert delivery.history.see_wiki(first.alert_id, 2)
+    file.write_text(baseline.replace("요약", "다음 수정"))
+    wiki.restore_readonly(on_change=watcher.on_change)
+    assert len(delivery.history.bodies()) == 2

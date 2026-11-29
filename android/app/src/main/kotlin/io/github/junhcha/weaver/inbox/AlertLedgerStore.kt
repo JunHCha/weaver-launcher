@@ -58,7 +58,23 @@ internal class AlertLedgerStore(private val db: SQLiteDatabase) {
         val body = WeaverCodec.encode(alert)
         val old = db.rawQuery("SELECT body FROM alert_ledger WHERE server_id=? AND alert_id=?",
             arrayOf(serverId, alert.alertId)).use { if (it.moveToFirst()) it.getString(0) else null }
-        check(old == null || old.isEmpty() || decoded(old) == alert) { "alert_body_conflict" }
+        if (old != null && old.isNotEmpty()) {
+            val previous = decoded(old)
+            val stale = previous.threadId == "wiki-overwrite" && alert.occurrences < previous.occurrences &&
+                previous.alertId == alert.alertId && previous.packageId == alert.packageId &&
+                previous.threadId == alert.threadId && previous.createdAt == alert.createdAt
+            val sameIdentity = previous.copy(occurrences = alert.occurrences, lastAt = alert.lastAt,
+                message = if (previous.threadId == "wiki-overwrite" && alert.occurrences > previous.occurrences) alert.message else previous.message,
+                subjectTitle = previous.subjectTitle ?: alert.subjectTitle,
+                subjectKind = previous.subjectKind ?: alert.subjectKind,
+                wikiPath = previous.wikiPath ?: alert.wikiPath) == alert
+            check(stale || (sameIdentity && (previous == alert ||
+                (previous.threadId == "wiki-overwrite" && alert.occurrences > previous.occurrences)))) { "alert_body_conflict" }
+            if (alert.occurrences > previous.occurrences) {
+                db.execSQL("UPDATE alert_ledger SET body=? WHERE server_id=? AND alert_id=?", arrayOf(body, serverId, alert.alertId))
+                db.execSQL("DELETE FROM alert_receipts WHERE server_id=? AND alert_id=?", arrayOf(serverId, alert.alertId))
+            }
+        }
         db.insertWithOnConflict("alert_ledger", null, ContentValues().apply {
             put("server_id", serverId); put("alert_id", alert.alertId); put("body", body); put("received_at", now)
             put("received_via", if (deviceId == null) "files" else "http")
@@ -100,6 +116,14 @@ internal class AlertLedgerStore(private val db: SQLiteDatabase) {
 
     fun acknowledged(serverId: String, deviceId: String, alertId: String) {
         db.execSQL("INSERT OR IGNORE INTO alert_receipts VALUES(?, ?, ?)", arrayOf(serverId, deviceId, alertId))
+    }
+
+    fun queueSeen(serverId: String, alertId: String) {
+        val body = db.rawQuery("SELECT body FROM alert_ledger WHERE server_id=? AND alert_id=?", arrayOf(serverId, alertId)).use { if (it.moveToFirst()) it.getString(0) else null } ?: return
+        if (body.isEmpty()) return
+        val alert = decoded(body)
+        if (alert.threadId != "wiki-overwrite") return
+        db.execSQL("INSERT OR REPLACE INTO alert_seen_queue VALUES(?, ?, ?)", arrayOf<Any>(serverId, alertId, alert.occurrences))
     }
 
     fun close(serverId: String, alertId: String, now: Long): Boolean = db.update("alert_ledger", ContentValues().apply {

@@ -33,6 +33,23 @@ class AlertLedgerTest {
     private fun reconcile(db: InboxDatabase, source: String, alerts: List<Alert> = listOf(alert), serverId: String? = null) =
         db.reconcile(emptyList(), alerts, emptySet(), 100, source, false, source, serverId)
 
+    @Test fun wikiAlertUpdatesKeepOneBodyAndQueueTheRevisionRead() {
+        val first = alert.copy(packageId = "wiki:abc", threadId = "wiki-overwrite", subjectTitle = "사람별 연락", subjectKind = "wiki_page", wikiPath = "Weaver/사람별 연락.md")
+        val updated = first.copy(occurrences = 2, lastAt = "2026-11-29T12:00:00Z")
+        InboxDatabase(app).use { db ->
+            db.receiveAlert(server, first, 100, device)
+            db.alertAcknowledged(server, device, first.alertId)
+            db.receiveAlert(server, updated, 101, device)
+            assertEquals(listOf(updated), db.alertBodies(server))
+            assertEquals(listOf(first.alertId), db.pendingAlertAcks(server, device))
+            db.markAlertRead(server, first.alertId, 102)
+            assertEquals(listOf(first.alertId to 2), db.pendingSeen(server))
+            db.receiveAlert(server, first, 103, device)
+            assertEquals(listOf(updated), db.alertBodies(server))
+            assertThrows(IllegalStateException::class.java) { db.receiveAlert(server, updated.copy(message = "변경"), 104, device) }
+        }
+    }
+
     @Test fun rollbackKeepsUnreadBodyAndNeverRevivesClosedOrPostedIds() {
         val closed = alert.copy(alertId = "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1")
         InboxDatabase(app).use { db ->

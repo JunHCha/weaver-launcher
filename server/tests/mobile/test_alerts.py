@@ -83,6 +83,30 @@ def test_receipt_is_device_specific_durable_and_not_dismiss(tmp_path):
     assert len(other.client.get(BASE, headers=other_headers).json()["items"]) == 1
 
 
+def test_changed_wiki_alert_is_redelivered_and_old_receipt_cannot_hide_it(tmp_path):
+    h = Harness(tmp_path, HTTP)
+    headers = h.pair("review")
+    history = AlertHistory(h.config.state_root / "alerts.sqlite3")
+    first = alert().model_copy(
+        update={
+            "package_id": "wiki:123",
+            "thread_id": "wiki-overwrite",
+            "subject_title": "사람별 연락",
+            "subject_kind": "wiki_page",
+            "wiki_path": "Weaver/사람별 연락.md",
+        }
+    )
+    history.stage_wiki(first)
+    url = f"{BASE}/{first.alert_id}"
+    assert h.client.put(url + "/ack?occurrences=1", headers=headers).status_code == 200
+    second = first.model_copy(update={"alert_id": "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1"})
+    history.stage_wiki(second)
+    assert h.client.put(url + "/ack?occurrences=1", headers=headers).status_code == 409
+    assert h.client.get(BASE, headers=headers).json()["items"][0]["occurrences"] == 2
+    assert h.client.put(url + "/seen?occurrences=1", headers=headers).status_code == 409
+    assert h.client.put(url + "/seen?occurrences=2", headers=headers).status_code == 200
+
+
 def test_scope_route_and_unknown_alert(tmp_path):
     h = Harness(tmp_path, HTTP)
     for scopes in (("capture",), ("read",), ("action",)):

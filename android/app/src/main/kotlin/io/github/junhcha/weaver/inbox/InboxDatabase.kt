@@ -11,7 +11,7 @@ import java.io.File
 
 /** Review index and durable phone-owned Alert ledger; synchronous calls belong on an IO thread. */
 class InboxDatabase(context: Context) : SQLiteOpenHelper(
-    context, File(context.filesDir, "inbox.sqlite3").absolutePath, null, 5,
+    context, File(context.filesDir, "inbox.sqlite3").absolutePath, null, 6,
 ), java.io.Closeable {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -21,6 +21,7 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
             first_seen INTEGER NOT NULL, changed_at INTEGER NOT NULL,
             notified_revision INTEGER NOT NULL DEFAULT 0, absent_scans INTEGER NOT NULL DEFAULT 0)""")
         AlertLedgerStore(db).create()
+        createSeenQueue(db)
         // Verdicts this app queued; such a revision is never revived by a resynced copy.
         db.execSQL("CREATE TABLE submitted (package_id TEXT PRIMARY KEY, revision INTEGER NOT NULL)")
         db.execSQL("""CREATE TABLE alerts (
@@ -30,6 +31,7 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
             changed_at INTEGER NOT NULL, notified INTEGER NOT NULL DEFAULT 0)""")
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion == 5) { createSeenQueue(db); return }
         if (oldVersion < 3) {
             listOf("proposals", "reviews", "submitted", "alerts").forEach { db.execSQL("DROP TABLE IF EXISTS $it") }
             onCreate(db)
@@ -39,9 +41,11 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion == 4) {
             db.execSQL("ALTER TABLE alert_ledger ADD COLUMN received_via TEXT NOT NULL DEFAULT 'files'")
             ledger.createHttpReceipts()
+            createSeenQueue(db)
             return
         }
         ledger.create()
+        createSeenQueue(db)
         val source = db.rawQuery("SELECT value FROM settings WHERE key=?", arrayOf("tree")).use { if (it.moveToFirst()) it.getString(0) else "legacy" }
         val server = if (source.startsWith("http:")) source.removePrefix("http:") else "files:$source"
         ledger.bind(source, server)
@@ -59,6 +63,9 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     private fun ledger() = AlertLedgerStore(writableDatabase)
+    private fun createSeenQueue(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS alert_seen_queue (server_id TEXT NOT NULL, alert_id TEXT NOT NULL, occurrences INTEGER NOT NULL, PRIMARY KEY(server_id, alert_id))")
+    }
     internal fun alertServer(): String = setting("alert_server") ?: "legacy"
 
     /** Called on IO, in the same transaction as receipt reconciliation when used by a scan. */
@@ -89,7 +96,19 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
     fun pruneClosedAlerts(now: Long) = ledger().pruneClosed(now)
     fun pendingAlertAcks(serverId: String, deviceId: String): List<String> = ledger().pending(serverId, deviceId)
     fun alertAcknowledged(serverId: String, deviceId: String, alertId: String) = ledger().acknowledged(serverId, deviceId, alertId)
-    fun alertBodies(serverId: String): List<Alert> = ledger().bodies(serverId)
+    fun alertBodies(serverId: String, activeOnly: Boolean = true): List<Alert> = ledger().bodies(serverId, activeOnly)
+
+    fun markAlertRead(serverId: String, alertId: String, now: Long) {
+        writableDatabase.execSQL("UPDATE alert_ledger SET read_at=COALESCE(read_at, ?) WHERE server_id=? AND alert_id=?", arrayOf<Any>(now, serverId, alertId))
+        ledger().queueSeen(serverId, alertId)
+    }
+
+    fun pendingSeen(serverId: String): List<Pair<String, Int>> = readableDatabase.rawQuery("SELECT alert_id, occurrences FROM alert_seen_queue WHERE server_id=?", arrayOf(serverId)).use { c ->
+        buildList { while (c.moveToNext()) add(c.getString(0) to c.getInt(1)) }
+    }
+    fun seenSent(serverId: String, id: String, occurrences: Int) {
+        writableDatabase.execSQL("DELETE FROM alert_seen_queue WHERE server_id=? AND alert_id=? AND occurrences=?", arrayOf<Any>(serverId, id, occurrences))
+    }
 
     data class ReviewItem(
         val packageId: String, val revision: Long, val summary: String, val stage: String,
@@ -174,7 +193,12 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     /** Close only locally; the ledger keeps the body and replays adapter cleanup. */
-    fun dismiss(alertId: String, now: Long, serverId: String = alertServer()): Boolean = ledger().close(serverId, alertId, now)
+    fun dismiss(alertId: String, now: Long, serverId: String = alertServer()): Boolean {
+        val store = ledger()
+        val closed = store.close(serverId, alertId, now)
+        if (closed) store.queueSeen(serverId, alertId)
+        return closed
+    }
 
     /** Closes every alert of a merged row in one transaction, so a group is confirmed completely or not at all. */
     fun dismissAll(items: List<AlertItem>, now: Long): Boolean {

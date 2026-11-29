@@ -62,6 +62,18 @@ def staged_alert_publisher(delivery: AlertDelivery) -> Callable[[Alert], None]:
     """Stage once, then publish the staged body so retries never conflict."""
 
     def publish(alert: Alert) -> None:
+        if (
+            alert.thread_id == "wiki-overwrite"
+            and delivery.config.mobile.transport_for("alert") == "http"
+        ):
+            merged = delivery.history.stage_wiki(alert)
+            delivery.publish_alert(merged)
+            delivery.history.projected(merged.alert_id)
+            return
+        if alert.thread_id == "wiki-overwrite":
+            alert = alert.model_copy(
+                update={"subject_title": None, "subject_kind": None, "wiki_path": None}
+            )
         try:
             staged = delivery.history.body(alert.alert_id)
         except AlertBodyExpired:
