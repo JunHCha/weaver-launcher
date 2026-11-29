@@ -12,8 +12,64 @@
     "/$defs/Timestamp/pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$",
     "/$defs/Timestamp/type": "string",
     "/additionalProperties": false,
+    "/properties/last_at/anyOf": [
+        {
+            "$ref": "#/$defs/Timestamp"
+        },
+        {
+            "type": "null"
+        }
+    ],
+    "/properties/occurrences/maximum": 2147483647,
+    "/properties/occurrences/minimum": 1,
+    "/properties/occurrences/type": "integer",
+    "/properties/schedule_previous/anyOf": [
+        {
+            "$ref": "#/$defs/Timestamp"
+        },
+        {
+            "type": "null"
+        }
+    ],
+    "/properties/schedule_start/anyOf": [
+        {
+            "$ref": "#/$defs/Timestamp"
+        },
+        {
+            "type": "null"
+        }
+    ],
     "/properties/schema_version/const": 2,
     "/properties/schema_version/type": "integer",
+    "/properties/subject_kind/anyOf": [
+        {
+            "enum": [
+                "wiki_page",
+                "schedule"
+            ],
+            "type": "string"
+        },
+        {
+            "type": "null"
+        }
+    ],
+    "/properties/subject_title/anyOf": [
+        {
+            "$ref": "#/$defs/NonEmpty"
+        },
+        {
+            "type": "null"
+        }
+    ],
+    "/properties/wiki_path/anyOf": [
+        {
+            "$ref": "#/$defs/NonEmpty"
+        },
+        {
+            "type": "null"
+        }
+    ],
+    "/properties/wiki_path/pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)\\.)[^\\r\\n]+\\.md$",
     "/required": [
         "schema_version",
         "alert_id",
