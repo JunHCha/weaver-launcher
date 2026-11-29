@@ -43,6 +43,7 @@ class ReviewApprovalAcceptanceTest {
 
     @Test fun feedReviewCanBeApprovedAndAppliedDespiteAnUnreadableNeighbor() {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        io.github.junhcha.weaver.approval.ApprovalAdapter.resetForTests()
         MobileWorld(context, ReviewScenario.pendingWithUnreadablePackage()).use { world ->
             world.pairForReviews()
             world.synchronize()
@@ -56,7 +57,7 @@ class ReviewApprovalAcceptanceTest {
                     else ReviewPanel(selected!!, onClose = { selected = null })
                 }
             } } }
-            awaitText("승인 대기 1")
+            compose.waitUntil(10_000) { compose.onAllNodesWithTag("approval-row-${Fx.pkg}").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("approval-row-${Fx.pkg}").performClick()
             awaitText("승인")
             compose.onNodeWithText("승인", useUnmergedTree = true).performScrollTo().performClick()

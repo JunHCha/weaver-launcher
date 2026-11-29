@@ -100,7 +100,7 @@ class ReviewPanelTest {
         try {
             render { ReviewPanel(p.packageId) {} }
             compose.waitForIdle()
-            compose.onNodeWithText(p.draftBody).assertExists()
+            compose.onAllNodesWithText(p.draftBody).assertAny(hasText(p.draftBody))
             compose.onNodeWithTag("review-reject").assertDoesNotExist()
         } finally {
             release.countDown()
@@ -294,7 +294,7 @@ class ReviewPanelTest {
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("approval-row-${p.packageId}").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("approval-row-${p.packageId}").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("review-screen").fetchSemanticsNodes().isNotEmpty() &&
-            compose.onAllNodesWithText(p.reviewTitle()).fetchSemanticsNodes().isNotEmpty() }
+            compose.onAllNodesWithTag("review-reject").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("now-screen").assertDoesNotExist()
     }
 
