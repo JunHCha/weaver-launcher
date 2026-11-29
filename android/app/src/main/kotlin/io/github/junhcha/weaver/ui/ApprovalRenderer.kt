@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -15,25 +16,16 @@ import io.github.junhcha.weaver.approval.ApprovalAdapter
 import java.time.ZoneId
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.Json
 
 @Composable
-internal fun ApprovalRenderer(onReview: (String) -> Unit, counterparts: Map<String, String>, zone: ZoneId, webContent: @Composable (ApprovalBridge, JsonObject?, () -> Unit) -> Unit = { bridge, snapshot, onFailure ->
-    ApprovalWebView(bridge, snapshot, Modifier.fillMaxWidth().height(280.dp), onFailure)
-}, fallback: @Composable () -> Unit) {
-    var web by remember { mutableStateOf(false) }
-    val context = LocalContext.current.applicationContext
-    LaunchedEffect(context) {
-        web = BuildConfig.DEBUG && withContext(Dispatchers.IO) {
-            runCatching { ApprovalRendererPreference.read(context) }.getOrDefault(false)
-        }
-    }
+internal fun ApprovalRenderer(onReview: (String) -> Unit, counterparts: Map<String, String>, zone: ZoneId, fallback: @Composable () -> Unit) {
+    var web by rememberSaveable { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
+    val context = LocalContext.current.applicationContext
     val adapter = remember(context) { ApprovalAdapter(context) }
     val changes by adapter.changes.collectAsState()
     val currentReview by rememberUpdatedState(onReview)
@@ -74,9 +66,12 @@ internal fun ApprovalRenderer(onReview: (String) -> Unit, counterparts: Map<Stri
             } }
     }
     Column {
+        if (BuildConfig.DEBUG) TextButton(onClick = { web = !web; failed = false }) {
+            Text(if (web) "승인 패널: WebView → Compose" else "승인 패널: Compose → WebView")
+        }
         if (BuildConfig.DEBUG && web && !failed) {
             key(bridge) {
-                webContent(bridge, snapshot) { failed = true }
+                ApprovalWebView(bridge, snapshot, Modifier.fillMaxWidth().height(280.dp), onFailure = { failed = true })
             }
         } else {
             if (BuildConfig.DEBUG && web && failed) Text("WebView를 사용할 수 없어 Compose로 표시합니다")
