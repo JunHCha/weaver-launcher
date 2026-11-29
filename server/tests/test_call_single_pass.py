@@ -8,6 +8,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from weaver.context import ContextDictionary
+from weaver.llm.policy import LlmPolicy
 from weaver.loom.summary import SummaryDrafts
 from weaver.runtime.gate import LlmGate, LlmStatus
 from weaver.runtime.summary import SummaryProcessor
@@ -134,3 +135,90 @@ def test_invalid_revision_still_summarizes_with_original(tmp_path):
     assert package["source_text"] == SHORT
     assert package["draft_body"] == "요약"
     assert spinner.spin(src).text == SHORT
+
+
+def test_batch_preflight_excludes_policy_denial_and_long_script(tmp_path):
+    class Resolver:
+        def resolve(self, source_id):
+            return ("call", None)
+
+    src = source("call", SHORT)
+    llm = Llm()
+    spinner = Spinner(
+        Store(tmp_path, src, SHORT),
+        tmp_path / "state",
+        configuration_version="t",
+        reviser=LlmReviser(llm),
+        revision_threshold=10,
+    )
+    drafts = SummaryDrafts(
+        llm,
+        ContextDictionary(tmp_path / "state"),
+        tmp_path / "proposals",
+        state_root=tmp_path / "state",
+        revision_threshold=10,
+    )
+    gate = LlmGate(lambda: LlmStatus(True, "ok"))
+    assert (
+        SummaryProcessor(
+            spinner, drafts, gate, policy=LlmPolicy(Resolver())
+        ).prepare_batch(src)
+        is None
+    )
+    assert llm.tasks == []
+    drafts.revision_threshold = 30000
+    assert (
+        SummaryProcessor(spinner, drafts, gate, policy=LlmPolicy()).prepare_batch(src)
+        is None
+    )
+    assert llm.tasks == []
+    eligible = SummaryProcessor(
+        spinner, drafts, gate, policy=LlmPolicy(Resolver())
+    ).prepare_batch(src)
+    assert eligible is not None and eligible.call is not None
+    assert llm.tasks == []
+
+
+def test_batch_preflight_policy_excludes_only_closed_source(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    allowed = source("share_text", "허용된 합성 원문입니다")
+    closed = source("share_text", "차단된 합성 원문입니다").model_copy(
+        update={"source_id": "src_01ARZ3NDEKTSV4RRFFQ69G5FAW"}
+    )
+    stores = {
+        allowed.source_id: Store(tmp_path / "a", allowed, "허용된 합성 원문입니다"),
+        closed.source_id: Store(tmp_path / "b", closed, "차단된 합성 원문입니다"),
+    }
+
+    class Archive:
+        def locate(self, source_id):
+            return stores[source_id].locate(source_id)
+
+    class Resolver:
+        def resolve(self, source_id):
+            return ("share_text", None) if source_id == allowed.source_id else None
+
+    llm = Llm()
+    spinner = Spinner(
+        Archive(),
+        tmp_path / "state",
+        configuration_version="t",
+        reviser=LlmReviser(llm),
+        revision_threshold=30000,
+    )
+    drafts = SummaryDrafts(
+        llm,
+        ContextDictionary(tmp_path / "state"),
+        tmp_path / "proposals",
+        state_root=tmp_path / "state",
+    )
+    processor = SummaryProcessor(
+        spinner,
+        drafts,
+        LlmGate(lambda: LlmStatus(True, "ok")),
+        policy=LlmPolicy(Resolver()),
+    )
+    assert processor.prepare_batch(allowed) is not None
+    assert processor.prepare_batch(closed) is None
+    assert llm.tasks == []

@@ -36,9 +36,11 @@ import time
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol
+from zoneinfo import ZoneInfo
 
 from weaver.courier.atomic import write_bytes_atomic
 from weaver.llm.cli import cancel_cli_on_stop
@@ -47,6 +49,7 @@ from weaver.llm.errors import (
     BudgetExceeded,
     InsufficientCredit,
     InvalidJson,
+    LlmError,
     LlmTimeout,
     MissingOutput,
     RateLimited,
@@ -56,6 +59,7 @@ from weaver.llm.errors import (
     WikiTimeoutBudgetExceeded,
 )
 from weaver.llm.policy import PolicyBlocked
+from weaver.loom.summary_batch import BatchResult, BatchSource
 
 from .gate import Interrupted, LlmGate, LlmUnavailable
 from .ledger import Progress, RuntimeLedger
@@ -140,6 +144,19 @@ class SourceProcessor[S: HasSourceId](Protocol):
     def process(self, source: S, stop: threading.Event) -> Outcome: ...
 
 
+class BatchProcessor[S: HasSourceId](Protocol):
+    def prepare_batch(self, source: S) -> BatchSource | None: ...
+
+    def process_batch(
+        self,
+        sources: list[S],
+        prepared: list[BatchSource],
+        stop: threading.Event,
+        on_result: Callable[[BatchResult], None],
+        on_save_failure: Callable[[str], None],
+    ) -> BatchResult: ...
+
+
 class TickPublisher(Protocol):
     """Called once per tick after sources were processed."""
 
@@ -195,6 +212,10 @@ class Runtime[S: HasSourceId]:
         wait: Callable[[float], bool] | None = None,
         policy_held: Callable[[frozenset[str]], bool] | None = None,
         llm_backend: str = "anthropic",
+        batch_processor: BatchProcessor[S] | None = None,
+        batch_min_backlog: int = 0,
+        batch_max_sources: int = 5,
+        timezone: ZoneInfo | None = None,
     ) -> None:
         if not interval > 0:
             raise ValueError("interval must be positive")
@@ -212,6 +233,10 @@ class Runtime[S: HasSourceId]:
         self._wait = wait
         self.policy_held = policy_held
         self._subscription_cli = llm_backend in {"claude_cli", "codex_cli"}
+        self.batch_processor = batch_processor
+        self.batch_min_backlog = batch_min_backlog
+        self.batch_max_sources = batch_max_sources
+        self.timezone = timezone or ZoneInfo("Asia/Seoul")
         self._last_limit_reason: str | None = None
         self._last_limit_at: float | None = None
         self._limit_retry_at: float | None = None
@@ -346,7 +371,11 @@ class Runtime[S: HasSourceId]:
 
     def _process_sources(self, stop: threading.Event) -> None:
         progress = self.ledger.progress()
-        for sid, raw in self.feed.source_rows(exclude=self.ledger.final_ids()):
+        rows = self.feed.source_rows(exclude=self.ledger.final_ids())
+        batched = self._process_batches(rows, progress, stop)
+        for sid, raw in rows:
+            if sid in batched:
+                continue
             if stop.is_set():
                 return
             known = progress.get(sid)
@@ -365,6 +394,159 @@ class Runtime[S: HasSourceId]:
                 ):
                     continue
             self._process_one(sid, raw, known, stop)
+
+    def _process_batches(
+        self,
+        rows: list[tuple[str, str]],
+        progress: dict[str, Progress],
+        stop: threading.Event,
+    ) -> set[str]:
+        processor = self.batch_processor
+        day = datetime.fromtimestamp(self.clock(), self.timezone).date().isoformat()
+        if (
+            processor is None
+            or not self._subscription_cli
+            or not self.batch_min_backlog
+            or not self.gate.available
+            or self.ledger.batch_paused(day)
+        ):
+            return set()
+        excluded = self.ledger.batch_fallback_ids()
+        groups: dict[str, list[tuple[str, S, BatchSource]]] = {}
+        for sid, raw in rows:
+            if stop.is_set():
+                break
+            known = progress.get(sid)
+            if sid in excluded or (
+                known
+                and known.status == "retry"
+                and known.next_attempt_at is not None
+                and known.next_attempt_at > self.clock()
+            ):
+                continue
+            if (
+                known
+                and known.status == "waiting_llm"
+                and self.policy_held is not None
+                and self.policy_held(frozenset({sid}))
+            ):
+                continue
+            try:
+                source = self.decode(raw)
+                if source.source_id != sid:
+                    continue
+                channel = getattr(source, "channel", None)
+                if not isinstance(channel, str):
+                    continue
+                prepared = processor.prepare_batch(source)
+            except Exception as error:
+                logger.warning(
+                    "batch preparation failed source=%s reason=%s",
+                    sid,
+                    type(error).__name__,
+                )
+                continue  # The normal Source path reports the error.
+            if prepared is not None:
+                groups.setdefault(channel, []).append((sid, source, prepared))
+        completed: set[str] = set()
+        for items in groups.values():
+            if len(items) < self.batch_min_backlog:
+                continue
+            for start in range(0, len(items), self.batch_max_sources):
+                day = (
+                    datetime.fromtimestamp(self.clock(), self.timezone)
+                    .date()
+                    .isoformat()
+                )
+                group = items[start : start + self.batch_max_sources]
+                if (
+                    len(group) < 2
+                    or stop.is_set()
+                    or not self.gate.available
+                    or self.ledger.batch_paused(day)
+                ):
+                    break
+                ids = frozenset(sid for sid, _, _ in group)
+                try:
+                    result = processor.process_batch(
+                        [source for _, source, _ in group],
+                        [prepared for _, _, prepared in group],
+                        stop,
+                        partial(self._record_batch_result, ids),
+                        self.ledger.mark_batch_fallback,
+                    )
+                except Interrupted:
+                    return completed | ids
+                except (*_LLM_OFF, RateLimited) as error:
+                    if isinstance(error, (UsageLimited, RateLimited)):
+                        self._note_limit(error.code)
+                    if isinstance(error, RateLimited) and not self._subscription_cli:
+                        for sid in ids:
+                            known = progress.get(sid)
+                            attempts = (known.attempts if known else 0) + 1
+                            self._retry_or_fail(
+                                sid,
+                                error,
+                                attempts,
+                                known.contract_failures if known else 0,
+                                attempts >= MAX_RETRY_ATTEMPTS,
+                            )
+                        return completed | ids
+                    self.gate.disable(error.code)
+                    self._last_llm_check = self.clock()
+                    for sid in ids:
+                        known = progress.get(sid)
+                        self.ledger.record(
+                            sid,
+                            "waiting_llm",
+                            attempts=known.attempts if known else 0,
+                            contract_failures=known.contract_failures if known else 0,
+                            error_class=type(error).__name__,
+                        )
+                    return completed | ids
+                except PolicyBlocked:
+                    logger.warning(
+                        "batch blocked count=%d reason=policy_blocked", len(ids)
+                    )
+                    for sid in ids:
+                        self.ledger.mark_batch_fallback(sid)
+                    continue
+                except (LlmError, OSError, ValueError) as error:
+                    day = (
+                        datetime.fromtimestamp(self.clock(), self.timezone)
+                        .date()
+                        .isoformat()
+                    )
+                    self.ledger.record_batch_result(day, ids, whole_failure=True)
+                    logger.warning(
+                        "batch failed count=%d reason=%s",
+                        len(ids),
+                        type(error).__name__,
+                    )
+                    for sid in ids:
+                        logger.warning(
+                            "batch fallback source=%s reason=%s",
+                            sid,
+                            type(error).__name__,
+                        )
+                    continue
+                self.ledger.clear_batch_fallback(frozenset(result.accepted))
+                for sid in result.accepted:
+                    known = progress.get(sid)
+                    self.ledger.record(
+                        sid,
+                        "done",
+                        attempts=(known.attempts if known else 0) + 1,
+                        contract_failures=known.contract_failures if known else 0,
+                    )
+                    completed.add(sid)
+        return completed
+
+    def _record_batch_result(self, ids: frozenset[str], result: BatchResult) -> None:
+        day = datetime.fromtimestamp(self.clock(), self.timezone).date().isoformat()
+        self.ledger.record_batch_result(
+            day, result.failed, whole_failure=result.whole_failure, pending=ids
+        )
 
     def _process_one(
         self, sid: str, raw: str, known: Progress | None, stop: threading.Event

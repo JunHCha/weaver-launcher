@@ -165,6 +165,38 @@ class SummaryDrafts:
                 CallDraftResponse,
             )
             source_text = self._apply_revision(call, response, on_revised, source_text)
+        return self.save_response(
+            source_id,
+            source_text,
+            response,
+            contact_name,
+            source_type=source_type,
+            source_occurred_at=source_occurred_at
+            or (call.occurred_at if call else None),
+            source_time_is_fallback=source_time_is_fallback,
+            now=now,
+            package_id=package_id,
+            title_suffix=title_suffix,
+        )
+
+    def save_response(
+        self,
+        source_id: str,
+        source_text: str,
+        response: DraftResponse,
+        contact_name: str | None = None,
+        *,
+        source_type: str = "",
+        source_occurred_at: datetime | None = None,
+        source_time_is_fallback: bool = False,
+        now: datetime | None = None,
+        package_id: str | None = None,
+        title_suffix: str = "",
+    ) -> tuple[ReviewPackage, str]:
+        """Save a validated response with the same contract as a single draft."""
+        package_id = package_id or f"pkg_{uuid4().hex}"
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", package_id):
+            raise ValueError("invalid package id")
         body = response.body
         if len(response.questions) > 3:
             body += "\n\n확인 필요\n" + "\n".join(
@@ -191,8 +223,7 @@ class SummaryDrafts:
                 package,
                 response.script,
                 contact_name,
-                source_occurred_at=source_occurred_at
-                or (call.occurred_at if call else None),
+                source_occurred_at=source_occurred_at,
                 source_time_is_fallback=source_time_is_fallback,
             )
         self.projection.publish(package)

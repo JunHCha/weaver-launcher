@@ -941,3 +941,33 @@ def test_cli_report_flags_require_validation(
         main(["run", "--config", str(path), flag])
     assert error.value.code == 2
     assert not (tmp_path / "log_root" / "weaver.log").exists()
+
+
+def test_batch_summary_settings_defaults_and_overrides(tmp_path):
+    defaults = load_config(write_config(tmp_path), environ={}).llm
+    assert defaults.batch_summary_min_backlog == 5
+    assert defaults.batch_summary_max_sources == 5
+    configured = load_config(
+        write_config(
+            tmp_path,
+            "[llm]\nbatch_summary_min_backlog = 0\nbatch_summary_max_sources = 20\n",
+        ),
+        environ={},
+    ).llm
+    assert configured.batch_summary_min_backlog == 0
+    assert configured.batch_summary_max_sources == 20
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("batch_summary_min_backlog", "-1"),
+        ("batch_summary_min_backlog", "true"),
+        ("batch_summary_max_sources", "1"),
+        ("batch_summary_max_sources", "21"),
+        ("batch_summary_max_sources", "true"),
+    ],
+)
+def test_batch_summary_settings_reject_invalid_values(tmp_path, field, value):
+    with pytest.raises(ConfigError, match=field):
+        load_config(write_config(tmp_path, f"[llm]\n{field} = {value}\n"), environ={})

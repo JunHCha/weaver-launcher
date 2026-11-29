@@ -28,6 +28,12 @@ _SCHEMA = (
         next_attempt_at REAL,
         updated_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS batch_fallback (
+        source_id TEXT PRIMARY KEY
+    )""",
+    """CREATE TABLE IF NOT EXISTS batch_daily (
+        day TEXT PRIMARY KEY, consecutive_failures INTEGER NOT NULL
+    )""",
 )
 
 
@@ -75,6 +81,58 @@ class RuntimeLedger:
             raise ValueError("invalid pragma name")
         with self._connect() as db:
             return db.execute(f"PRAGMA {name}").fetchone()[0]
+
+    def batch_fallback_ids(self) -> set[str]:
+        """Sources rejected by a batch stay on the individual path across restarts."""
+        with self._connect() as db:
+            rows = db.execute("SELECT source_id FROM batch_fallback").fetchall()
+        return {row[0] for row in rows}
+
+    def batch_paused(self, day: str) -> bool:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT consecutive_failures FROM batch_daily WHERE day=?", (day,)
+            ).fetchone()
+        return row is not None and row[0] >= 2
+
+    def mark_batch_fallback(self, source_id: str) -> None:
+        with self._connect() as db:
+            db.execute("INSERT OR IGNORE INTO batch_fallback VALUES (?)", (source_id,))
+
+    def clear_batch_fallback(self, source_ids: frozenset[str]) -> None:
+        with self._connect() as db:
+            db.executemany(
+                "DELETE FROM batch_fallback WHERE source_id=?",
+                [(sid,) for sid in source_ids],
+            )
+
+    def record_batch_result(
+        self,
+        day: str,
+        failed: frozenset[str],
+        *,
+        whole_failure: bool,
+        pending: frozenset[str] = frozenset(),
+    ) -> None:
+        """Atomically remember fallbacks and update the day's failure streak."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.executemany(
+                    "INSERT OR IGNORE INTO batch_fallback VALUES (?)",
+                    [(source_id,) for source_id in failed | pending],
+                )
+                db.execute(
+                    "INSERT INTO batch_daily VALUES (?, ?) "
+                    "ON CONFLICT(day) DO UPDATE SET consecutive_failures="
+                    "CASE WHEN excluded.consecutive_failures=1 "
+                    "THEN batch_daily.consecutive_failures+1 ELSE 0 END",
+                    (day, int(whole_failure)),
+                )
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
 
     # ---- progress ----------------------------------------------------------------
 

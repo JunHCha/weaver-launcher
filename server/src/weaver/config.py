@@ -88,8 +88,21 @@ class LlmConfig:
     # None distinguishes an absent key from an explicitly configured default.
     cli_idle_timeout_seconds: float | None = None
     wiki_cli_idle_timeout_seconds: float | None = None
+    batch_summary_min_backlog: int = 5
+    batch_summary_max_sources: int = 5
 
     def __post_init__(self) -> None:
+        for name, minimum, maximum in (
+            ("batch_summary_min_backlog", 0, None),
+            ("batch_summary_max_sources", 2, 20),
+        ):
+            value = getattr(self, name)
+            if (
+                type(value) is not int
+                or value < minimum
+                or (maximum is not None and value > maximum)
+            ):
+                raise ConfigError(f"llm.{name}: invalid integer")
         for name, maximum in (
             ("cli_timeout_seconds", 900),
             ("wiki_cli_timeout_seconds", 900),
@@ -571,6 +584,8 @@ def _llm_settings(value: object, base: Path, env: Mapping[str, str]) -> LlmConfi
         "cli_max_runtime_seconds",
         "cli_idle_timeout_seconds",
         "wiki_cli_idle_timeout_seconds",
+        "batch_summary_min_backlog",
+        "batch_summary_max_sources",
     }:
         raise ConfigError("llm: unknown fields (inline credentials are unsupported)")
     backend = value.get("backend", "anthropic")
@@ -636,6 +651,8 @@ def _llm_settings(value: object, base: Path, env: Mapping[str, str]) -> LlmConfi
         value.get("cli_max_runtime_seconds", 14400),
         value.get("cli_idle_timeout_seconds"),
         value.get("wiki_cli_idle_timeout_seconds"),
+        value.get("batch_summary_min_backlog", 5),
+        value.get("batch_summary_max_sources", 5),
     )
 
 

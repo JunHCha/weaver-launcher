@@ -24,6 +24,105 @@ def open_policy():
     )
 
 
+@pytest.mark.parametrize(
+    ("count", "batch_calls", "bad_item", "save_failure"),
+    [
+        (5, 1, False, False),
+        (5, 1, True, False),
+        (5, 1, False, True),
+        (37, 8, False, False),
+    ],
+)
+def test_batch_backlog_creates_one_review_per_source(
+    tmp_path, count, batch_calls, bad_item, save_failure, monkeypatch
+):
+    import hashlib
+    import json
+
+    class BatchLlm(FakeLlm):
+        def __init__(self):
+            self.tasks = []
+
+        def generate_json(self, task, system, user, schema):
+            self.tasks.append(task)
+            if task == "loom.summary":
+                return schema.model_validate(
+                    {"script": "정리", "body": "요약", "questions": []}
+                )
+            assert task == "loom.summary_batch"
+            sources = json.loads(user)["sources"]
+            items = [
+                {
+                    "source_id": source["source_id"],
+                    "evidence_quote": source["source_text"],
+                    "script": source["script"],
+                    "body": "요약",
+                    "questions": [],
+                    "segments": [],
+                }
+                for source in sources
+            ]
+            if bad_item:
+                items[0]["evidence_quote"] = "다른 원문의 근거 문장입니다"
+            return schema.model_validate({"items": items})
+
+    config_file = tmp_path / "server.toml"
+    config_file.write_text(
+        "\n".join(
+            f'{key}_root = "{key}"'
+            for key in ("sync", "archive", "vault", "state", "log")
+        )
+        + '\n[llm]\nbackend = "claude_cli"\n'
+    )
+    config = load_config(config_file, init_directories=True)
+    llm = BatchLlm()
+    runtime = build_runtime(config, plugins=Plugins(client=llm, policy=open_policy()))
+    if save_failure:
+        drafts = runtime.processor.drafts
+        save = drafts.save_response
+        pending = [True]
+
+        def fail_once(*args, **kwargs):
+            if pending.pop() if pending else False:
+                raise OSError("synthetic")
+            return save(*args, **kwargs)
+
+        monkeypatch.setattr(drafts, "save_response", fail_once)
+    for i in range(count):
+        cap = "cap_" + str(i).zfill(26)
+        data = f"합성 원문의 구별 가능한 내용 번호 {i:03d}입니다".encode()
+        manifest = {
+            "schema_version": 1,
+            "capture_id": cap,
+            "kind": "text",
+            "channel": "share_text",
+            "captured_at": "2026-01-01T00:00:00Z",
+            "occurred_at": None,
+            "payload": cap + ".txt",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+            "hints": {"counterpart": "홍길동"},
+        }
+        (config.courier.outbox / manifest["payload"]).write_bytes(data)
+        (config.courier.outbox / (cap + ".json")).write_text(json.dumps(manifest))
+    runtime._tick(threading.Event())
+    from weaver.schema import ReviewPackage
+
+    packages = [
+        ReviewPackage.model_validate_json(path.read_bytes())
+        for path in config.courier.proposals.glob("*.json")
+    ]
+    assert llm.tasks == ["loom.summary_batch"] * batch_calls + (
+        ["loom.summary"] if bad_item or save_failure else []
+    )
+    assert len(packages) == count
+    assert len({package.source_id for package in packages}) == count
+    assert {package.source_text for package in packages} == {
+        f"합성 원문의 구별 가능한 내용 번호 {i:03d}입니다" for i in range(count)
+    }
+    assert len(runtime.ledger.batch_fallback_ids()) == int(bad_item or save_failure)
+
+
 class FakeLlm:
     model = "fake"
 
