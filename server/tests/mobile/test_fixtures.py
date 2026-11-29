@@ -35,6 +35,14 @@ def test_fixtures_match_what_the_server_produces(generated):
         assert committed(group).read_text() == dump(document), group  # stable bytes
 
 
+def test_deadline_timestamp_is_preserved_in_read_contract(generated):
+    cases = {c["name"]: c["response"]["body"] for c in generated["read"]["cases"]}
+    thread = next(
+        e["thread"] for e in cases["now"]["overdue"] if e["thread"]["thread_id"] == "t1"
+    )
+    assert thread["value"] == thread["effective_deadline"] == "2026-11-10T03:00:00Z"
+
+
 def test_every_endpoint_and_error_class_is_covered(generated, tmp_path):
     app = Harness(tmp_path).app
     routes = [

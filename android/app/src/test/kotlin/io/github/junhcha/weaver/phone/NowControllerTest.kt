@@ -119,15 +119,13 @@ class NowControllerTest {
         assertEquals(listOf(false, true), visible.map { it.revised })
     }
 
-    @Test fun malformedOrUnknownRowPreservesCacheAndCannotAcknowledge() = runBlocking {
-        val controller = controller(); controller.refresh()
-        val before = controller.snapshot
+    @Test fun unknownRowIsSkippedWithoutBlockingOtherRowsOrAdvancingBookmark() = runBlocking {
+        val controller = controller()
         editThread { JsonObject(it.toMutableMap().apply { put("kind", JsonPrimitive("future-kind")) }) }
         controller.refresh()
-        assertFalse(controller.online); assertFalse(controller.acknowledge(controller.snapshot!!.head, controller.snapshot!!.epoch))
-        assertSame(before, controller.snapshot)
-        assertEquals(0L, store.ack(server, before!!.epoch))
-        assertEquals(before, controller().also { it.refresh() }.snapshot)
+        assertTrue(controller.online)
+        assertEquals(1, controller.snapshot!!.skippedEntries)
+        assertFalse(controller.acknowledge(controller.snapshot!!.head, controller.snapshot!!.epoch))
     }
 
     @Test fun truncatedReadAndOfflineRestartDoNotAdvanceBookmark() = runBlocking {
@@ -270,12 +268,41 @@ class NowControllerTest {
         assertTrue(controller.visible()!!.today.isEmpty())
     }
 
-    @Test fun invalidDeadlineCannotPartiallyParseAndAdvanceAck() = runBlocking {
-        val controller = controller(); controller.refresh()
+    @Test fun invalidDeadlineSkipsOnlyItsEntryAndCannotAdvanceAck() = runBlocking {
+        val valid = raw.getValue("recent").jsonArray.first()
         editThread { JsonObject(it.toMutableMap().apply { put("effective_deadline", JsonPrimitive("2026-99-99")) }) }
+        change("recent" to JsonArray(raw.getValue("recent").jsonArray + valid))
+        val controller = controller(); controller.refresh()
+        assertTrue(controller.online)
+        assertEquals(1, controller.snapshot!!.skippedEntries)
+        assertTrue(controller.visible()!!.recent.isNotEmpty())
+        assertFalse(controller.acknowledge(controller.snapshot!!.head, controller.snapshot!!.epoch))
+    }
+
+    @Test fun timestampDeadlineIsOnlineAndAppearsOverdue() = runBlocking {
+        val entry = raw.getValue("recent").jsonArray.first().jsonObject
+        val thread = entry.getValue("thread").jsonObject
+        val due = JsonObject(entry.toMutableMap().apply {
+            put("thread", JsonObject(thread.toMutableMap().apply { put("effective_deadline", JsonPrimitive("2026-11-23T15:30:00Z")) }))
+            put("due_kind", JsonPrimitive("deadline"))
+        })
+        change("timezone" to JsonPrimitive("Asia/Seoul"), "overdue" to JsonArray(listOf(due)), "recent" to JsonArray(emptyList()))
+        val controller = controller(); controller.refresh()
+        assertTrue(controller.online)
+        assertEquals(LocalDate.parse("2026-11-24"), controller.visible()!!.overdue.single().thread.deadline)
+    }
+
+    @Test fun entryBeyondHeadRejectsSnapshotAndKeepsCache() = runBlocking {
+        val controller = controller(); controller.refresh()
+        val cached = controller.snapshot!!
+        editThread { JsonObject(it.toMutableMap().apply {
+            put("seq", JsonPrimitive(cached.head + 1)); put("revision", JsonPrimitive(cached.head + 1))
+        }) }
         controller.refresh()
-        assertFalse(controller.online); assertFalse(controller.acknowledge(controller.snapshot!!.head, controller.snapshot!!.epoch))
-        assertEquals(0L, store.ack(server, controller.snapshot!!.epoch))
+        assertFalse(controller.online)
+        assertEquals("now_unavailable", controller.problem)
+        assertEquals(cached, controller.snapshot)
+        assertEquals(cached, NowSnapshot.parse(store.snapshot(server)!!))
     }
 
     @Test fun pendingBodySurvivesDatabaseReopenAndDuplicateKeyCannotReplaceIt() = runBlocking {

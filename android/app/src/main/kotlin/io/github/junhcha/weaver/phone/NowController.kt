@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import android.database.sqlite.SQLiteException
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,7 +20,7 @@ import kotlinx.serialization.json.*
 
 /** A single, fully parsed /read/now response. Its head never comes from the general thread feed. */
 data class NowSnapshot(val head: Long, val epoch: String, val zone: ZoneId, val generatedAt: Instant,
-                       val view: NowView) {
+                       val view: NowView, val skippedEntries: Int = 0) {
     val threads: List<PhoneThread> get() = (view.overdue + view.today + view.recent).map { it.thread }.distinctBy { it.id }
     companion object {
         fun parse(root: JsonObject): NowSnapshot {
@@ -28,24 +29,37 @@ data class NowSnapshot(val head: Long, val epoch: String, val zone: ZoneId, val 
             val zone = ZoneId.of(root.getValue("timezone").jsonPrimitive.content)
             val generated = Instant.parse(root.getValue("generated_at").jsonPrimitive.content)
             LocalDate.parse(root.getValue("today").jsonPrimitive.content)
-            fun entries(key: String) = root.getValue(key).jsonArray.map { item ->
-                val entry = item.jsonObject
-                val raw = entry.getValue("thread").jsonObject
-                val thread = HttpPhoneReadModel.thread(raw)
-                require(thread.seq in 1..head && raw.getValue("revision").jsonPrimitive.long == thread.revision && thread.revision in thread.seq..head)
-                require(raw.getValue("content").jsonPrimitive.isString)
-                require(thread.open != null && thread.retracted != null && thread.presentation != null)
-                raw.getValue("effective_deadline").let { if (it != JsonNull) LocalDate.parse(it.jsonPrimitive.content) }
-                raw.getValue("effective_schedule").let { if (it != JsonNull) Instant.parse(it.jsonObject.getValue("start").jsonPrimitive.content) }
-                val kind = when (entry.getValue("due_kind")) {
-                    JsonNull -> null
-                    JsonPrimitive("deadline") -> DueKind.DEADLINE
-                    JsonPrimitive("schedule") -> DueKind.SCHEDULE
-                    else -> error("invalid_due_kind")
+            var skipped = 0
+            fun entries(key: String) = root.getValue(key).jsonArray.mapNotNull { item ->
+                val parsed = try {
+                    val entry = item.jsonObject
+                    val raw = entry.getValue("thread").jsonObject
+                    val thread = HttpPhoneReadModel.thread(raw, zone)
+                    val revision = raw.getValue("revision").jsonPrimitive.long
+                    require(raw.getValue("content").jsonPrimitive.isString)
+                    require(thread.open != null && thread.retracted != null && thread.presentation != null)
+                    raw.getValue("effective_deadline").let { if (it != JsonNull) parseDeadline(it.jsonPrimitive.content, zone) }
+                    raw.getValue("effective_schedule").let { if (it != JsonNull) Instant.parse(it.jsonObject.getValue("start").jsonPrimitive.content) }
+                    val kind = when (entry.getValue("due_kind")) {
+                        JsonNull -> null
+                        JsonPrimitive("deadline") -> DueKind.DEADLINE
+                        JsonPrimitive("schedule") -> DueKind.SCHEDULE
+                        else -> error("invalid_due_kind")
+                    }
+                    NowEntry(thread, kind) to revision
+                } catch (error: Exception) {
+                    skipped++
+                    Log.w("NowSnapshot", "Skipping invalid $key entry: ${error.javaClass.simpleName}")
+                    null
                 }
-                NowEntry(thread, kind)
+                parsed?.let { (entry, revision) ->
+                    val thread = entry.thread
+                    require(thread.seq in 1..head && revision == thread.revision && revision in thread.seq..head)
+                    entry
+                }
             }
-            return NowSnapshot(head, epoch, zone, generated, NowView(entries("overdue"), entries("due_today"), entries("recent")))
+            val view = NowView(entries("overdue"), entries("due_today"), entries("recent"))
+            return NowSnapshot(head, epoch, zone, generated, view, skipped)
         }
     }
 }
@@ -205,7 +219,7 @@ class NowController(val server: String, private val api: () -> MobileApi?, priva
 
     suspend fun acknowledge(renderedHead: Long, renderedEpoch: String): Boolean = localWrite {
         val current = snapshot ?: return@localWrite false
-        if (!supported || !online || current.head != renderedHead || current.epoch != renderedEpoch) return@localWrite false
+        if (!supported || !online || current.skippedEntries > 0 || current.head != renderedHead || current.epoch != renderedEpoch) return@localWrite false
         store.acknowledge(server, renderedEpoch, renderedHead)
         true
     }

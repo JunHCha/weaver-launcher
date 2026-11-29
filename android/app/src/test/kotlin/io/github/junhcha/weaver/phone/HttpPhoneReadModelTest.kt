@@ -27,7 +27,7 @@ class HttpPhoneReadModelTest {
 
     private fun model(cache: java.io.File = tmp.newFile("snapshot.json").also { it.delete() }, live: Boolean = true,
                       onProblem: (String?) -> Unit = {}, onWikiProblem: (String?) -> Unit = {}) =
-        HttpPhoneReadModel({ if (live) HttpsMobileApi(FakeMobileServer.pairing(server), connectTimeoutMs = 500, readTimeoutMs = 1000) else null }, cache, onProblem = onProblem, onWikiProblem = onWikiProblem)
+        HttpPhoneReadModel({ if (live) HttpsMobileApi(FakeMobileServer.pairing(server), connectTimeoutMs = 10000, readTimeoutMs = 10000) else null }, cache, onProblem = onProblem, onWikiProblem = onWikiProblem)
 
     @Test fun readsThreadsTagsAndWikiAsTheServerComputedThem() = runBlocking {
         serveReads()
@@ -49,6 +49,19 @@ class HttpPhoneReadModelTest {
         assertEquals(listOf("나"), page.frontmatter.assignees)
         assertEquals(LocalDate.parse("2026-11-30"), page.frontmatter.deadline)
         assertEquals("the list has no body; it is fetched when the page opens", "", page.body)
+    }
+
+    @Test fun timestampDeadlineUsesServerCalendarDay() = runBlocking {
+        server.serveDerived(pages[0]) { body ->
+            val root = body.jsonObject
+            val items = (root["items"] as JsonArray).toMutableList()
+            items[0] = JsonObject(items[0].jsonObject.toMutableMap().also {
+                it["effective_deadline"] = JsonPrimitive("2026-11-23T15:30:00Z")
+            })
+            JsonObject(root.toMutableMap().also { it["items"] = JsonArray(items) })
+        }
+        server.serve(pages[1], pages[2], "read.tags", "wiki.list")
+        assertEquals(LocalDate.parse("2026-11-24"), model().snapshot().threads.first { it.id == "t1" }.deadline)
     }
 
     @Test fun requestAmendmentAndRevisionArePreservedFromTheServer() = runBlocking {

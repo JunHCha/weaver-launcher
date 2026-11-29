@@ -22,7 +22,7 @@ def at(day: str, hour: int = 9) -> datetime:
     return datetime.fromisoformat(f"2026-11-{day}T{hour:02d}:00:00{ZONE}")
 
 
-def seed(h: Harness) -> None:
+def seed(h: Harness, deadline: str = "2026-11-10") -> None:
     dictionary = ContextDictionary(h.config.state_root)
     dictionary.add_entry("이서준", "person", ("서준",))
     dictionary.add_entry("한지우", "person")
@@ -39,7 +39,7 @@ def seed(h: Harness) -> None:
                 counterpart="이서준",
                 tags=["협력사 A", "네트워크"],
                 field="deadline",
-                value="2026-11-10",
+                value=deadline,
                 occurred_at=at("05"),
                 recorded_at=at("05"),
             ),

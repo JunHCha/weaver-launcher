@@ -6,6 +6,7 @@ package io.github.junhcha.weaver.transport
 
 import io.github.junhcha.weaver.courier.CourierClient
 import io.github.junhcha.weaver.phone.HttpPhoneReadModel
+import io.github.junhcha.weaver.phone.NowSnapshot
 import io.github.junhcha.weaver.schema.*
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.JsonArray
@@ -69,6 +70,8 @@ class MobileWireContractTest {
         val snapshot = HttpPhoneReadModel.parse(root, unknown, invalid)
         assertEquals(0, unknown.get() + invalid.get())
         assertTrue(snapshot.threads.all { it.open != null && it.retracted != null && it.mentions != null && it.presentation != null })
+        val now = NowSnapshot.parse(Fx.json("read.now"))
+        assertEquals(java.time.LocalDate.parse("2026-11-10"), now.view.overdue.first { it.thread.id == "t1" }.thread.deadline)
         val t1 = snapshot.threads.first { it.id == "t1" }
         assertEquals(java.time.LocalDate.parse("2026-11-10"), t1.deadline)
         assertEquals(listOf("협력사 A"), t1.mentions)
