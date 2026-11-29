@@ -70,7 +70,10 @@ fun ToolsScreen(showPendingCalls: Boolean = false) {
                 DiagnosticsPanel()
                 CourierPanel()
                 CalendarPanel(alwaysShow = true)
-                if (io.github.junhcha.weaver.BuildConfig.DEBUG) DebugCallBriefEntry()
+                if (io.github.junhcha.weaver.BuildConfig.DEBUG) {
+                    ApprovalRendererSetting()
+                    DebugCallBriefEntry()
+                }
                 Feature.entries.forEach { feature ->
                     FeatureCard(
                         feature = feature,
