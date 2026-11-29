@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from weaver.context import ContextDictionary
 from weaver.llm.policy import _current
+from weaver.loom.summary import DraftResponse, SummaryDrafts
 from weaver.loom.summary_batch import BatchSource, generate_batch
 
 
@@ -98,3 +99,24 @@ def test_unknown_output_identity_rejects_whole_batch(tmp_path: Path) -> None:
     )
     assert result.whole_failure
     assert result.failed == frozenset({"a", "b"})
+
+
+def test_validated_response_uses_existing_review_storage(tmp_path: Path) -> None:
+    drafts = SummaryDrafts(
+        FakeLlm([]),
+        ContextDictionary(tmp_path / "state"),
+        tmp_path / "proposals",
+        state_root=tmp_path / "state",
+    )
+    response = DraftResponse.model_validate(item("a", "사과"))
+    package, script = drafts.save_response(
+        "src_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "사과 원문",
+        response,
+        package_id="pkg",
+        source_type="share_text",
+    )
+    assert package.source_text == "사과 원문"
+    assert package.questions[0].source_excerpt == "사과"
+    assert drafts.state.load_package("pkg", 1) == (package, script)
+    assert (tmp_path / "proposals" / "pkg.r1.json").exists()

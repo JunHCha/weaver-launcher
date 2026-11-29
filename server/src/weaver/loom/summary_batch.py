@@ -50,7 +50,13 @@ def generate_batch(
     payload: list[dict[str, object]] = []
     shared = False
     for source in sources:
-        if not source.text.strip() or (source.call and source.call.text != source.text):
+        if not source.text.strip() or (
+            source.call
+            and (
+                source.call.text != source.text
+                or source.call.source_id != source.source_id
+            )
+        ):
             raise ValueError("invalid source text")
         candidates = context.candidates(source.text, source.contact_name)
         shared |= any(entry.source != "contact" for entry in candidates)
