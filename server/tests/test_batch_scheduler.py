@@ -263,7 +263,7 @@ def test_policy_blocked_at_batch_call_returns_to_individual_checks(
         runtime._process_sources(threading.Event())
     assert len(processor.batches) == 1
     assert len(processor.singles) == 5
-    assert not runtime.ledger.batch_fallback_ids()
+    assert runtime.ledger.batch_fallback_ids() == {str(i) for i in range(5)}
 
 
 def test_api_backend_does_not_batch(tmp_path: Path) -> None:

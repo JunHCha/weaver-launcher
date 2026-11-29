@@ -516,6 +516,7 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     box.deliver(courier)
     new = sources({k.capture_id for k in corrections})
     assert len(new) == len(corrections)
+    assert processor.prepare_batch(new[0]) is not None
     for source in new:
         assert processor.process(source, threading.Event()) == "done"
     lookup = SummaryLookup(tmp_path / "summaries", archive, provenance)

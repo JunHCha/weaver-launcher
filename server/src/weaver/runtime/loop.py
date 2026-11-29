@@ -508,6 +508,8 @@ class Runtime[S: HasSourceId]:
                     logger.warning(
                         "batch blocked count=%d reason=policy_blocked", len(ids)
                     )
+                    for sid in ids:
+                        self.ledger.mark_batch_fallback(sid)
                     continue
                 except (LlmError, OSError, ValueError) as error:
                     day = (
