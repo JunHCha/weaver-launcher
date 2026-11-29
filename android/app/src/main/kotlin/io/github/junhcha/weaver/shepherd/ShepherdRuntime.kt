@@ -31,6 +31,7 @@ object ShepherdRuntime {
     internal val lock = Any()
     @Volatile internal var activatedCache: Boolean? = null
     const val OPEN_PENDING = "io.github.junhcha.weaver.OPEN_PENDING_CALLS"
+    const val DISMISS_ALL = "io.github.junhcha.weaver.DISMISS_UNSHARED_CALLS"
     const val REMINDER_HOUR = 21
     private const val CHANNEL = "shepherd-calls"
     private const val NOTIFICATION_ID = 30
@@ -63,6 +64,23 @@ object ShepherdRuntime {
         ShepherdDatabase(context).use { db ->
             db.dismiss(id).also { if (it) notifyPending(context, db, System.currentTimeMillis()) }
         }
+    }
+    /**
+     * The notification action: stops reminding about every call it announces. Calls auto share is still handling
+     * are left alone. Call from IO; returns how many calls were dismissed.
+     */
+    fun dismissAnnounced(context: Context): Int = synchronized(lock) {
+        ShepherdDatabase(context).use { db ->
+            val changed = db.dismissAll(announcedIds(context, db))
+            if (changed > 0) notifyPending(context, db, System.currentTimeMillis())
+            changed
+        }
+    }
+    private fun announcedIds(context: Context, db: ShepherdDatabase): List<String> {
+        val unshared = db.calls().filter { it.status == CallStatus.UNSHARED }.map { it.id }
+        // Calls auto share has handled, or is still trying to handle, are not announced for manual sharing.
+        val silenced = AutoShareRuntime.silenced(context, db, unshared)
+        return unshared.filter { it !in silenced }.sorted()
     }
     fun schedule(context: Context) {
         if (!isActivated(context)) return
@@ -115,10 +133,7 @@ object ShepherdRuntime {
     internal fun notifyPending(context: Context, db: ShepherdDatabase, now: Long) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "미공유 통화", NotificationManager.IMPORTANCE_DEFAULT))
-        val unshared = db.calls().filter { it.status == CallStatus.UNSHARED }.map { it.id }
-        // Calls auto share has handled, or is still trying to handle, are not announced for manual sharing.
-        val silenced = AutoShareRuntime.silenced(context, db, unshared)
-        val ids = unshared.filter { it !in silenced }.sorted()
+        val ids = announcedIds(context, db)
         if (ids.isEmpty()) {
             manager.cancel(NOTIFICATION_ID)
             db.setting("notified_ids", "")
@@ -141,14 +156,31 @@ object ShepherdRuntime {
             Intent(context, MainActivity::class.java).setAction(OPEN_PENDING)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val dismiss = PendingIntent.getBroadcast(context, NOTIFICATION_ID,
+            Intent(context, ShepherdActionReceiver::class.java).setAction(DISMISS_ALL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         try {
             manager.notify(NOTIFICATION_ID, NotificationCompat.Builder(context, CHANNEL)
-                .setSmallIcon(R.drawable.ic_launcher_foreground).setContentTitle("스크립트 미공유 통화 ${ids.size}건")
-                .setContentText("갤럭시 녹음 앱에서 스크립트를 Weaver로 공유하세요")
+                .setSmallIcon(R.drawable.ic_launcher_foreground).setContentTitle("공유하지 않은 통화 녹음 ${ids.size}건")
+                .setContentText("갤럭시 녹음 앱에서 공유하거나, 공유하지 않을 거면 '처리 안 함'을 누르세요")
+                .setStyle(NotificationCompat.BigTextStyle().bigText("갤럭시 녹음 앱에서 스크립트를 Weaver로 공유하세요. 공유하지 않을 거면 '처리 안 함'을 누르면 오늘 건을 모두 더 알리지 않아요."))
+                .addAction(0, "처리 안 함", dismiss)
                 .setContentIntent(intent).setAutoCancel(true).setSilent(!added && !reminder).build())
             db.setting("notified_ids", signature)
             if (reminder) db.setting("reminded_day", day)
         } catch (_: SecurityException) { /* Permission revoked between check and notify; retry on next scan. */ }
+    }
+}
+
+/** Handles the notification's "처리 안 함" action off the main thread; a failure leaves the calls unshared. */
+class ShepherdActionReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != ShepherdRuntime.DISMISS_ALL) return
+        val app = context.applicationContext
+        val pending = goAsync()
+        Thread {
+            try { runCatching { ShepherdRuntime.dismissAnnounced(app) } } finally { pending?.finish() }
+        }.start()
     }
 }
 

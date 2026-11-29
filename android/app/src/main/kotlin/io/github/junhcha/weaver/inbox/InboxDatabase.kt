@@ -91,10 +91,6 @@ class InboxDatabase(context: Context) : SQLiteOpenHelper(
     fun alertAcknowledged(serverId: String, deviceId: String, alertId: String) = ledger().acknowledged(serverId, deviceId, alertId)
     fun alertBodies(serverId: String): List<Alert> = ledger().bodies(serverId)
 
-    fun markAlertRead(serverId: String, alertId: String, now: Long) {
-        writableDatabase.execSQL("UPDATE alert_ledger SET read_at=COALESCE(read_at, ?) WHERE server_id=? AND alert_id=?", arrayOf<Any>(now, serverId, alertId))
-    }
-
     data class ReviewItem(
         val packageId: String, val revision: Long, val summary: String, val stage: String,
         val revised: Boolean, val notifiedRevision: Long,

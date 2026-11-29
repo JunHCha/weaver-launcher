@@ -39,7 +39,6 @@ class AlertLedgerTest {
             db.bindAlertSource("saf:tree", server)
             reconcile(db, "http:$server", listOf(alert, closed), server)
             db.markAlertsNotified()
-            db.markAlertRead(server, closed.alertId, 101)
             assertTrue(db.dismiss(closed.alertId, 102, server))
             db.alertAcknowledged(server, device, alert.alertId)
         }

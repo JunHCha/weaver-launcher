@@ -39,6 +39,7 @@
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/review_widget_info" />
         </receiver>
+        <receiver android:name=".shepherd.ShepherdActionReceiver" android:exported="false" />
         <activity android:name=".widget.WidgetReviewActivity" android:exported="false" />
         <!-- Off until the user enables it in system accessibility settings; see auto_share_service.xml. -->
         <service
