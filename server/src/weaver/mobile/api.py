@@ -10,7 +10,7 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
@@ -672,7 +672,8 @@ def create_app(
         return json_response(
             {
                 "items": [
-                    c.model_dump(mode="json") for c in results.cards(moment, window)
+                    c.model_dump(mode="json", exclude_defaults=True)
+                    for c in results.cards(moment, window)
                 ],
                 "next_cursor": None,
                 "today": moment.astimezone(zone).date().isoformat(),
@@ -756,8 +757,12 @@ def create_app(
         sphere: str | None = None,
         person: str | None = None,
         kind: str | None = None,
+        from_day: date | None = None,
+        through_day: date | None = None,
     ) -> JSONResponse:
-        items, next_cursor = results.sources(cursor, limit, sphere, person, kind)
+        items, next_cursor = results.sources(
+            cursor, limit, sphere, person, kind, from_day, through_day
+        )
         return json_response(
             {
                 "items": [e.model_dump(mode="json") for e in items],

@@ -44,7 +44,8 @@
                 "bullet_id": "b1",
                 "block_id": null
               },
-              "reflecting": true
+              "reflecting": true,
+              "kind": "요청"
             },
             {
               "card_id": "b2ba98e05427f94c5094787e",
@@ -71,7 +72,8 @@
                 "bullet_id": null,
                 "block_id": null
               },
-              "reflecting": true
+              "reflecting": true,
+              "kind": "기록"
             }
           ],
           "next_cursor": null,
@@ -120,7 +122,8 @@
                 "bullet_id": null,
                 "block_id": null
               },
-              "reflecting": true
+              "reflecting": true,
+              "kind": "일정"
             },
             {
               "card_id": "fca310cac514d7e6ea82a1c7",
@@ -147,7 +150,8 @@
                 "bullet_id": "b1",
                 "block_id": null
               },
-              "reflecting": true
+              "reflecting": true,
+              "kind": "요청"
             }
           ],
           "next_cursor": null,

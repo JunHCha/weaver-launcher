@@ -12,6 +12,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from weaver.context import ContextDictionary
 from weaver.context.tree import TreeNode, node_kind
+from weaver.mobile.results import ResultModel
 from weaver.schema.models import (
     DocumentSummary,
     DocumentView,
@@ -104,6 +105,44 @@ def test_today_cards_merge_same_case_same_day(tmp_path):
     assert card["sources"] == 2 and card["people"] == 2
     assert card["thread_ids"] == ["a1", "a2"]
     assert card["counterparts"] == ["김철수", "이영희"]
+
+
+def test_card_uses_latest_thread_kind_and_distinct_source_metadata(
+    tmp_path, monkeypatch
+):
+    h, headers = setup(tmp_path)
+    monkeypatch.setattr(
+        ResultModel, "_channel", lambda self, sid: {SID: "통화", SRC_B: "공유"}.get(sid)
+    )
+    monkeypatch.setattr(
+        ResultModel,
+        "_source_time",
+        lambda self, sid: {SID: when("20", 8), SRC_B: when("20", 10)}.get(sid),
+    )
+    h.fabric.append(
+        [
+            thread("a1", tags=[NETWORK], occurred_at=when("20", 9)),
+            thread("a2", tags=[NETWORK], occurred_at=when("20", 9)),
+            schedule(
+                "b1", tags=(NETWORK,), source_id=SRC_B, occurred_at=when("20", 10)
+            ),
+        ]
+    )
+    [card] = cards(h, headers)["items"]
+    assert card["kind"] == "일정"
+    assert card["occurred_at"] == "2026-11-20T01:00:00Z"
+    assert card["channel_counts"] == {"통화": 1, "공유": 1}
+    assert card["source_channels"] == {SID: "통화", SRC_B: "공유"}
+
+
+def test_card_omits_unavailable_source_metadata(tmp_path):
+    h, headers = setup(tmp_path)
+    h.fabric.append([thread("a1", tags=[NETWORK], occurred_at=when("20"))])
+    [card] = cards(h, headers)["items"]
+    assert "occurred_at" not in card
+    assert "source_channels" not in card
+    assert "channel_counts" not in card
+    assert card["kind"] == "기록"
 
 
 def test_unclassified_never_merges(tmp_path):
@@ -839,6 +878,7 @@ def test_sources_filters_and_paging(tmp_path):
     assert ids(person="김철수") == [SID]
     assert ids(kind="일정") == [SRC_B]
     assert ids(kind="요청") == [SID]
+    assert ids(from_day="2026-11-20", through_day="2026-11-20") == [SID]
     assert ids(sphere="회사", kind="일정") == []
     first = get(h, headers, "sources", limit=2).json()
     assert [e["source_id"] for e in first["items"]] == [SRC_B, SID]

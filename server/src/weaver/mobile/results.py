@@ -218,6 +218,22 @@ class ResultModel:
                 c for t in group if (c := self._channel(t.source_id)) is not None
             )
         )
+        source_ids = list(dict.fromkeys(t.source_id for t in group))
+        source_times = [
+            (moment, source_id)
+            for source_id in source_ids
+            if (moment := self._source_time(source_id)) is not None
+        ]
+        latest_source = max(source_times, default=None)
+        latest = max(group, key=lambda t: (t.occurred_at, t.seq))
+        source_channels = {
+            source_id: channel
+            for source_id in source_ids
+            if (channel := self._channel(source_id)) is not None
+        }
+        channel_counts: dict[str, int] = {}
+        for channel in source_channels.values():
+            channel_counts[channel] = channel_counts.get(channel, 0) + 1
         dues = [(d.day, d.kind) for t in group if (d := self._due(t)) is not None]
         if window == "around":
             due: _Due | None = _Due(day, next(k for d, k in dues if d == day))
@@ -242,6 +258,12 @@ class ResultModel:
             thread_ids=[t.thread_id for t in group],
             link=self._link(group, earliest, dictionary, store, meta),
             reflecting=any(t.seq > compiled for t in group),
+            occurred_at=latest_source[0] if latest_source else None,
+            kind=latest.kind
+            if latest.kind in ("요청", "결정", "일정", "기록")
+            else "기록",
+            channel_counts=channel_counts,
+            source_channels=source_channels,
         )
 
     def _sphere(self, key: str) -> str:
@@ -839,6 +861,8 @@ class ResultModel:
         sphere: str | None,
         person: str | None,
         kind: str | None,
+        from_day: date | None = None,
+        through_day: date | None = None,
     ) -> tuple[list[SourceLogEntry], str | None]:
         if cursor in (None, ""):
             offset = 0
@@ -869,6 +893,15 @@ class ResultModel:
 
         picked: list[tuple[str, list[MobileThread]]] = []
         for source_id, group in groups.items():
+            source_day = (
+                min(t.occurred_at for t in group)
+                .astimezone(self.read.config.time.zone)
+                .date()
+            )
+            if (from_day and source_day < from_day) or (
+                through_day and source_day > through_day
+            ):
+                continue
             spheres, _, people = facts(group)
             if sphere and sphere not in spheres:
                 continue
