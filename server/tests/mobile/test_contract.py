@@ -485,11 +485,11 @@ def test_dictionary_edit_retry_after_a_busy_503_applies_once(
     real = edits_module.add_alias
     calls = []
 
-    def busy_once(config, edit):
+    def busy_once(config, edit, *, archive):
         if not calls:
             calls.append(1)
             raise HTTPException(503, "daemon holds the lock")
-        return real(config, edit)
+        return real(config, edit, archive=archive)
 
     monkeypatch.setattr(edits_module, "add_alias", busy_once)
     body = {"client_id": "client-alias-001", "entry": "Alpha", "alias": "AA"}

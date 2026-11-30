@@ -24,6 +24,7 @@ from weaver.loom.summary import SummaryDrafts
 from weaver.loom.summary_review import SummaryReview
 from weaver.loom.summary_state import SummaryState, read_source_occurred_at
 from weaver.schema import Verdict
+from weaver.spinner.pipeline import SpinnerResults
 
 SOURCE_TIME = datetime.fromisoformat("2026-11-12T10:30:00+09:00")
 PROCESS_TIME = datetime(2026, 11, 17, tzinfo=UTC)
@@ -83,13 +84,13 @@ def verdict(action="approve"):
 
 @pytest.mark.parametrize("action", ["approve", "edit"])
 def test_delayed_approval_uses_persisted_source_time_and_replays(tmp_path, action):
-    state = SummaryState(tmp_path)
+    state = SummaryState(tmp_path, spinner=None)
     state.save_package(package(), "오늘 내 등록", source_occurred_at=SOURCE_TIME)
     sink = FakeSink()
     llm = RelativeLlm()
     review = SummaryReview(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         sink,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -111,13 +112,13 @@ def test_delayed_approval_uses_persisted_source_time_and_replays(tmp_path, actio
 def test_occurrence_guesses_corrected_without_logging_content(
     tmp_path, caplog, occurrence
 ):
-    SummaryState(tmp_path).save_package(
+    SummaryState(tmp_path, spinner=None).save_package(
         package(), "원문", source_occurred_at=SOURCE_TIME
     )
     sink = FakeSink()
     SummaryReview(
         RelativeLlm(occurrence=occurrence),
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         sink,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -141,13 +142,13 @@ def test_occurrence_guesses_corrected_without_logging_content(
 def test_temporal_values_compare_source_not_processing_clock(
     tmp_path, field, value, retained
 ):
-    SummaryState(tmp_path).save_package(
+    SummaryState(tmp_path, spinner=None).save_package(
         package(), "원문", source_occurred_at=SOURCE_TIME
     )
     sink = FakeSink()
     SummaryReview(
         RelativeLlm(field=field, value=value),
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         sink,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -156,25 +157,29 @@ def test_temporal_values_compare_source_not_processing_clock(
     assert sink.drafts[0].field == (field if retained else None)
 
 
-@pytest.mark.parametrize("occurred", [None, SOURCE_TIME.isoformat()])
-def test_legacy_spinner_recovers_occurrence_or_capture_readonly(tmp_path, occurred):
-    SummaryState(tmp_path).save_package(package(), "원문")
-    with sqlite3.connect(tmp_path / "spinner.sqlite3") as db:
-        db.execute("CREATE TABLE results (source_id TEXT, version TEXT, source TEXT)")
-        db.execute(
-            "INSERT INTO results VALUES (?, '1', ?)",
-            (
-                package().source_id,
-                json.dumps(
-                    {
-                        "occurred_at": occurred,
-                        "captured_at": SOURCE_TIME.isoformat(),
-                    }
-                ),
-            ),
+def spinner_result(database, source_id, source):
+    """A Spinner result recorded before review packages kept source times."""
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO spinner_result (source_id, version, source)"
+            " VALUES (%s, '1', %s)",
+            (source_id, json.dumps(source)),
         )
+
+
+@pytest.mark.parametrize("occurred", [None, SOURCE_TIME.isoformat()])
+def test_legacy_spinner_recovers_occurrence_or_capture_readonly(
+    database, tmp_path, occurred
+):
+    SummaryState(tmp_path, spinner=None).save_package(package(), "원문")
+    spinner_result(
+        database,
+        package().source_id,
+        {"occurred_at": occurred, "captured_at": SOURCE_TIME.isoformat()},
+    )
     before = hashes(tmp_path)
-    assert read_source_occurred_at(tmp_path, package()) == SOURCE_TIME
+    spinner = SpinnerResults(database)
+    assert read_source_occurred_at(tmp_path, package(), spinner=spinner) == SOURCE_TIME
     assert hashes(tmp_path) == before
 
 
@@ -187,7 +192,7 @@ def test_draft_saves_source_time_without_changing_phone_package(tmp_path):
 
     draft, _ = SummaryDrafts(
         DraftLlm(),
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         tmp_path / "proposals",
         state_root=tmp_path,
     ).create(
@@ -202,26 +207,14 @@ def test_synthetic_reextract_preview_reproduces_source_reference(
     database, tmp_path, storage
 ):
     seed(tmp_path, body="오늘 내 등록")
-    state = SummaryState(tmp_path)
+    state = SummaryState(tmp_path, spinner=None)
     saved, script = state.load_package("pkg", 1)
     if storage == "metadata":
         state.save_package(saved, script, source_occurred_at=SOURCE_TIME)
     else:
-        with sqlite3.connect(tmp_path / "spinner.sqlite3") as db:
-            db.execute(
-                "CREATE TABLE results (source_id TEXT, version TEXT, source TEXT)"
-            )
-            db.execute(
-                "INSERT INTO results VALUES (?, '1', ?)",
-                (
-                    saved.source_id,
-                    json.dumps(
-                        {
-                            "occurred_at": SOURCE_TIME.isoformat(),
-                        }
-                    ),
-                ),
-            )
+        spinner_result(
+            database, saved.source_id, {"occurred_at": SOURCE_TIME.isoformat()}
+        )
     before = hashes(tmp_path)
     report = reextract(database, tmp_path, tmp_path / "wiki", RelativeLlm())
     assert not report.errors and not report.sources[0].error
@@ -235,7 +228,7 @@ def test_synthetic_reextract_preview_reproduces_source_reference(
 
 
 def test_reference_metadata_is_immutable_and_legacy_fallback_is_stable(tmp_path):
-    state = SummaryState(tmp_path)
+    state = SummaryState(tmp_path, spinner=None)
     state.save_package(package(), "원문")
     assert read_source_occurred_at(tmp_path, package()) == min(
         package().stage_times.values()
@@ -272,13 +265,13 @@ def test_malformed_temporal_value_does_not_stop_approval(
             )
             return response.model_copy(update={"threads": [thread]})
 
-    SummaryState(tmp_path).save_package(
+    SummaryState(tmp_path, spinner=None).save_package(
         package(), "원문", source_occurred_at=SOURCE_TIME
     )
     sink = FakeSink()
     review = SummaryReview(
         MalformedLlm(),
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         sink,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -306,30 +299,21 @@ def test_fallback_keeps_imported_history_in_approval_and_preview(
     from weaver.loom.summary_state import read_source_reference
 
     seed(tmp_path)
-    state = SummaryState(tmp_path)
+    state = SummaryState(tmp_path, spinner=None)
     saved, script = state.load_package("pkg", 1)
     if storage == "captured_metadata":
         state.save_package(
             saved, script, source_occurred_at=SOURCE_TIME, source_time_is_fallback=True
         )
     elif storage == "captured_spinner":
-        with sqlite3.connect(tmp_path / "spinner.sqlite3") as db:
-            db.execute(
-                "CREATE TABLE results (source_id TEXT, version TEXT, source TEXT)"
-            )
-            db.execute(
-                "INSERT INTO results VALUES (?, '1', ?)",
-                (
-                    saved.source_id,
-                    json.dumps(
-                        {
-                            "occurred_at": None,
-                            "captured_at": SOURCE_TIME.isoformat(),
-                        }
-                    ),
-                ),
-            )
-    assert read_source_reference(tmp_path, saved).is_fallback
+        spinner_result(
+            database,
+            saved.source_id,
+            {"occurred_at": None, "captured_at": SOURCE_TIME.isoformat()},
+        )
+    assert read_source_reference(
+        tmp_path, saved, spinner=SpinnerResults(database)
+    ).is_fallback
     llm = RelativeLlm(
         occurrence=datetime(2020, 2, 1, tzinfo=UTC), field=field, value=value
     )
@@ -343,7 +327,7 @@ def test_fallback_keeps_imported_history_in_approval_and_preview(
     sink = FakeSink()
     approval_root = tmp_path / "approval"
     reference = read_source_reference(tmp_path, saved)
-    SummaryState(approval_root).save_package(
+    SummaryState(approval_root, spinner=None).save_package(
         saved,
         script,
         source_occurred_at=reference.occurred_at,
@@ -351,7 +335,7 @@ def test_fallback_keeps_imported_history_in_approval_and_preview(
     )
     SummaryReview(
         llm,
-        ContextDictionary(approval_root),
+        ContextDictionary(approval_root, archive=None),
         sink,
         approval_root / "summaries",
         state_root=approval_root,
@@ -377,13 +361,13 @@ def test_fallback_keeps_imported_history_in_approval_and_preview(
 def test_long_call_occurrences_keep_order_within_one_day(
     tmp_path, delta, expected_delta
 ):
-    SummaryState(tmp_path).save_package(
+    SummaryState(tmp_path, spinner=None).save_package(
         package(), "원문", source_occurred_at=SOURCE_TIME
     )
     sink = FakeSink()
     SummaryReview(
         RelativeLlm(occurrence=SOURCE_TIME + delta),
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         sink,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -394,13 +378,13 @@ def test_long_call_occurrences_keep_order_within_one_day(
 def test_future_phone_reference_never_stores_future_occurrence(tmp_path, caplog):
     fallback = True
     future = PROCESS_TIME + timedelta(days=2)
-    SummaryState(tmp_path).save_package(
+    SummaryState(tmp_path, spinner=None).save_package(
         package(), "원문", source_occurred_at=future, source_time_is_fallback=fallback
     )
     sink = FakeSink()
     SummaryReview(
         RelativeLlm(),
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         sink,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -410,13 +394,13 @@ def test_future_phone_reference_never_stores_future_occurrence(tmp_path, caplog)
 
 
 def test_server_now_caps_long_call_tolerance(tmp_path):
-    SummaryState(tmp_path).save_package(
+    SummaryState(tmp_path, spinner=None).save_package(
         package(), "원문", source_occurred_at=SOURCE_TIME
     )
     sink = FakeSink()
     SummaryReview(
         RelativeLlm(occurrence=SOURCE_TIME + timedelta(hours=3)),
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         sink,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -426,14 +410,14 @@ def test_server_now_caps_long_call_tolerance(tmp_path):
 
 def test_utc_source_crossing_kst_date_uses_local_today(tmp_path):
     reference = datetime.fromisoformat("2026-11-11T16:30:00+00:00")
-    SummaryState(tmp_path).save_package(
+    SummaryState(tmp_path, spinner=None).save_package(
         package(), "오늘 내 등록", source_occurred_at=reference
     )
     sink = FakeSink()
     llm = RelativeLlm()
     SummaryReview(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         sink,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -460,13 +444,13 @@ def test_zoneless_temporal_values_use_configured_local_zone(
         field=field,
         value=value if field == "deadline" else {"start": value, "end": None},
     )
-    SummaryState(tmp_path).save_package(
+    SummaryState(tmp_path, spinner=None).save_package(
         package(), "원문", source_occurred_at=SOURCE_TIME
     )
     sink = FakeSink()
     SummaryReview(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         sink,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -489,7 +473,7 @@ def test_past_schedule_drops_its_existing_update_link(tmp_path):
             )
             return response.model_copy(update={"threads": [thread]})
 
-    SummaryState(tmp_path).save_package(
+    SummaryState(tmp_path, spinner=None).save_package(
         package(), "원문", source_occurred_at=SOURCE_TIME
     )
     store = FabricStore(tmp_path / "fabric.sqlite3")
@@ -511,7 +495,7 @@ def test_past_schedule_drops_its_existing_update_link(tmp_path):
         UpdatingLlm(
             field="schedule", value={"start": "2026-11-12T09:00:00", "end": None}
         ),
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         store,
         tmp_path / "summaries",
         state_root=tmp_path,
@@ -524,7 +508,7 @@ def test_past_schedule_drops_its_existing_update_link(tmp_path):
 
 @pytest.mark.parametrize("has_occurrence", [True, False])
 def test_summary_processor_stores_occurrence_or_capture_with_provenance(
-    tmp_path, has_occurrence
+    database, tmp_path, has_occurrence
 ):
     import threading
 
@@ -546,11 +530,12 @@ def test_summary_processor_stores_occurrence_or_capture_with_provenance(
     spinner = Spinner(
         Store(tmp_path, src, "합성 메모"),
         tmp_path / "state",
+        database=database,
         configuration_version="test",
     )
     drafts = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         tmp_path / "proposals",
         state_root=tmp_path / "state",
     )
@@ -569,7 +554,7 @@ def test_summary_processor_stores_occurrence_or_capture_with_provenance(
 def test_old_time_metadata_without_provenance_is_conservatively_estimated(tmp_path):
     from weaver.loom.summary_state import read_source_reference
 
-    SummaryState(tmp_path).save_package(package(), "원문")
+    SummaryState(tmp_path, spinner=None).save_package(package(), "원문")
     with sqlite3.connect(tmp_path / "summary.sqlite3") as db:
         db.execute("DROP TABLE source_times")
         db.execute(
@@ -581,7 +566,7 @@ def test_old_time_metadata_without_provenance_is_conservatively_estimated(tmp_pa
     before = hashes(tmp_path)
     assert read_source_reference(tmp_path, package()).is_fallback
     assert hashes(tmp_path) == before
-    SummaryState(tmp_path)
+    SummaryState(tmp_path, spinner=None)
     assert read_source_reference(tmp_path, package()).is_fallback
 
 
@@ -589,9 +574,9 @@ def test_direct_extractor_stage_fallback_warns_and_preserves_history(tmp_path, c
     from weaver.loom.summary_review import ApprovalExtractor
 
     llm = RelativeLlm(occurrence=datetime(2020, 2, 1, tzinfo=UTC), value="2020-02-02")
-    prepared = ApprovalExtractor(llm, ContextDictionary(tmp_path), FakeSink()).prepare(
-        package(), "2020년 2월 1일 대화\n내일 마감", verdict(), now=PROCESS_TIME
-    )
+    prepared = ApprovalExtractor(
+        llm, ContextDictionary(tmp_path, archive=None), FakeSink()
+    ).prepare(package(), "2020년 2월 1일 대화\n내일 마감", verdict(), now=PROCESS_TIME)
     assert prepared.threads[0].occurred_at == datetime(2020, 2, 1, tzinfo=UTC)
     assert prepared.threads[0].value == "2020-02-02"
     assert llm.inputs[0]["source_time_is_fallback"] is True

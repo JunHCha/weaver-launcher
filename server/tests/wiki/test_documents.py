@@ -117,7 +117,7 @@ def setup(tmp_path, references=None, directives=None, settle=0, clock=None):
         clock=clock or (lambda: FIXED_NOW),
     )
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_tree("회사", [TreeNode(n, node_kind(n)) for n in TREE])
     llm = Llm()
 
@@ -412,7 +412,7 @@ def test_wikijob_selects_compiler_by_tree(tmp_path):
     from weaver.wiki.batch import BatchCompiler
 
     def job(root, with_tree):
-        context = ContextDictionary(root / "context")
+        context = ContextDictionary(root / "context", archive=None)
         if with_tree:
             context.sync_tree("회사", [TreeNode(n, node_kind(n)) for n in TREE])
         store = WikiStore(root / "vault", root / "wstate", settle_seconds=0)

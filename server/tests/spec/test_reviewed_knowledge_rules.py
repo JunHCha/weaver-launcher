@@ -210,7 +210,7 @@ def test_approval_prompt_asks_for_noun_phrase_facts_and_schedule_titles(tmp_path
 
     SummaryReview(
         Llm(),
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         FakeSink(),
         tmp_path / "archive",
         state_root=tmp_path / "state",

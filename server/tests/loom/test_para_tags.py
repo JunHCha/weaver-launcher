@@ -79,7 +79,7 @@ def prepare(context, llm):
 
 
 def test_existing_area_curated_project_and_canonical_counterpart(tmp_path, caplog):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_from_pages(
         [Page("자동 사건", "project"), Page("사람이 고른 사업", "project")]
     )
@@ -106,7 +106,7 @@ def test_existing_area_curated_project_and_canonical_counterpart(tmp_path, caplo
 
 @pytest.mark.parametrize("tags", [[], ["자료 관리", "외부 협력"]])
 def test_exactly_one_area_required(tmp_path, tags, caplog):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     for name in ("자료 관리", "외부 협력"):
         context.add_entry(name, "area")
     with pytest.raises(SchemaMismatch):
@@ -117,7 +117,7 @@ def test_exactly_one_area_required(tmp_path, tags, caplog):
 
 @pytest.mark.parametrize("counterpart", [None, "자료 관리", "없는 상대"])
 def test_counterpart_null_or_person_organization_only(tmp_path, counterpart, caplog):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.add_entry("자료 관리", "area")
     result = prepare(context, Llm(["자료 관리"], counterpart))
     assert result.threads[0].counterpart is None
@@ -127,7 +127,7 @@ def test_counterpart_null_or_person_organization_only(tmp_path, counterpart, cap
 
 
 def test_new_area_and_counterpart_only_entry_are_kept(tmp_path):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     llm = Llm(
         ["자료 관리"],
         "가상연구소",
@@ -142,7 +142,7 @@ def test_new_area_and_counterpart_only_entry_are_kept(tmp_path):
 
 
 def test_counterpart_is_added_to_tags_and_not_warned_as_untagged(tmp_path, caplog):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.add_entry("資料管理", "area")
     context.add_entry("김철수", "person", ("김 박사",))
     result = prepare(context, Llm(["資料管理"], "김 박사"))
@@ -156,7 +156,7 @@ def test_counterpart_is_added_to_tags_and_not_warned_as_untagged(tmp_path, caplo
 def tree_context(tmp_path, extra=()):
     from weaver.context.tree import expand
 
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_tree(
         "회사",
         expand(
@@ -265,7 +265,7 @@ def test_unclassified_nodes_survive_a_tight_path_budget(tmp_path, monkeypatch):
 
 
 def test_legacy_mode_returns_decision_without_unknowns(tmp_path):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.add_entry("자료 관리", "area")
     result = decide(context, ["자료 관리"])
     assert (result.tags, result.unknown_paths, result.fallback) == (
@@ -300,7 +300,7 @@ def test_tag_context_paths_bounded(tmp_path):
     from weaver.context.tree import expand
     from weaver.loom.tagging import tag_context
 
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_tree(
         "회사",
         expand(

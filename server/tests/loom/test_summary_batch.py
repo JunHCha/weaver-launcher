@@ -57,7 +57,7 @@ def test_separates_source_context_and_scopes_all_provenance(tmp_path: Path) -> N
     )
     result = generate_batch(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         [
             BatchSource("a", "사과 관련 아주 특별한 논의 내용입니다 원문", "철수"),
             BatchSource("b", "배 관련 아주 특별한 결정 내용입니다 원문", "영희"),
@@ -85,7 +85,7 @@ def test_rejects_cross_source_excerpt_without_discarding_other_item(
     )
     result = generate_batch(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         [
             BatchSource("a", "사과 관련 아주 특별한 논의 내용입니다"),
             BatchSource("b", "배 관련 아주 특별한 결정 내용입니다"),
@@ -106,7 +106,7 @@ def test_majority_failure_discards_the_whole_batch(tmp_path: Path) -> None:
     )
     result = generate_batch(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         [
             BatchSource("a", "사과 관련 아주 특별한 논의 내용입니다"),
             BatchSource("b", "배 관련 아주 특별한 결정 내용입니다"),
@@ -127,7 +127,7 @@ def test_unknown_output_identity_rejects_whole_batch(tmp_path: Path) -> None:
     )
     result = generate_batch(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         [
             BatchSource("a", "사과 관련 아주 특별한 논의 내용입니다"),
             BatchSource("b", "배 관련 아주 특별한 결정 내용입니다"),
@@ -140,7 +140,7 @@ def test_unknown_output_identity_rejects_whole_batch(tmp_path: Path) -> None:
 def test_validated_response_uses_existing_review_storage(tmp_path: Path) -> None:
     drafts = SummaryDrafts(
         FakeLlm([]),
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         tmp_path / "proposals",
         state_root=tmp_path / "state",
     )
@@ -179,7 +179,7 @@ def test_foreign_segment_is_rejected_for_its_source(tmp_path: Path) -> None:
     llm = FakeLlm([first, item("b", "배 관련 아주 특별한 결정 내용입니다")])
     result = generate_batch(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         [
             BatchSource(source.source_id, script.text, call=script),
             BatchSource("b", "배 관련 아주 특별한 결정 내용입니다"),
@@ -237,7 +237,7 @@ def test_identical_parser_segment_ids_cannot_cross_calls(
     )
     result = generate_batch(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         [
             BatchSource(first.source_id, text_a, call=scripts[0]),
             BatchSource(second.source_id, text_b, call=scripts[1]),
@@ -258,7 +258,7 @@ def test_shared_or_swapped_evidence_is_rejected(tmp_path: Path) -> None:
     )
     result = generate_batch(
         llm,
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         [BatchSource("a", text_a), BatchSource("b", text_b)],
     )
     assert result.whole_failure
@@ -272,7 +272,7 @@ def test_whitespace_normalization_accepts_grounded_quote(tmp_path: Path) -> None
     first["evidence_quote"] = "사과   일정은 다음 주\n월요일에 확정됩니다"
     result = generate_batch(
         FakeLlm([first, item("b", b)]),
-        ContextDictionary(tmp_path),
+        ContextDictionary(tmp_path, archive=None),
         [BatchSource("a", a), BatchSource("b", b)],
     )
     assert set(result.accepted) == {"a", "b"}
@@ -285,7 +285,9 @@ def test_injected_instruction_cannot_use_another_sources_evidence(
     b = "배 일정은 다음 주 수요일에 확정됩니다"
     llm = FakeLlm([item("a", b), item("b", b)])
     result = generate_batch(
-        llm, ContextDictionary(tmp_path), [BatchSource("a", a), BatchSource("b", b)]
+        llm,
+        ContextDictionary(tmp_path, archive=None),
+        [BatchSource("a", a), BatchSource("b", b)],
     )
     assert result.failed == {"a"}
 
@@ -300,7 +302,7 @@ def test_policy_checks_all_sources_again_at_call_time(tmp_path: Path) -> None:
     with pytest.raises(PolicyBlocked):
         generate_batch(
             client,
-            ContextDictionary(tmp_path),
+            ContextDictionary(tmp_path, archive=None),
             [
                 BatchSource("a", "사과 일정은 다음 주 월요일에 확정됩니다"),
                 BatchSource("b", "배 일정은 다음 주 수요일에 확정됩니다"),

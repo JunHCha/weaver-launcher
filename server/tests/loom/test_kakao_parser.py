@@ -161,7 +161,7 @@ def test_spinner_rejects_unsupported_encoding(tmp_path, encoding):
         TextSpinner(Store(), timezone=ZONE).spin(original)
 
 
-def test_archive_store_to_spinner(tmp_path):
+def test_archive_store_to_spinner(database, tmp_path):
     from weaver.archive import ArchiveStore
     from weaver.schema import Manifest
 
@@ -176,7 +176,7 @@ def test_archive_store_to_spinner(tmp_path):
         original.model_dump(exclude={"source_id", "payload_ref"})
         | {"payload": original.capture_id + ".txt", "size": len(body)}
     )
-    store = ArchiveStore(archive, receipts)
+    store = ArchiveStore(database, archive, receipts)
     stored = store.put(manifest, payload)
     spinner = TextSpinner(store, timezone=ZONE)
     thread = spinner.spin(stored)

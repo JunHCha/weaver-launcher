@@ -79,7 +79,7 @@ class World:
         self.archive = self.runtime.feed
         self.fabric = FabricStore.from_config(self.config)
         self.mobile = MobileStore(self.database)
-        self.summary = SummaryState(self.config.state_root)
+        self.summary = SummaryState(self.config.state_root, spinner=None)
         self.http = TestClient(
             create_app(
                 self.config,

@@ -248,6 +248,7 @@ def reconcile(config: ConfigOption = None) -> None:
     from weaver.mobile.reviews import ReviewService
     from weaver.mobile.store import MobileStore
     from weaver.mobile.transport import reconcile_transports
+    from weaver.spinner.pipeline import SpinnerResults
 
     settings = _settings(config, need_bind=False)
     with open_database(settings) as database:
@@ -258,7 +259,9 @@ def reconcile(config: ConfigOption = None) -> None:
             FabricStore.from_config(settings),
             publish_files=lambda: settings.mobile.transport_for("action") == "files",
         )
-        reviews = ReviewService(SummaryState(settings.state_root), store)
+        reviews = ReviewService(
+            SummaryState(settings.state_root, spinner=SpinnerResults(database)), store
+        )
         changed = reconcile_transports(
             settings.mobile,
             store,
@@ -266,6 +269,7 @@ def reconcile(config: ConfigOption = None) -> None:
             actions,
             settings,
             AlertDelivery(settings, database),
+            database=database,
         )
     typer.echo("republished: " + (", ".join(changed) if changed else "nothing"))
 

@@ -74,7 +74,7 @@ def _nodes(sphere: str, *names: str) -> list[TreeNode]:
 
 
 def test_sync_tree_replaces_one_sphere(tmp_path: Path) -> None:
-    dictionary = ContextDictionary(tmp_path)
+    dictionary = ContextDictionary(tmp_path, archive=None)
     dictionary.sync_tree(
         "회사", _nodes("회사", "회사", "회사/미분류", "회사/infra", "회사/old")
     )
@@ -85,7 +85,7 @@ def test_sync_tree_replaces_one_sphere(tmp_path: Path) -> None:
 
 
 def test_tree_entries_resolve_and_are_readonly(tmp_path: Path) -> None:
-    dictionary = ContextDictionary(tmp_path)
+    dictionary = ContextDictionary(tmp_path, archive=None)
     dictionary.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     entry = dictionary.snapshot().resolve("회사/infra/network/router")
     assert entry is not None and entry.source == "tree"
@@ -106,7 +106,7 @@ def test_tree_entries_resolve_and_are_readonly(tmp_path: Path) -> None:
 
 
 def test_tree_sync_does_not_taint_policy_lineage(tmp_path: Path) -> None:
-    dictionary = ContextDictionary(tmp_path)
+    dictionary = ContextDictionary(tmp_path, archive=None)
     before = dictionary.policy_origins()
     dictionary.sync_tree("회사", expand("회사", ["회사/infra"]))
     assert dictionary.policy_origins() == before

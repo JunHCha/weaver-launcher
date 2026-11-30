@@ -1,18 +1,19 @@
 """Local HTTP views and authenticated human tag edits.
 
-GETs open existing databases read-only; normal WAL sidecars are permitted.
-The web command sets umask 077, including for files created by explicit writes.
+GETs open existing SQLite databases read-only (normal WAL sidecars are
+permitted) and only read PostgreSQL. The web command sets umask 077, including
+for files created by explicit writes.
 """
 
 import logging
 import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
+import psycopg
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -21,13 +22,17 @@ from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import Scope
 
+from weaver.archive import ArchiveIndex
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
 from weaver.context import SchemaVersionError as ContextSchemaError
+from weaver.db.database import Database
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.fabric.requests import request_values
 from weaver.fabric.state import project
 from weaver.fabric.store import SchemaVersionError as FabricSchemaError
+from weaver.runtime.ledger import RuntimeLedger
+from weaver.runtime.progress import PipelineJournal
 from weaver.schema import PipelineItem, Thread
 
 from .editing import canonical_threads, editing_router
@@ -67,35 +72,18 @@ class SourceView(BaseModel):
     stage_times: dict[str, str]
 
 
-def _rows(path: Path, sql: str) -> list[tuple[object, ...]]:
-    """Read runtime databases without creating files, migrating or chmodding."""
-    if not path.is_file():
-        return []
-    try:
-        with closing(
-            sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.1)
-        ) as db:
-            return list(db.execute(sql))
-    except sqlite3.OperationalError as error:
-        if str(error).startswith("no such table:"):
-            return []
-        raise
-
-
 def sources(
-    config: ServerConfig, stage: Stage, *, limit: int | None = 500
+    config: ServerConfig,
+    database: Database,
+    stage: Stage,
+    *,
+    limit: int | None = 500,
 ) -> list[SourceView]:
     ledger = {
-        str(sid): (str(status), str(at))
-        for sid, status, at in _rows(
-            config.state_root / "runtime.sqlite3",
-            "SELECT source_id, status, updated_at FROM sources",
-        )
+        sid: (status, at) for sid, status, _, at in RuntimeLedger(database).statuses()
     }
     result = []
-    for (raw,) in _rows(
-        config.state_root / "pipeline.sqlite3", "SELECT payload FROM items"
-    ):
+    for _, raw in PipelineJournal(database, publish_files=False).payloads():
         try:
             item = PipelineItem.model_validate_json(str(raw))
         except ValidationError:
@@ -234,7 +222,9 @@ class ExportFiles(StaticFiles):
         raise HTTPException(404)
 
 
-def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
+def create_app(
+    config: ServerConfig, database: Database, static_dir: Path | None = None
+) -> FastAPI:
     app = FastAPI(title="weaver", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         TrustedHostMiddleware,
@@ -253,6 +243,7 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
         )
 
     @app.exception_handler(sqlite3.OperationalError)
+    @app.exception_handler(psycopg.OperationalError)
     async def state_unavailable(_request: Request, _error: Exception) -> JSONResponse:
         return JSONResponse(
             {"detail": "State database is temporarily unavailable."},
@@ -331,7 +322,7 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/sources")
     def source_list(stage: Stage) -> list[SourceView]:
-        return sources(config, stage)
+        return sources(config, database, stage)
 
     @app.get("/api/logs")
     def logs(
@@ -346,7 +337,7 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
     def status() -> dict[str, JsonValue]:
         result: dict[str, JsonValue] = {}
         for stage in ("spinner", "loom"):
-            rows = sources(config, stage, limit=None)
+            rows = sources(config, database, stage, limit=None)
             logs = read_logs(config, stage, limit=1)
             times = [datetime.fromisoformat(item.updated_at) for item in rows]
             times.extend(
@@ -364,7 +355,7 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
             }
         return result
 
-    app.include_router(editing_router(config))
+    app.include_router(editing_router(config, ArchiveIndex(database)))
 
     if static_dir is not None:
         app.mount("/", ExportFiles(directory=static_dir, html=True))

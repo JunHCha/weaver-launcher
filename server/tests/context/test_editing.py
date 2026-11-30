@@ -29,7 +29,7 @@ def test_v1_upgrade_preserves_rows_and_readonly(tmp_path: Path) -> None:
         }
     assert ContextDictionary.open_readonly(path).kind_of("ALIAS") == "project"
     for _ in range(2):
-        store = ContextDictionary(tmp_path)
+        store = ContextDictionary(tmp_path, archive=None)
         assert store.resolve(unicodedata.normalize("NFD", "한글")).summary == "설명"
         assert store.candidates("사람오타")[0].name == "사람"
         with sqlite3.connect(path) as db:
@@ -40,7 +40,7 @@ def test_v1_upgrade_preserves_rows_and_readonly(tmp_path: Path) -> None:
 
 
 def test_editing_survives_wiki_sync_and_restart(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.sync_from_pages([Page("사건 제목", "topic", ("별명",), "위키 요약")])
     store.learn("사건오타", "사건 제목", "topic")
     entry = store.rename("사건 제목", "한글")
@@ -49,7 +49,7 @@ def test_editing_survives_wiki_sync_and_restart(tmp_path: Path) -> None:
     store.add_alias("한글", "Alias")
     store.remove_alias("한글", "별명")
     store.sync_from_pages([Page("사건 제목", "person", ("덮어쓰기",))])
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     assert store.resolve("사건 제목").name == "한글"
     assert store.kind_of("ALIAS") == "project"
     assert store.resolve("별명") is None
@@ -64,11 +64,11 @@ def test_editing_survives_wiki_sync_and_restart(tmp_path: Path) -> None:
     assert store.kind_of("ALIAS") == "organization"
     assert store.candidates("사건오타")[0].name == "대상"
     store.sync_from_pages([])
-    assert ContextDictionary(tmp_path).resolve("한글").name == "대상"
+    assert ContextDictionary(tmp_path, archive=None).resolve("한글").name == "대상"
 
 
 def test_collision_and_normalization(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     nfd = unicodedata.normalize("NFD", "한글")
     assert store.add_entry(nfd, "topic", ("MixedCase",)).name == "한글"
     assert store.resolve("mixedcase").name == "한글"
@@ -86,7 +86,7 @@ def test_collision_and_normalization(tmp_path: Path) -> None:
 
 
 def test_reassigned_correction_after_rename_and_merge(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.learn("오타", "이전", "person")
     store.rename("이전", "이름")
     store.add_entry("대상", "project")
@@ -97,14 +97,14 @@ def test_reassigned_correction_after_rename_and_merge(tmp_path: Path) -> None:
 
 
 def test_alias_contact_is_not_duplicated(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.add_entry("표준이름", "person", ("Alias",))
     entries = store.candidates("표준이름", contact_name="alias")
     assert [e.name for e in entries] == ["표준이름"]
 
 
 def test_auto_entry_yields_all_wiki_fields(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.add_entry("자동", "topic", ("자동별칭",), human_edited=False)
     store.sync_from_pages([Page("자동", "person", ("위키별칭",), "현재 요약")])
     entry = store.resolve("자동")
@@ -119,7 +119,7 @@ def test_auto_entry_yields_all_wiki_fields(tmp_path: Path) -> None:
 
 
 def test_human_edits_only_override_selected_fields(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.sync_from_pages([Page("원본", "topic", ("삭제", "유지"), "옛 요약")])
     store.rename("원본", "표준")
     store.add_alias("표준", "직접추가")
@@ -143,7 +143,7 @@ def test_human_edits_only_override_selected_fields(tmp_path: Path) -> None:
 
 
 def test_new_canonical_wiki_page_beats_existing_edited_alias(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.sync_from_pages([Page("첫페이지", "person")])
     store.add_alias("첫페이지", "다른페이지")
     store.sync_from_pages(
@@ -159,7 +159,7 @@ def test_new_canonical_wiki_page_beats_existing_edited_alias(tmp_path: Path) -> 
 def test_removed_old_name_resurrects_wiki_and_deleted_wiki_cleans_edit(
     tmp_path: Path,
 ) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.sync_from_pages([Page("원본", "person")])
     store.rename("원본", "새이름")
     assert [e.name for e in store.list_entries()] == ["새이름"]
@@ -175,7 +175,7 @@ def test_removed_old_name_resurrects_wiki_and_deleted_wiki_cleans_edit(
 def test_concurrent_edits_do_not_lose_updates(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.add_entry("원본", "topic", tuple(f"삭제{i}" for i in range(5)))
     for i in range(5):
         store.add_entry(f"합침{i}", "person")
@@ -224,7 +224,7 @@ def test_interrupted_upgrade_rolls_back_everything(tmp_path: Path, monkeypatch) 
     with monkeypatch.context() as patch:
         patch.setattr(ContextDictionary, "_upgrade", staticmethod(interrupted))
         with pytest.raises(RuntimeError, match="synthetic"):
-            ContextDictionary(tmp_path)
+            ContextDictionary(tmp_path, archive=None)
     with sqlite3.connect(path) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (1,)
         assert (
@@ -236,7 +236,7 @@ def test_interrupted_upgrade_rolls_back_everything(tmp_path: Path, monkeypatch) 
         ]
         assert db.execute("SELECT * FROM corrections").fetchall() == [("오타", "학습")]
     path.chmod(0o664)
-    assert ContextDictionary(tmp_path).kind_of("보존") == "person"
+    assert ContextDictionary(tmp_path, archive=None).kind_of("보존") == "person"
     assert path.stat().st_mode & 0o777 == 0o600
 
 
@@ -256,10 +256,10 @@ def test_concurrent_open_during_upgrade(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(ContextDictionary, "_upgrade", staticmethod(paused))
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(ContextDictionary, tmp_path)
+        first = pool.submit(ContextDictionary, tmp_path, archive=None)
         try:
             assert entered.wait(5)
-            second = pool.submit(ContextDictionary, tmp_path)
+            second = pool.submit(ContextDictionary, tmp_path, archive=None)
             # Reader sees the intact v1 snapshot until the upgrade commits.
             assert ContextDictionary.open_readonly(path).kind_of("保留") is None
             assert ContextDictionary.open_readonly(path).kind_of("보존") == "person"
@@ -273,7 +273,7 @@ def test_concurrent_open_during_upgrade(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_merged_wiki_aliases_stay_live(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.sync_from_pages(
         [
             Page("출처", "person", ("변경전", "삭제"), "출처 요약"),
@@ -296,7 +296,7 @@ def test_merged_wiki_aliases_stay_live(tmp_path: Path) -> None:
 
 
 def test_wiki_deletion_preserves_renamed_learned_corrections(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.learn("오타", "원본", "person")
     store.sync_from_pages([Page("원본", "project", ("위키별칭",))])
     store.rename("원본", "표준")
@@ -314,14 +314,14 @@ def test_wiki_deletion_preserves_renamed_learned_corrections(tmp_path: Path) -> 
 
 
 def test_automatic_alias_respects_human_removal_and_does_not_freeze_wiki(tmp_path):
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.sync_from_pages([Page("자동별칭", "topic")])
     assert not store.add_alias("자동별칭", "짧은이름", human_edited=False).human_edited
     store.remove_alias("자동별칭", "짧은이름")
     assert store.add_alias("자동별칭", "짧은이름", human_edited=False).human_edited
     assert store.resolve("짧은이름") is None
     store.sync_from_pages([Page("자동별칭", "project", summary="변경")])
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     assert store.resolve("자동별칭").kind == "project"
     assert store.resolve("짧은이름") is None
     store.add_entry("별도", "person", ("이미있음",))
@@ -336,7 +336,7 @@ def test_whitespace_resolution_collisions_and_automatic_rename(tmp_path):
 
     from weaver.context import ContextEntry, DictionarySnapshot
 
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.add_entry("홍길동", "person", human_edited=False)
     assert context.resolve(" 홍\t길 동\n").name == "홍길동"
     context.add_entry("한빛", "organization", ("Bright Lab",))
@@ -372,7 +372,7 @@ def test_whitespace_resolution_collisions_and_automatic_rename(tmp_path):
 
 
 def test_project_lifecycle_survives_sync_rename_and_readonly(tmp_path):
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(tmp_path, archive=None)
     store.add_entry("전환", "project", human_edited=False)
     store.set_project_lifecycle("전환", promoted=True, archived=False)
     store.sync_from_pages([Page("전환", "project")])

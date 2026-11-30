@@ -104,7 +104,7 @@ def test_runtime_repairs_existing_hash_links_without_llm(tmp_path, actor):
     job = WikiJob(
         store,
         fabric,
-        ContextDictionary(tmp_path / "context"),
+        ContextDictionary(tmp_path / "context", archive=None),
         NoLlm(),
         tmp_path / "state",
         ZoneInfo("UTC"),

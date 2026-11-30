@@ -118,7 +118,7 @@ def setup(tmp_path):
     store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
     fabric.append([draft("one", "네트워크"), draft("two", "도구")])
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.add_entry("업무 운영", "area")
     context.add_entry("네트워크", "topic")
     model = Model()
@@ -482,7 +482,7 @@ def test_initial_compilation_uses_a_bounded_sequence_window(tmp_path):
     compiler = BatchCompiler(
         store,
         fabric,
-        ContextDictionary(tmp_path / "context"),
+        ContextDictionary(tmp_path / "context", archive=None),
         model,
         tmp_path / "compiler.db",
         lambda _: Summary("합성 통화", "합성 요약"),

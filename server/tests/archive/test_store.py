@@ -1,4 +1,8 @@
-"""SourceStore contract (#18): storage, dedup, conflicts and receipts."""
+"""SourceStore contract: storage, dedup, conflicts and receipts.
+
+Bodies are content-addressed files that are durable before the PostgreSQL
+index names them; the index never points at bytes that are not there.
+"""
 
 import errno
 import hashlib
@@ -392,24 +396,12 @@ def test_accept_puts_verified_capture(store, dirs):
     assert receipt_of(dirs, CAP).sha256 == hashlib.sha256(TEXT).hexdigest()
 
 
-def test_index_and_directories_are_private(store, dirs):
+def test_payload_directories_are_private(store, dirs):
     m = manifest()
     store.put(m, outbox_file(dirs["outbox"], m, TEXT))
-    index = dirs["archive"] / "index.sqlite3"
-    assert stat.S_IMODE(index.stat().st_mode) == 0o600
     payloads = dirs["archive"] / "payloads"
     for directory in (payloads, next(payloads.iterdir())):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
-
-
-def test_unknown_index_version_is_refused(open_store, dirs):
-    import sqlite3
-
-    open_store()
-    with sqlite3.connect(dirs["archive"] / "index.sqlite3") as conn:
-        conn.execute("PRAGMA user_version = 99")
-    with pytest.raises(store_module.ArchiveError):
-        open_store()
 
 
 def test_source_json_matches_shared_schema(store, dirs):
@@ -472,13 +464,6 @@ def test_existing_shard_directory_still_fsyncs_parent(store, dirs, monkeypatch):
     assert shard in calls and shard.parent in calls
 
 
-def test_index_connection_requests_full_fsync(store):
-    with store._read() as conn:
-        assert conn.execute("PRAGMA fullfsync").fetchone()[0] == 1
-        assert conn.execute("PRAGMA checkpoint_fullfsync").fetchone()[0] == 1
-        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
-
-
 def test_payload_body_uses_full_fsync(store, dirs, monkeypatch):
     synced = []
     real = store_module.full_fsync
@@ -490,40 +475,37 @@ def test_payload_body_uses_full_fsync(store, dirs, monkeypatch):
     assert synced
 
 
-def test_private_modes_are_corrected_on_every_start(open_store, dirs):
+def test_private_mode_is_corrected_on_every_start(open_store, dirs):
     store = open_store()
     m = manifest()
     store.put(m, outbox_file(dirs["outbox"], m, TEXT))
-    index = dirs["archive"] / "index.sqlite3"
-    os.chmod(index, 0o644)
     os.chmod(dirs["archive"], 0o755)
     open_store()
-    assert stat.S_IMODE(index.stat().st_mode) == 0o600
     assert stat.S_IMODE(dirs["archive"].stat().st_mode) == 0o700
-    for suffix in ("-wal", "-shm"):
-        sidecar = dirs["archive"] / f"index.sqlite3{suffix}"
-        if sidecar.exists():
-            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
 
 
-def test_index_is_created_private_before_sqlite_opens_it(dirs, open_store):
-    old = os.umask(0)
-    try:
-        open_store()
-    finally:
-        os.umask(old)
-    index = dirs["archive"] / "index.sqlite3"
-    assert stat.S_IMODE(index.stat().st_mode) == 0o600
+def test_indexed_source_whose_body_is_missing_is_refused(store, dirs):
+    m = manifest()
+    source = store.put(m, outbox_file(dirs["outbox"], m, TEXT))
+    (dirs["archive"] / source.payload_ref).unlink()
+    other = manifest(CAP2)
+
+    with pytest.raises(ArchiveIntegrityError):
+        store.put(other, outbox_file(dirs["outbox"], other, TEXT))
+
+    assert store.status(CAP2, other.sha256) == "new"
+    assert not (dirs["receipts"] / f"{CAP2}.json").exists()
 
 
-def test_rollback_failure_does_not_mask_original_error(store):
-    class Original(Exception):
-        pass
-
-    with pytest.raises(Original):
-        with store._write() as conn:
-            conn.execute("ROLLBACK")  # SQLite already rolled back (e.g. SQLITE_FULL)
-            raise Original()
+def test_index_is_shared_by_every_store_over_the_same_database(
+    open_store, dirs, database
+):
+    m = manifest()
+    source = open_store().put(m, outbox_file(dirs["outbox"], m, TEXT))
+    reader = store_module.ArchiveIndex(database)
+    assert reader.get(source.source_id) == source
+    assert reader.source_for_capture(CAP) == source.source_id
+    assert reader.source_ids() == [source.source_id]
 
 
 def test_capture_hosts_are_preserved_per_capture_and_after_restart(open_store, dirs):
@@ -541,26 +523,15 @@ def test_capture_hosts_are_preserved_per_capture_and_after_restart(open_store, d
     ]
 
 
-def test_v1_index_migrates_unknown_hosts(open_store, dirs):
-    import sqlite3
-
-    store = open_store()
-    item = manifest()
-    source = store.put(item, outbox_file(dirs["outbox"], item, TEXT))
-    with sqlite3.connect(dirs["archive"] / "index.sqlite3") as db:
-        db.execute("ALTER TABLE captures DROP COLUMN capture_host")
-        db.execute("PRAGMA user_version = 1")
-    restarted = open_store()
-    assert restarted.captures_for(source.source_id)[0].capture_host is None
-
-
-def test_progress_recovers_all_distinct_capture_hosts(open_store, dirs, tmp_path):
+def test_progress_recovers_all_distinct_capture_hosts(
+    open_store, dirs, tmp_path, database
+):
     from weaver.runtime.progress import PipelineJournal, PipelinePublisher
 
     store = open_store()
     first = manifest(capture_host="phone")
     source = store.put(first, outbox_file(dirs["outbox"], first, TEXT))
-    journal = PipelineJournal(tmp_path / "journal", tmp_path / "proposals")
+    journal = PipelineJournal(database, tmp_path / "proposals")
     publisher = PipelinePublisher(journal, store, None, None, tmp_path / "proposals")
     assert publisher.receive(source).capture_hosts == ["phone"]
     for item in (
@@ -578,14 +549,14 @@ def test_progress_recovers_all_distinct_capture_hosts(open_store, dirs, tmp_path
     assert data["capture_hosts"] == ["mac", "phone", "unknown"]
 
 
-def test_commit_without_a_receipt_adapter_keeps_the_original_journal(dirs, clock):
-    archive = store_module.ArchiveStore(dirs["archive"], clock=clock)
+def test_commit_without_a_receipt_adapter_keeps_the_original_journal(dirs, database):
+    archive = store_module.ArchiveStore(database, dirs["archive"])
     m = manifest()
     payload = outbox_file(dirs["outbox"], m, TEXT)
     source = archive.commit(m, payload)
     first = archive.stored_capture(CAP)
     payload.unlink()
-    restarted = store_module.ArchiveStore(dirs["archive"], clock=clock)
+    restarted = store_module.ArchiveStore(database, dirs["archive"])
     assert restarted.commit(m, payload) == source
     assert restarted.stored_capture(CAP) == first
     assert list(dirs["receipts"].iterdir()) == []

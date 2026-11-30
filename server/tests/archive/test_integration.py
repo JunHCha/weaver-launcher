@@ -1,4 +1,8 @@
-"""ArchiveStore wired to the real Courier, real process crashes and config."""
+"""ArchiveStore wired to the real Courier, real process crashes and config.
+
+Separate processes share the archive directory and one PostgreSQL database,
+as the server's processes do.
+"""
 
 import subprocess
 import sys
@@ -45,11 +49,11 @@ def receipt(paths, capture_id):
     )
 
 
-def test_courier_round_trip_with_archive(tmp_path):
+def test_courier_round_trip_with_archive(tmp_path, database):
     paths = courier_paths(tmp_path)
     archive = tmp_path / "archive"
     archive.mkdir()
-    store = ArchiveStore(archive, paths.receipts)
+    store = ArchiveStore(database, archive, paths.receipts)
     courier = Courier(
         paths,
         store,
@@ -89,11 +93,11 @@ def test_courier_round_trip_with_archive(tmp_path):
     assert not (paths.receipts / f"{CAP2}.json").exists()
 
 
-def test_courier_reports_conflict_and_keeps_original(tmp_path):
+def test_courier_reports_conflict_and_keeps_original(tmp_path, database):
     paths = courier_paths(tmp_path)
     archive = tmp_path / "archive"
     archive.mkdir()
-    store = ArchiveStore(archive, paths.receipts)
+    store = ArchiveStore(database, archive, paths.receipts)
     courier = Courier(
         paths,
         store,
@@ -118,10 +122,11 @@ PUT_SCRIPT = textwrap.dedent(
     import sys
     from pathlib import Path
     from weaver.archive import ArchiveStore, store as module
+    from weaver.db.database import Database
     from weaver.schema import Manifest
 
-    archive, receipts, manifest, payload, mode = sys.argv[1:6]
-    store = ArchiveStore(Path(archive), Path(receipts))
+    url, archive, receipts, manifest, payload, mode = sys.argv[1:7]
+    store = ArchiveStore(Database(url), Path(archive), Path(receipts))
     if mode == "crash-after-index":
         original = store._index_capture
         def crash(*args, **kwargs):
@@ -134,7 +139,7 @@ PUT_SCRIPT = textwrap.dedent(
 )
 
 
-def run_put(tmp_path, m, mode="normal"):
+def run_put(tmp_path, url, m, mode="normal"):
     manifest_path = tmp_path / f"{m.capture_id}.manifest"
     manifest_path.write_text(m.model_dump_json())
     payload = tmp_path / "body.txt"
@@ -145,6 +150,7 @@ def run_put(tmp_path, m, mode="normal"):
             sys.executable,
             "-c",
             PUT_SCRIPT,
+            url,
             str(tmp_path / "archive"),
             str(tmp_path / "receipts"),
             str(manifest_path),
@@ -157,80 +163,53 @@ def run_put(tmp_path, m, mode="normal"):
     )
 
 
-def test_process_killed_after_index_commit_recovers(tmp_path):
+def test_process_killed_after_index_commit_recovers(tmp_path, database):
     (tmp_path / "archive").mkdir()
     (tmp_path / "receipts").mkdir()
     m = manifest()
-    crashed = run_put(tmp_path, m, "crash-after-index")
+    crashed = run_put(tmp_path, database.url, m, "crash-after-index")
     crashed.wait(timeout=30)
     assert crashed.returncode == 9
     assert not (tmp_path / "receipts" / f"{CAP}.json").exists()
 
-    store = ArchiveStore(tmp_path / "archive", tmp_path / "receipts")
+    store = ArchiveStore(database, tmp_path / "archive", tmp_path / "receipts")
     assert store.status(CAP, m.sha256) == "stored"
     store.confirm(CAP)
     assert (tmp_path / "receipts" / f"{CAP}.json").exists()
 
 
-def test_concurrent_processes_converge(tmp_path):
+def test_concurrent_processes_converge(tmp_path, database):
     (tmp_path / "archive").mkdir()
     (tmp_path / "receipts").mkdir()
-    procs = [run_put(tmp_path, manifest(c)) for c in (CAP, CAP, CAP2, CAP2)]
+    procs = [
+        run_put(tmp_path, database.url, manifest(c)) for c in (CAP, CAP, CAP2, CAP2)
+    ]
     outputs = []
     for proc in procs:
         out, err = proc.communicate(timeout=60)
         assert proc.returncode == 0, err
         outputs.append(out.strip())
     assert len(set(outputs)) == 1
-    store = ArchiveStore(tmp_path / "archive", tmp_path / "receipts")
+    store = ArchiveStore(database, tmp_path / "archive", tmp_path / "receipts")
     assert len(store.sources()) == 1
     assert len(store.captures_for(outputs[0])) == 2
 
 
-def test_from_config_keeps_archive_outside_vault_and_sync(tmp_path):
+def test_from_config_keeps_archive_outside_vault_and_sync(tmp_path, database):
     config_file = tmp_path / "config.toml"
     config_file.write_text(
         'sync_root = "sync"\narchive_root = "archive"\nvault_root = "vault"\n'
         'state_root = "state"\nlog_root = "state/logs"\n'
     )
     config = load_config(config_file, environ={}, init_directories=True)
-    store = ArchiveStore.from_config(config)
+    store = ArchiveStore.from_config(database, config)
     m = manifest()
     (config.courier.outbox / m.payload).write_bytes(TEXT)
     source = store.put(m, config.courier.outbox / m.payload)
 
     located = store.locate(source.source_id).payload_path
-    index = config.archive_root / "index.sqlite3"
-    for private in (located, index):
-        assert private.is_relative_to(config.archive_root)
-        assert not private.is_relative_to(config.vault_root)
-        assert not private.is_relative_to(config.sync_root)
+    assert located.is_relative_to(config.archive_root)
+    assert not located.is_relative_to(config.vault_root)
+    assert not located.is_relative_to(config.sync_root)
     assert (config.courier.receipts / f"{CAP}.json").exists()
     assert list(config.vault_root.iterdir()) == []
-
-
-INIT_SCRIPT = (
-    "import sys\nfrom pathlib import Path\nfrom weaver.archive import ArchiveStore\n"
-    "ArchiveStore(Path(sys.argv[1]), Path(sys.argv[2]))\n"
-)
-
-
-def test_many_processes_initialize_a_new_index(tmp_path):
-    """PR #44 P1: journal_mode switching does not wait on busy locks."""
-    for run in range(8):
-        archive, receipts = tmp_path / f"a{run}", tmp_path / f"r{run}"
-        archive.mkdir()
-        receipts.mkdir()
-        procs = [
-            subprocess.Popen(
-                [sys.executable, "-c", INIT_SCRIPT, str(archive), str(receipts)],
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            for _ in range(6)
-        ]
-        for proc in procs:
-            _, err = proc.communicate(timeout=60)
-            assert proc.returncode == 0, err
-        store = ArchiveStore(archive, receipts)
-        assert store.sources() == []

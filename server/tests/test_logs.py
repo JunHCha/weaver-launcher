@@ -81,6 +81,7 @@ def test_run_passes_console_override(database, tmp_path, monkeypatch, option, ex
     settings = SimpleNamespace(
         log_root=tmp_path,
         state_root=tmp_path,
+        archive_root=tmp_path,
         database=SimpleNamespace(url=database.url),
     )
     monkeypatch.setattr(weaver.app, "_load", lambda *args, **kwargs: settings)

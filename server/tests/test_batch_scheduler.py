@@ -97,7 +97,9 @@ class Scanner:
         pass
 
 
-def make_runtime(tmp_path, sources, processor, minimum=5, backend="claude_cli"):
+def make_runtime(
+    database, tmp_path, sources, processor, minimum=5, backend="claude_cli"
+):
     gate = LlmGate(lambda: LlmStatus(True, "ok"))
     return Runtime(
         state_root=tmp_path,
@@ -105,7 +107,7 @@ def make_runtime(tmp_path, sources, processor, minimum=5, backend="claude_cli"):
         sources=Feed(sources),
         decode=lambda raw: Source(**json.loads(raw)),
         processor=processor,
-        ledger=RuntimeLedger(tmp_path / "runtime.sqlite3"),
+        ledger=RuntimeLedger(database),
         gate=gate,
         interval=60,
         batch_processor=processor,
@@ -116,26 +118,32 @@ def make_runtime(tmp_path, sources, processor, minimum=5, backend="claude_cli"):
     )
 
 
-def test_threshold_and_disabled_mode(tmp_path: Path) -> None:
+def test_threshold_and_disabled_mode(databases, tmp_path: Path) -> None:
     for minimum, count, expected in [(5, 4, 0), (5, 5, 1), (0, 5, 0)]:
         processor = Processor()
         root = tmp_path / str(minimum) / str(count)
         root.mkdir(parents=True)
         runtime = make_runtime(
-            root, [Source(str(i), "call") for i in range(count)], processor, minimum
+            databases(root),
+            root,
+            [Source(str(i), "call") for i in range(count)],
+            processor,
+            minimum,
         )
         runtime._process_sources(threading.Event())
         assert len(processor.batches) == expected
         assert len(processor.singles) == (0 if expected else count)
 
 
-def test_channel_separation_exclusions_and_backlog_scale(tmp_path: Path) -> None:
+def test_channel_separation_exclusions_and_backlog_scale(
+    databases, tmp_path: Path
+) -> None:
     processor = Processor()
     processor.excluded.add("0")
     sources = [Source(str(i), "call") for i in range(37)] + [
         Source("m" + str(i), "share_text") for i in range(5)
     ]
-    runtime = make_runtime(tmp_path, sources, processor)
+    runtime = make_runtime(databases(tmp_path), tmp_path, sources, processor)
     runtime._process_sources(threading.Event())
     assert len(processor.batches) == 8
     assert all(
@@ -147,37 +155,47 @@ def test_channel_separation_exclusions_and_backlog_scale(tmp_path: Path) -> None
 
 
 def test_failed_item_falls_back_once_and_is_not_rebatched_after_restart(
+    databases,
     tmp_path: Path,
 ) -> None:
     processor = Processor()
     processor.failed = {"0"}
     sources = [Source(str(i), "call") for i in range(5)]
-    runtime = make_runtime(tmp_path, sources, processor)
+    runtime = make_runtime(databases(tmp_path), tmp_path, sources, processor)
     runtime._process_sources(threading.Event())
     assert processor.singles == ["0"]
     assert runtime.ledger.batch_fallback_ids() == {"0"}
     assert runtime.ledger.counts() == {"done": 5}
-    assert RuntimeLedger(tmp_path / "runtime.sqlite3").batch_fallback_ids() == {"0"}
+    assert RuntimeLedger(databases(tmp_path)).batch_fallback_ids() == {"0"}
 
 
 def test_majority_lineage_failures_return_every_source_to_single_path(
+    databases,
     tmp_path: Path,
 ) -> None:
     processor = Processor()
     processor.failed = {"0", "1", "2"}
     runtime = make_runtime(
-        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+        databases(tmp_path),
+        tmp_path,
+        [Source(str(i), "call") for i in range(5)],
+        processor,
     )
     runtime._process_sources(threading.Event())
     assert processor.singles == [str(i) for i in range(5)]
     assert runtime.ledger.batch_fallback_ids() == {str(i) for i in range(5)}
 
 
-def test_whole_failures_fall_back_and_pause_after_two_batches(tmp_path: Path) -> None:
+def test_whole_failures_fall_back_and_pause_after_two_batches(
+    databases, tmp_path: Path
+) -> None:
     processor = Processor()
     processor.failure = InvalidJson
     runtime = make_runtime(
-        tmp_path, [Source(str(i), "call") for i in range(15)], processor
+        databases(tmp_path),
+        tmp_path,
+        [Source(str(i), "call") for i in range(15)],
+        processor,
     )
     runtime._process_sources(threading.Event())
     assert len(processor.batches) == 2
@@ -186,11 +204,16 @@ def test_whole_failures_fall_back_and_pause_after_two_batches(tmp_path: Path) ->
     assert len(runtime.ledger.batch_fallback_ids()) == 10
 
 
-def test_batch_failure_does_not_consume_source_retry_allowance(tmp_path: Path) -> None:
+def test_batch_failure_does_not_consume_source_retry_allowance(
+    databases, tmp_path: Path
+) -> None:
     processor = Processor()
     processor.failure = InvalidJson
     runtime = make_runtime(
-        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+        databases(tmp_path),
+        tmp_path,
+        [Source(str(i), "call") for i in range(5)],
+        processor,
     )
     runtime.ledger.record("0", "retry", attempts=2, contract_failures=1)
     runtime._process_batches(
@@ -202,14 +225,14 @@ def test_batch_failure_does_not_consume_source_retry_allowance(tmp_path: Path) -
     assert set(progress) == {"0"}
 
 
-def test_limits_keep_batch_and_attempt_allowance(tmp_path: Path) -> None:
+def test_limits_keep_batch_and_attempt_allowance(databases, tmp_path: Path) -> None:
     for error in (UsageLimited, RateLimited):
         root = tmp_path / error.__name__
         root.mkdir()
         processor = Processor()
         processor.failure = error
         runtime = make_runtime(
-            root, [Source(str(i), "call") for i in range(5)], processor
+            databases(root), root, [Source(str(i), "call") for i in range(5)], processor
         )
         runtime._process_sources(threading.Event())
         assert len(processor.batches) == 1
@@ -236,11 +259,16 @@ def test_limits_keep_batch_and_attempt_allowance(tmp_path: Path) -> None:
         ValueError,
     ],
 )
-def test_other_batch_errors_fall_back_without_repeating(tmp_path: Path, error) -> None:
+def test_other_batch_errors_fall_back_without_repeating(
+    databases, tmp_path: Path, error
+) -> None:
     processor = Processor()
     processor.failure = error
     runtime = make_runtime(
-        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+        databases(tmp_path),
+        tmp_path,
+        [Source(str(i), "call") for i in range(5)],
+        processor,
     )
     for _ in range(3):
         runtime._process_sources(threading.Event())
@@ -252,11 +280,16 @@ def test_other_batch_errors_fall_back_without_repeating(tmp_path: Path, error) -
 @pytest.mark.parametrize(
     "error", [AuthenticationError, BudgetExceeded, InsufficientCredit, LlmUnavailable]
 )
-def test_gate_errors_wait_without_repeating_batch(tmp_path: Path, error) -> None:
+def test_gate_errors_wait_without_repeating_batch(
+    databases, tmp_path: Path, error
+) -> None:
     processor = Processor()
     processor.failure = error
     runtime = make_runtime(
-        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+        databases(tmp_path),
+        tmp_path,
+        [Source(str(i), "call") for i in range(5)],
+        processor,
     )
     for _ in range(3):
         runtime._process_sources(threading.Event())
@@ -266,12 +299,16 @@ def test_gate_errors_wait_without_repeating_batch(tmp_path: Path, error) -> None
 
 
 def test_policy_blocked_at_batch_call_returns_to_individual_checks(
+    databases,
     tmp_path: Path,
 ) -> None:
     processor = Processor()
     processor.failure = PolicyBlocked
     runtime = make_runtime(
-        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+        databases(tmp_path),
+        tmp_path,
+        [Source(str(i), "call") for i in range(5)],
+        processor,
     )
     for _ in range(3):
         runtime._process_sources(threading.Event())
@@ -280,9 +317,10 @@ def test_policy_blocked_at_batch_call_returns_to_individual_checks(
     assert runtime.ledger.batch_fallback_ids() == {str(i) for i in range(5)}
 
 
-def test_api_backend_does_not_batch(tmp_path: Path) -> None:
+def test_api_backend_does_not_batch(databases, tmp_path: Path) -> None:
     processor = Processor()
     runtime = make_runtime(
+        databases(tmp_path),
         tmp_path,
         [Source(str(i), "call") for i in range(5)],
         processor,
@@ -294,11 +332,15 @@ def test_api_backend_does_not_batch(tmp_path: Path) -> None:
 
 
 def test_rate_limit_from_non_subscription_backend_records_retry_backoff(
+    databases,
     tmp_path: Path,
 ) -> None:
     processor = Processor()
     runtime = make_runtime(
-        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+        databases(tmp_path),
+        tmp_path,
+        [Source(str(i), "call") for i in range(5)],
+        processor,
     )
 
     def limit_during_call(sources, prepared, stop, on_result, on_save_failure):
@@ -317,13 +359,18 @@ def test_rate_limit_from_non_subscription_backend_records_retry_backoff(
     )
 
 
-def test_daily_pause_resets_at_configured_timezone_boundary(tmp_path: Path) -> None:
+def test_daily_pause_resets_at_configured_timezone_boundary(
+    databases, tmp_path: Path
+) -> None:
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
     processor = Processor()
     runtime = make_runtime(
-        tmp_path, [Source(str(i), "call") for i in range(5)], processor
+        databases(tmp_path),
+        tmp_path,
+        [Source(str(i), "call") for i in range(5)],
+        processor,
     )
     day = "2026-11-29"
     runtime.ledger.record_batch_result(day, frozenset(), whole_failure=True)

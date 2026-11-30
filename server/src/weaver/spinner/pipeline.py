@@ -1,6 +1,9 @@
 """One-shot text pipeline with private, durable checkpoints and atomic results.
 
 Cache keys combine caller versions with built-in and optional adapter versions.
+Results and attempts live in ``spinner_result`` and ``spinner_attempt``; a
+file lock under ``state_root`` serializes whole spin operations, which may
+call an LLM and so never hold a database transaction.
 """
 
 import fcntl
@@ -8,18 +11,19 @@ import hashlib
 import json
 import logging
 import os
-import sqlite3
 import time
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
 from weaver.config import ServerConfig, SpinnerSettings
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store
 from weaver.llm import LlmError
 from weaver.loom.call import GalaxyCallParser
 from weaver.schema import Script, Source
@@ -35,6 +39,167 @@ from weaver.spinner.text import PARSER_VERSION, SourceLocator, text_to_thread
 from weaver.spinner.webex import WebexParser, WebexProvenanceStore
 
 _LOG = logging.getLogger(__name__)
+
+#: Columns of a ``spinner_result`` row, in the order backups record them.
+RESULT_COLUMNS = ("source_id", "version", "source", "parsed", "thread")
+LOCK_NAME = "spinner.lock"
+
+
+class SpinnerResults(Store):
+    """Committed Spinner checkpoints, by Source and Spinner version."""
+
+    lock_name = "spinner"
+
+    def recover(self) -> None:
+        """Mark attempts left running by a dead owner as interrupted.
+
+        Call only while holding the Spinner file lock: no live owner can be
+        interrupted.
+        """
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE spinner_attempt SET status='interrupted' WHERE status='running'"
+            )
+
+    def start(self, source_id: str, version: str, attempt: int, stage: str) -> int:
+        with self._tx() as conn:
+            row = conn.execute(
+                "INSERT INTO spinner_attempt (source_id, version, attempt, stage,"
+                " status) VALUES (%s, %s, %s, %s, 'running') RETURNING id",
+                (source_id, version, attempt, stage),
+            ).fetchone()
+        assert row is not None
+        return int(row["id"])
+
+    def finish(
+        self,
+        record: int,
+        status: str,
+        error_class: str | None,
+        elapsed: float,
+        result: tuple[str, str, Literal["parsed", "thread"], str] | None = None,
+    ) -> None:
+        """Close an attempt, saving its result in the same transaction."""
+        with self._tx() as conn:
+            if result is not None:
+                _save(conn, *result)
+            conn.execute(
+                "UPDATE spinner_attempt SET status=%s, error_class=%s,"
+                " elapsed_seconds=%s WHERE id=%s",
+                (status, error_class, elapsed, record),
+            )
+
+    def save(
+        self,
+        source_id: str,
+        version: str,
+        field: Literal["parsed", "thread"],
+        script: str,
+    ) -> None:
+        with self._tx() as conn:
+            _save(conn, source_id, version, field, script)
+
+    def checkpoint(
+        self, source_id: str, version: str, source: str, *, reprocess: bool
+    ) -> tuple[str, str | None, str | None] | None:
+        """The stored (source, parsed, thread) before a spin, creating the row.
+
+        ``reprocess`` discards the stored result first. Returns the row as it
+        was before the spin (None when there was none or it was discarded).
+        """
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT source, parsed, thread FROM spinner_result"
+                " WHERE source_id=%s AND version=%s",
+                (source_id, version),
+            ).fetchone()
+            if row is not None and Source.model_validate_json(
+                row["source"]
+            ) != Source.model_validate_json(source):
+                raise SpinnerError("source_identity_mismatch")
+            if reprocess:
+                conn.execute(
+                    "DELETE FROM spinner_result WHERE source_id=%s AND version=%s",
+                    (source_id, version),
+                )
+                row = None
+            if row is not None and row["thread"] is not None:
+                return row["source"], row["parsed"], row["thread"]
+            conn.execute(
+                "INSERT INTO spinner_result (source_id, version, source)"
+                " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                (source_id, version, source),
+            )
+        if row is None:
+            return None
+        return row["source"], row["parsed"], row["thread"]
+
+    def revised(self, source_id: str, version: str) -> bool:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM spinner_attempt WHERE source_id=%s AND version=%s"
+                " AND stage='revise' AND status='succeeded' LIMIT 1",
+                (source_id, version),
+            ).fetchone()
+        return row is not None
+
+    # ---- readers outside Spinner ------------------------------------------------
+
+    def sources_for(self, source_id: str) -> list[str]:
+        """Serialized Sources recorded for ``source_id``, ordered by version."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT source FROM spinner_result WHERE source_id=%s"
+                ' ORDER BY version COLLATE "C"',
+                (source_id,),
+            ).fetchall()
+        return [str(row["source"]) for row in rows]
+
+    def rows(self, source_ids: Collection[str]) -> list[dict[str, Any]]:
+        """Whole result rows for ``source_ids`` (backups)."""
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {', '.join(RESULT_COLUMNS)} FROM spinner_result"
+                ' WHERE source_id = ANY(%s) ORDER BY version COLLATE "C"',
+                (list(source_ids),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def discard(self, source_ids: Collection[str]) -> int:
+        """Delete every version's result for ``source_ids``; attempts stay."""
+        with self._write() as conn:
+            return conn.execute(
+                "DELETE FROM spinner_result WHERE source_id = ANY(%s)",
+                (sorted(source_ids),),
+            ).rowcount
+
+    def fingerprint_rows(self) -> list[tuple[object, ...]]:
+        """Every result and attempt at one point in time."""
+        with self._snapshot() as conn:
+            results = conn.execute(
+                f"SELECT {', '.join(RESULT_COLUMNS)} FROM spinner_result"
+                ' ORDER BY source_id COLLATE "C", version COLLATE "C"'
+            ).fetchall()
+            attempts = conn.execute(
+                "SELECT id, source_id, version, attempt, stage, status, error_class,"
+                " elapsed_seconds FROM spinner_attempt ORDER BY id"
+            ).fetchall()
+        return [tuple(row.values()) for row in results] + [
+            tuple(row.values()) for row in attempts
+        ]
+
+
+def _save(
+    conn: Any,
+    source_id: str,
+    version: str,
+    field: Literal["parsed", "thread"],
+    script: str,
+) -> None:
+    conn.execute(
+        f"UPDATE spinner_result SET {field}=%s WHERE source_id=%s AND version=%s",
+        (script, source_id, version),
+    )
 
 
 class SpinnerError(ValueError):
@@ -62,6 +227,7 @@ class Spinner:
         store: SourceLocator,
         state_root: Path,
         *,
+        database: Database | UnitOfWork,
         configuration_version: str,
         timezone: ZoneInfo | None = None,
         parsers: Mapping[str, TextParser] | None = None,
@@ -76,12 +242,13 @@ class Spinner:
         if revision_threshold < 0:
             raise ValueError("revision_threshold must not be negative")
         state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.path = (state_root / "spinner.sqlite3").resolve()
+        self.lock_path = (state_root / LOCK_NAME).resolve()
+        self.results = SpinnerResults(database)
         self._store = store
         self._timezone = timezone or ZoneInfo("Asia/Seoul")
         self._parsers: dict[str, TextParser] = {
             "call": GalaxyCallParser(),
-            "webex": WebexParser(WebexProvenanceStore(state_root)),
+            "webex": WebexParser(WebexProvenanceStore(database)),
         }
         self._parsers.update(parsers or {})
         self._reviser = reviser
@@ -109,26 +276,6 @@ class Spinner:
         self._settings = settings or SpinnerSettings()
         self._clock = clock
         self._sleep = sleep
-        with self._lock(), self._connect() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS results (
-                    source_id TEXT NOT NULL, version TEXT NOT NULL,
-                    source TEXT NOT NULL, parsed TEXT, thread TEXT,
-                    PRIMARY KEY(source_id, version)
-                );
-                CREATE TABLE IF NOT EXISTS attempts (
-                    id INTEGER PRIMARY KEY, source_id TEXT NOT NULL,
-                    version TEXT NOT NULL, attempt INTEGER NOT NULL,
-                    stage TEXT NOT NULL, status TEXT NOT NULL,
-                    error_class TEXT, elapsed_seconds REAL
-                );
-            """)
-            self._recover(db)
-
-    @staticmethod
-    def _recover(db: sqlite3.Connection) -> None:
-        # Called only while holding flock: no live owner can be interrupted.
-        db.execute("UPDATE attempts SET status='interrupted' WHERE status='running'")
 
     @classmethod
     def from_config(
@@ -136,6 +283,7 @@ class Spinner:
         store: SourceLocator,
         config: ServerConfig,
         *,
+        database: Database | UnitOfWork,
         configuration_version: str,
         parsers: Mapping[str, TextParser] | None = None,
         reviser: Reviser | None = None,
@@ -144,6 +292,7 @@ class Spinner:
         return cls(
             store,
             config.state_root,
+            database=database,
             configuration_version=configuration_version,
             timezone=config.time.zone,
             settings=config.spinner.retry,
@@ -154,40 +303,13 @@ class Spinner:
 
     @contextmanager
     def _lock(self) -> Iterator[None]:
-        fd = os.open(
-            str(self.path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600
-        )
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
         try:
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
             os.close(fd)
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        for suffix in ("-wal", "-shm", "-journal"):
-            with suppress(FileNotFoundError):
-                os.chmod(f"{self.path}{suffix}", 0o600)
-        db = sqlite3.connect(self.path, timeout=30)
-        try:
-            if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
-                raise SpinnerError("state_requires_wal")
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute("PRAGMA fullfsync=ON")
-            db.execute("PRAGMA checkpoint_fullfsync=ON")
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def _start(self, source: Source, attempt: int, stage: str) -> int:
         _LOG.info(
@@ -197,13 +319,7 @@ class Spinner:
             attempt,
             stage,
         )
-        with self._connect() as db:
-            cursor = db.execute(
-                "INSERT INTO attempts(source_id,version,attempt,stage,status) VALUES(?,?,?,?,?)",
-                (source.source_id, self._version, attempt, stage, "running"),
-            )
-            assert cursor.lastrowid is not None
-            return cursor.lastrowid
+        return self.results.start(source.source_id, self._version, attempt, stage)
 
     def _finish(
         self,
@@ -235,30 +351,17 @@ class Spinner:
             if error
             else "succeeded"
         )
-        with self._connect() as db:
-            if source is not None and result is not None and field is not None:
-                self._save_result(db, source, result, field)
-            db.execute(
-                "UPDATE attempts SET status=?,error_class=?,elapsed_seconds=? WHERE id=?",
-                (status, category, elapsed, record),
-            )
+        saved = (
+            (source.source_id, self._version, field, result.model_dump_json())
+            if source is not None and result is not None and field is not None
+            else None
+        )
+        self.results.finish(record, status, category, elapsed, saved)
         _LOG.info(
             "spinner record=%d status=%s elapsed_seconds=%f",
             record,
             category or "succeeded",
             elapsed,
-        )
-
-    def _save_result(
-        self,
-        db: sqlite3.Connection,
-        source: Source,
-        result: Script,
-        field: Literal["parsed", "thread"],
-    ) -> None:
-        db.execute(
-            f"UPDATE results SET {field}=? WHERE source_id=? AND version=?",
-            (result.model_dump_json(), source.source_id, self._version),
         )
 
     def _run(
@@ -330,13 +433,8 @@ class Spinner:
 
     def was_revised(self, source: Source) -> bool:
         """Whether this version's revision step committed for the source."""
-        with self._lock(), self._connect() as db:
-            row = db.execute(
-                "SELECT 1 FROM attempts WHERE source_id=? AND version=? "
-                "AND stage='revise' AND status='succeeded' LIMIT 1",
-                (source.source_id, self._version),
-            ).fetchone()
-        return row is not None
+        with self._lock():
+            return self.results.revised(source.source_id, self._version)
 
     def save_revised(self, source: Source, script: Script) -> None:
         """Replace the stored result with a Script corrected elsewhere (by Loom)."""
@@ -347,14 +445,15 @@ class Spinner:
             source.occurred_at,
         ):
             raise SpinnerError("thread_provenance_mismatch")
-        with self._lock(), self._connect() as db:
-            self._save_result(db, source, script, "thread")
+        with self._lock():
+            self.results.save(
+                source.source_id, self._version, "thread", script.model_dump_json()
+            )
 
     def spin(self, source: Source, *, reprocess: bool = False) -> Script:
         """Return only a committed complete Script, preserving failed checkpoints."""
         with self._lock():
-            with self._connect() as db:
-                self._recover(db)
+            self.results.recover()
             return self._run(
                 source, 0, "spin", partial(self._spin_locked, source, reprocess)
             )
@@ -369,23 +468,14 @@ class Spinner:
                 raise SpinnerError("call_parser_not_configured")
             if self._reviser is None and self._threshold == 0:
                 raise SpinnerError("call_reviser_not_configured")
-        key = (source.source_id, self._version)
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT source,parsed,thread FROM results WHERE source_id=? AND version=?",
-                key,
-            ).fetchone()
-            if row and Source.model_validate_json(row[0]) != source:
-                raise SpinnerError("source_identity_mismatch")
-            if reprocess:
-                db.execute("DELETE FROM results WHERE source_id=? AND version=?", key)
-                row = None
-            if row and row[2] is not None:
-                return Script.model_validate_json(row[2])
-            db.execute(
-                "INSERT OR IGNORE INTO results(source_id,version,source) VALUES(?,?,?)",
-                (*key, source.model_dump_json()),
-            )
+        row = self.results.checkpoint(
+            source.source_id,
+            self._version,
+            source.model_dump_json(),
+            reprocess=reprocess,
+        )
+        if row is not None and row[2] is not None:
+            return Script.model_validate_json(row[2])
         parsed = Script.model_validate_json(row[1]) if row and row[1] else None
         delay = self._settings.backoff_seconds
         for attempt in range(1, self._settings.max_attempts + 1):
@@ -410,8 +500,12 @@ class Spinner:
                         field="thread",
                     )
                 else:
-                    with self._connect() as db:
-                        self._save_result(db, source, result, "thread")
+                    self.results.save(
+                        source.source_id,
+                        self._version,
+                        "thread",
+                        result.model_dump_json(),
+                    )
             except BaseException as error:
                 self._finish(total, started, error)
                 if (

@@ -27,6 +27,7 @@ from weaver.loom.summary import SummaryDrafts
 from weaver.loom.summary_review import SummaryReview
 from weaver.schema import Alert, Source
 from weaver.spinner import Spinner
+from weaver.spinner.pipeline import SpinnerResults
 from weaver.spinner.reviser import LlmReviser
 from weaver.spinner.webex import WebexProvenanceStore
 from weaver.wiki.home import check_vault_ignored
@@ -103,7 +104,7 @@ def build_runtime(
     plugins = plugins or Plugins()
     env = os.environ if environ is None else environ
     real: LlmClient | None
-    policy = plugins.policy or configured_policy(config)
+    policy = plugins.policy or configured_policy(config, database)
     backlog = policy.backlog or LedgerBacklog(Ledger(database))
     policy.backlog = backlog
     if plugins.client is not None:
@@ -124,10 +125,11 @@ def build_runtime(
         )
         gate = LlmGate(lambda: llm_status(config.llm, env))
     client = GatedLlm(real, gate)
-    archive = ArchiveStore.from_config(config)
-    context = ContextDictionary(config.state_root, archive_root=config.archive_root)
+    archive = ArchiveStore.from_config(database, config)
+    context = ContextDictionary(config.state_root, archive=archive)
     fabric = FabricStore.from_config(config)
-    webex = WebexProvenanceStore(config.state_root)
+    webex = WebexProvenanceStore(database)
+    spinner_results = SpinnerResults(database)
     summaries = SummaryLookup(config.archive_root / "summaries", archive, webex)
     location_proposals = LocationProposals(config.state_root)
     review = SummaryReview(
@@ -141,10 +143,11 @@ def build_runtime(
         timezone=config.time.timezone,
         default_sphere=config.reference.default_sphere,
         location_proposals=location_proposals,
+        spinner=spinner_results,
     )
     progress = PipelinePublisher(
         PipelineJournal(
-            config.state_root,
+            database,
             config.courier.proposals,
             failure_limit=config.courier_settings.max_attempts,
             publish_files=config.mobile.publishes_pipeline_files(),
@@ -164,7 +167,7 @@ def build_runtime(
         on_apply_stopped=progress.stopped,
     )
     courier = Courier(config.courier, archive, adapter, adapter, ingest=ingest)
-    ledger = RuntimeLedger(config.state_root / "runtime.sqlite3")
+    ledger = RuntimeLedger(database)
     drafts = SummaryDrafts(
         client,
         context,
@@ -175,6 +178,7 @@ def build_runtime(
     spinner = Spinner.from_config(
         archive,
         config,
+        database=database,
         configuration_version=CONFIGURATION_VERSION,
         reviser=LlmReviser(client),
         revision_threshold=drafts.revision_threshold,
@@ -253,6 +257,7 @@ def build_runtime(
             ReviewService(review.state, mobile_store),
             action_courier,
             AlertDelivery(config, database),
+            database=database,
         )
         maintenance.append(MaintenanceTask("mobile", interval, mobile.run))
 

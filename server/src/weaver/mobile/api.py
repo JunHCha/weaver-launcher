@@ -28,6 +28,7 @@ from weaver.config import ServerConfig
 from weaver.db.database import Database
 from weaver.loom.summary_state import SummaryState
 from weaver.schema import ActionResult
+from weaver.spinner.pipeline import SpinnerResults
 from weaver.wiki.feedback import FeedbackStore
 
 from .auth import PREFIX, AuthMiddleware, Principal
@@ -149,10 +150,12 @@ def create_app(
     if mobile.bind is None and local_bind is None:
         raise ValueError("mobile.bind is not configured")
     store = store or MobileStore(database)
-    archive = archive or ArchiveStore.from_config(config)
-    summary = summary or SummaryState(config.state_root)
+    archive = archive or ArchiveStore.from_config(database, config)
+    summary = summary or SummaryState(
+        config.state_root, spinner=SpinnerResults(database)
+    )
     alerts = AlertDelivery(config, database).history
-    pipeline = PipelineReadModel(config.state_root)
+    pipeline = PipelineReadModel(database)
     reviews = ReviewService(summary, store)
     captures = CaptureService(
         archive,
@@ -164,7 +167,7 @@ def create_app(
     read = ReadModel(config, archive, clock)
     results = ResultModel(read)
     request_edits = RequestEditService(config, store)
-    edits = EditService(config, store)
+    edits = EditService(config, store, archive)
     feedback_store = FeedbackStore(config.state_root / "wiki-feedback.sqlite3")
     feedback = FeedbackService(config, store, feedback_store, results)
     feed = FeedProducer(

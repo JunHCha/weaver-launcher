@@ -229,7 +229,7 @@ def test_cli_run_refuses_duplicate_instance(tmp_path, restore_logging):
         )
     assert result.exit_code == 3
     # The duplicate never opened stores under state_root.
-    assert not (tmp_path / "state_root" / "runtime.sqlite3").exists()
+    assert not (tmp_path / "state_root" / "spinner.lock").exists()
     log = (tmp_path / "log_root" / "weaver.log").read_text()
     assert "another weaver instance" in log
     assert stat.S_IMODE((tmp_path / "log_root" / "weaver.log").stat().st_mode) == (
@@ -360,8 +360,6 @@ def test_logging_attaches_only_to_weaver_loggers(tmp_path):
 
 
 def test_damaged_archive_row_does_not_block_others(database, tmp_path):
-    import sqlite3
-
     config = load_config(write_config(tmp_path), environ={})
     for index, text in enumerate(("첫째", "둘째")):
         body = f"합성 텍스트 {text}".encode()
@@ -379,13 +377,11 @@ def test_damaged_archive_row_does_not_block_others(database, tmp_path):
     runtime.scanner.scan_once()
     rows = runtime.feed.source_rows()
     assert len(rows) == 2
-    db = sqlite3.connect(config.archive_root / "index.sqlite3")
-    with db:
-        db.execute(
-            "UPDATE sources SET source_json = '{broken' WHERE source_id = ?",
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE archive_source SET source_json = '{broken' WHERE source_id = %s",
             (rows[0][0],),
         )
-    db.close()
     runtime._tick(threading.Event())
     status = json.loads((config.state_root / "runtime-status.json").read_text())
     assert status["failed"] == [

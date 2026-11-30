@@ -197,6 +197,13 @@ def test_actions_leaving_http_are_hidden_not_tombstoned(databases, tmp_path):
     assert all(i["kind"] != "action" for i in pull(files, headers).json()["items"])
 
 
+class Unreadable:
+    def snapshot(self):
+        from weaver.mobile.pipeline import PipelineUnavailable
+
+        raise PipelineUnavailable
+
+
 def test_unreadable_sources_never_become_deletions(databases, tmp_path):
     h = Harness(databases, tmp_path, BOTH)
     _, body, _, store = seed(h)
@@ -210,7 +217,7 @@ def test_unreadable_sources_never_become_deletions(databases, tmp_path):
         sources=FeedSources(
             alerts=AlertHistory(h.database),
             alerts_http=lambda: True,
-            pipeline=type("Gone", (), {"available": lambda self: False})(),
+            pipeline=Unreadable(),
             pipeline_http=lambda: True,
             wiki_hints=lambda: None,
         ),
@@ -311,7 +318,13 @@ def test_pipeline_rollback_republishes_the_file_projection(databases, tmp_path):
     receive_pipeline(on)
     assert (
         reconcile_transports(
-            on.config.mobile, on.store, on.reviews, on.actions, on.config, on.alerts
+            on.config.mobile,
+            on.store,
+            on.reviews,
+            on.actions,
+            on.config,
+            on.alerts,
+            database=on.database,
         )
         == []
     )
@@ -319,7 +332,13 @@ def test_pipeline_rollback_republishes_the_file_projection(databases, tmp_path):
     path = off.config.courier.proposals / "pipeline" / f"{SID}.json"
     assert not path.exists()
     assert "pipeline" in reconcile_transports(
-        off.config.mobile, off.store, off.reviews, off.actions, off.config, off.alerts
+        off.config.mobile,
+        off.store,
+        off.reviews,
+        off.actions,
+        off.config,
+        off.alerts,
+        database=off.database,
     )
     assert json.loads(path.read_text())["source_id"] == SID
 
@@ -472,19 +491,17 @@ def test_not_modified_replies_are_not_cached(databases, tmp_path):
 def test_one_broken_pipeline_row_is_skipped_and_never_fails_the_feed(
     databases, tmp_path, caplog
 ):
-    import sqlite3
-
     h = Harness(databases, tmp_path, BOTH)
     receive_pipeline(h)
     receive_pipeline(h, "src_01ARZ3NDEKTSV4RRFFQ69G5FAW", CAP2)
     headers = h.pair("read")
     cursor = pull(h, headers).json()["next_cursor"]
-    db = sqlite3.connect(h.config.state_root / "pipeline.sqlite3")
-    with db:
-        db.execute(
-            "UPDATE items SET payload='{\"nonsense\": 1}' WHERE source_id=?", (SID,)
+    with h.database.connection() as conn:
+        conn.execute(
+            "UPDATE pipeline_item SET payload='{\"nonsense\": 1}',"
+            " version=nextval('pipeline_item_version') WHERE source_id=%s",
+            (SID,),
         )
-    db.close()
     with caplog.at_level("WARNING", logger="weaver.mobile"):
         page = pull(h, headers, cursor)
     assert page.status_code == 200
@@ -503,7 +520,7 @@ def test_one_broken_pipeline_row_is_skipped_and_never_fails_the_feed(
     )
 
 
-def test_unreadable_pipeline_database_keeps_entries_and_answers_503_on_read(
+def test_unreadable_pipeline_table_keeps_entries_and_answers_503_on_read(
     databases,
     tmp_path,
 ):
@@ -511,44 +528,13 @@ def test_unreadable_pipeline_database_keeps_entries_and_answers_503_on_read(
     receive_pipeline(h)
     headers = h.pair("read")
     pull(h, headers)
-    (h.config.state_root / "pipeline.sqlite3").write_bytes(b"this is not sqlite" * 64)
+    with h.database.connection() as conn:
+        conn.execute("ALTER TABLE pipeline_item RENAME TO unreadable_item")
     page = pull(h, headers)
     assert page.status_code == 200
     assert h.store.feed_current()[("pipeline", SID)].op == "upsert"
     bad = h.client.get("/mobile/v1/read/pipeline", headers=headers)
     assert (bad.status_code, bad.json()["retryable"]) == (503, True)
-
-
-def test_pipeline_connection_is_closed(databases, tmp_path, monkeypatch):
-    import sqlite3
-
-    from weaver.mobile import pipeline as module
-
-    h = Harness(databases, tmp_path, BOTH)
-    receive_pipeline(h)
-    opened = []
-    real = sqlite3.connect
-
-    class Spy:
-        def __init__(self, connection):
-            self.connection = connection
-            self.closed = False
-
-        def __getattr__(self, name):
-            return getattr(self.connection, name)
-
-        def close(self):
-            self.closed = True
-            self.connection.close()
-
-    def connect(*args, **kwargs):
-        spy = Spy(real(*args, **kwargs))
-        opened.append(spy)
-        return spy
-
-    monkeypatch.setattr(module.sqlite3, "connect", connect)
-    module.PipelineReadModel(h.config.state_root).snapshot()
-    assert opened and all(spy.closed for spy in opened)
 
 
 def test_older_apk_pulls_the_pipeline_list_from_the_compat_path(databases, tmp_path):
@@ -607,3 +593,23 @@ def test_alert_hint_ids_are_the_ids_alerts_serves(databases, tmp_path):
         if i["op"] == "upsert"
     }
     assert hinted == served == {body.alert_id, pending.alert_id}
+
+
+def test_pipeline_list_follows_a_replacement_that_keeps_the_count(databases, tmp_path):
+    """One item discarded and another received: same count, new content."""
+    other = "src_01ARZ3NDEKTSV4RRFFQ69G5FAW"
+    h = Harness(databases, tmp_path, BOTH)
+    journal = receive_pipeline(h)
+    headers = h.pair("read")
+
+    def listed():
+        response = h.client.get("/mobile/v1/read/pipeline", headers=headers)
+        assert response.status_code == 200
+        return [(i["source_id"], i["status"]) for i in response.json()["items"]]
+
+    assert listed() == [(SID, "working")]
+    journal.discard([SID])
+    receive_pipeline(h, other, CAP2)
+    assert listed() == [(other, "working")]
+    journal.update(other, location="user", status="review")
+    assert listed() == [(other, "review")]

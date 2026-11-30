@@ -18,7 +18,13 @@ from pydantic import BaseModel, Field
 from weaver.action.calendar import baseline_schedule_ids, derive_calendar_actions
 from weaver.action.outbox import ActionOutbox, ActionRecord
 from weaver.config import ServerConfig
-from weaver.context import ContextDictionary, ContextEntry, DictionarySnapshot, _key
+from weaver.context import (
+    ContextDictionary,
+    ContextEntry,
+    DictionarySnapshot,
+    WebexPresence,
+    _key,
+)
 from weaver.context.proposals import LocationProposals, ProposalDraft
 from weaver.context.tree import UNCLASSIFIED
 from weaver.fabric import FabricStore, ThreadQuery
@@ -36,6 +42,7 @@ from weaver.schema import (
     ThreadDraft,
     Verdict,
 )
+from weaver.spinner.pipeline import SpinnerResults
 from weaver.wiki.provenance import source_ids as wiki_source_ids
 from weaver.wiki.store import WikiStore, _properties
 
@@ -118,7 +125,9 @@ class _CountingClient:
         return self.inner.generate_text(task, system, user)
 
 
-def _signatures(root: Path, outbox: ActionOutbox) -> dict[str, str]:
+def _signatures(
+    root: Path, outbox: ActionOutbox, spinner: SpinnerResults
+) -> dict[str, str]:
     threads = SnapshotFabric.open_readonly(root / "fabric.sqlite3").entries(
         ThreadQuery(include_executions=True)
     )
@@ -126,7 +135,7 @@ def _signatures(root: Path, outbox: ActionOutbox) -> dict[str, str]:
         "fabric_head": str(max((t.seq for t in threads), default=0)),
         "dictionary": _db_fingerprint(root / "context.sqlite3"),
         "summary": _db_fingerprint(root / "summary.sqlite3"),
-        "spinner": _db_fingerprint(root / "spinner.sqlite3"),
+        "spinner": _digest(spinner.fingerprint_rows()),
         "outbox": _digest(outbox.fingerprint_rows()),
     }
 
@@ -783,6 +792,7 @@ def reextract(
     llm: LlmClient,
     *,
     outbox: ActionOutbox,
+    spinner: SpinnerResults,
     apply: bool = False,
     source: str | None = None,
     timezone: str = "Asia/Seoul",
@@ -803,7 +813,7 @@ def reextract(
         )
     report = Report(state_root=str(root.resolve()))
     try:
-        report.fingerprints = _signatures(root, outbox)
+        report.fingerprints = _signatures(root, outbox, spinner)
         if resume is not None and (
             resume.fingerprints != report.fingerprints or resume.run_key != RUN_KEY
         ):
@@ -994,7 +1004,9 @@ def reextract(
                         approved_at = original.applied_at
                         if approved_at is None and original.summary is not None:
                             approved_at = original.summary.created_at
-                        reference = read_source_reference(root, package)
+                        reference = read_source_reference(
+                            root, package, spinner=spinner
+                        )
                         plan.source_time_estimated = reference.is_fallback
                         prepared = ApprovalExtractor(
                             counter,
@@ -1007,7 +1019,10 @@ def reextract(
                             source_occurred_at=reference.occurred_at,
                             source_time_is_fallback=reference.is_fallback,
                             contact_name=read_contact_name(
-                                root, package.package_id, package.source_id
+                                root,
+                                package.package_id,
+                                package.source_id,
+                                spinner=spinner,
                             ),
                         ).prepare(package, script, verdict, now=now)
                         plan.additions.extend(memory.add(prepared.new_entries))
@@ -1147,7 +1162,7 @@ def reextract(
             _seal(report)  # early returns sealed before this count was written
     report.unclassified = len(_unclassified_ids(report))
     try:
-        if _signatures(root, outbox) != report.fingerprints:
+        if _signatures(root, outbox, spinner) != report.fingerprints:
             report.errors.append("계획 중 상태 변경: 다시 계획 필요")
             report.valid = False
     except (ValueError, OSError, sqlite3.Error, psycopg.Error) as error:
@@ -1199,7 +1214,7 @@ def _apply(
     fabric: FabricStore,
     plan: SourcePlan,
     *,
-    archive_root: Path | None = None,
+    archive: WebexPresence | None = None,
 ) -> None:
     with closing(_journal_db(root)) as db, db:
         db.execute(
@@ -1208,7 +1223,7 @@ def _apply(
         )
     # Dictionary operations precede the atomic Fabric batch, so no committed
     # fact can reference a dictionary entry that has not yet been persisted.
-    context = ContextDictionary(root, archive_root=archive_root)
+    context = ContextDictionary(root, archive=archive)
     for change in plan.renames:
         if context.resolve(change.canonical) is None:
             context.rename(
@@ -1269,7 +1284,8 @@ def apply_report(
     supplied: Report,
     *,
     outbox: ActionOutbox,
-    archive_root: Path | None = None,
+    spinner: SpinnerResults,
+    archive: WebexPresence | None = None,
     default_sphere: str = "회사",
 ) -> Report:
     """No model dependency; caller holds InstanceLock for validation and apply."""
@@ -1281,7 +1297,7 @@ def apply_report(
         raise ValueError("유효한 계획이 없습니다: 다시 계획 필요")
     if supplied.pending_sources:
         raise ValueError("계획이 끝나지 않았습니다: --resume으로 이어서 계획")
-    current = _signatures(root, outbox)
+    current = _signatures(root, outbox, spinner)
     expected = supplied.fingerprints
     path = root / "reextract.sqlite3"
     if path.exists():
@@ -1316,7 +1332,7 @@ def apply_report(
             plan.error = "journal conflict: --discard-plan 후 다시 계획 필요"
             continue
         try:
-            _apply(root, fabric, plan, archive_root=archive_root)
+            _apply(root, fabric, plan, archive=archive)
         except Exception as error:
             plan.error = type(error).__name__
         # A normal failure records its exact resulting state for safe retries.
@@ -1325,7 +1341,7 @@ def apply_report(
         with closing(_journal_db(root)) as db, db:
             db.execute(
                 "UPDATE runs SET checkpoint=? WHERE id=?",
-                (json.dumps(_signatures(root, outbox)), report.plan_id),
+                (json.dumps(_signatures(root, outbox, spinner)), report.plan_id),
             )
     _propose(root, report, default_sphere)
     return report

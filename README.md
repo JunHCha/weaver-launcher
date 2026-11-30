@@ -122,7 +122,7 @@ and **You**. Tap a node for its items or open **You** for pending approvals. Lan
 windows keep the map beside a right panel; portrait windows use a bottom sheet.
 The map replays changes since the last visit once, with no live movement loop.
 
-The server keeps additive progress observations in private `pipeline.sqlite3` and
+The server keeps additive progress observations in private PostgreSQL `pipeline_item` rows and
 optionally projects them under `proposals/pipeline/` in file mode. Archive receipts
 confirm Mac arrival; HTTP returns the journaled Receipt without a shared-folder write.
 Today's Thread results, wiki pages

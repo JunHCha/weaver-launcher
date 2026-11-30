@@ -73,8 +73,8 @@ def package(source_id: str) -> ReviewPackage:
 class World:
     def __init__(self, root: Path, database: Database) -> None:
         self.root = root
-        self.state = SummaryState(root / "state")
-        self.webex = WebexProvenanceStore(root / "state")
+        self.state = SummaryState(root / "state", spinner=None)
+        self.webex = WebexProvenanceStore(database)
         self.store = MobileStore(database)
         self.reviews = ReviewService(self.state, self.store)
         self.feed = FeedProducer(self.store, self.reviews, None, lambda: 0)

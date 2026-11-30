@@ -11,6 +11,7 @@ from weaver.config import PrivacySettings
 from weaver.context import ContextDictionary, Page
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.loom.reextract import render
+from weaver.spinner.pipeline import SpinnerResults
 
 from .test_reextract import OTHER, SLOT, SOURCE, FakeLlm, draft, hashes, reextract, seed
 
@@ -66,7 +67,9 @@ def test_baseline_schedule_replacement_never_registers(database, tmp_path, chang
     plan = reextract(database, tmp_path, tmp_path / "wiki", ScheduleLlm(schedule=True))
     if changed:
         assert "캘린더 수동 확인 필요" in render(plan)
-    apply_report(tmp_path, plan, outbox=ActionOutbox(database))
+    apply_report(
+        tmp_path, plan, outbox=ActionOutbox(database), spinner=SpinnerResults(database)
+    )
     assert ActionEngine(fabric, outbox).run() == 0
     assert outbox.all() == []
 
@@ -87,6 +90,7 @@ def test_external_reference_skips_entire_source_preserving_open_requests(
         tmp_path,
         reextract(database, tmp_path, tmp_path / "wiki", FakeLlm()),
         outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
     )
     assert report.sources[0].skipped == "외부 참조로 건너뜀"
     assert report.sources[0].referencing_seqs == [2]
@@ -95,7 +99,7 @@ def test_external_reference_skips_entire_source_preserving_open_requests(
 
 
 def test_automatic_alias_on_existing_wiki_entry_is_not_human_edit(tmp_path):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_from_pages([Page("Weaver", "topic")])
     entry = context.add_alias("Weaver", "위버 작업", human_edited=False)
     assert not entry.human_edited
@@ -106,7 +110,7 @@ def test_automatic_alias_on_existing_wiki_entry_is_not_human_edit(tmp_path):
 
 def test_junk_tag_resolving_to_generated_wiki_entry_is_dropped(database, tmp_path):
     seed(tmp_path)
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_from_pages([Page("TODO", "topic"), Page("확인", "topic")])
     report = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm())
     assert report.sources[0].new[0].tags == ["Weaver", "업무 운영"]
@@ -144,7 +148,12 @@ def test_saved_plan_apply_has_no_model_and_rejects_stale_fabric(database, tmp_pa
     fabric = FabricStore(tmp_path / "state" / "fabric.sqlite3")
     fabric.append([draft("intervening")])
     with pytest.raises(ValueError, match="다시 계획"):
-        apply_report(tmp_path / "state", loaded, outbox=ActionOutbox(database))
+        apply_report(
+            tmp_path / "state",
+            loaded,
+            outbox=ActionOutbox(database),
+            spinner=SpinnerResults(database),
+        )
     assert len(fabric.entries(ThreadQuery())) == 2
 
 
@@ -158,7 +167,9 @@ def test_dictionary_failure_precedes_fabric_append(database, tmp_path, monkeypat
         raise OSError("synthetic dictionary failure")
 
     monkeypatch.setattr(ContextDictionary, "add_entry", fail)
-    applied = apply_report(tmp_path, plan, outbox=ActionOutbox(database))
+    applied = apply_report(
+        tmp_path, plan, outbox=ActionOutbox(database), spinner=SpinnerResults(database)
+    )
     assert applied.sources[0].error == "OSError"
     assert (
         len(
@@ -225,8 +236,13 @@ def test_bootstrap_caps_and_unrelated_notes_not_in_dictionary(database, tmp_path
     payload = json.loads(llm.prompts[0])
     assert len(llm.prompts[0].encode()) <= BOOTSTRAP_MAX_BYTES
     assert sum(len(v) for v in payload.values()) <= BOOTSTRAP_MAX_ENTRIES
-    apply_report(tmp_path / "state", report, outbox=ActionOutbox(database))
-    context = ContextDictionary(tmp_path / "state")
+    apply_report(
+        tmp_path / "state",
+        report,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+    )
+    context = ContextDictionary(tmp_path / "state", archive=None)
     assert not context.resolve("비밀")
     assert len(context.list_entries()) == 2  # used entity plus one broad area
 
@@ -238,7 +254,7 @@ def test_saved_plan_rejects_changed_inputs_before_any_write(database, tmp_path, 
     seed(tmp_path)
     report = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm())
     if change == "dictionary":
-        ContextDictionary(tmp_path).add_entry("사람이 추가", "person")
+        ContextDictionary(tmp_path, archive=None).add_entry("사람이 추가", "person")
     elif change == "summary":
         with sqlite3.connect(tmp_path / "summary.sqlite3") as db:
             db.execute("UPDATE packages SET script='changed'")
@@ -246,7 +262,12 @@ def test_saved_plan_rejects_changed_inputs_before_any_write(database, tmp_path, 
         ActionOutbox(database).initialize(1)
     before = hashes(tmp_path)
     with pytest.raises(ValueError, match="다시 계획"):
-        apply_report(tmp_path, report, outbox=ActionOutbox(database))
+        apply_report(
+            tmp_path,
+            report,
+            outbox=ActionOutbox(database),
+            spinner=SpinnerResults(database),
+        )
     assert hashes(tmp_path) == before
 
 
@@ -254,12 +275,17 @@ def test_existing_entry_alias_preview_equals_apply(database, tmp_path):
     from weaver.loom.reextract import apply_report
 
     seed(tmp_path)
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_from_pages([Page("Weaver", "topic")])
     report = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm())
     assert report.sources[0].additions[0].aliases == ["위버 작업"]
-    apply_report(tmp_path, report, outbox=ActionOutbox(database))
-    actual = ContextDictionary(tmp_path).resolve("위버 작업")
+    apply_report(
+        tmp_path,
+        report,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+    )
+    actual = ContextDictionary(tmp_path, archive=None).resolve("위버 작업")
     assert actual.name == report.sources[0].new[0].tags[0] and not actual.human_edited
 
 
@@ -319,13 +345,27 @@ def test_discard_stuck_plan_keeps_committed_facts(database, tmp_path, monkeypatc
 
     monkeypatch.setattr(FabricStore, "append", fail)
     assert (
-        apply_report(tmp_path, report, outbox=ActionOutbox(database)).sources[0].error
+        apply_report(
+            tmp_path,
+            report,
+            outbox=ActionOutbox(database),
+            spinner=SpinnerResults(database),
+        )
+        .sources[0]
+        .error
     )
     assert discard_plan(tmp_path) == 1
     monkeypatch.setattr(FabricStore, "append", append)
     replanned = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm())
     assert (
-        apply_report(tmp_path, replanned, outbox=ActionOutbox(database)).sources[0].done
+        apply_report(
+            tmp_path,
+            replanned,
+            outbox=ActionOutbox(database),
+            spinner=SpinnerResults(database),
+        )
+        .sources[0]
+        .done
     )
 
 
@@ -447,7 +487,7 @@ def test_corrupt_latest_package_never_falls_back_to_old_revision(database, tmp_p
     from weaver.schema import Verdict
 
     seed(tmp_path)
-    state = SummaryState(tmp_path)
+    state = SummaryState(tmp_path, spinner=None)
     package, script = state.load_package("pkg", 1)
     second = package.model_copy(update={"revision": 2})
     state.save_package(second, script)

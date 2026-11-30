@@ -941,19 +941,19 @@ def test_http_runtime_processes_capture_without_shared_folders(
             "hints": {"counterpart": None},
         }
     )
-    source = ArchiveStore.from_config(config).commit(manifest, payload)
+    source = ArchiveStore.from_config(database, config).commit(manifest, payload)
     runtime = build_runtime(
         config,
         database=database,
         plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     runtime._tick(threading.Event())
-    state = SummaryState(config.state_root)
+    state = SummaryState(config.state_root, spinner=None)
     with state.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM packages").fetchone()[0] == 1
-    item = PipelineJournal(
-        config.state_root, config.courier.proposals, publish_files=False
-    ).get(source.source_id)
+    item = PipelineJournal(database, config.courier.proposals, publish_files=False).get(
+        source.source_id
+    )
     assert item.location == "user" and item.status == "review"
     assert (
         config.courier.proposals / "pipeline" / f"{source.source_id}.json"

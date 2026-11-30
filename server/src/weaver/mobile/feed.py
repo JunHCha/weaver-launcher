@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from weaver.action.courier import ActionCourier
 from weaver.alert.history import AlertBodyExpired, AlertHistory
 
-from .pipeline import PipelineReadModel, PipelineUnavailable
+from .pipeline import PipelineReadModel, PipelineSnapshot, PipelineUnavailable
 from .reviews import ReviewService, etag
 from .store import FeedItem, MobileStore, canonical, content_hash
 
@@ -128,12 +128,9 @@ class FeedProducer:
                     )
             # An expired body is no longer served; its hint is withdrawn.
         if "pipeline" in served and sources.pipeline is not None:
+            snapshot: PipelineSnapshot | None
             try:
-                snapshot = (
-                    sources.pipeline.snapshot()
-                    if sources.pipeline.available()
-                    else None
-                )
+                snapshot = sources.pipeline.snapshot()
             except PipelineUnavailable:
                 snapshot = None  # keep the recorded entries until it is readable
             if snapshot is not None:

@@ -74,8 +74,8 @@ def open_database(
     """The process's one connection pool, closed when the command ends.
 
     Exits 1 before any store is built when the server is unreachable, the
-    schema does not match this code, or ``state_root`` still holds per-file
-    SQLite state that was never imported. Messages (also sent to ``log``)
+    schema does not match this code, or ``state_root`` (or ``archive_root``)
+    still holds per-file SQLite state that was never imported. Messages (also sent to ``log``)
     carry only error classes and file paths, never the URL.
     """
     import psycopg
@@ -105,7 +105,7 @@ def open_database(
         raise _connection_error(error) from None
     with database:
         with database.connection() as conn:
-            missing = unimported(conn, settings.state_root)
+            missing = unimported(conn, settings.state_root, settings.archive_root)
         if missing:
             names = ", ".join(str(path) for path in missing)
             raise _refuse(

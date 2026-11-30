@@ -1,4 +1,5 @@
-"""All HTTP tests use synthetic databases in temporary directories."""
+"""All HTTP tests use synthetic state in temporary directories and a fresh
+PostgreSQL database; the web UI only reads PostgreSQL."""
 
 import os
 import sqlite3
@@ -63,7 +64,7 @@ def draft(key, **changes):
     return ThreadDraft.model_validate(data | changes)
 
 
-def observation(config, **changes):
+def observation(database, **changes):
     data = dict(
         schema_version=2,
         revision=1,
@@ -84,18 +85,16 @@ def observation(config, **changes):
         updated_at=NOW,
     )
     item = PipelineItem.model_validate(data | changes)
-    with sqlite3.connect(config.state_root / "pipeline.sqlite3") as db:
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS items(source_id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
-        )
-        db.execute(
-            "INSERT OR REPLACE INTO items VALUES(?,?)",
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO pipeline_item (source_id, payload) VALUES (%s, %s)"
+            " ON CONFLICT (source_id) DO UPDATE SET payload=excluded.payload",
             (item.source_id, item.model_dump_json()),
         )
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, database):
     config = config_at(tmp_path)
     store = FabricStore.from_config(config)
     store.append(
@@ -131,8 +130,10 @@ def setup(tmp_path):
             draft("assignee", field="assignees", value={"add": ["가"], "remove": []}),
         ]
     )
-    ContextDictionary(config.state_root).sync_from_pages([Page("프로젝트", "project")])
-    return config, TestClient(create_app(config), base_url="http://127.0.0.1")
+    ContextDictionary(config.state_root, archive=None).sync_from_pages(
+        [Page("프로젝트", "project")]
+    )
+    return config, TestClient(create_app(config, database), base_url="http://127.0.0.1")
 
 
 def test_threads_tags_states(setup):
@@ -161,15 +162,15 @@ def test_threads_tags_states(setup):
     assert "새 태그" in client.get("/api/states").json()
 
 
-def test_sources_and_status(setup):
+def test_sources_and_status(database, setup):
     config, client = setup
-    observation(config)
+    observation(database)
     spinner = client.get("/api/sources?stage=spinner").json()
     assert spinner[0]["status"] == "완료"
     assert client.get("/api/sources?stage=loom").json()[0]["status"] == "검토 대기"
     assert "NEVER" not in client.get("/api/sources?stage=loom").text
     assert client.get("/api/status").json()["loom"]["waiting_review"] == 1
-    ledger = RuntimeLedger(config.state_root / "runtime.sqlite3")
+    ledger = RuntimeLedger(database)
     ledger.record(SID, "retry")
     assert client.get("/api/sources?stage=loom").json()[0]["status"] == "재시도 대기"
     ledger.record(SID, "failed")
@@ -187,9 +188,9 @@ def test_sources_and_status(setup):
         ("apply_stopped", "중지됨"),
     ],
 )
-def test_source_statuses(setup, status, expected):
+def test_source_statuses(database, setup, status, expected):
     config, client = setup
-    observation(config, status=status)
+    observation(database, status=status)
     assert client.get("/api/sources?stage=loom").json()[0]["status"] == expected
 
 
@@ -233,7 +234,7 @@ def test_no_write_methods(setup, method, endpoint):
     assert getattr(client, method)("/api/" + endpoint).status_code == 405
 
 
-def test_empty_state_and_static(tmp_path):
+def test_empty_state_and_static(database, tmp_path):
     config = config_at(tmp_path)
     web = tmp_path / "web"
     web.mkdir()
@@ -241,7 +242,7 @@ def test_empty_state_and_static(tmp_path):
     (web / "spinner.html").write_text("SPINNER")
     (web / "loom.html").write_text("LOOM")
     (web / "404.html").write_text("NEXT NOT FOUND")
-    client = TestClient(create_app(config, web), base_url="http://127.0.0.1")
+    client = TestClient(create_app(config, database, web), base_url="http://127.0.0.1")
     assert client.get("/").text == "FABRIC"
     assert client.get("/spinner").text == "SPINNER"
     assert client.get("/spinner/").text == "SPINNER"
@@ -268,7 +269,8 @@ def test_cli_refuses_nonloopback(host):
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
-def test_cli_loopback_and_static_env(tmp_path, host, monkeypatch):
+def test_cli_loopback_and_static_env(tmp_path, host, monkeypatch, database):
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config = config_at(tmp_path)
     static = tmp_path / "export"
     static.mkdir()
@@ -350,14 +352,14 @@ def test_reads_preserve_database_bytes_mtime_and_mode_during_write_transactions(
 
 
 @pytest.mark.parametrize(
-    ("database", "endpoint"),
+    ("state_file", "endpoint"),
     [("fabric.sqlite3", "threads"), ("context.sqlite3", "tags")],
 )
 def test_unsupported_schema_returns_clear_503_without_migration(
-    setup, database, endpoint
+    setup, state_file, endpoint
 ):
     config, client = setup
-    path = config.state_root / database
+    path = config.state_root / state_file
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA user_version=999")
     before = path.read_bytes()
@@ -367,11 +369,8 @@ def test_unsupported_schema_returns_clear_503_without_migration(
     assert path.read_bytes() == before
 
 
-def test_missing_observation_tables_are_empty(setup):
+def test_no_observations_are_empty(setup):
     config, client = setup
-    for name in ("runtime.sqlite3", "pipeline.sqlite3"):
-        with sqlite3.connect(config.state_root / name):
-            pass
     assert client.get("/api/sources?stage=spinner").json() == []
     assert client.get("/api/sources?stage=loom").json() == []
     assert client.get("/api/status").json()["loom"] == {
@@ -380,12 +379,14 @@ def test_missing_observation_tables_are_empty(setup):
     }
 
 
-def test_invalid_observation_is_skipped_without_logging_content(setup, caplog):
+def test_invalid_observation_is_skipped_without_logging_content(
+    database, setup, caplog
+):
     config, client = setup
-    observation(config)
-    with sqlite3.connect(config.state_root / "pipeline.sqlite3") as db:
-        db.execute(
-            "INSERT INTO items VALUES(?,?)",
+    observation(database)
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO pipeline_item (source_id, payload) VALUES (%s, %s)",
             ("invalid", '{"private":"SECRET SOURCE TEXT"}'),
         )
     assert len(client.get("/api/sources?stage=loom").json()) == 1
@@ -398,14 +399,14 @@ def test_invalid_observation_is_skipped_without_logging_content(setup, caplog):
 @pytest.mark.parametrize(
     "path", ["/..%2fsecret", "/%2e%2e/secret", "/%2e%2e%2fsecret.html"]
 )
-def test_static_path_traversal_does_not_escape_export(tmp_path, path):
+def test_static_path_traversal_does_not_escape_export(database, tmp_path, path):
     config = config_at(tmp_path)
     web = tmp_path / "web"
     web.mkdir()
     (web / "index.html").write_text("FABRIC")
     (web / "404.html").write_text("NOT FOUND")
     (tmp_path / "secret.html").write_text("DO NOT SERVE")
-    client = TestClient(create_app(config, web), base_url="http://127.0.0.1")
+    client = TestClient(create_app(config, database, web), base_url="http://127.0.0.1")
     response = client.get(path)
     assert response.status_code == 404
     assert "DO NOT SERVE" not in response.text
@@ -430,7 +431,10 @@ def test_status_interprets_log_time_in_system_local_zone(setup, monkeypatch):
         time.tzset()
 
 
-def test_web_cli_creates_private_files_and_wal_sidecars(tmp_path, monkeypatch):
+def test_web_cli_creates_private_files_and_wal_sidecars(
+    tmp_path, monkeypatch, database
+):
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config = config_at(tmp_path)
     monkeypatch.delenv("WEAVER_WEB_DIR", raising=False)
     path = config.state_root / "wal.sqlite3"
@@ -466,7 +470,7 @@ def test_web_cli_creates_private_files_and_wal_sidecars(tmp_path, monkeypatch):
 
 def test_tags_kind_resolves_dictionary_aliases(setup):
     config, client = setup
-    context = ContextDictionary(config.state_root)
+    context = ContextDictionary(config.state_root, archive=None)
     context.add_entry("정식이름", "organization", ("MixedAlias",))
     FabricStore.from_config(config).append([draft("alias", tags=["mixedalias"])])
     tags = {t["name"]: t["kind"] for t in client.get("/api/tags").json()}
@@ -488,7 +492,7 @@ def test_tags_reads_dictionary_with_one_connection(setup, monkeypatch):
     assert connections == [config.state_root / "context.sqlite3"]
 
 
-def test_tags_locked_dictionary_returns_503(setup):
+def test_tags_locked_dictionary_returns_503(database, setup):
     config, client = setup
     with sqlite3.connect(config.state_root / "context.sqlite3") as db:
         db.execute("BEGIN EXCLUSIVE")
@@ -497,11 +501,11 @@ def test_tags_locked_dictionary_returns_503(setup):
     assert response.json() == {"detail": "State database is temporarily unavailable."}
 
 
-def test_area_kind_and_derived_presentation_are_read_only(tmp_path):
+def test_area_kind_and_derived_presentation_are_read_only(database, tmp_path):
     from weaver.schema import TagCorrection
 
     config = config_at(tmp_path)
-    context = ContextDictionary(config.state_root)
+    context = ContextDictionary(config.state_root, archive=None)
     context.add_entry("자료 관리", "area")
     fabric = FabricStore.from_config(config)
     fabric.append(
@@ -517,7 +521,7 @@ def test_area_kind_and_derived_presentation_are_read_only(tmp_path):
             draft("retraction", retracts="retired"),
         ]
     )
-    client = TestClient(create_app(config), base_url="http://127.0.0.1")
+    client = TestClient(create_app(config, database), base_url="http://127.0.0.1")
     rows = {row["thread_id"]: row for row in client.get("/api/threads").json()}
     assert rows["fact"]["presentation"] == "fact"
     assert rows["fact"]["counterpart"] == "김철수"
@@ -531,7 +535,9 @@ def test_area_kind_and_derived_presentation_are_read_only(tmp_path):
     assert not any('"presentation"' in payload for payload in payloads)
 
 
-def test_presentation_covers_legacy_fields_rejection_and_fact_lifecycle(tmp_path):
+def test_presentation_covers_legacy_fields_rejection_and_fact_lifecycle(
+    database, tmp_path
+):
     from weaver.fabric import ThreadQuery
 
     config = config_at(tmp_path)
@@ -567,7 +573,7 @@ def test_presentation_covers_legacy_fields_rejection_and_fact_lifecycle(tmp_path
             ),
         ]
     )
-    client = TestClient(create_app(config), base_url="http://127.0.0.1")
+    client = TestClient(create_app(config, database), base_url="http://127.0.0.1")
     rows = {
         row["thread_id"]: row["presentation"]
         for row in client.get("/api/threads?include_executions=true").json()
@@ -583,22 +589,24 @@ def test_presentation_covers_legacy_fields_rejection_and_fact_lifecycle(tmp_path
     assert len(fabric.entries(ThreadQuery(include_executions=True))) == len(rows)
 
 
-def test_counterpart_tracks_dictionary_rename_without_rewriting_fabric(tmp_path):
+def test_counterpart_tracks_dictionary_rename_without_rewriting_fabric(
+    database, tmp_path
+):
     config = config_at(tmp_path)
-    context = ContextDictionary(config.state_root)
+    context = ContextDictionary(config.state_root, archive=None)
     context.sync_from_pages([Page("원래 이름", "person")])
     store = FabricStore(config.state_root / "fabric.sqlite3")
     store.append([draft("party", counterpart="원래 이름", tags=["원래 이름"])])
     context.rename("원래 이름", "새 이름")
-    client = TestClient(create_app(config), base_url="http://127.0.0.1")
+    client = TestClient(create_app(config, database), base_url="http://127.0.0.1")
     row = client.get("/api/threads").json()[0]
     assert row["counterpart"] == "새 이름" and row["tags"] == ["새 이름"]
     assert store.entries(ThreadQuery())[0].counterpart == "원래 이름"
 
 
-def test_webex_source_label(setup):
+def test_webex_source_label(database, setup):
     config, client = setup
-    observation(config, source_type="webex")
+    observation(database, source_type="webex")
     item = client.get("/api/sources?stage=spinner").json()[0]
     assert item["kind"] == "Webex"
     assert "NEVER" not in str(item)

@@ -192,7 +192,10 @@ def test_home_sync_maps_para_and_leaves_archive_untagged(
     sync_all(config)
     index = ReferenceIndex(config.state_root / "reference.sqlite3")
     assert index.tree_tags("개인") == {"개인/golf"}
-    names = {e.name for e in ContextDictionary(config.state_root).list_entries()}
+    names = {
+        e.name
+        for e in ContextDictionary(config.state_root, archive=None).list_entries()
+    }
     assert {"개인", "개인/golf", "개인/미분류"} <= names
     assert not any("Archive" in n or "old" in n for n in names)
     assert find_references(config.state_root, [], "보관된 옛날")

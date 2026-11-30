@@ -27,7 +27,13 @@ HTTP = 'transport = "http"\n'
 
 def reconcile(h):
     return reconcile_transports(
-        h.config.mobile, h.store, h.reviews, h.actions, h.config, h.alerts
+        h.config.mobile,
+        h.store,
+        h.reviews,
+        h.actions,
+        h.config,
+        h.alerts,
+        database=h.database,
     )
 
 
@@ -282,11 +288,17 @@ def test_failed_review_rollback_keeps_recorded_transport_for_retry(
         patch.setattr("weaver.loom.projection.write_json_atomic", fail)
         with pytest.raises(OSError):
             reconcile_transports(
-                settings, h.store, h.reviews, h.actions, h.config, h.alerts
+                settings,
+                h.store,
+                h.reviews,
+                h.actions,
+                h.config,
+                h.alerts,
+                database=h.database,
             )
     assert h.store.recorded_transport("review") == "http"
     assert reconcile_transports(
-        settings, h.store, h.reviews, h.actions, h.config, h.alerts
+        settings, h.store, h.reviews, h.actions, h.config, h.alerts, database=h.database
     ) == ["review"]
     assert (h.config.courier.proposals / "pkg_a.r1.json").is_file()
 
@@ -328,18 +340,30 @@ def test_capture_rollback_recovers_lost_http_receipt_and_retries_io_failure(
         patch.setattr("weaver.archive.store.ReceiptPublisher.publish", fail)
         with pytest.raises(OSError):
             reconcile_transports(
-                settings, h.store, h.reviews, h.actions, h.config, h.alerts
+                settings,
+                h.store,
+                h.reviews,
+                h.actions,
+                h.config,
+                h.alerts,
+                database=h.database,
             )
     assert h.store.recorded_transport("capture") == "http"
     assert reconcile_transports(
-        settings, h.store, h.reviews, h.actions, h.config, h.alerts
+        settings, h.store, h.reviews, h.actions, h.config, h.alerts, database=h.database
     ) == ["capture"]
     assert Receipt.model_validate_json(path.read_bytes()) == Receipt.model_validate(
         response.json()
     )
     assert (
         reconcile_transports(
-            settings, h.store, h.reviews, h.actions, h.config, h.alerts
+            settings,
+            h.store,
+            h.reviews,
+            h.actions,
+            h.config,
+            h.alerts,
+            database=h.database,
         )
         == []
     )

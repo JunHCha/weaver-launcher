@@ -84,7 +84,8 @@ class SummaryDrafts:
         self.context = context
         self.proposals = proposals
         self.projection = ReviewProjection(proposals, enabled=publish_files)
-        self.state = SummaryState(state_root)
+        # Drafts never read the legacy contact/source-time fallback.
+        self.state = SummaryState(state_root, spinner=None)
 
     def create(
         self,

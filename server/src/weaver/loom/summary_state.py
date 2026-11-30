@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Protocol
 
 from pydantic import TypeAdapter
 
@@ -26,12 +27,23 @@ class SourceReference:
     is_fallback: bool = False
 
 
-class SummaryState:
-    """Serialize review operations and persist their inputs and prepared outputs."""
+class SpinnerSources(Protocol):
+    """Spinner's recorded Sources (``weaver.spinner.pipeline.SpinnerResults``)."""
 
-    def __init__(self, root: Path) -> None:
+    def sources_for(self, source_id: str) -> list[str]: ...
+
+
+class SummaryState:
+    """Serialize review operations and persist their inputs and prepared outputs.
+
+    ``spinner`` lets legacy packages recover the archived hint and source time
+    that Spinner recorded; ``None`` consults only this journal.
+    """
+
+    def __init__(self, root: Path, *, spinner: SpinnerSources | None) -> None:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = root / "summary.sqlite3"
+        self.spinner = spinner
         with self.lock(), self.connect() as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS packages (id TEXT, revision INTEGER, package TEXT NOT NULL, script TEXT NOT NULL, PRIMARY KEY(id, revision))"
@@ -187,10 +199,18 @@ class SummaryState:
         return True
 
     def contact_name(self, package_id: str, source_id: str) -> str | None:
-        return read_contact_name(self.path.parent, package_id, source_id)
+        return read_contact_name(
+            self.path.parent, package_id, source_id, spinner=self.spinner
+        )
 
 
-def read_contact_name(root: Path, package_id: str, source_id: str) -> str | None:
+def read_contact_name(
+    root: Path,
+    package_id: str,
+    source_id: str,
+    *,
+    spinner: SpinnerSources | None = None,
+) -> str | None:
     """Read optional metadata; legacy packages can recover Spinner's archived hint."""
     with closing(connect_snapshot(root / "summary.sqlite3")) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='contacts'").fetchone():
@@ -199,15 +219,9 @@ def read_contact_name(root: Path, package_id: str, source_id: str) -> str | None
             ).fetchone()
             if row:
                 return str(row[0])
-    path = root / "spinner.sqlite3"
-    if not path.is_file():
+    if spinner is None:
         return None
-    with closing(connect_snapshot(path)) as db:
-        rows = db.execute(
-            "SELECT source FROM results WHERE source_id=? ORDER BY version",
-            (source_id,),
-        ).fetchall()
-    for (raw,) in rows:
+    for raw in spinner.sources_for(source_id):
         source = json.loads(raw)
         counterpart = source.get("hints", {}).get("counterpart")
         if isinstance(counterpart, str) and counterpart.strip():
@@ -215,7 +229,9 @@ def read_contact_name(root: Path, package_id: str, source_id: str) -> str | None
     return None
 
 
-def read_source_reference(root: Path, package: ReviewPackage) -> SourceReference:
+def read_source_reference(
+    root: Path, package: ReviewPackage, *, spinner: SpinnerSources | None = None
+) -> SourceReference:
     """Recover immutable source time, never the current processing clock.
 
     Source metadata in Spinner retains captured_at when occurrence is unknown.
@@ -236,14 +252,8 @@ def read_source_reference(root: Path, package: ReviewPackage) -> SourceReference
                 return SourceReference(
                     TypeAdapter(Timestamp).validate_python(row[0]), bool(row[1])
                 )
-    path = root / "spinner.sqlite3"
-    if path.is_file():
-        with closing(connect_snapshot(path)) as db:
-            rows = db.execute(
-                "SELECT source FROM results WHERE source_id=? ORDER BY version",
-                (package.source_id,),
-            ).fetchall()
-        for (raw,) in rows:
+    if spinner is not None:
+        for raw in spinner.sources_for(package.source_id):
             source = json.loads(raw)
             timestamp = source.get("occurred_at") or source.get("captured_at")
             if timestamp is not None:
@@ -257,6 +267,8 @@ def read_source_reference(root: Path, package: ReviewPackage) -> SourceReference
     return SourceReference(min(package.stage_times.values()), True)
 
 
-def read_source_occurred_at(root: Path, package: ReviewPackage) -> datetime:
+def read_source_occurred_at(
+    root: Path, package: ReviewPackage, *, spinner: SpinnerSources | None = None
+) -> datetime:
     """Compatibility accessor for callers that only need the timestamp."""
-    return read_source_reference(root, package).occurred_at
+    return read_source_reference(root, package, spinner=spinner).occurred_at

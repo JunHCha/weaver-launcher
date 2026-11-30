@@ -83,18 +83,26 @@ class Llm:
         return "윤문"
 
 
-def run(tmp_path: Path, channel: str, text: str, llm: Llm, threshold: int = 200):
+def run(
+    database,
+    tmp_path: Path,
+    channel: str,
+    text: str,
+    llm: Llm,
+    threshold: int = 200,
+):
     src = source(channel, text)
     spinner = Spinner(
         Store(tmp_path, src, text),
         tmp_path / "state",
+        database=database,
         configuration_version="t",
         reviser=LlmReviser(llm),
         revision_threshold=threshold,
     )
     drafts = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         tmp_path / "proposals",
         state_root=tmp_path / "state",
         revision_threshold=threshold,
@@ -106,38 +114,38 @@ def run(tmp_path: Path, channel: str, text: str, llm: Llm, threshold: int = 200)
     return src, spinner, json.loads(package.read_text())
 
 
-def test_short_call_uses_one_call_and_preserves_corrected_script(tmp_path):
+def test_short_call_uses_one_call_and_preserves_corrected_script(database, tmp_path):
     llm = Llm()
-    src, spinner, package = run(tmp_path, "call", SHORT, llm)
+    src, spinner, package = run(database, tmp_path, "call", SHORT, llm)
     assert llm.tasks == ["loom.summary"]
     assert "가짜 대화!" in package["source_text"]
     # The corrected Script is what Spinner serves for this source afterwards.
     assert spinner.spin(src).text == package["source_text"]
 
 
-def test_long_call_uses_exactly_two_calls(tmp_path):
+def test_long_call_uses_exactly_two_calls(database, tmp_path):
     llm = Llm()
-    _, _, package = run(tmp_path, "call", LONG, llm)
+    _, _, package = run(database, tmp_path, "call", LONG, llm)
     assert llm.tasks == ["spinner.revise", "loom.summary"]
     assert "가짜 응답!" in package["source_text"]
 
 
-def test_text_channel_uses_one_call(tmp_path):
+def test_text_channel_uses_one_call(database, tmp_path):
     llm = Llm()
-    run(tmp_path, "share_text", "합성 메모", llm)
+    run(database, tmp_path, "share_text", "합성 메모", llm)
     assert llm.tasks == ["loom.summary"]
 
 
-def test_invalid_revision_still_summarizes_with_original(tmp_path):
+def test_invalid_revision_still_summarizes_with_original(database, tmp_path):
     llm = Llm(bad_segments=True)
-    src, spinner, package = run(tmp_path, "call", SHORT, llm)
+    src, spinner, package = run(database, tmp_path, "call", SHORT, llm)
     assert llm.tasks == ["loom.summary"]
     assert package["source_text"] == SHORT
     assert package["draft_body"] == "요약"
     assert spinner.spin(src).text == SHORT
 
 
-def test_batch_preflight_excludes_policy_denial_and_long_script(tmp_path):
+def test_batch_preflight_excludes_policy_denial_and_long_script(database, tmp_path):
     class Resolver:
         def resolve(self, source_id):
             return ("call", None)
@@ -147,13 +155,14 @@ def test_batch_preflight_excludes_policy_denial_and_long_script(tmp_path):
     spinner = Spinner(
         Store(tmp_path, src, SHORT),
         tmp_path / "state",
+        database=database,
         configuration_version="t",
         reviser=LlmReviser(llm),
         revision_threshold=10,
     )
     drafts = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         tmp_path / "proposals",
         state_root=tmp_path / "state",
         revision_threshold=10,
@@ -179,7 +188,7 @@ def test_batch_preflight_excludes_policy_denial_and_long_script(tmp_path):
     assert llm.tasks == []
 
 
-def test_batch_preflight_policy_excludes_only_closed_source(tmp_path):
+def test_batch_preflight_policy_excludes_only_closed_source(database, tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     allowed = source("share_text", "허용된 합성 원문입니다")
@@ -203,13 +212,14 @@ def test_batch_preflight_policy_excludes_only_closed_source(tmp_path):
     spinner = Spinner(
         Archive(),
         tmp_path / "state",
+        database=database,
         configuration_version="t",
         reviser=LlmReviser(llm),
         revision_threshold=30000,
     )
     drafts = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         tmp_path / "proposals",
         state_root=tmp_path / "state",
     )
