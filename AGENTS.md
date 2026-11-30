@@ -99,7 +99,9 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   unchanged, and sets identity sequences only then. Keep the old files: they
   are the rollback (with the old release). Table mapping:
   `weaver.db.import_tables`; a rehearsal needs only a config whose roots point
-  at copies and a database URL.
+  at copies and a database URL. A rehearsal on copies whose dictionary is
+  bound to the real archive adds `--archive-copied-from <real archive path>`
+  (rehearsal only; never use it for the real switch-over).
 - Each process opens one pool: CLIs use `weaver.db.cli.open_database(settings)`
   (refuses missing config, unreachable servers, mismatched schemas and unimported
   SQLite state without printing the URL) and pass the `Database` down. Tests use

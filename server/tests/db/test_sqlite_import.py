@@ -796,3 +796,62 @@ def test_a_write_failure_names_the_table_and_row(database_url, legacy):
         legacy,
         "alerts.sqlite3:alert_log -> alert_log rowid=2: write failed (RaiseException)",
     )
+
+
+def copied_archive(legacy, tmp_path):
+    """The archive moved to a rehearsal copy; the dictionary still names the
+    original path (which no longer exists, so it cannot have been read)."""
+    original = legacy.archive.resolve()
+    copy = tmp_path / "rehearsal-archive"
+    legacy.archive.rename(copy)
+    return str(original), copy
+
+
+def rehearse(database_url, legacy, archive, **options):
+    lines: list[str] = []
+    code = import_sqlite(
+        database_url,
+        legacy.state,
+        archive,
+        echo=lines.append,
+        clock=lambda: NOW,
+        **options,
+    )
+    return code, "\n".join(lines)
+
+
+def test_a_copied_archive_is_refused_without_the_declaration(
+    database_url, legacy, tmp_path
+):
+    _, copy = copied_archive(legacy, tmp_path)
+    code, output = rehearse(database_url, legacy, copy)
+    assert code == 1 and "bound to another archive than archive_root" in output
+    assert written_rows(database_url) == {}
+
+
+@pytest.mark.parametrize(("webex", "unknown"), [(True, True), (False, False)])
+def test_a_declared_copy_judges_webex_by_the_copied_index(
+    database, database_url, tmp_path, webex, unknown
+):
+    legacy = LegacyServer(tmp_path, webex=webex).build()
+    original, copy = copied_archive(legacy, tmp_path)
+    code, output = rehearse(
+        database_url, legacy, copy, archive_copied_from=original + "/"
+    )
+    assert code == 0, output
+    assert output.splitlines()[0] == (
+        f"archive declared a copy of {original}/ (--archive-copied-from, "
+        "rehearsal only)"
+    )
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
+    assert dictionary.policy_origins()[1] is unknown
+
+
+def test_a_declared_copy_of_another_archive_is_refused(database_url, legacy, tmp_path):
+    _, copy = copied_archive(legacy, tmp_path)
+    code, output = rehearse(
+        database_url, legacy, copy, archive_copied_from=str(tmp_path / "other")
+    )
+    assert code == 1
+    assert "bound to another archive than --archive-copied-from" in output
+    assert written_rows(database_url) == {}

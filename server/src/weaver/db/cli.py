@@ -171,6 +171,17 @@ def import_sqlite_command(
             "--web-port", min=1, max=65535, help="Port the old `web` UI used."
         ),
     ] = 8765,
+    archive_copied_from: Annotated[
+        str | None,
+        typer.Option(
+            "--archive-copied-from",
+            help=(
+                "Rehearsal only, never for the real switch-over: declare that "
+                "archive_root is a copy of the archive at PATH (the dictionary's "
+                "recorded binding must name PATH; PATH itself is not read)."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Import the old per-file SQLite state once (server stopped).
 
@@ -190,6 +201,7 @@ def import_sqlite_command(
         dry_run=dry_run,
         echo=typer.echo,
         probes=old_listeners(settings, web_port),
+        archive_copied_from=archive_copied_from,
     )
     if code:
         raise typer.Exit(code=code)

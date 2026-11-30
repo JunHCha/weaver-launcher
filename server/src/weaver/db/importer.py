@@ -26,6 +26,7 @@ Guarantees:
 """
 
 import json
+import os
 import re
 import socket
 import sqlite3
@@ -423,15 +424,23 @@ def _core_problems(paths: dict[str, Path], findings: Findings) -> None:
         )
 
 
+def _lexical(path: str) -> str:
+    """A path normalized without any file system access."""
+    return os.path.normpath(os.path.expanduser(path))
+
+
 def _archive_binding(
     connections: dict[str, tuple[sqlite3.Connection, set[str]]],
     archive_root: Path,
     findings: Findings,
+    copied_from: str | None = None,
 ) -> bool:
     """Whether the dictionary was bound to this archive (old ``origin_config``).
 
     A different binding refuses; no binding means unknown lineage must be
-    treated as possibly Webex, as the old dictionary did.
+    treated as possibly Webex, as the old dictionary did. ``copied_from``
+    (rehearsals) declares archive_root a copy of the archive at that path: the
+    binding must then name that path, compared as strings without touching it.
     """
     if "context.sqlite3" not in connections:
         return False
@@ -441,7 +450,13 @@ def _archive_binding(
     row = conn.execute("SELECT value FROM origin_config WHERE key='archive'").fetchone()
     if row is None or not isinstance(row[0], str):
         return False
-    if Path(row[0]).resolve() != archive_root.resolve():
+    if copied_from is not None:
+        if _lexical(row[0]) != _lexical(copied_from):
+            findings.problems.append(
+                "context.sqlite3:origin_config: the dictionary is bound to another "
+                "archive than --archive-copied-from"
+            )
+    elif Path(row[0]).resolve() != archive_root.resolve():
         findings.problems.append(
             "context.sqlite3:origin_config: the dictionary is bound to another "
             "archive than archive_root; point archive_root at the old archive"
@@ -450,7 +465,10 @@ def _archive_binding(
 
 
 def read_legacy(
-    paths: dict[str, Path], archive_root: Path, findings: Findings
+    paths: dict[str, Path],
+    archive_root: Path,
+    findings: Findings,
+    copied_from: str | None = None,
 ) -> LegacyRead:
     """Typed rows of every present old file, plus pre-write problems."""
     _core_problems(paths, findings)
@@ -466,7 +484,7 @@ def read_legacy(
     legacy = Legacy(has_webex=has_webex)
     oracle = Oracle()
     with _opened(present, findings) as connections:
-        bound[0] = _archive_binding(connections, archive_root, findings)
+        bound[0] = _archive_binding(connections, archive_root, findings, copied_from)
         try:
             oracle = read_oracle(connections)
         except sqlite3.Error as error:
@@ -869,6 +887,7 @@ def run_import(
     *,
     dry_run: bool = False,
     clock: Clock = system_clock,
+    archive_copied_from: str | None = None,
 ) -> Summary:
     """Import; raise ``ImportRefused`` before writing, ``VerificationFailed``
     after rolling back, or ``CommitUnknown``. Caller holds ``weaver.lock``."""
@@ -885,7 +904,7 @@ def run_import(
         raise ImportRefused(findings.problems)
     with psycopg.connect(url, autocommit=True, row_factory=dict_row) as conn:
         findings.problems.extend(database_problems(conn))
-        legacy = read_legacy(paths, archive_root, findings)
+        legacy = read_legacy(paths, archive_root, findings, archive_copied_from)
         if findings.problems:
             raise ImportRefused(findings.problems, findings.missing_files)
         tables = legacy.tables
@@ -996,7 +1015,8 @@ def _verify_stats(conn: Conn, by_table: dict[str, Loaded]) -> list[str]:
 
 def render(summary: Summary, *, dry_run: bool) -> list[str]:
     """The report: rows per table, then warnings and text clean-ups."""
-    lines = ["file:table -> PostgreSQL table: old rows / imported (skipped)"]
+    lines: list[str] = []
+    lines.append("file:table -> PostgreSQL table: old rows / imported (skipped)")
     for loaded in summary.tables:
         spec = loaded.spec
         state = "absent" if loaded.absent else f"{loaded.old_rows} / {len(loaded.rows)}"
@@ -1073,6 +1093,7 @@ def import_sqlite(
     echo: Echo = print,
     clock: Clock = system_clock,
     probes: Sequence[tuple[str, int]] = (),
+    archive_copied_from: str | None = None,
 ) -> int:
     """Run the import holding the server's instance lock; return the exit code.
 
@@ -1095,10 +1116,20 @@ def import_sqlite(
             " (nothing was written)"
         )
         return 1
+    if archive_copied_from is not None:
+        echo(
+            f"archive declared a copy of {archive_copied_from} "
+            "(--archive-copied-from, rehearsal only)"
+        )
     try:
         with InstanceLock(state_root / LOCK_NAME):
             summary = run_import(
-                url, state_root, archive_root, dry_run=dry_run, clock=clock
+                url,
+                state_root,
+                archive_root,
+                dry_run=dry_run,
+                clock=clock,
+                archive_copied_from=archive_copied_from,
             )
     except AlreadyRunning:
         echo(
