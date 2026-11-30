@@ -22,7 +22,8 @@ SOURCE = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
 def evaluate_approval(case: dict[str, Any], client: LlmClient) -> dict[str, Any]:
     traced = TracedClient(client)
     with TemporaryDirectory(prefix="weaver-approval-eval-") as directory:
-        context = ContextDictionary(Path(directory))
+        # No archive index offline: unknown lineage counts as Webex (fail-closed).
+        context = ContextDictionary(Path(directory), archive=None)
         for entry in case["dictionary"]:
             context.add_entry(
                 entry["name"], entry["kind"], tuple(entry.get("aliases", []))

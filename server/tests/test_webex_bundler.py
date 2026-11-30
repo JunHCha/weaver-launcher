@@ -478,7 +478,7 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     provenance = WebexProvenanceStore(database)
     drafts = SummaryDrafts(
         llm,
-        ContextDictionary(state_root),
+        ContextDictionary(state_root, archive=None),
         tmp_path / "proposals",
         state_root=state_root,
     )

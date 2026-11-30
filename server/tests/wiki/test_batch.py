@@ -98,7 +98,7 @@ def setup(tmp_path):
     compiler = BatchCompiler(
         store,
         fabric,
-        ContextDictionary(tmp_path / "context"),
+        ContextDictionary(tmp_path / "context", archive=None),
         llm,
         tmp_path / "compiler.db",
         lambda _: Summary("승인된 통화", "요약 전문과 제약 조건"),
@@ -268,7 +268,7 @@ def test_job_compiles_and_updates_digest_in_one_call(tmp_path):
     job = WikiJob(
         store,
         fabric,
-        ContextDictionary(tmp_path / "job-context"),
+        ContextDictionary(tmp_path / "job-context", archive=None),
         llm,
         tmp_path / "job-state",
         ZoneInfo("UTC"),
@@ -287,7 +287,7 @@ def make_job(tmp_path, store, fabric, llm):
     return WikiJob(
         store,
         fabric,
-        ContextDictionary(tmp_path / "job-context"),
+        ContextDictionary(tmp_path / "job-context", archive=None),
         llm,
         tmp_path / "job-state",
         ZoneInfo("UTC"),
@@ -490,7 +490,7 @@ def test_area_derived_from_tree_path(tmp_path):
     store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
     fabric.append([draft("one", ["회사/infra/network/router"])])
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     llm = Llm()
     llm.transform = lambda data: (
@@ -519,7 +519,7 @@ def test_tree_subject_topic_is_a_promotion_grouping_key(tmp_path):
 
     store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     tag = ["회사/infra/network/router"]
     fabric.append([draft("a", tag), draft("b", tag)])

@@ -37,10 +37,10 @@ class SummaryState:
     """Serialize review operations and persist their inputs and prepared outputs.
 
     ``spinner`` lets legacy packages recover the archived hint and source time
-    that Spinner recorded; without it only this journal is consulted.
+    that Spinner recorded; ``None`` consults only this journal.
     """
 
-    def __init__(self, root: Path, *, spinner: SpinnerSources | None = None) -> None:
+    def __init__(self, root: Path, *, spinner: SpinnerSources | None) -> None:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = root / "summary.sqlite3"
         self.spinner = spinner

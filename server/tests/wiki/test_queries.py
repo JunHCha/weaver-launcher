@@ -46,7 +46,7 @@ def add(
 
 def test_pages_direction_dates_contacts_and_determinism(tmp_path):
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person"), Page("계획", "project")])
     now = datetime(2026, 11, 10, 12, tzinfo=UTC)
     add(fabric, 1, kind="요청", direction="받음", at=now - timedelta(days=40))
@@ -68,7 +68,7 @@ def test_pages_direction_dates_contacts_and_determinism(tmp_path):
 
 def test_readonly_restore(tmp_path):
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
     write_pages(fabric, context, store, now=datetime(2026, 11, 10, tzinfo=UTC))
     page = store.root / "열린 요청.md"
@@ -80,7 +80,7 @@ def test_readonly_restore(tmp_path):
 
 def test_request_order_resolution_and_contact_boundaries(tmp_path):
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person")])
     now = datetime(2026, 11, 10, 12, tzinfo=UTC)
     add(fabric, 1, kind="요청", direction="받음", at=now - timedelta(days=31))
@@ -97,7 +97,7 @@ def test_calendar_timezone_and_invalid_values(tmp_path):
     from datetime import timezone
 
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     now = datetime(2026, 11, 15, 23, 30, tzinfo=timezone(timedelta(hours=9)))
     add(
         fabric,
@@ -114,7 +114,7 @@ def test_calendar_timezone_and_invalid_values(tmp_path):
 
 def test_missing_source_does_not_create_phantom_link(tmp_path):
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     add(fabric, 1, kind="요청", direction="받음")
     pages = render_pages(
         fabric,
@@ -128,7 +128,7 @@ def test_missing_source_does_not_create_phantom_link(tmp_path):
 
 def test_same_deadline_thread_with_multiple_tags_is_only_rendered_once(tmp_path):
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     add(fabric, 1, field="deadline", value="2026-11-11", tags=["TODO", "확인"])
     page = render_pages(fabric, context, now=datetime(2026, 11, 10, tzinfo=UTC))[
         "다가오는 마감.md"
@@ -141,7 +141,7 @@ def test_source_links_are_normalized(tmp_path):
     import unicodedata
 
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     add(fabric, 1, kind="요청", direction="받음")
     pages = render_pages(
         fabric,
@@ -181,7 +181,7 @@ def execution(key, executes, at):
 
 def test_query_pages_do_not_list_executions(tmp_path):
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     now = datetime(2026, 11, 10, 12, tzinfo=UTC)
     add(fabric, 1, at=now)
     before = render_pages(fabric, context, now=now, inactive_days=1)
@@ -192,7 +192,7 @@ def test_query_pages_do_not_list_executions(tmp_path):
 
 def test_contacts_count_counterpart_only_and_resolve_aliases(tmp_path):
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages(
         [Page("상대", "person"), Page("언급", "person"), Page("회사", "organization")]
     )
@@ -209,7 +209,7 @@ def test_contacts_count_counterpart_only_and_resolve_aliases(tmp_path):
 
 def test_contacts_order_by_canonical_name_not_recency(tmp_path):
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("가나다", "person"), Page("나루", "person")])
     now = datetime(2026, 11, 10, tzinfo=UTC)
     add(fabric, 1, counterpart="나루", tags=["나루"], at=now)

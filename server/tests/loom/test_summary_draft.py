@@ -45,7 +45,7 @@ def test_draft_limits_questions_and_publishes(tmp_path: Path) -> None:
     llm = FakeLlm(4)
     service = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         tmp_path / "proposals",
         state_root=tmp_path / "state",
     )
@@ -82,7 +82,7 @@ def test_long_script_has_separate_revision_pass(tmp_path: Path) -> None:
     llm = FakeLlm(0)
     service = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         tmp_path / "proposals",
         state_root=tmp_path / "state",
         revision_threshold=3,
@@ -96,7 +96,7 @@ def test_draft_is_available_after_restart(tmp_path: Path) -> None:
     state_root = tmp_path / "state"
     service = SummaryDrafts(
         FakeLlm(0),
-        ContextDictionary(state_root),
+        ContextDictionary(state_root, archive=None),
         tmp_path / "proposals",
         state_root=state_root,
     )
@@ -105,7 +105,7 @@ def test_draft_is_available_after_restart(tmp_path: Path) -> None:
     )
     restored = SummaryDrafts(
         FakeLlm(0),
-        ContextDictionary(state_root),
+        ContextDictionary(state_root, archive=None),
         tmp_path / "proposals",
         state_root=state_root,
     )
@@ -116,7 +116,7 @@ def test_original_source_and_topic_survive_polish(tmp_path: Path) -> None:
     llm = FakeLlm(1)
     service = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         tmp_path / "proposals",
         state_root=tmp_path / "state",
         revision_threshold=3,
@@ -183,7 +183,7 @@ def call_script() -> Script:
 def drafts(tmp_path: Path, llm, threshold: int = 30000) -> SummaryDrafts:
     return SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         tmp_path / "proposals",
         state_root=tmp_path / "state",
         revision_threshold=threshold,
@@ -278,7 +278,7 @@ def test_durable_draft_survives_projection_failure_and_recovers(
     proposals = tmp_path / "proposals"
     service = SummaryDrafts(
         FakeLlm(0),
-        ContextDictionary(tmp_path / "state"),
+        ContextDictionary(tmp_path / "state", archive=None),
         proposals,
         state_root=tmp_path / "state",
         publish_files=publish_files,
@@ -291,7 +291,7 @@ def test_durable_draft_survives_projection_failure_and_recovers(
     package, script = service.create(
         "src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "원문", package_id="pkg"
     )
-    restarted = SummaryState(tmp_path / "state")
+    restarted = SummaryState(tmp_path / "state", spinner=None)
     assert restarted.load_package("pkg", 1) == (package, script)
     assert not (proposals / "pkg.r1.json").exists()
     monkeypatch.undo()

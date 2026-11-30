@@ -17,7 +17,7 @@ from .test_web import config_at, draft
 def state(tmp_path, database):
     config = config_at(tmp_path)
     FabricStore.from_config(config).append([draft("record", tags=["Alpha", "old"])])
-    dictionary = ContextDictionary(config.state_root)
+    dictionary = ContextDictionary(config.state_root, archive=None)
     dictionary.add_entry("Alpha", "project", ("A",))
     dictionary.add_entry("Beta", "person")
     client = TestClient(create_app(config, database), base_url="http://127.0.0.1")
@@ -107,7 +107,7 @@ def test_tag_correction_and_usage(state):
     rows = FabricStore.from_config(config).entries(ThreadQuery())
     assert len(rows) == 2
     assert rows[0].tags == ["Alpha", "New"]
-    entry = ContextDictionary(config.state_root).resolve("New")
+    entry = ContextDictionary(config.state_root, archive=None).resolve("New")
     assert entry and entry.human_edited and entry.kind == "topic"
     entries = {e["name"]: e for e in client.get("/api/dictionary").json()}
     assert entries["Alpha"]["usage_count"] == 1
@@ -174,7 +174,7 @@ def test_all_dictionary_edits_and_effective_names(state):
         ).status_code
         == 200
     )
-    entry = ContextDictionary(config.state_root).resolve("Alpha")
+    entry = ContextDictionary(config.state_root, archive=None).resolve("Alpha")
     assert (
         entry and entry.name == "Beta" and entry.kind == "person" and entry.human_edited
     )
@@ -326,7 +326,7 @@ def test_invalid_overlap_does_not_create_dictionary_entries(state):
         json={"add": ["New"], "remove": ["New"], "kinds": {"New": "topic"}},
     )
     assert response.status_code == 422
-    assert ContextDictionary(config.state_root).resolve("New") is None
+    assert ContextDictionary(config.state_root, archive=None).resolve("New") is None
 
 
 def test_usage_counts_effective_active_tags_once(state):
@@ -378,7 +378,7 @@ def test_noop_after_effective_correction_and_duplicate_requests(state):
 
 def test_slash_names_in_every_dictionary_write(state):
     config, client, headers = state
-    ContextDictionary(config.state_root).add_entry("a/b", "topic")
+    ContextDictionary(config.state_root, archive=None).add_entry("a/b", "topic")
     assert (
         client.patch(
             "/api/dictionary", headers=headers, json={"entry": "a/b", "name": "c/d"}
@@ -416,7 +416,9 @@ def test_slash_names_in_every_dictionary_write(state):
         ).status_code
         == 200
     )
-    assert ContextDictionary(config.state_root).resolve("a/b").name == "Beta"
+    assert (
+        ContextDictionary(config.state_root, archive=None).resolve("a/b").name == "Beta"
+    )
 
 
 def test_unknown_entry_checked_before_write_and_combined_edit_rejected(state):
@@ -593,7 +595,7 @@ def test_body_limit_applies_to_streamed_bodies_and_boundary(state):
 
 def test_archived_projects_remain_readable_with_lifecycle_flags(state):
     config, client, _ = state
-    dictionary = ContextDictionary(config.state_root)
+    dictionary = ContextDictionary(config.state_root, archive=None)
     dictionary.set_project_lifecycle("Alpha", promoted=True, archived=True)
     before = (config.state_root / "context.sqlite3").read_bytes()
     tag = next(t for t in client.get("/api/tags").json() if t["name"] == "Alpha")
@@ -778,7 +780,9 @@ def test_history_rejects_single_and_batch_without_side_effects(state, changes):
         == 422
     )
     assert store.entries(ThreadQuery(include_executions=True)) == before
-    assert ContextDictionary(config.state_root).resolve("NewHistory") is None
+    assert (
+        ContextDictionary(config.state_root, archive=None).resolve("NewHistory") is None
+    )
 
 
 def test_concurrent_undo_has_one_retraction_and_requires_explicit_provenance(state):
@@ -817,7 +821,9 @@ def test_concurrent_undo_has_one_retraction_and_requires_explicit_provenance(sta
     assert len({response.json()["thread_id"] for response in responses}) == 1
     rows = store.entries(ThreadQuery())
     assert sum(row.retracts == correction["thread_id"] for row in rows) == 1
-    assert ContextDictionary(config.state_root).resolve("Beta") is not None
+    assert (
+        ContextDictionary(config.state_root, archive=None).resolve("Beta") is not None
+    )
 
 
 def test_dismissal_persists_in_dictionary_and_cross_kind_merge_needs_choice(
@@ -845,7 +851,7 @@ def test_dismissal_persists_in_dictionary_and_cross_kind_merge_needs_choice(
         ).status_code
         == 200
     )
-    entry = ContextDictionary(config.state_root).resolve("Alpha")
+    entry = ContextDictionary(config.state_root, archive=None).resolve("Alpha")
     assert (
         entry
         and entry.name == "Beta"
@@ -863,7 +869,10 @@ def test_new_tag_conflict_names_existing_entry_and_preserves_kind(state):
     )
     assert response.status_code == 422
     assert "Alpha" in response.json()["detail"]
-    assert ContextDictionary(config.state_root).resolve("A").kind == "project"
+    assert (
+        ContextDictionary(config.state_root, archive=None).resolve("A").kind
+        == "project"
+    )
     response = client.post(
         "/api/dictionary/aliases", headers=headers, json={"entry": "Beta", "alias": "A"}
     )

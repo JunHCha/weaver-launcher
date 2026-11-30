@@ -103,7 +103,7 @@ class FakeLlm:
 
 
 def seed(root, *, source=SOURCE, action="approve", name="pkg", body="문서", old=None):
-    state = SummaryState(root)
+    state = SummaryState(root, spinner=None)
     package = ReviewPackage(
         schema_version=2,
         package_id=name,
@@ -163,7 +163,7 @@ def reextract(database, root, wiki, llm, *, apply=False, **kwargs):
 
 def test_preview_is_readonly_and_shows_full_diff(database, tmp_path):
     seed(tmp_path)
-    ContextDictionary(tmp_path)
+    ContextDictionary(tmp_path, archive=None)
     wiki = tmp_path / "wiki"
     (wiki / "pages").mkdir(parents=True)
     (wiki / "pages" / "Weaver.md").write_text(
@@ -204,8 +204,10 @@ def test_apply_is_idempotent_and_rejects_are_untouched(database, tmp_path):
     reextract(database, tmp_path, tmp_path / "wiki", llm, apply=True)
     assert llm.calls == calls
     assert fabric.entries(ThreadQuery()) == first
-    assert ContextDictionary(tmp_path).resolve("위버 작업").name == "Weaver"
-    assert not ContextDictionary(tmp_path).resolve("Weaver").human_edited
+    assert (
+        ContextDictionary(tmp_path, archive=None).resolve("위버 작업").name == "Weaver"
+    )
+    assert not ContextDictionary(tmp_path, archive=None).resolve("Weaver").human_edited
 
 
 def test_human_tags_corrected_and_edit_extraction_replaced(database, tmp_path):
@@ -257,7 +259,9 @@ def test_atomic_append_failure_replays_prepared_batch(database, tmp_path, monkey
         )
         == 1
     )
-    assert ContextDictionary(tmp_path).resolve("Weaver")  # additions precede Fabric
+    assert ContextDictionary(tmp_path, archive=None).resolve(
+        "Weaver"
+    )  # additions precede Fabric
     monkeypatch.setattr(FabricStore, "append", original)
     calls = llm.calls.copy()
     retry = reextract(database, tmp_path, tmp_path / "wiki", llm, apply=True)
@@ -408,14 +412,14 @@ def test_lost_append_reply_replays_without_duplicate_threads(
         FabricStore.open_readonly(tmp_path / "fabric.sqlite3").entries(ThreadQuery())
         == first
     )
-    assert ContextDictionary(tmp_path).resolve("Weaver")
+    assert ContextDictionary(tmp_path, archive=None).resolve("Weaver")
 
 
 def test_old_edit_revisions_are_retracted_and_new_links_are_remapped(
     database, tmp_path
 ):
     seed(tmp_path, action="edit")
-    state = SummaryState(tmp_path)
+    state = SummaryState(tmp_path, spinner=None)
     package, script = state.load_package("pkg", 1)
     second = package.model_copy(update={"revision": 2})
     state.save_package(second, script)
@@ -443,7 +447,7 @@ def test_dictionary_bootstrap_preserves_wiki_title_and_short_alias(database, tmp
     seed(tmp_path)
     from weaver.context import Page
 
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_from_pages([Page("프로젝트 긴 제목", "project")])
     context.set_kind("프로젝트 긴 제목", "project")
     wiki = tmp_path / "wiki"
@@ -479,7 +483,10 @@ def test_dictionary_bootstrap_preserves_wiki_title_and_short_alias(database, tmp
     report = reextract(database, tmp_path, wiki, llm, apply=True)
     assert llm.calls.count("loom.reextract_bootstrap") == 1
     assert report.bootstrap[0].name == "프로젝트 긴 제목"
-    assert ContextDictionary(tmp_path).resolve("프로젝트").name == "프로젝트 긴 제목"
+    assert (
+        ContextDictionary(tmp_path, archive=None).resolve("프로젝트").name
+        == "프로젝트 긴 제목"
+    )
 
 
 def test_json_apply_reports_partial_failure_with_nonzero_exit(
@@ -561,7 +568,7 @@ def test_failed_source_does_not_leak_uncommitted_dictionary_to_next(
     report = reextract(database, tmp_path, tmp_path / "wiki", EntryLlm(), apply=True)
     by_source = {p.source_id: p for p in report.sources}
     assert by_source[SOURCE].error == "OSError" and by_source[OTHER].done
-    assert ContextDictionary(tmp_path).resolve("홍길동")
+    assert ContextDictionary(tmp_path, archive=None).resolve("홍길동")
     assert any(e.name == "홍길동" for e in by_source[OTHER].additions)
 
 
@@ -570,7 +577,7 @@ def test_bootstrap_clean_rename_transcript_only_and_plan_tag_mapping(
 ):
     root = tmp_path / "state"
     seed(root)
-    context = ContextDictionary(root)
+    context = ContextDictionary(root, archive=None)
     context.add_entry("지원팀 김철수 팀장님", "person", human_edited=False)
     context.add_entry("이름 미확인(수정 필요)", "person", human_edited=False)
     fabric = FabricStore(root / "fabric.sqlite3")
@@ -653,7 +660,7 @@ def test_reextract_carries_area_and_counterpart_in_plan_preview_and_apply(
     database, tmp_path
 ):
     seed(tmp_path)
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.add_entry("김철수", "person")
 
     class PartyLlm(FakeLlm):
@@ -737,7 +744,9 @@ def test_resume_reuses_planned_sources_without_llm(database, tmp_path):
 def test_resume_rejects_changed_state(database, tmp_path):
     seed_three(tmp_path)
     first = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm(), limit=1)
-    ContextDictionary(tmp_path).sync_tree("회사", expand("회사", ["회사/infra"]))
+    ContextDictionary(tmp_path, archive=None).sync_tree(
+        "회사", expand("회사", ["회사/infra"])
+    )
     with pytest.raises(ValueError, match="상태가 바뀌었습니다"):
         reextract(database, tmp_path, tmp_path / "wiki", FakeLlm(), resume=first)
 
@@ -760,7 +769,9 @@ def test_incomplete_plan_cannot_apply(database, tmp_path):
 def test_unmatched_goes_to_unclassified_and_one_summary_proposal(database, tmp_path):
     seed(tmp_path, source=SOURCE, name="a")
     seed(tmp_path, source=OTHER, name="b")
-    ContextDictionary(tmp_path).sync_tree("회사", expand("회사", ["회사/infra"]))
+    ContextDictionary(tmp_path, archive=None).sync_tree(
+        "회사", expand("회사", ["회사/infra"])
+    )
     before = hashes(tmp_path)
     report = plan_reextract(
         tmp_path,

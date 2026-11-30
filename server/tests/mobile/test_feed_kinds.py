@@ -593,3 +593,23 @@ def test_alert_hint_ids_are_the_ids_alerts_serves(databases, tmp_path):
         if i["op"] == "upsert"
     }
     assert hinted == served == {body.alert_id, pending.alert_id}
+
+
+def test_pipeline_list_follows_a_replacement_that_keeps_the_count(databases, tmp_path):
+    """One item discarded and another received: same count, new content."""
+    other = "src_01ARZ3NDEKTSV4RRFFQ69G5FAW"
+    h = Harness(databases, tmp_path, BOTH)
+    journal = receive_pipeline(h)
+    headers = h.pair("read")
+
+    def listed():
+        response = h.client.get("/mobile/v1/read/pipeline", headers=headers)
+        assert response.status_code == 200
+        return [(i["source_id"], i["status"]) for i in response.json()["items"]]
+
+    assert listed() == [(SID, "working")]
+    journal.discard([SID])
+    receive_pipeline(h, other, CAP2)
+    assert listed() == [(other, "working")]
+    journal.update(other, location="user", status="review")
+    assert listed() == [(other, "review")]

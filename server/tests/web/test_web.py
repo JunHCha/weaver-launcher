@@ -130,7 +130,9 @@ def setup(tmp_path, database):
             draft("assignee", field="assignees", value={"add": ["가"], "remove": []}),
         ]
     )
-    ContextDictionary(config.state_root).sync_from_pages([Page("프로젝트", "project")])
+    ContextDictionary(config.state_root, archive=None).sync_from_pages(
+        [Page("프로젝트", "project")]
+    )
     return config, TestClient(create_app(config, database), base_url="http://127.0.0.1")
 
 
@@ -468,7 +470,7 @@ def test_web_cli_creates_private_files_and_wal_sidecars(
 
 def test_tags_kind_resolves_dictionary_aliases(setup):
     config, client = setup
-    context = ContextDictionary(config.state_root)
+    context = ContextDictionary(config.state_root, archive=None)
     context.add_entry("정식이름", "organization", ("MixedAlias",))
     FabricStore.from_config(config).append([draft("alias", tags=["mixedalias"])])
     tags = {t["name"]: t["kind"] for t in client.get("/api/tags").json()}
@@ -503,7 +505,7 @@ def test_area_kind_and_derived_presentation_are_read_only(database, tmp_path):
     from weaver.schema import TagCorrection
 
     config = config_at(tmp_path)
-    context = ContextDictionary(config.state_root)
+    context = ContextDictionary(config.state_root, archive=None)
     context.add_entry("자료 관리", "area")
     fabric = FabricStore.from_config(config)
     fabric.append(
@@ -591,7 +593,7 @@ def test_counterpart_tracks_dictionary_rename_without_rewriting_fabric(
     database, tmp_path
 ):
     config = config_at(tmp_path)
-    context = ContextDictionary(config.state_root)
+    context = ContextDictionary(config.state_root, archive=None)
     context.sync_from_pages([Page("원래 이름", "person")])
     store = FabricStore(config.state_root / "fabric.sqlite3")
     store.append([draft("party", counterpart="원래 이름", tags=["원래 이름"])])

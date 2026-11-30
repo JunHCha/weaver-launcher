@@ -39,7 +39,8 @@ def evaluate_summary(case: dict[str, Any], client: LlmClient) -> dict[str, Any]:
     )
     with TemporaryDirectory(prefix="weaver-summary-eval-") as directory:
         root = Path(directory)
-        context = ContextDictionary(root / "state")
+        # No archive index offline: unknown lineage counts as Webex (fail-closed).
+        context = ContextDictionary(root / "state", archive=None)
         package, script = SummaryDrafts(
             traced, context, root / "proposals", state_root=root / "state"
         ).create(

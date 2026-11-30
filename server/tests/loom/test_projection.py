@@ -26,7 +26,7 @@ def package():
 def test_completed_marker_survives_failure_and_successful_retry_is_consumed(
     tmp_path, monkeypatch, caplog
 ):
-    state = SummaryState(tmp_path / "state")
+    state = SummaryState(tmp_path / "state", spinner=None)
     item = package()
     with state.connect() as db:
         db.execute(
@@ -59,7 +59,7 @@ def test_recover_shared_io_runs_outside_lock_and_ignores_unrelated_prepared(
 ):
     import weaver.loom.projection as module
 
-    state = SummaryState(tmp_path / "state")
+    state = SummaryState(tmp_path / "state", spinner=None)
     item = package().model_copy(update={"stage": "검토"})
     state.save_package(item, "synthetic")
     with state.connect() as db:

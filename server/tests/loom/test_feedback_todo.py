@@ -119,7 +119,7 @@ class FeedbackLlm:
 
 
 def approve(root, llm, feedback, *, approval=APPROVAL, fallback=False):
-    SummaryState(root).save_package(
+    SummaryState(root, spinner=None).save_package(
         package(),
         "합성 원문",
         source_occurred_at=SOURCE,
@@ -128,7 +128,7 @@ def approve(root, llm, feedback, *, approval=APPROVAL, fallback=False):
     sink = FakeSink()
     review = SummaryReview(
         llm,
-        ContextDictionary(root),
+        ContextDictionary(root, archive=None),
         sink,
         root / "archive",
         state_root=root,
@@ -181,7 +181,7 @@ def test_synthetic_reextract_preview_reproduces_original_approval(
 ):
     old = draft("original", occurred_at=SOURCE, recorded_at=APPROVAL)
     seed(tmp_path, old=old)
-    state = SummaryState(tmp_path)
+    state = SummaryState(tmp_path, spinner=None)
     saved, script = state.load_package("pkg", 1)
     state.save_package(saved, script, source_occurred_at=SOURCE)
     with state.connect() as db:
@@ -257,7 +257,7 @@ def test_invalid_feedback_origin_is_downgraded_without_failing_approval(
 def test_feedback_area_follows_source_threads_with_real_dictionary_areas(
     tmp_path, caplog, mixed
 ):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.add_entry("개인 행정", "area")
     context.add_entry("고객 업무", "area")
     threads = approve(
@@ -284,7 +284,7 @@ def test_reextract_without_saved_approval_time_only_fails_for_emitted_feedback_r
     # Even old Threads with plausible recorded_at must not restore approval time:
     # their recorded_at could have been produced by an earlier re-extraction.
     seed(tmp_path, old=draft("earlier_reextract", recorded_at=APPROVAL))
-    state = SummaryState(tmp_path)
+    state = SummaryState(tmp_path, spinner=None)
     saved, script = state.load_package("pkg", 1)
     state.save_package(saved, script, source_occurred_at=SOURCE)
     with state.connect() as db:

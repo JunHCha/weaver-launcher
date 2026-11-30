@@ -23,7 +23,7 @@ def at(day: str, hour: int = 9) -> datetime:
 
 
 def seed(h: Harness, deadline: str = "2026-11-10") -> None:
-    dictionary = ContextDictionary(h.config.state_root)
+    dictionary = ContextDictionary(h.config.state_root, archive=None)
     dictionary.add_entry("이서준", "person", ("서준",))
     dictionary.add_entry("한지우", "person")
     dictionary.add_entry("협력사 A", "organization")

@@ -948,7 +948,7 @@ def test_http_runtime_processes_capture_without_shared_folders(
         plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     runtime._tick(threading.Event())
-    state = SummaryState(config.state_root)
+    state = SummaryState(config.state_root, spinner=None)
     with state.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM packages").fetchone()[0] == 1
     item = PipelineJournal(database, config.courier.proposals, publish_files=False).get(

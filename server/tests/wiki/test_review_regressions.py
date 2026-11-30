@@ -110,7 +110,7 @@ def test_exp2_duplicate_id_gets_new_identity_without_copying_metadata(tmp_path):
 
 
 def test_exp3_shared_area_does_not_select_unrelated_sections(tmp_path):
-    dictionary = ContextDictionary(tmp_path / "context")
+    dictionary = ContextDictionary(tmp_path / "context", archive=None)
     dictionary.add_entry("업무 운영", "area")
     fabric = FabricStore(tmp_path / "fabric.db")
     old = fabric.append([T.draft("one", "네트워크"), T.draft("two", "도구")])
@@ -133,7 +133,7 @@ def test_exp4_identical_query_render_does_not_commit_or_touch_mtime(tmp_path):
     store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
     fabric, context = (
         FabricStore(tmp_path / "fabric.db"),
-        ContextDictionary(tmp_path / "context"),
+        ContextDictionary(tmp_path / "context", archive=None),
     )
     now = datetime(2026, 11, 19, tzinfo=UTC)
     write_pages(fabric, context, store, now=now)
@@ -516,7 +516,7 @@ def test_wiki_measure_cli_does_not_initialize_stores_or_call_models(
         + "\n[wiki]\nenabled = true\n"
     )
     settings = load_config(config, init_directories=True)
-    ContextDictionary(settings.state_root)
+    ContextDictionary(settings.state_root, archive=None)
     fabric = FabricStore(settings.state_root / "fabric.sqlite3")
     fabric.append([T.draft("one", "네트워크")])
     store = WikiStore(settings.vault_root, settings.state_root, settle_seconds=0)
@@ -769,7 +769,7 @@ def test_migration_does_not_assign_shared_area_to_every_section(tmp_path):
     legacy(store, body="# 운영\n\n## 첫째\n업무 운영\n\n## 둘째\n업무 운영\n")
     fabric = FabricStore(tmp_path / "fabric.db")
     facts = fabric.append([T.draft("one", "네트워크"), T.draft("two", "도구")])
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.add_entry("업무 운영", "area")
     plan = WikiMigration(store, facts, context.snapshot()).preview()
     mapping = plan["changes"][0]["metadata"]["sections"]

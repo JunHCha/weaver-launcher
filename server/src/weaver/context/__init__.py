@@ -234,13 +234,15 @@ class EntryAlreadyExists(ValueError):
 class ContextDictionary:
     """SQLite dictionary; read/modify/write operations share a write transaction."""
 
-    def __init__(
-        self, state_root: Path, *, archive: "WebexPresence | None" = None
-    ) -> None:
+    def __init__(self, state_root: Path, *, archive: "WebexPresence | None") -> None:
+        """``archive`` is the archive index; ``None`` treats unknown lineage as
+        possibly Webex (fail-closed)."""
         self._readonly = False
         self._archive = archive
         state_root.mkdir(parents=True, exist_ok=True)
         self._path = state_root / "context.sqlite3"
+        # One PostgreSQL read, before the SQLite write transaction opens.
+        webex = int(self._has_webex())
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -291,12 +293,12 @@ class ContextDictionary:
                 db.execute("ALTER TABLE entry_origins ADD COLUMN unknown_webex INTEGER")
                 db.execute(
                     "UPDATE entry_origins SET unknown_webex=? WHERE unknown_at IS NOT NULL",
-                    (int(self._has_webex()),),
+                    (webex,),
                 )
             for entry in self._load(db)[0].entries:
                 db.execute(
                     "INSERT OR IGNORE INTO entry_origins (name, source_ids, unknown_webex) VALUES (?, '[]', ?)",
-                    (_key(entry.name), int(self._has_webex())),
+                    (_key(entry.name), webex),
                 )
         with self._path.open("rb") as file:
             os.fchmod(file.fileno(), 0o600)

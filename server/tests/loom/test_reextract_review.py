@@ -99,7 +99,7 @@ def test_external_reference_skips_entire_source_preserving_open_requests(
 
 
 def test_automatic_alias_on_existing_wiki_entry_is_not_human_edit(tmp_path):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_from_pages([Page("Weaver", "topic")])
     entry = context.add_alias("Weaver", "위버 작업", human_edited=False)
     assert not entry.human_edited
@@ -110,7 +110,7 @@ def test_automatic_alias_on_existing_wiki_entry_is_not_human_edit(tmp_path):
 
 def test_junk_tag_resolving_to_generated_wiki_entry_is_dropped(database, tmp_path):
     seed(tmp_path)
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_from_pages([Page("TODO", "topic"), Page("확인", "topic")])
     report = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm())
     assert report.sources[0].new[0].tags == ["Weaver", "업무 운영"]
@@ -242,7 +242,7 @@ def test_bootstrap_caps_and_unrelated_notes_not_in_dictionary(database, tmp_path
         outbox=ActionOutbox(database),
         spinner=SpinnerResults(database),
     )
-    context = ContextDictionary(tmp_path / "state")
+    context = ContextDictionary(tmp_path / "state", archive=None)
     assert not context.resolve("비밀")
     assert len(context.list_entries()) == 2  # used entity plus one broad area
 
@@ -254,7 +254,7 @@ def test_saved_plan_rejects_changed_inputs_before_any_write(database, tmp_path, 
     seed(tmp_path)
     report = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm())
     if change == "dictionary":
-        ContextDictionary(tmp_path).add_entry("사람이 추가", "person")
+        ContextDictionary(tmp_path, archive=None).add_entry("사람이 추가", "person")
     elif change == "summary":
         with sqlite3.connect(tmp_path / "summary.sqlite3") as db:
             db.execute("UPDATE packages SET script='changed'")
@@ -275,7 +275,7 @@ def test_existing_entry_alias_preview_equals_apply(database, tmp_path):
     from weaver.loom.reextract import apply_report
 
     seed(tmp_path)
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_from_pages([Page("Weaver", "topic")])
     report = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm())
     assert report.sources[0].additions[0].aliases == ["위버 작업"]
@@ -285,7 +285,7 @@ def test_existing_entry_alias_preview_equals_apply(database, tmp_path):
         outbox=ActionOutbox(database),
         spinner=SpinnerResults(database),
     )
-    actual = ContextDictionary(tmp_path).resolve("위버 작업")
+    actual = ContextDictionary(tmp_path, archive=None).resolve("위버 작업")
     assert actual.name == report.sources[0].new[0].tags[0] and not actual.human_edited
 
 
@@ -487,7 +487,7 @@ def test_corrupt_latest_package_never_falls_back_to_old_revision(database, tmp_p
     from weaver.schema import Verdict
 
     seed(tmp_path)
-    state = SummaryState(tmp_path)
+    state = SummaryState(tmp_path, spinner=None)
     package, script = state.load_package("pkg", 1)
     second = package.model_copy(update={"revision": 2})
     state.save_package(second, script)

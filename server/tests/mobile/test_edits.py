@@ -11,7 +11,7 @@ DICT = "/mobile/v1/edits/dictionary"
 
 
 def seed(h):
-    dictionary = ContextDictionary(h.config.state_root)
+    dictionary = ContextDictionary(h.config.state_root, archive=None)
     dictionary.add_entry("Alpha", "project", ("A",))
     dictionary.add_entry("Beta", "person")
     dictionary.add_entry("Gamma", "person")

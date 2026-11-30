@@ -333,7 +333,7 @@ def test_reextract_survives_broken_wiki_metadata(database, tmp_path, monkeypatch
     from .loom.test_reextract import SOURCE, FakeLlm, seed
 
     state = tmp_path / "state"
-    ContextDictionary(state)
+    ContextDictionary(state, archive=None)
     wiki = tmp_path / "wiki"
     wiki.mkdir()
     seed(state)
@@ -615,7 +615,7 @@ def test_web_human_edits_after_webex_do_not_close_first_webex_summary(
         MergeEdit(entry="사람 이름", target="병합 대상"),
         archive=ArchiveIndex(database),
     )
-    dictionary = ContextDictionary(config.state_root)
+    dictionary = ContextDictionary(config.state_root, archive=None)
     ids, unknown = dictionary.policy_origins()
     assert HUMAN_DICTIONARY_SOURCE in ids and not unknown
     fresh = archive_webex(database, config, 5, "SPACE_OPEN")

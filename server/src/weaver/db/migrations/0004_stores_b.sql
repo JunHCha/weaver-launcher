@@ -65,6 +65,9 @@ CREATE TABLE spinner_attempt (
     elapsed_seconds double precision
 );
 CREATE INDEX spinner_attempt_source ON spinner_attempt (source_id, version);
+-- Recovery marks attempts left running by a dead owner (SpinnerResults.recover).
+CREATE INDEX spinner_attempt_running ON spinner_attempt (id)
+    WHERE status = 'running';
 
 -- Private Webex lookup (weaver.spinner.webex). body is a serialized
 -- WebexProvenance; space_id/day repeat its fields for the Space-day query.
@@ -98,3 +101,7 @@ CREATE TABLE archive_capture (
     capture_host text
 );
 CREATE INDEX archive_capture_source ON archive_capture (source_id, seq);
+-- The Webex presence check (ArchiveIndex.has_webex_source) on every LLM policy
+-- evaluation; its WHERE matches this predicate.
+CREATE INDEX archive_source_maybe_webex ON archive_source (row_id)
+    WHERE channel = 'webex' OR channel IS NULL;

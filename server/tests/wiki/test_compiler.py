@@ -50,7 +50,7 @@ def test_non_markdown_attachments_never_call_llm_or_create_threads(
     now = [10000.0]
     store = WikiStore(tmp_path / "vault", tmp_path / "wiki", clock=lambda: now[0])
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
 
     class NoCalls(FakeLLM):
         def generate_text(self, task, system, user):
@@ -94,7 +94,7 @@ def test_compile_and_bookmark_failure(tmp_path):
     vault.mkdir()
     store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person")])
     fabric.append([draft()])
     compiler = Compiler(
@@ -138,7 +138,7 @@ def test_human_edit_retry_and_fields(tmp_path):
     vault.mkdir()
     store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     fabric.append([draft()])
 
     context.sync_from_pages([Page("홍길동", "person"), Page("김철수", "person")])
@@ -220,7 +220,7 @@ def test_unsettled_human_edit_is_never_overwritten(tmp_path):
     vault.mkdir()
     store = WikiStore(vault, tmp_path / "wiki", settle_seconds=1800)
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person")])
     fabric.append([draft()])
     compiler = Compiler(
@@ -249,7 +249,7 @@ def test_settled_human_edit_is_used_without_feedback_loop(tmp_path):
     vault.mkdir()
     store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person")])
     fabric.append([draft()])
     compiler = Compiler(
@@ -279,7 +279,7 @@ def test_frontmatter_follows_projected_fields_and_context(tmp_path):
     vault.mkdir()
     store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person", ("별명",))])
     changes = [
         ("deadline", "2025-01-02"),
@@ -331,7 +331,7 @@ def test_edit_uses_shared_rules_dictionary_validation_and_durable_proposals(
     store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda edit: None
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.add_entry("홍길동", "person", ("가명",))
 
     class Llm(FakeLLM):
@@ -430,7 +430,7 @@ def test_field_sentences_state_tag_area_and_no_stem_fallback(tmp_path, caplog):
     assert _field_text("status", None, "보류") == "상태를 보류로 변경"
     store = WikiStore(tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda _: None
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.add_entry("자료", "topic", ("자료별칭",))
     context.add_entry("자료 관리", "area")
     fabric = FabricStore(tmp_path / "fabric.db")
@@ -474,7 +474,7 @@ def test_field_sentences_state_tag_area_and_no_stem_fallback(tmp_path, caplog):
 
 def test_wiki_roles_sync_to_para_kinds(tmp_path):
     store = WikiStore(tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     compiler = Compiler(
         store,
         FabricStore(tmp_path / "fabric.db"),
@@ -537,7 +537,7 @@ def test_wiki_prompt_is_specific_and_counterpart_is_a_tag(tmp_path):
     store = WikiStore(tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda _: None
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.add_entry("자료 관리", "area")
     context.add_entry("김철수", "person", ("김 박사",))
 
@@ -579,7 +579,7 @@ def test_wiki_contract_failure_is_bounded_durable_and_acknowledged_without_threa
     acknowledged = []
     store.acknowledge = acknowledged.append
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
 
     class Bad(FakeLLM):
         calls = 0
@@ -655,7 +655,7 @@ def _tree_edit(tmp_path, default_sphere, existing_tags=None):
     store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda edit: None
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     context.sync_tree("가족", expand("가족", ["가족/집"]))
     seen = {}
@@ -742,7 +742,7 @@ def _proposal_edit(tmp_path, order):
     store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda edit: None
     fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     context.add_entry("김철수", "person")
     fabric.append([draft().model_copy(update={"field": None, "value": None})])

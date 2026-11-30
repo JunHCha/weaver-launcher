@@ -89,7 +89,7 @@ class FakeWiki:
 
 
 def setup(tmp_path):
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.add_entry(AREA, "area")
     fabric = FabricStore(tmp_path / "fabric.sqlite3")
     fabric.append([fact("one", day=5), fact("two")])
@@ -701,7 +701,7 @@ def test_promotion_path_uses_tree_root_and_slug(tmp_path):
     from weaver.context.tree import expand
     from weaver.wiki.promotion import ProjectPromotion
 
-    context = ContextDictionary(tmp_path / "context")
+    context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_tree("집", expand("집", ["집/생활/집수리"]))
     fabric = FabricStore(tmp_path / "fabric.sqlite3")
     fabric.append(

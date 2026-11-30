@@ -332,7 +332,7 @@ def test_summary_polish_and_resummary_keep_source_lineage(tmp_path):
     state = tmp_path / "state"
     drafts = SummaryDrafts(
         checked,
-        ContextDictionary(state),
+        ContextDictionary(state, archive=None),
         tmp_path / "proposals",
         state_root=state,
         revision_threshold=1,
@@ -380,7 +380,7 @@ def test_reextract_bootstrap_and_approval_keep_original_source(database, tmp_pat
     from .loom.test_reextract import SOURCE, FakeLlm, seed
 
     state = tmp_path / "state"
-    ContextDictionary(state)
+    ContextDictionary(state, archive=None)
     wiki = tmp_path / "wiki"
     wiki.mkdir()
     seed(state)
@@ -635,7 +635,7 @@ def test_loom_approval_blocks_then_resumes_through_the_real_policy(database, tmp
     from .loom.test_reextract import SOURCE, FakeLlm, seed
 
     state = tmp_path / "state"
-    ContextDictionary(state)
+    ContextDictionary(state, archive=None)
     wiki = tmp_path / "wiki"
     wiki.mkdir()
     seed(state)

@@ -89,7 +89,7 @@ def test_store_is_private_and_persists(tmp_path):
 
 
 def test_nearest_parent_walks_up_to_an_existing_tree_node(tmp_path):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(tmp_path, archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     snapshot = context.snapshot()
     assert nearest_parent(snapshot, "회사/infra/storage/nas") == "회사/infra"

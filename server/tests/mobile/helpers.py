@@ -113,7 +113,7 @@ class Harness:
         self.whois = FakeWhois()
         self.store = MobileStore(self.database)
         self.archive = ArchiveStore.from_config(self.database, self.config)
-        self.summary = SummaryState(self.config.state_root)
+        self.summary = SummaryState(self.config.state_root, spinner=None)
         self.fabric = FabricStore.from_config(self.config)
         self.outbox = ActionOutbox(self.database)
         self.actions = ActionCourier(
