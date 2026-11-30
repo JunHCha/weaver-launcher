@@ -175,6 +175,7 @@ def test_wiki_state_and_reference_search_are_kept(database, database_url, legacy
         pages.delivered("rev_2") is False
         and pages.has_edit("pages/project.md") is False
     )
+    assert pages.version()[1] > 0  # phone page-hint cache keys still move
     assert CompilerState(database, "wiki-compiler").bookmark() == 12
     assert CompilerState(database, "wiki-documents").bookmark() == 5
     [hit] = find_references(database, [], "펌웨어 업데이트")
@@ -241,9 +242,25 @@ def test_entries_without_origin_follow_the_old_backfill(
     assert any_unknown is unknown
     assert [e.name for e in dictionary.snapshot().list_entries()] == [
         "Alpha",
+        "Router",
         "Zeta",
         "회사",
     ]
+    zeta = dictionary.resolve("Zeta")
+    assert zeta.aliases == ("제타",) and zeta.human_edited and zeta.promoted
+    assert dictionary.resolve("공유기").name == "Router"
+    assert dictionary.dismissed_pairs() == [("alpha", "zeta")]
+
+
+def test_entries_of_an_unbound_dictionary_count_as_possibly_webex(
+    database, database_url, tmp_path
+):
+    # No archive binding was ever recorded: unknown lineage is not evidence of
+    # a non-Webex write, even when the archive has no Webex Source.
+    legacy = LegacyServer(tmp_path, webex=False, bound=False).build()
+    assert run(database_url, legacy)[0] == 0
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
+    assert dictionary.policy_origins()[1] is True
 
 
 def test_older_files_get_the_old_upgrade_defaults(database, database_url, legacy):
@@ -481,12 +498,35 @@ def test_a_verification_difference_rolls_everything_back(database_url, legacy):
     assert "rolled back" in output
 
 
+def database_state(database_url):
+    """Everything a dry run could leave behind, including sequences (which
+    never roll back) and rows the stores and migrations pre-create."""
+    with psycopg.connect(database_url, row_factory=dict_row) as conn:
+        sequences = {
+            row["name"]: conn.execute(
+                f"SELECT last_value, is_called FROM {row['name']}"
+            ).fetchone()
+            for row in conn.execute(
+                "SELECT format('%I.%I', schemaname, sequencename) AS name"
+                " FROM pg_sequences"
+            ).fetchall()
+        }
+        return (
+            written_rows(database_url),
+            sequences,
+            conn.execute("SELECT * FROM mobile_meta ORDER BY key").fetchall(),
+            conn.execute("SELECT * FROM reference_stats").fetchall(),
+            conn.execute("SELECT * FROM context_revision").fetchall(),
+        )
+
+
 def test_dry_run_verifies_and_writes_nothing(database_url, legacy):
-    before = {path: digest(path) for path in legacy.files()}
+    files = {path: digest(path) for path in legacy.files()}
+    before = database_state(database_url)
     code, output = run(database_url, legacy, dry_run=True)
     assert code == 0 and "Dry run" in output
-    assert written_rows(database_url) == {}
-    assert {path: digest(path) for path in legacy.files()} == before
+    assert database_state(database_url) == before
+    assert {path: digest(path) for path in legacy.files()} == files
 
 
 def test_server_start_guard_passes_only_after_import(database_url, legacy):
@@ -500,3 +540,259 @@ def test_server_start_guard_passes_only_after_import(database_url, legacy):
     assert run(database_url, legacy)[0] == 0
     with open_database(settings) as database:
         assert isinstance(database, Database)
+
+
+def test_every_mapped_table_is_exercised_by_this_fixture(
+    database, database_url, legacy
+):
+    from weaver.db.import_tables import TABLES
+
+    assert run(database_url, legacy)[0] == 0
+    empty = []
+    with database.connection() as conn:
+        for spec in TABLES:
+            scope = spec.fixed.get("scope")
+            query = f"SELECT count(*) AS n FROM {spec.new}" + (
+                " WHERE scope = %s" if scope else ""
+            )
+            if not conn.execute(query, (scope,) if scope else ()).fetchone()["n"]:
+                empty.append(f"{spec.label} -> {spec.new}")
+    assert empty == []
+
+
+def test_an_approved_thread_reapplied_after_import_keeps_its_seq(
+    database, database_url, databases, legacy, tmp_path
+):
+    from datetime import timedelta
+
+    from weaver.schema import ThreadDraft
+
+    def draft(key: str, day: int) -> ThreadDraft:
+        at = datetime(2026, 11, day, tzinfo=UTC)
+        return ThreadDraft.model_validate(
+            dict(
+                thread_id=key,
+                kind="기록",
+                content="회의 내용 정리",
+                occurred_at=at,
+                recorded_at=at + timedelta(hours=1),
+                tags=["홍길동"],
+                field=None,
+                value=None,
+                source_id=SHARE_SOURCE,
+                actor="human",
+                direction=None,
+                resolves=None,
+                retracts=None,
+                correction=None,
+            )
+        )
+
+    drafts = [draft("thr_first", 1), draft("thr_second", 2)]
+    # The old server wrote these payloads; the same code writes them today.
+    old = FabricStore(databases(tmp_path / "old-server"))
+    old.append(drafts)
+    (legacy.state / "fabric.sqlite3").unlink()
+    legacy.write(
+        "fabric.sqlite3",
+        {
+            "threads": [
+                {"seq": seq, "thread_id": t.thread_id, "payload": payload}
+                for (seq, payload), t in zip(old.payloads(), drafts, strict=True)
+            ],
+            "fabric_meta": [{"key": "epoch", "value": "fab_legacy"}],
+        },
+    )
+    assert run(database_url, legacy)[0] == 0
+    fabric = FabricStore(database)
+    assert [t.seq for t in fabric.append([drafts[1]])] == [2]
+    assert fabric.head() == 2
+
+
+def test_a_wal_mode_file_closed_cleanly_is_imported(database, database_url, legacy):
+    (legacy.state / "proposals.sqlite3").unlink()
+    legacy.write(
+        "proposals.sqlite3",
+        {
+            "location_proposals": [
+                {
+                    "fingerprint": "fp",
+                    "proposal_id": "prop_wal",
+                    "status": "accepted",
+                    "updated_at": "2026-11-30T00:00:00+00:00",
+                    "payload": "{}",
+                }
+            ]
+        },
+        wal=True,
+    )
+    assert not (legacy.state / "proposals.sqlite3-wal").exists()
+    code, output = run(database_url, legacy)
+    assert code == 0, output
+    with database.connection() as conn:
+        row = conn.execute(
+            "SELECT proposal_id, status FROM proposal_location"
+        ).fetchone()
+    assert (row["proposal_id"], row["status"]) == ("prop_wal", "accepted")
+
+
+def test_refuses_an_archive_root_without_the_old_index(database_url, legacy, tmp_path):
+    wrong = tmp_path / "elsewhere"
+    wrong.mkdir()
+    lines: list[str] = []
+    code = import_sqlite(
+        database_url, legacy.state, wrong, echo=lines.append, clock=lambda: NOW
+    )
+    output = "\n".join(lines)
+    assert code == 1
+    assert "old state is incomplete, missing index.sqlite3" in output
+    assert written_rows(database_url) == {}
+
+
+def test_refuses_a_dictionary_bound_to_another_archive(database_url, legacy, tmp_path):
+    other = tmp_path / "other-archive"
+    other.mkdir()
+    (legacy.archive / "index.sqlite3").rename(other / "index.sqlite3")
+    lines: list[str] = []
+    code = import_sqlite(
+        database_url, legacy.state, other, echo=lines.append, clock=lambda: NOW
+    )
+    assert code == 1
+    assert "bound to another archive than archive_root" in "\n".join(lines)
+    assert written_rows(database_url) == {}
+
+
+@pytest.mark.parametrize(
+    "name", ["fabric.sqlite3", "summary.sqlite3", "mobile.sqlite3"]
+)
+def test_refuses_old_state_missing_a_core_file(database_url, legacy, name):
+    (legacy.state / name).unlink()
+    output = assert_refused(
+        database_url, legacy, f"old state is incomplete, missing {name}"
+    )
+    assert str(legacy.state / name) in output
+
+
+def test_refuses_when_no_old_state_is_found(database_url, tmp_path):
+    empty = LegacyServer(tmp_path)
+    assert_refused(database_url, empty, "no old state found")
+
+
+def test_refuses_while_an_old_listener_answers(database_url, legacy):
+    import socket
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        lines: list[str] = []
+        code = import_sqlite(
+            database_url,
+            legacy.state,
+            legacy.archive,
+            echo=lines.append,
+            probes=[("127.0.0.1", port)],
+        )
+    assert code == 1
+    assert f"listens on port {port}" in "\n".join(lines)
+    assert written_rows(database_url) == {}
+
+
+def test_an_old_process_writing_during_the_import_rolls_it_back(database_url, legacy):
+    before = database_state(database_url)
+    mobile = legacy.state / "mobile.sqlite3"
+
+    def clock():
+        # An old `mobile serve` commits while the import is in its transaction.
+        with mobile.open("ab") as file:
+            file.write(b"\0")
+        return NOW
+
+    lines: list[str] = []
+    code = import_sqlite(
+        database_url, legacy.state, legacy.archive, echo=lines.append, clock=clock
+    )
+    assert code == 1
+    assert (
+        f"old files changed during the import (an old process is running): {mobile}"
+        in "\n".join(lines)
+    )
+    assert database_state(database_url) == before
+
+
+def test_a_store_level_difference_rolls_everything_back(database_url, legacy):
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        conn.execute(
+            "CREATE FUNCTION new_epoch() RETURNS trigger LANGUAGE plpgsql AS"
+            " $$ BEGIN NEW.value := 'fab_other'; RETURN NEW; END $$"
+        )
+        conn.execute(
+            "CREATE TRIGGER new_epoch BEFORE INSERT ON fabric_meta"
+            " FOR EACH ROW EXECUTE FUNCTION new_epoch()"
+        )
+    output = assert_refused(database_url, legacy, "Fabric: epoch differs")
+    assert "rolled back" in output
+
+
+def test_refusal_lists_every_rejected_row(database_url, legacy):
+    (legacy.state / "summary.sqlite3").unlink()
+    legacy.write(
+        "summary.sqlite3",
+        {
+            "reviews": [
+                {
+                    "id": p,
+                    "revision": 1,
+                    "verdict": "{}",
+                    "prepared": "{}",
+                    "stage": stage,
+                }
+                for p, stage in (("a", "APPLYING"), ("b", "APPLIED"), ("c", "DONE"))
+            ]
+        },
+    )
+    output = assert_refused(database_url, legacy, "(2 problem(s))")
+    assert "summary.sqlite3:reviews rowid=1: stage is outside" in output
+    assert "summary.sqlite3:reviews rowid=3: stage is outside" in output
+    assert "rowid=2" not in output
+
+
+def test_feed_seqs_also_stay_above_the_recorded_feed_floor(
+    database, database_url, legacy
+):
+    mobile_file = legacy.state / "mobile.sqlite3"
+    mobile_file.unlink()
+    legacy.write(
+        "mobile.sqlite3",
+        {
+            "meta": [
+                {"key": "server_id", "value": "srv_legacy"},
+                {"key": "feed_epoch", "value": "ep_legacy"},
+                {"key": "feed_floor", "value": "900"},
+            ]
+        },
+        sequences={},
+    )
+    assert run(database_url, legacy)[0] == 0
+    mobile = MobileStore(database)
+    assert mobile.feed_head() == 900
+    mobile.feed_record([FeedItem(0, "review", "pkg_new", 1, "upsert", "d", "{}")])
+    assert mobile.feed_head() == 901
+
+
+def test_a_write_failure_names_the_table_and_row(database_url, legacy):
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        conn.execute(
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS"
+            " $$ BEGIN IF NEW.alert_id = 'alr_2' THEN RAISE EXCEPTION 'no';"
+            " END IF; RETURN NEW; END $$"
+        )
+        conn.execute(
+            "CREATE TRIGGER refuse BEFORE INSERT ON alert_log"
+            " FOR EACH ROW EXECUTE FUNCTION refuse()"
+        )
+    assert_refused(
+        database_url,
+        legacy,
+        "alerts.sqlite3:alert_log -> alert_log rowid=2: write failed (RaiseException)",
+    )

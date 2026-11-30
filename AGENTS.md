@@ -84,16 +84,22 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   from SQLite's `sqlite_sequence` (above all `mobile_feed.seq`, the phone cursor);
   upsert `mobile_meta` over the values `MobileStore` created; check old rows
   against new CHECK constraints first.
-- Switching a server over (once, ADR-054): stop every old process (`run`,
-  `mobile serve`, `web`), then `weaver db migrate`, then
+- Switching a server over (once, ADR-054): unload or stop the launchd jobs and
+  confirm `run`, `mobile serve` and `web` have all exited (old `mobile serve`
+  and `web` do not hold `weaver.lock`), then `weaver db migrate`, then
   `weaver db import-sqlite --dry-run` (verifies in a transaction and rolls back),
-  then `weaver db import-sqlite`. It reads `state_root`/`archive_root` read-only,
-  refuses leftover `-wal`/`-journal` files, a held `weaver.lock`, non-empty
-  targets, an earlier import, unfinished re-extraction plans and rows the new
-  constraints reject, and commits only after every table and the stores read
-  back equal. Keep the old files: they are the rollback (with the old release).
-  Table mapping: `weaver.db.import_tables`; a rehearsal needs only a config
-  whose roots point at copies and a database URL.
+  then `weaver db import-sqlite`. It reads `state_root`/`archive_root` read-only
+  and refuses: leftover `-wal`/`-journal` files, a held `weaver.lock`, an old
+  listener still answering (`[mobile]` port, web `--web-port`, default 8765),
+  missing core files (fabric, context, summary, mobile, archive index), a
+  dictionary bound to another archive, non-empty targets, an earlier import,
+  unfinished re-extraction plans and rows the new constraints reject. It locks
+  every target table, commits only after every table and the stores read back
+  equal to values read straight from the old files and the old files are
+  unchanged, and sets identity sequences only then. Keep the old files: they
+  are the rollback (with the old release). Table mapping:
+  `weaver.db.import_tables`; a rehearsal needs only a config whose roots point
+  at copies and a database URL.
 - Each process opens one pool: CLIs use `weaver.db.cli.open_database(settings)`
   (refuses missing config, unreachable servers, mismatched schemas and unimported
   SQLite state without printing the URL) and pass the `Database` down. Tests use

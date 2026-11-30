@@ -165,11 +165,18 @@ def import_sqlite_command(
             "--dry-run", help="Copy and verify in a transaction, then roll it back."
         ),
     ] = False,
+    web_port: Annotated[
+        int,
+        typer.Option(
+            "--web-port", min=1, max=65535, help="Port the old `web` UI used."
+        ),
+    ] = 8765,
 ) -> None:
     """Import the old per-file SQLite state once (server stopped).
 
     Reads state_root and archive_root read-only, writes every area in one
     transaction and commits only after the rows and the stores' reads match.
+    Refuses while an old listener (phone API, web UI) still answers.
     """
     from weaver.app import _load
     from weaver.db.importer import import_sqlite
@@ -182,6 +189,24 @@ def import_sqlite_command(
         settings.archive_root,
         dry_run=dry_run,
         echo=typer.echo,
+        probes=old_listeners(settings, web_port),
     )
     if code:
         raise typer.Exit(code=code)
+
+
+def _probe_host(bind: str) -> str:
+    """Connect to a wildcard listener over loopback, else to its address."""
+    if bind in ("", "0.0.0.0"):
+        return "127.0.0.1"
+    if bind == "::":
+        return "::1"
+    return bind
+
+
+def old_listeners(settings: "ServerConfig", web_port: int) -> list[tuple[str, int]]:
+    """Where the old state-writing servers listened: phone API and web UI."""
+    probes = [("127.0.0.1", web_port)]
+    if settings.mobile.bind is not None:
+        probes.append((_probe_host(settings.mobile.bind), settings.mobile.port))
+    return probes

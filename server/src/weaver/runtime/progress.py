@@ -209,6 +209,14 @@ class PipelineJournal(Store):
         if item.wiki_edit is None:
             raise ValueError("expected Wiki edit observation")
         with self._write() as conn:
+            # Like receive(): stay above a discarded or imported revision, or
+            # phones keep their older copy.
+            floor = conn.execute(
+                "SELECT revision FROM pipeline_revision_floor WHERE source_id=%s",
+                (item.source_id,),
+            ).fetchone()
+            if floor is not None and item.revision <= floor["revision"]:
+                item = item.model_copy(update={"revision": floor["revision"] + 1})
             conn.execute(
                 "INSERT INTO pipeline_item (source_id, payload) VALUES (%s, %s)"
                 " ON CONFLICT DO NOTHING",

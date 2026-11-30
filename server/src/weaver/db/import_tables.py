@@ -58,6 +58,7 @@ class Legacy:
 
 
 Derive = Callable[[dict[str, Any], Legacy], dict[str, Any]]
+Counter = Callable[[sqlite3.Connection, set[str]], int]
 Loader = Callable[[sqlite3.Connection], tuple[list[dict[str, Any]], list[str]]]
 
 
@@ -91,6 +92,13 @@ class TableSpec:
     references: tuple[str, str, str] | None = None
     #: Whether a legacy-import marker is written for this area.
     marked: bool = True
+    #: Old row count after the filter, counted straight from the old file
+    #: (default: every row of ``old``); compared with the imported count.
+    count: Counter | None = None
+    #: Placeholders written instead of column defaults backed by a sequence
+    #: (sequences never roll back); the real run sets ``DEFAULT`` only after
+    #: verification, so a dry run or a failure leaves the sequence untouched.
+    deferred_defaults: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def file_name(self) -> str:
@@ -260,6 +268,33 @@ def _origin_flag(row: dict[str, Any], legacy: Legacy) -> dict[str, Any]:
 
 def _done_or_failed(row: dict[str, Any]) -> bool:
     return row["status"] in ("done", "failed")
+
+
+def _count_final(conn: sqlite3.Connection, tables: set[str]) -> int:
+    if "sources" not in tables:
+        return 0
+    return int(
+        conn.execute(
+            "SELECT count(*) FROM sources WHERE status IN ('done', 'failed')"
+        ).fetchone()[0]
+    )
+
+
+def _count_floors(conn: sqlite3.Connection, tables: set[str]) -> int:
+    parts = []
+    if "revision_floors" in tables:
+        parts.append(
+            "SELECT source_id FROM revision_floors WHERE typeof(revision)='integer'"
+        )
+    if "items" in tables:
+        parts.append(
+            "SELECT source_id FROM items WHERE json_valid(payload)"
+            " AND json_type(payload, '$.revision')='integer'"
+        )
+    if not parts:
+        return 0
+    query = " UNION ".join(parts)
+    return int(conn.execute(f"SELECT count(*) FROM ({query})").fetchone()[0])
 
 
 # --- the mapping ------------------------------------------------------------
@@ -655,6 +690,7 @@ TABLES: tuple[TableSpec, ...] = (
         keep=_done_or_failed,
         keep_rule="status not done/failed (rebuilt by the loop)",
         marked=False,
+        count=_count_final,
     ),
     # pipeline.sqlite3: revision floors only (ADR-054 supplement)
     TableSpec(
@@ -666,6 +702,7 @@ TABLES: tuple[TableSpec, ...] = (
         file="pipeline.sqlite3",
         loader=_revision_floors,
         marked=False,
+        count=_count_floors,
     ),
     # wiki.sqlite3
     TableSpec(
@@ -685,6 +722,7 @@ TABLES: tuple[TableSpec, ...] = (
             real("mtime", nullable=True),
         ),
         ("path",),
+        deferred_defaults={"version": 0},
     ),
     TableSpec(
         "wiki",
@@ -1134,6 +1172,17 @@ USER_VERSIONS: Mapping[str, frozenset[int]] = {
     # store's upgrade did).
     "index.sqlite3": frozenset({1, 2}),
 }
+
+#: Areas every old server has: when some of these files are missing, the
+#: configured roots are wrong (or the copy is incomplete) and the import
+#: refuses instead of moving part of the state.
+CORE_FILES = (
+    "fabric.sqlite3",
+    "context.sqlite3",
+    "summary.sqlite3",
+    "mobile.sqlite3",
+    "index.sqlite3",
+)
 
 #: Files read only to refuse unsafe states, never imported.
 CHECKED_ONLY = ("reextract.sqlite3",)

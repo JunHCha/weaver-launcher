@@ -29,12 +29,21 @@ def legacy_file(
     schema: str | None = None,
     sequences: Mapping[str, int] = NO_SEQUENCES,
     user_version: int | None = None,
+    extra_schema: str = "",
+    wal: bool = False,
 ) -> Path:
-    """Create ``path`` with its live schema (``schema`` overrides) and rows."""
+    """Create ``path`` with its live schema (``schema`` overrides) and rows.
+
+    ``extra_schema`` adds tables old releases created on first use; ``wal``
+    leaves the file in WAL mode (checkpointed on close, as a clean shutdown).
+    """
     script = schema or (SCHEMAS / path.name.replace(".sqlite3", ".sql")).read_text()
+    script += extra_schema
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     try:
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(script)
         for table, items in rows.items():
             for item in items:
@@ -81,12 +90,24 @@ WEBEX_SHA = "b" * 64
 SHARE_SHA = "c" * 64
 PAGE_MTIME = 1764500000.123456789
 PAGE_BYTES = "# 프로젝트\r\n\n본문 줄\n".encode()
+#: The Compiler tables both wiki-compiler and wiki-documents files hold.
+COMPILER_ROWS: Rows = {
+    "edits": [{"rev": "r1", "drafts": "[]"}],
+    "edit_failures": [{"rev": "r1", "attempts": 2}],
+    "edit_entries": [{"rev": "r1", "entries": "[]"}],
+    "edit_proposals": [{"rev": "r1", "payload": "{}"}],
+    "edit_hunks": [
+        {"rev": "r1", "hunk": 0, "path": "p.md", "classification": "c", "payload": "{}"}
+    ],
+    "compiled_pages": [{"path": "p.md", "fingerprint": "f", "hash": "h"}],
+    "generations": [{"path": "g.md", "fingerprint": "f", "result": "{}"}],
+}
 
 
 class LegacyServer:
     """A complete old server layout under ``root`` (state/, archive/, vault/)."""
 
-    def __init__(self, root: Path, *, webex: bool = True) -> None:
+    def __init__(self, root: Path, *, webex: bool = True, bound: bool = True) -> None:
         self.root = root
         self.state = root / "state"
         self.archive = root / "archive"
@@ -100,6 +121,7 @@ class LegacyServer:
         ):
             directory.mkdir(parents=True, exist_ok=True)
         self.webex = webex
+        self.bound = bound
 
     def files(self) -> list[Path]:
         return sorted([*self.state.glob("*.sqlite3"), *self.archive.glob("*.sqlite3")])
@@ -121,7 +143,7 @@ class LegacyServer:
         root = self.archive if name == "index.sqlite3" else self.state
         return legacy_file(root / name, rows, **options)
 
-    def build(self) -> "LegacyServer":
+    def build(self) -> "LegacyServer":  # noqa: C901 - one row per old table
         """Every area with a few rows whose expected values tests spell out."""
         state = self
         state.write(
@@ -133,12 +155,36 @@ class LegacyServer:
                     {"seq": 3, "thread_id": "thr_c", "payload": '{"n":3}'},
                 ],
                 "fabric_meta": [{"key": "epoch", "value": "fab_legacy"}],
+                "web_tag_corrections": [{"thread_id": "thr_b"}],
             },
+            extra_schema=(
+                "CREATE TABLE web_tag_corrections (thread_id TEXT PRIMARY KEY);"
+            ),
         )
         state.write(
             "context.sqlite3",
             {
                 "tree_nodes": [{"name": "회사", "kind": "area", "sphere": "work"}],
+                "wiki": [{"name": "Router", "kind": "project", "summary": "s"}],
+                "wiki_alias": [{"name": "Router", "alias": "공유기"}],
+                "edited": [
+                    {
+                        "name": "zeta",
+                        "payload": json.dumps(
+                            {
+                                "name": "Zeta",
+                                "aliases": ["제타"],
+                                "kind": "project",
+                                "human_edited": True,
+                                "source": "learn",
+                            }
+                        ),
+                    }
+                ],
+                "project_lifecycle": [
+                    {"name": "zeta", "promoted": 1, "archived": 0, "reverted": 0}
+                ],
+                "dismissed_tag_pairs": [{"a": "alpha", "b": "zeta"}],
                 # rowid order (Zeta first) is the learned-entry fallback order.
                 "learned": [
                     {"name": "Zeta", "kind": "project"},
@@ -151,10 +197,25 @@ class LegacyServer:
                         "source_ids": json.dumps([SHARE_SOURCE]),
                         "unknown_at": None,
                         "unknown_webex": 0,
-                    }
+                    },
+                    # An unknown write recorded before the Webex flag existed.
+                    {
+                        "name": "router",
+                        "source_ids": "[]",
+                        "unknown_at": "2026-10-01T00:00:00+00:00",
+                        "unknown_webex": None,
+                    },
                 ],
-                "origin_config": [{"key": "archive", "value": "/old/archive"}],
+                "origin_config": (
+                    [{"key": "archive", "value": str(self.archive.resolve())}]
+                    if self.bound
+                    else []
+                ),
             },
+            extra_schema=(
+                "CREATE TABLE dismissed_tag_pairs (a TEXT NOT NULL, b TEXT NOT NULL,"
+                " PRIMARY KEY(a,b));"
+            ),
         )
         state.write(
             "llm.sqlite3",
@@ -217,6 +278,7 @@ class LegacyServer:
                     }
                 ],
                 "wiki_alert_seen": [{"alert_id": "alr_2"}],
+                "wiki_alert_events": [{"event_id": "evt_1", "alert_id": "alr_1"}],
             },
         )
         state.write(
@@ -284,6 +346,18 @@ class LegacyServer:
                         "epoch": "ep_legacy",
                         "seq": 5,
                         "updated_at": "2026-11-30T00:00:02.000000+00:00",
+                    }
+                ],
+                "shepherds": [
+                    {"instance_id": "inst_1", "device_id": "dev_1", "transport": "http"}
+                ],
+                "staged": [
+                    {
+                        "capture_id": "cap_staged",
+                        "device_id": "dev_1",
+                        "sha256": "d" * 64,
+                        "size": 3,
+                        "created_at": "2026-11-30T00:00:03.000000+00:00",
                     }
                 ],
                 "transports": [
@@ -463,6 +537,7 @@ class LegacyServer:
                     {"rev": "rev_2", "payload": "{}"},
                     {"rev": "rev_1", "payload": "{}"},
                 ],
+                "human_edits": [{"rev": "rev_h", "payload": "{}"}],
                 "binding": [{"vault": str(self.vault.resolve()), "folder": "Weaver"}],
             },
         )
@@ -484,6 +559,13 @@ class LegacyServer:
                 ],
                 "wiki_promotions": [{"name": "Zeta", "payload": "{}", "rejected": 1}],
                 "wiki_evidence": [{"id": "e1", "counterpart": None}],
+                "section_failures": [{"path": "p.md", "section": "s", "attempts": 1}],
+                "batch_failures": [{"fingerprint": "fp0", "reason": "r"}],
+                "wiki_project_corrections": [
+                    {"thread_id": "thr_a", "name": "Zeta", "payload": "{}"}
+                ],
+                "wiki_project_activity": [{"name": "Zeta", "archive_seq": 4}],
+                **COMPILER_ROWS,
             },
         )
         state.write(
@@ -499,13 +581,18 @@ class LegacyServer:
                         "cautions": "[]",
                     }
                 ],
-                "generations": [{"path": "doc.md", "fingerprint": "f", "result": "{}"}],
+                **COMPILER_ROWS,
+                "dirty": [{"key": "k"}],
+                "doc_failures": [{"fingerprint": "f2", "attempts": 1}],
+                "kept_old": [{"path": "old.md"}],
             },
         )
         state.write(
             "wiki-digest.sqlite3",
             {
                 "bookmark": [{"id": 1, "seq": 9}],
+                "pages": [{"path": "digest.md", "fingerprint": "g"}],
+                "summaries": [{"path": "digest.md", "text": "요약"}],
                 "generations": [
                     {"path": "digest.md", "fingerprint": "g", "result": "{}"}
                 ],
@@ -536,7 +623,8 @@ class LegacyServer:
                         "created_at": "2026-11-30T00:00:00.000000+00:00",
                         "updated_at": "2026-11-30T00:00:00.000000+00:00",
                     }
-                ]
+                ],
+                "changed": [{"page_key": "pk"}],
             },
             sequences={"feedback": 3},
         )
@@ -612,6 +700,10 @@ class LegacyServer:
                     }
                 ],
                 "contacts": [{"id": "pkg_1", "name": "홍길동"}],
+                "superseded": [{"source_id": "src_old", "by_source_id": SHARE_SOURCE}],
+                "pending_projections": [
+                    {"id": "pkg_2", "revision": 1, "package": "{}"}
+                ],
             },
         )
         state.write(

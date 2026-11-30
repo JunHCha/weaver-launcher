@@ -666,3 +666,48 @@ def test_projection_failure_does_not_interrupt_durable_observations(
     PipelineJournal(database, tmp_path / "proposals").publish()
     data = (tmp_path / "proposals/pipeline" / f"{first.source_id}.json").read_bytes()
     assert PipelineItem.model_validate_json(data) == updated
+
+
+def test_wiki_edit_observation_stays_above_a_discarded_or_imported_revision(
+    database,
+):
+    from weaver.runtime.wiki_progress import wiki_edit_source
+
+    journal = PipelineJournal(database, publish_files=False)
+    source_id = wiki_edit_source("pages/운영.md", "rev_base")
+    item = PipelineItem.model_validate(
+        {
+            "schema_version": 2,
+            "revision": 1,
+            "capture_id": None,
+            "source_id": source_id,
+            "package_id": None,
+            "package_revision": None,
+            "source_type": "wiki_edit",
+            "title": "운영",
+            "location": "wiki",
+            "status": "working",
+            "apply_failure_limit": 5,
+            "stage_times": {},
+            "history": ["wiki"],
+            "threads": [],
+            "pages": [],
+            "digest": None,
+            "updated_at": "2026-12-01T00:00:00Z",
+            "wiki_edit": {
+                "path": "pages/운영.md",
+                "base_rev": "rev_base",
+                "new_rev": None,
+                "detected_at": None,
+                "ready_at": None,
+                "state": "settling",
+                "changes": [],
+            },
+        }
+    )
+    journal.receive_wiki_edit(item)
+    journal.update(source_id, location="fabric")
+    assert journal.update(source_id, status="done").revision == 3
+    journal.discard([source_id])
+    # A phone keeps revision 3: the next observation must be newer.
+    assert journal.receive_wiki_edit(item).revision == 4
