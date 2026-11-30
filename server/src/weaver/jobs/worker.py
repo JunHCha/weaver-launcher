@@ -13,9 +13,12 @@ results, follow-up jobs and events are stored atomically::
             uow.publish("source.interpreted", subject_id=job.source_id)
         return commit
 
-Raise ``HoldJob`` to park the job (gate closed), ``PermanentJobError`` to fail
-without retry; any other exception is retried with backoff up to
-``max_attempts``. A heartbeat thread keeps the claim alive while the handler
+Raise ``HoldJob`` to park the job, ``LlmGateClosed`` to park it because the LLM
+gate is closed (it is requeued instead if the gate reopened meanwhile), and
+``PermanentJobError`` to fail without retry; any other exception is retried
+with backoff up to ``max_attempts``. The commit callback may raise the same
+exceptions with the same effect (its writes are rolled back first). Database
+errors in the loop itself are logged and retried after ``poll_interval``. A heartbeat thread keeps the claim alive while the handler
 runs. If the job was reclaimed meanwhile, completing it raises ``LostJob`` and
 the result is rolled back rather than applied twice.
 """
@@ -41,7 +44,11 @@ logger = logging.getLogger(__name__)
 
 
 class HoldJob(Exception):
-    """Park the job until it is resumed (e.g. the LLM gate closed)."""
+    """Park the job until it is resumed."""
+
+
+class LlmGateClosed(HoldJob):
+    """Park the job because the LLM gate is closed (requeued if it reopened)."""
 
 
 class PermanentJobError(Exception):
@@ -97,8 +104,14 @@ class Worker:
         signal.signal(signal.SIGINT, handle)
 
     def run(self) -> None:
+        """Run jobs until ``stop``; a failing database only pauses the loop."""
         while not self._stopping.is_set():
-            if self.run_once() is None:
+            try:
+                ran = self.run_once()
+            except Exception as error:
+                logger.warning("worker loop failed: %s", type(error).__name__)
+                ran = None
+            if ran is None:
                 self._stopping.wait(self.poll_interval)
 
     def run_once(self) -> Job | None:
@@ -121,23 +134,22 @@ class Worker:
         handler = self.handlers[job.kind]
         try:
             commit = handler(job)
-        except HoldJob as hold:
-            reason = str(hold)
-            self._settle(job, lambda jobs: jobs.hold(job.id, self.worker_id, reason))
-            return
-        except PermanentJobError as error:
-            self._fail(job, error, retry=False)
-            return
-        except Exception as error:
-            self._fail(job, error, retry=True)
-            return
-        try:
             with self.database.uow() as uow:
                 if commit is not None:
                     commit(uow)
                 uow.jobs.complete(job.id, self.worker_id)
         except LostJob:
             logger.warning("job %d was reclaimed; result discarded", job.id)
+        except LlmGateClosed as hold:
+            reason = str(hold)
+            self._settle(
+                job, lambda jobs: jobs.hold_for_gate(job.id, self.worker_id, reason)
+            )
+        except HoldJob as hold:
+            reason = str(hold)
+            self._settle(job, lambda jobs: jobs.hold(job.id, self.worker_id, reason))
+        except PermanentJobError as error:
+            self._fail(job, error, retry=False)
         except Exception as error:
             self._fail(job, error, retry=True)
 

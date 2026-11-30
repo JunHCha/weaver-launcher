@@ -12,6 +12,11 @@ Server binaries are looked up in ``WEAVER_TEST_PG_BINDIR``, then Homebrew's
 ``postgresql@17``, then ``PATH``, then ``pg_config --bindir``, then
 ``/usr/lib/postgresql/*/bin`` (newest first). A missing
 installation is a test failure with instructions, never a silent skip.
+
+Each cluster directory records the pytest process that owns it. A session
+killed before its finalizers ran (SIGTERM, SIGKILL) leaves its cluster behind;
+the next session stops every ``wpg-*`` cluster whose owner is gone and removes
+its directory before starting its own.
 """
 
 import atexit
@@ -20,6 +25,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -39,8 +45,59 @@ MISSING = (
 )
 
 
+PREFIX = "wpg-"
+OWNER_FILE = "owner.pid"
+# A directory without an owner file is only stale once its creator had time to
+# write one.
+UNOWNED_GRACE_SECONDS = 600
+
+
 class PostgresUnavailable(RuntimeError):
     pass
+
+
+def _stop_command(bindir: Path, data: Path) -> list[str]:
+    return [str(bindir / "pg_ctl"), "-D", str(data), "-m", "immediate", "-w", "stop"]
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _is_stale(workdir: Path) -> bool:
+    owner = workdir / OWNER_FILE
+    try:
+        return not _alive(int(owner.read_text().strip()))
+    except FileNotFoundError:
+        try:
+            age = time.time() - workdir.stat().st_mtime
+        except FileNotFoundError:
+            return False
+        return age > UNOWNED_GRACE_SECONDS
+    except ValueError:
+        return True
+
+
+def remove_stale_clusters(bindir: Path, root: Path | None = None) -> list[Path]:
+    """Stop and delete clusters left by test sessions that no longer run."""
+    removed: list[Path] = []
+    for workdir in sorted(Path(root or tempfile.gettempdir()).glob(PREFIX + "*")):
+        if not workdir.is_dir() or not _is_stale(workdir):
+            continue
+        data = workdir / "data"
+        if (data / "postmaster.pid").exists():
+            subprocess.run(
+                _stop_command(bindir, data), capture_output=True, check=False
+            )
+        shutil.rmtree(workdir, ignore_errors=True)
+        removed.append(workdir)
+    return removed
 
 
 def find_bindir() -> Path | None:
@@ -137,8 +194,10 @@ def start_server() -> PostgresServer:
     bindir = find_bindir()
     if bindir is None:
         raise PostgresUnavailable(MISSING)
+    remove_stale_clusters(bindir)
     # Short path: Unix socket paths are limited to ~100 bytes on macOS.
-    workdir = Path(tempfile.mkdtemp(prefix="wpg-"))
+    workdir = Path(tempfile.mkdtemp(prefix=PREFIX))
+    (workdir / OWNER_FILE).write_text(str(os.getpid()))
     data, socket_dir = workdir / "data", workdir / "s"
     socket_dir.mkdir()
     try:
@@ -181,21 +240,18 @@ def start_server() -> PostgresServer:
     except subprocess.CalledProcessError as error:
         log = workdir / "postgres.log"
         detail = log.read_text(errors="replace")[-2000:] if log.exists() else ""
+        # pg_ctl -w may time out while the postmaster keeps running.
+        if (data / "postmaster.pid").exists():
+            subprocess.run(
+                _stop_command(bindir, data), capture_output=True, check=False
+            )
         shutil.rmtree(workdir, ignore_errors=True)
         raise PostgresUnavailable(
             f"temporary PostgreSQL failed to start: {error.stderr!r} {detail}"
         ) from None
     server = PostgresServer(
         admin_url=f"postgresql://postgres@/postgres?host={quote(str(socket_dir), safe='')}",
-        stop_command=[
-            str(bindir / "pg_ctl"),
-            "-D",
-            str(data),
-            "-m",
-            "immediate",
-            "-w",
-            "stop",
-        ],
+        stop_command=_stop_command(bindir, data),
         workdir=workdir,
     )
     # Backstop if the session ends without running fixture finalizers.

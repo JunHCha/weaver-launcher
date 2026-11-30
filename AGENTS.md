@@ -22,10 +22,11 @@ Tests must not access real LLMs or user vaults.
 
 ### PostgreSQL
 
-The server stores data in PostgreSQL 17 (ADR-054; psycopg 3, no ORM). Run the
-database with `docker compose up -d` (only the `postgres` service starts; data in
-the `weaver-postgres-data` volume, port on 127.0.0.1; put a real
-`WEAVER_POSTGRES_PASSWORD` in `.env`, the committed default is for development).
+The server stores data in PostgreSQL 17 (ADR-054; psycopg 3, no ORM). Copy
+`.env.example` to `.env` and set `WEAVER_POSTGRES_PASSWORD` (required, URL-safe
+characters), then run `docker compose up -d` (only the `postgres` service starts;
+data in the `weaver-postgres-data` volume, port on 127.0.0.1). The password is set
+when the volume is created; changing it later needs `ALTER USER` in the database.
 Point the server at it with `[database] url` or `WEAVER_DATABASE_URL`, then apply
 schema changes with `uv run --project server python -m weaver.app db migrate`
 (`db status` lists them). Migrations are `server/src/weaver/db/migrations/NNNN_name.sql`;

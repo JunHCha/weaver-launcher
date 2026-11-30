@@ -4,8 +4,9 @@ A job registered twice under one dedupe key exists once until it finishes. A
 job waits for its ``run_after`` time, is handed to exactly one worker at a time
 (rows another transaction is claiming are skipped, not waited on), and the
 ``llm`` and ``wiki`` lanes run one job at a time across all workers. A failure
-is retried with growing backoff until ``max_attempts`` and then stays failed. A
-held job keeps its attempt and runs again only when resumed. A worker that
+is retried with growing backoff, capped at an hour, until ``max_attempts`` and
+then stays failed. A held job keeps its attempt and runs again only when
+resumed; a job held for the LLM gate is never left held once the gate reopened. A worker that
 stops sending heartbeats loses its job to the queue, and its late result is
 refused.
 """
@@ -17,6 +18,7 @@ import psycopg
 import pytest
 
 from weaver.jobs.queue import JobQueue, LostJob
+from weaver.tracking.llm import LlmGate
 
 
 def enqueue(database, kind="digest.build", **options):
@@ -285,3 +287,88 @@ def test_the_late_result_of_a_reclaimed_job_is_refused(database, db_clock):
 def test_max_attempts_must_allow_at_least_one_run(database):
     with pytest.raises(ValueError, match="max_attempts"):
         enqueue(database, max_attempts=0)
+
+
+def test_the_backoff_stops_growing_at_its_cap(database, db_clock):
+    registered = enqueue(database, max_attempts=10_000)
+    claim(database)
+    with database.connection() as conn:
+        conn.execute("UPDATE job SET attempts = 5000 WHERE id = %s", (registered.id,))
+
+    with database.uow() as uow:
+        failed = uow.jobs.fail(registered.id, "w1", "TimeoutError: model")
+
+    assert failed.run_after == db_clock.now + timedelta(hours=1)
+
+
+def close_gate(database):
+    with database.uow() as uow:
+        LlmGate(uow.conn, uow.clock).close("usage limit")
+
+
+def test_a_job_is_held_for_the_gate_only_while_the_gate_is_closed(database):
+    registered = enqueue(database, lane="llm")
+    claim(database)
+    close_gate(database)
+
+    with database.uow() as uow:
+        held = uow.jobs.hold_for_gate(registered.id, "w1", "usage limit")
+
+    assert (held.state, held.attempts) == ("held", 0)
+
+
+def test_a_gate_hold_after_the_gate_reopened_requeues_the_job(database):
+    registered = enqueue(database, lane="llm")
+    claim(database)
+
+    with database.uow() as uow:
+        requeued = uow.jobs.hold_for_gate(registered.id, "w1", "usage limit")
+
+    assert (requeued.state, requeued.attempts) == ("queued", 0)
+    assert claim(database, worker="w2").id == registered.id
+
+
+def test_a_gate_hold_racing_a_reopen_never_leaves_the_job_held(database):
+    registered = enqueue(database, lane="llm")
+    claim(database)
+    close_gate(database)
+    outcome: list[str] = []
+
+    def hold() -> None:
+        with database.uow() as uow:
+            outcome.append(
+                uow.jobs.hold_for_gate(registered.id, "w1", "usage limit").state
+            )
+
+    with database.uow() as reopening:
+        LlmGate(reopening.conn, reopening.clock).reopen()
+        holder = threading.Thread(target=hold)
+        holder.start()
+        holder.join(timeout=0.3)
+        assert holder.is_alive()  # waits for the reopen to commit
+    holder.join(timeout=10)
+
+    assert outcome == ["queued"]
+    assert job(database, registered.id).state == "queued"
+
+
+def test_a_reopen_racing_a_gate_hold_requeues_the_held_job(database):
+    registered = enqueue(database, lane="llm")
+    claim(database)
+    close_gate(database)
+    resumed: list[int] = []
+
+    def reopen() -> None:
+        with database.uow() as uow:
+            resumed.append(LlmGate(uow.conn, uow.clock).reopen())
+
+    with database.uow() as holding:
+        holding.jobs.hold_for_gate(registered.id, "w1", "usage limit")
+        opener = threading.Thread(target=reopen)
+        opener.start()
+        opener.join(timeout=0.3)
+        assert opener.is_alive()  # waits for the hold to commit
+    opener.join(timeout=10)
+
+    assert resumed == [1]
+    assert job(database, registered.id).state == "queued"

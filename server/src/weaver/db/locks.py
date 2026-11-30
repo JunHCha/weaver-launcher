@@ -9,3 +9,5 @@ MIGRATIONS = 1
 SCHEDULER = 2
 # Lane locks use (LANE_NAMESPACE, hashtext(lane)).
 LANE_NAMESPACE = NAMESPACE + 1
+# Stage-run locks use (STAGE_NAMESPACE, hashtext(source_id)).
+STAGE_NAMESPACE = NAMESPACE + 2

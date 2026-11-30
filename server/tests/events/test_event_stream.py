@@ -1,6 +1,8 @@
 """Subscribers receive every committed event once, in order, and can resume.
 
-Events are numbered in commit order without gaps. A subscriber is woken by
+Events are numbered in commit order without gaps or duplicates, even with
+concurrent writers: a later number never becomes visible before an earlier one
+whose unit has not committed yet. A subscriber is woken by
 ``NOTIFY`` when a Unit of Work commits and never sees events of a rolled-back
 one. A client reconnecting with ``Last-Event-ID: n`` receives exactly the
 events after ``n``; without the header it receives only new events. The SSE
@@ -9,6 +11,8 @@ stream labels every frame with its number and sends keep-alives while idle.
 
 import asyncio
 import json
+import threading
+import time
 from datetime import UTC, datetime
 
 import pytest
@@ -16,7 +20,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from weaver.events.feed import EventFeed
-from weaver.events.outbox import Event
+from weaver.events.outbox import Event, NewEvent, append_events, read_events
 from weaver.events.sse import (
     KEEPALIVE,
     encode_event,
@@ -47,22 +51,93 @@ async def collect(stream, count, *, timeout=10.0):
     return received
 
 
-def test_a_subscriber_is_woken_by_a_commit_made_after_it_started(database):
+def test_a_subscriber_is_woken_by_a_commit_long_before_its_idle_timeout(database):
     async def run():
-        stream = EventFeed(database.url).follow(None, idle_timeout=0.05)
-        # The first idle tick proves the subscription is listening.
-        assert await asyncio.wait_for(anext(stream), 10) is None
-        await asyncio.to_thread(publish, database, "r-1")
-        return await collect(stream, 1)
+        publish(database, "r-1")
+        stream = EventFeed(database.url).follow(0, idle_timeout=30)
+        first = await asyncio.wait_for(anext(stream), 10)
+        # The next read waits on LISTEN; only a NOTIFY can end it before 30s.
+        waiting = asyncio.ensure_future(anext(stream))
+        await asyncio.sleep(0.2)
+        started = time.monotonic()
+        await asyncio.to_thread(publish, database, "r-2")
+        second = await asyncio.wait_for(waiting, 5)
+        elapsed = time.monotonic() - started
+        await stream.aclose()
+        return first, second, elapsed
 
-    [event] = asyncio.run(run())
+    first, second, elapsed = asyncio.run(run())
 
-    assert (event.seq, event.topic, event.subject_id, event.payload) == (
-        1,
+    assert (first.seq, first.subject_id) == (1, "r-1")
+    assert (second.seq, second.topic, second.subject_id, second.payload) == (
+        2,
         "review.approved",
-        "r-1",
-        {"subject": "r-1"},
+        "r-2",
+        {"subject": "r-2"},
     )
+    assert elapsed < 5
+
+
+def test_concurrent_units_publish_gapless_unique_seqs(database):
+    writers = 8
+    barrier = threading.Barrier(writers)
+    errors: list[BaseException] = []
+
+    def write(n: int) -> None:
+        barrier.wait()
+        try:
+            publish(database, f"w{n}-a", f"w{n}-b")
+        except BaseException as error:
+            errors.append(error)
+
+    async def run():
+        stream = EventFeed(database.url).follow(0, idle_timeout=0.05)
+        threads = [threading.Thread(target=write, args=(n,)) for n in range(writers)]
+        for thread in threads:
+            thread.start()
+        received = await collect(stream, writers * 2)
+        for thread in threads:
+            await asyncio.to_thread(thread.join)
+        return received
+
+    received = asyncio.run(run())
+
+    assert errors == []
+    assert [e.seq for e in received] == list(range(1, writers * 2 + 1))
+    # Each unit's two events are adjacent and in publish order.
+    pairs = [
+        (a.subject_id, b.subject_id)
+        for a, b in zip(received[::2], received[1::2], strict=True)
+    ]
+    assert all(a.endswith("-a") and b == a[:-1] + "b" for a, b in pairs)
+
+
+def test_a_later_seq_is_never_visible_before_an_earlier_uncommitted_one(database):
+    later_done = threading.Event()
+
+    def later_unit() -> None:
+        publish(database, "later")
+        later_done.set()
+
+    with database.uow() as earlier:
+        append_events(
+            earlier.conn,
+            [NewEvent("review.approved", "earlier", {})],
+            earlier.clock(),
+        )
+        later = threading.Thread(target=later_unit)
+        later.start()
+        # The later unit cannot take a number until the earlier one commits.
+        assert not later_done.wait(0.3)
+        with database.connection() as conn:
+            assert read_events(conn, 0) == []
+    later.join(timeout=10)
+
+    with database.connection() as conn:
+        assert [(e.seq, e.subject_id) for e in read_events(conn, 0)] == [
+            (1, "earlier"),
+            (2, "later"),
+        ]
 
 
 def test_a_rolled_back_unit_publishes_nothing(database):

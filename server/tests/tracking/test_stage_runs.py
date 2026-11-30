@@ -5,9 +5,11 @@ a rolled-back result leaves no state behind. Every attempt is kept with its
 times and error; the newest attempt is the stage's current state, and the
 summary counts sources by that state. An attempt left running by a crashed
 worker is closed as interrupted when the stage starts again, and a held stage
-resumes the same attempt.
+resumes the same attempt. Two units touching the same source's stage at once
+take turns instead of colliding.
 """
 
+import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -153,3 +155,27 @@ def test_the_summary_counts_sources_by_their_newest_attempt(database):
     assert summary["wiki"] == dict.fromkeys(
         ("waiting", "running", "done", "failed", "held"), 0
     )
+
+
+def test_two_units_opening_the_first_attempt_at_once_take_turns(database):
+    errors: list[BaseException] = []
+
+    def second_unit() -> None:
+        try:
+            with database.uow() as uow:
+                StageRuns(uow.conn, uow.clock).waiting("src-1", "interpret")
+        except BaseException as error:
+            errors.append(error)
+
+    with database.uow() as uow:
+        StageRuns(uow.conn, uow.clock).waiting("src-1", "interpret")
+        other = threading.Thread(target=second_unit)
+        other.start()
+        other.join(timeout=0.3)
+        assert other.is_alive()  # waits for the first unit to commit
+    other.join(timeout=10)
+
+    assert errors == []
+    assert [(r.attempt, r.state) for r in stages(database).for_source("src-1")] == [
+        (1, "waiting")
+    ]

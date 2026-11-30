@@ -35,6 +35,7 @@ DEFAULT_LANE = "default"
 LANE_LIMITS: Mapping[str, int] = {"llm": 1, "wiki": 1}
 _UNFINISHED = "('queued', 'running', 'held')"
 _MAX_ERROR = 4000
+_MAX_BACKOFF_DOUBLINGS = 20
 
 
 class LostJob(RuntimeError):
@@ -206,7 +207,8 @@ class JobQueue:
         now = self.clock()
         message = error[:_MAX_ERROR]
         if retry and current.attempts < current.max_attempts:
-            delay = min(self.backoff * (2 ** (current.attempts - 1)), self.max_backoff)
+            doublings = min(current.attempts - 1, _MAX_BACKOFF_DOUBLINGS)
+            delay = min(self.backoff * (2**doublings), self.max_backoff)
             return self._finish_owned(
                 job_id,
                 worker_id,
@@ -226,6 +228,24 @@ class JobQueue:
             job_id,
             worker_id,
             "state = 'held', attempts = attempts - 1, last_error = %(error)s",
+            {"error": reason[:_MAX_ERROR]},
+        )
+
+    def hold_for_gate(self, job_id: int, worker_id: str, reason: str) -> Job:
+        """Hold a job because the LLM gate is closed, checked under the gate lock.
+
+        ``LlmGate.reopen`` updates the same row before requeueing held jobs, so
+        the two serialize: if the gate is open by now the job goes straight
+        back to the queue (attempt returned) instead of staying held forever.
+        """
+        gate = self.conn.execute("SELECT state FROM llm_gate FOR UPDATE").fetchone()
+        if gate is not None and gate["state"] == "closed":
+            return self.hold(job_id, worker_id, reason)
+        return self._finish_owned(
+            job_id,
+            worker_id,
+            "state = 'queued', attempts = attempts - 1, run_after = %(now)s,"
+            " last_error = %(error)s",
             {"error": reason[:_MAX_ERROR]},
         )
 

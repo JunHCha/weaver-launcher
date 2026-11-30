@@ -4,13 +4,16 @@ The newest attempt of a (source, stage) pair is its current state. ``waiting``
 opens an attempt unless one is already open; ``start`` turns an open waiting or
 held attempt into running and otherwise starts a new attempt (an attempt left
 running by a crashed worker is closed as ``interrupted`` first). ``done``,
-``failed`` and ``held`` close or park the open attempt.
+``failed`` and ``held`` close or park the open attempt. Every change takes a
+transaction-level advisory lock on the source, so two units creating the first
+attempt of a stage at once serialize instead of colliding.
 """
 
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, get_args
 
+from weaver.db import locks
 from weaver.db.clock import Clock
 from weaver.db.conn import Conn
 
@@ -124,6 +127,10 @@ class StageRuns:
         return counts
 
     def _current(self, source_id: str, stage: Stage) -> StageRun | None:
+        self.conn.execute(
+            "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+            (locks.STAGE_NAMESPACE, source_id),
+        )
         row = self.conn.execute(
             f"SELECT {_COLUMNS} FROM pipeline_stage_run"
             " WHERE source_id = %s AND stage = %s"

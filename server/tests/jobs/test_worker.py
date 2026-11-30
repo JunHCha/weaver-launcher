@@ -4,19 +4,23 @@ The claim is committed before the handler starts, so slow work (an LLM call)
 never holds a transaction open. The handler's results, the follow-up job it
 registers, its events and the job's completion are stored in one Unit of Work:
 if that commit fails nothing of it is kept and the job is retried. A handler
-can hold its job (closed gate) or fail it for good. A job that another worker
-reclaimed while the handler ran keeps none of the late result.
+can hold its job or fail it for good, from its body or from its commit. A job
+held for a closed LLM gate that reopened meanwhile goes back to the queue. A
+job that another worker reclaimed while the handler ran keeps none of the late
+result. A database outage pauses the worker loop instead of ending it.
 """
 
 import threading
 import time
 from datetime import timedelta
 
+import psycopg
 import pytest
 
 from weaver.events.outbox import read_events
 from weaver.jobs.queue import JobQueue
-from weaver.jobs.worker import HoldJob, PermanentJobError, Worker
+from weaver.jobs.worker import HoldJob, LlmGateClosed, PermanentJobError, Worker
+from weaver.tracking.llm import LlmGate
 
 
 @pytest.fixture
@@ -224,3 +228,82 @@ def test_a_running_worker_returns_after_stop(results):
     thread.join(timeout=5)
 
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    ("raised", "state", "attempts"),
+    [
+        (HoldJob("usage limit"), "held", 0),
+        (PermanentJobError("payload has no source"), "failed", 1),
+    ],
+)
+def test_the_commit_callback_can_hold_or_fail_the_job_like_the_handler(
+    results, raised, state, attempts
+):
+    enqueue(results, source_id="src-1", max_attempts=5)
+
+    def decides_late(job):
+        def commit(uow):
+            save_and_continue(job)(uow)
+            raise raised
+
+        return commit
+
+    Worker(results, {"interpret": decides_late}, worker_id="w1").run_once()
+
+    [job] = jobs(results)
+    assert (job.state, job.attempts) == (state, attempts)
+    assert stored(results) == ([], [])
+
+
+def test_a_job_held_for_a_closed_gate_stays_held_while_it_is_closed(results):
+    enqueue(results, lane="llm", max_attempts=1)
+
+    def hits_the_limit(job):
+        with results.uow() as uow:
+            LlmGate(uow.conn, uow.clock).close("usage limit")
+        raise LlmGateClosed("usage limit")
+
+    Worker(results, {"interpret": hits_the_limit}, worker_id="w1").run_once()
+
+    [job] = jobs(results)
+    assert (job.state, job.attempts) == ("held", 0)
+
+
+def test_a_job_held_for_a_gate_that_reopened_returns_to_the_queue(results):
+    enqueue(results, lane="llm", max_attempts=1)
+
+    def gated(job):
+        raise LlmGateClosed("usage limit")
+
+    Worker(results, {"interpret": gated}, worker_id="w1").run_once()
+
+    [job] = jobs(results)
+    assert (job.state, job.attempts) == ("queued", 0)
+
+
+def test_the_worker_keeps_running_after_a_database_error(results, monkeypatch):
+    job_id = enqueue(results, source_id="src-1")
+    worker = Worker(results, poll_interval=0.01, worker_id="w1")
+
+    def finish(job):
+        worker.stop()
+        return save_and_continue(job)
+
+    worker.register("interpret", finish)
+    real_uow = results.uow
+    failures = iter([psycopg.OperationalError("server closed the connection")])
+
+    def flaky_uow():
+        failure = next(failures, None)
+        if failure is not None:
+            raise failure
+        return real_uow()
+
+    monkeypatch.setattr(results, "uow", flaky_uow)
+    thread = threading.Thread(target=worker.run)
+    thread.start()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert [(job.id, job.state) for job in jobs(results)][0] == (job_id, "succeeded")

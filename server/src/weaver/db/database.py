@@ -82,7 +82,11 @@ class Database:
             name="weaver",
         )
         # Fail at startup, not at the first request, when the server is absent.
-        self.pool.open(wait=True, timeout=timeout)
+        try:
+            self.pool.open(wait=True, timeout=timeout)
+        except BaseException:
+            self.pool.close()
+            raise
 
     def close(self) -> None:
         self.pool.close()

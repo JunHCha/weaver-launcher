@@ -4,9 +4,11 @@
 # api/worker/scheduler processes use. Its data lives in the named volume
 # `weaver-postgres-data` and its port is published on 127.0.0.1 only.
 #
-# The password default below is for local development only. For real use put
-# WEAVER_POSTGRES_PASSWORD (and optionally _USER, _DB, _PORT) in a `.env` file
-# next to this file (ignored by git) and point the server at the database:
+# This is the real database. WEAVER_POSTGRES_PASSWORD is required and has no
+# committed default: copy `.env.example` to `.env` (ignored by git) and set it
+# (optionally also _USER, _DB, _PORT). The password is applied only when the
+# volume is first created; to change it later run `ALTER USER` in the database
+# and then update `.env`. Point the host processes at the database with
 #   WEAVER_DATABASE_URL=postgresql://weaver:<password>@127.0.0.1:5432/weaver
 #
 # The migrate, api, worker and scheduler services are a reference configuration
@@ -24,8 +26,7 @@ services:
     environment:
       POSTGRES_USER: ${WEAVER_POSTGRES_USER:-weaver}
       POSTGRES_DB: ${WEAVER_POSTGRES_DB:-weaver}
-      # Development default only; override through the environment or `.env`.
-      POSTGRES_PASSWORD: ${WEAVER_POSTGRES_PASSWORD:-weaver-dev-only}
+      POSTGRES_PASSWORD: ${WEAVER_POSTGRES_PASSWORD:?set WEAVER_POSTGRES_PASSWORD in .env (see .env.example)}
     ports:
       - "127.0.0.1:${WEAVER_POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -43,7 +44,10 @@ services:
     command: [db, migrate]
     environment: &weaver-env
       WEAVER_CONFIG: /config/config.toml
-      WEAVER_DATABASE_URL: postgresql://${WEAVER_POSTGRES_USER:-weaver}:${WEAVER_POSTGRES_PASSWORD:-weaver-dev-only}@postgres:5432/${WEAVER_POSTGRES_DB:-weaver}
+      # The password travels in PGPASSWORD (read by libpq), not in the URL, so
+      # it needs no URL escaping.
+      WEAVER_DATABASE_URL: postgresql://${WEAVER_POSTGRES_USER:-weaver}@postgres:5432/${WEAVER_POSTGRES_DB:-weaver}
+      PGPASSWORD: ${WEAVER_POSTGRES_PASSWORD:?set WEAVER_POSTGRES_PASSWORD in .env (see .env.example)}
     volumes: &weaver-volumes
       - ${WEAVER_CONFIG_DIR:-./.weaver-config}:/config:ro
     depends_on:

@@ -2,9 +2,15 @@
 
 A prompt's version is the SHA-256 of its body, so editing a prompt creates a
 new version and each ``llm_call`` records the version actually sent. The daily
-call cap counts ``llm_call`` rows in the local day. The gate is one row: while
-it is closed the ``llm`` lane is not claimed, and reopening it requeues the
-``llm`` jobs that were held.
+call cap counts ``llm_call`` rows in the local day.
+
+Rule: record an ``llm_call`` in its own Unit of Work committed right after the
+call returns (or fails), never inside the unit that stores the result. A call
+made counts against the cap even when the result unit later rolls back.
+
+The gate is one row: while it is closed the ``llm`` lane is not claimed, and
+reopening it requeues the ``llm`` jobs that were held. Jobs held because of the gate use
+``JobQueue.hold_for_gate``, which checks the gate under the same row lock.
 """
 
 import hashlib
