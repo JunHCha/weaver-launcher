@@ -154,3 +154,71 @@ def status_command(config: ConfigOption = None) -> None:
         typer.echo(f"{row.version:04d}_{row.name}\t{row.state}\t{when}")
     if any(row.state in ("changed", "unknown") for row in rows):
         raise typer.Exit(code=1)
+
+
+@db_cli.command("import-sqlite")
+def import_sqlite_command(
+    config: ConfigOption = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run", help="Copy and verify in a transaction, then roll it back."
+        ),
+    ] = False,
+    web_port: Annotated[
+        int,
+        typer.Option(
+            "--web-port", min=1, max=65535, help="Port the old `web` UI used."
+        ),
+    ] = 8765,
+    archive_copied_from: Annotated[
+        str | None,
+        typer.Option(
+            "--archive-copied-from",
+            help=(
+                "Rehearsal only, never for the real switch-over: declare that "
+                "archive_root is a copy of the archive at PATH (the dictionary's "
+                "recorded binding must name PATH; PATH itself is not read)."
+            ),
+        ),
+    ] = None,
+) -> None:
+    """Import the old per-file SQLite state once (server stopped).
+
+    Reads state_root and archive_root read-only, writes every area in one
+    transaction and commits only after the rows and the stores' reads match.
+    Refuses while an old listener (phone API, web UI) still answers.
+    """
+    from weaver.app import _load
+    from weaver.db.importer import import_sqlite
+
+    settings = _load(config)
+    url = _with_connect_timeout(configured_url(settings))
+    code = import_sqlite(
+        url,
+        settings.state_root,
+        settings.archive_root,
+        dry_run=dry_run,
+        echo=typer.echo,
+        probes=old_listeners(settings, web_port),
+        archive_copied_from=archive_copied_from,
+    )
+    if code:
+        raise typer.Exit(code=code)
+
+
+def _probe_host(bind: str) -> str:
+    """Connect to a wildcard listener over loopback, else to its address."""
+    if bind in ("", "0.0.0.0"):
+        return "127.0.0.1"
+    if bind == "::":
+        return "::1"
+    return bind
+
+
+def old_listeners(settings: "ServerConfig", web_port: int) -> list[tuple[str, int]]:
+    """Where the old state-writing servers listened: phone API and web UI."""
+    probes = [("127.0.0.1", web_port)]
+    if settings.mobile.bind is not None:
+        probes.append((_probe_host(settings.mobile.bind), settings.mobile.port))
+    return probes
