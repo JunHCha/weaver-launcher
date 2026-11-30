@@ -5,24 +5,30 @@ Life cycle::
     queued --claim--> running --complete--> succeeded
                          |  \\--fail (attempts left)--> queued (after backoff)
                          |   \\-fail (no attempts left / permanent)--> failed
-                         |--hold--> held --resume--> queued
+                         |--defer--> queued (at a later run_after)
+                         |--hold(reason)--> held --resume--> queued
                          \\-heartbeat lost--> queued, or failed past max_attempts
 
-``claim`` increments ``attempts``; holding a job gives the attempt back because
-a closed gate is not the job's failure. ``llm`` and ``wiki`` lanes run at most
-one job at a time across all workers, and the ``llm`` lane is not claimed while
-``llm_gate`` is closed. Methods that finish a running job require the claiming
-worker to still own it and raise ``LostJob`` otherwise, which rolls back the
-whole Unit of Work so a reclaimed job's late result is discarded.
+``claim`` increments ``attempts``; holding or deferring a job gives the attempt
+back because waiting (a closed gate, a policy refusal, a person editing) is not
+the job's failure. Every hold has a reason: ``gate`` holds are released by
+``LlmGate.reopen`` (through ``resume_held("gate")``), while ``policy`` and
+``manual`` holds stay until resumed explicitly. ``llm`` and ``wiki`` lanes run
+at most one job at a time across all workers, and the gate-dependent lanes
+(``llm`` and ``wiki`` by default) are not claimed while ``llm_gate`` is closed.
+Methods that finish a running job require the claiming worker to still own it
+and raise ``LostJob`` otherwise, which rolls back the whole Unit of Work so a
+reclaimed job's late result is discarded.
 
 All methods run on the caller's connection; inside a Unit of Work they share its
 transaction. Times come from the injected clock, never from ``now()``.
 """
 
-from collections.abc import Collection, Mapping
+import logging
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from psycopg.types.json import Jsonb
 
@@ -31,11 +37,19 @@ from weaver.db.clock import Clock
 from weaver.db.conn import Conn
 
 JobState = Literal["queued", "running", "succeeded", "failed", "held"]
+#: Why a job is held: ``gate`` (LLM gate closed; released when it reopens),
+#: ``policy`` (the LLM policy refused the input) or ``manual``.
+HoldReason = Literal["gate", "policy", "manual"]
+HOLD_REASONS: tuple[HoldReason, ...] = get_args(HoldReason)
 DEFAULT_LANE = "default"
 LANE_LIMITS: Mapping[str, int] = {"llm": 1, "wiki": 1}
+#: Lanes whose jobs call the LLM and so wait while the gate is closed.
+GATED_LANES: tuple[str, ...] = ("llm", "wiki")
 _UNFINISHED = "('queued', 'running', 'held')"
 _MAX_ERROR = 4000
 _MAX_BACKOFF_DOUBLINGS = 20
+
+logger = logging.getLogger(__name__)
 
 
 class LostJob(RuntimeError):
@@ -59,6 +73,7 @@ class Job:
     dedupe_key: str | None
     created_at: datetime
     finished_at: datetime | None
+    hold_reason: HoldReason | None
 
 
 @dataclass(frozen=True)
@@ -74,12 +89,14 @@ class JobQueue:
         clock: Clock,
         *,
         lane_limits: Mapping[str, int] = LANE_LIMITS,
+        gated_lanes: Collection[str] = GATED_LANES,
         backoff: timedelta = timedelta(seconds=30),
         max_backoff: timedelta = timedelta(hours=1),
     ) -> None:
         self.conn = conn
         self.clock = clock
         self.lane_limits = dict(lane_limits)
+        self.gated_lanes = sorted(gated_lanes)
         self.backoff = backoff
         self.max_backoff = max_backoff
 
@@ -139,9 +156,16 @@ class JobQueue:
         return None if row is None else Job(**row)
 
     def claim(
-        self, worker_id: str, *, kinds: Collection[str] | None = None
+        self,
+        worker_id: str,
+        *,
+        kinds: Collection[str] | None = None,
+        lanes: Collection[str] | None = None,
     ) -> Job | None:
-        """Take the oldest ready job this worker can run, or None."""
+        """Take the oldest ready job this worker can run, or None.
+
+        ``kinds`` and ``lanes`` restrict the candidates (None: any).
+        """
         now = self.clock()
         with self.conn.transaction():
             blocked: list[str] = []
@@ -161,7 +185,7 @@ class JobQueue:
                     blocked.append(lane)
             gate = self.conn.execute("SELECT state FROM llm_gate").fetchone()
             if gate is not None and gate["state"] == "closed":
-                blocked.append("llm")
+                blocked.extend(self.gated_lanes)
             query = (
                 "SELECT id FROM job WHERE state = 'queued' AND run_after <= %s"
                 " AND lane <> ALL(%s)"
@@ -170,6 +194,9 @@ class JobQueue:
             if kinds is not None:
                 query += " AND kind = ANY(%s)"
                 params.append(list(kinds))
+            if lanes is not None:
+                query += " AND lane = ANY(%s)"
+                params.append(list(lanes))
             query += " ORDER BY run_after, id LIMIT 1 FOR UPDATE SKIP LOCKED"
             row = self.conn.execute(query, params).fetchone()
             if row is None:
@@ -222,67 +249,133 @@ class JobQueue:
             {"error": message},
         )
 
-    def hold(self, job_id: int, worker_id: str, reason: str) -> Job:
-        """Park a running job (e.g. a closed LLM gate) without spending an attempt."""
+    def defer(
+        self, job_id: int, worker_id: str, run_after: datetime, detail: str = ""
+    ) -> Job:
+        """Run the job again at ``run_after`` without spending an attempt."""
         return self._finish_owned(
             job_id,
             worker_id,
-            "state = 'held', attempts = attempts - 1, last_error = %(error)s",
-            {"error": reason[:_MAX_ERROR]},
+            "state = 'queued', attempts = attempts - 1, run_after = %(run_after)s,"
+            " last_error = %(error)s",
+            {"run_after": run_after, "error": detail[:_MAX_ERROR] or None},
         )
 
-    def hold_for_gate(self, job_id: int, worker_id: str, reason: str) -> Job:
+    def hold(
+        self, job_id: int, worker_id: str, *, reason: HoldReason, detail: str
+    ) -> Job:
+        """Park a running job until it is resumed, without spending an attempt.
+
+        A ``gate`` hold goes through ``hold_for_gate`` so it is never left held
+        behind a gate that already reopened.
+        """
+        if reason not in HOLD_REASONS:
+            raise ValueError(f"unknown hold reason: {reason}")
+        if reason == "gate":
+            return self.hold_for_gate(job_id, worker_id, detail)
+        return self._park(job_id, worker_id, reason, detail)
+
+    def hold_for_gate(self, job_id: int, worker_id: str, detail: str) -> Job:
         """Hold a job because the LLM gate is closed, checked under the gate lock.
 
-        ``LlmGate.reopen`` updates the same row before requeueing held jobs, so
-        the two serialize: if the gate is open by now the job goes straight
+        ``LlmGate.reopen`` updates the same row before requeueing gate holds,
+        so the two serialize: if the gate is open by now the job goes straight
         back to the queue (attempt returned) instead of staying held forever.
         """
         gate = self.conn.execute("SELECT state FROM llm_gate FOR UPDATE").fetchone()
         if gate is not None and gate["state"] == "closed":
-            return self.hold(job_id, worker_id, reason)
+            return self._park(job_id, worker_id, "gate", detail)
         return self._finish_owned(
             job_id,
             worker_id,
             "state = 'queued', attempts = attempts - 1, run_after = %(now)s,"
             " last_error = %(error)s",
-            {"error": reason[:_MAX_ERROR]},
+            {"error": detail[:_MAX_ERROR]},
         )
 
-    def resume(self, job_id: int) -> bool:
+    def resume(self, job_id: int, *, reason: HoldReason | None = None) -> bool:
+        """Requeue one held job; with ``reason``, only a job held for it."""
         row = self.conn.execute(
-            "UPDATE job SET state = 'queued', run_after = %s"
-            " WHERE id = %s AND state = 'held' RETURNING id",
-            (self.clock(), job_id),
+            "UPDATE job SET state = 'queued', hold_reason = NULL, run_after = %s"
+            " WHERE id = %s AND state = 'held'"
+            " AND (%s::text IS NULL OR hold_reason = %s) RETURNING id",
+            (self.clock(), job_id, reason, reason),
         ).fetchone()
         return row is not None
 
-    def resume_lane(self, lane: str) -> int:
+    def resume_held(self, reason: HoldReason, *, lane: str | None = None) -> int:
+        """Requeue every job held for ``reason`` (in ``lane``); return how many."""
         cursor = self.conn.execute(
-            "UPDATE job SET state = 'queued', run_after = %s"
-            " WHERE lane = %s AND state = 'held'",
-            (self.clock(), lane),
+            "UPDATE job SET state = 'queued', hold_reason = NULL, run_after = %s"
+            " WHERE state = 'held' AND hold_reason = %s"
+            " AND (%s::text IS NULL OR lane = %s)",
+            (self.clock(), reason, lane, lane),
         )
         return cursor.rowcount
 
-    def reclaim_stale(self, timeout: timedelta) -> list[int]:
+    def resume_lane(self, lane: str, *, reason: HoldReason) -> int:
+        return self.resume_held(reason, lane=lane)
+
+    def reclaim_stale(
+        self,
+        timeout: timedelta,
+        *,
+        on_failed: Callable[[Job], None] | None = None,
+    ) -> list[int]:
         """Return running jobs whose heartbeat is older than ``timeout`` to the
-        queue, or fail them when they have used every attempt."""
+        queue, or fail them when they have used every attempt.
+
+        ``on_failed`` runs for each job failed here, in the same savepoint as
+        its update: when it raises, that job stays as it was (still stale, so
+        a later call retries it) and the others are reclaimed regardless.
+        """
         now = self.clock()
-        rows = self.conn.execute(
-            "UPDATE job SET"
-            " state = CASE WHEN attempts >= max_attempts"
-            "   THEN 'failed' ELSE 'queued' END,"
-            " finished_at = CASE WHEN attempts >= max_attempts"
-            "   THEN %(now)s ELSE NULL END,"
-            " last_error = 'heartbeat lost: ' || locked_by,"
-            " run_after = %(now)s, locked_by = NULL, heartbeat_at = NULL"
-            " WHERE id IN (SELECT id FROM job WHERE state = 'running'"
-            "   AND heartbeat_at < %(cutoff)s FOR UPDATE SKIP LOCKED)"
-            " RETURNING id",
-            {"now": now, "cutoff": now - timeout},
+        stale = self.conn.execute(
+            "SELECT id FROM job WHERE state = 'running' AND heartbeat_at < %s"
+            " ORDER BY id FOR UPDATE SKIP LOCKED",
+            (now - timeout,),
         ).fetchall()
-        return sorted(int(row["id"]) for row in rows)
+        reclaimed: list[int] = []
+        for item in stale:
+            try:
+                with self.conn.transaction():
+                    row = self.conn.execute(
+                        "UPDATE job SET"
+                        " state = CASE WHEN attempts >= max_attempts"
+                        "   THEN 'failed' ELSE 'queued' END,"
+                        " finished_at = CASE WHEN attempts >= max_attempts"
+                        "   THEN %(now)s ELSE NULL END,"
+                        " last_error = 'heartbeat lost: ' || locked_by,"
+                        " run_after = %(now)s, locked_by = NULL, heartbeat_at = NULL"
+                        " WHERE id = %(id)s RETURNING *",
+                        {"now": now, "id": item["id"]},
+                    ).fetchone()
+                    assert row is not None
+                    job = Job(**row)
+                    if job.state == "failed" and on_failed is not None:
+                        on_failed(job)
+            except Exception as error:
+                if on_failed is None:
+                    raise
+                logger.warning(
+                    "job %d: exhausted callback failed (%s); retried later",
+                    item["id"],
+                    type(error).__name__,
+                )
+                continue
+            reclaimed.append(job.id)
+        return reclaimed
+
+    def _park(
+        self, job_id: int, worker_id: str, reason: HoldReason, detail: str
+    ) -> Job:
+        return self._finish_owned(
+            job_id,
+            worker_id,
+            "state = 'held', hold_reason = %(reason)s, attempts = attempts - 1,"
+            " last_error = %(error)s",
+            {"reason": reason, "error": detail[:_MAX_ERROR]},
+        )
 
     def _owned(self, job_id: int, worker_id: str) -> Job:
         row = self.conn.execute(

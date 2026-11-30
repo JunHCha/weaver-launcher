@@ -7,20 +7,34 @@ whose unit has not committed yet. A subscriber is woken by
 one. A client reconnecting with ``Last-Event-ID: n`` receives exactly the
 events after ``n``; without the header it receives only new events. The SSE
 stream labels every frame with its number and sends keep-alives while idle.
+
+Events older than the retention period are pruned, oldest first. A subscriber
+asking for pruned events, or overtaken by pruning while behind, is told which
+range is gone before it receives the next event, instead of silently missing
+it; a subscriber past the pruned range notices nothing.
 """
 
 import asyncio
 import json
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
 from weaver.events.feed import EventFeed
-from weaver.events.outbox import Event, NewEvent, append_events, read_events
+from weaver.events.outbox import (
+    Event,
+    NewEvent,
+    Truncated,
+    append_events,
+    head_seq,
+    prune_events,
+    pruned_through,
+    read_events,
+)
 from weaver.events.sse import (
     KEEPALIVE,
     encode_event,
@@ -276,3 +290,97 @@ def test_an_sse_response_is_an_uncached_event_stream(database):
 
     assert response.media_type == "text/event-stream"
     assert response.headers["cache-control"] == "no-cache"
+
+
+RETENTION = timedelta(days=14)
+
+
+def prune(database):
+    with database.uow() as uow:
+        return prune_events(uow.conn, uow.clock() - RETENTION)
+
+
+def published_then_pruned(database, db_clock):
+    """Events 1-2 are older than the retention period and pruned; 3 is kept."""
+    publish(database, "r-1", "r-2")
+    db_clock.advance(days=15)
+    publish(database, "r-3")
+    assert prune(database) == 2
+
+
+def test_pruning_deletes_only_events_older_than_the_retention(database, db_clock):
+    published_then_pruned(database, db_clock)
+
+    with database.connection() as conn:
+        assert [(e.seq, e.subject_id) for e in read_events(conn, 0)] == [(3, "r-3")]
+        assert (pruned_through(conn), head_seq(conn)) == (2, 3)
+    assert prune(database) == 0
+
+
+def test_a_subscriber_resuming_inside_the_pruned_range_is_told_the_gap(
+    database, db_clock
+):
+    published_then_pruned(database, db_clock)
+
+    items = asyncio.run(
+        collect(EventFeed(database.url).follow(1, idle_timeout=0.05), 2)
+    )
+
+    assert items[0] == Truncated(after_seq=1, through=2)
+    assert (items[1].seq, items[1].subject_id) == (3, "r-3")
+
+
+def test_a_subscriber_past_the_pruned_range_gets_no_gap_signal(database, db_clock):
+    published_then_pruned(database, db_clock)
+    publish(database, "r-4")
+
+    items = asyncio.run(
+        collect(EventFeed(database.url).follow(2, idle_timeout=0.05), 2)
+    )
+
+    assert [(e.seq, e.subject_id) for e in items] == [(3, "r-3"), (4, "r-4")]
+
+
+def test_a_subscriber_overtaken_by_pruning_is_told_the_gap(database, db_clock):
+    publish(database, "r-1", "r-2", "r-3")
+
+    async def run():
+        stream = EventFeed(database.url, batch_size=1).follow(0, idle_timeout=0.05)
+        first = await asyncio.wait_for(anext(stream), 10)
+        db_clock.advance(days=15)
+        await asyncio.to_thread(prune, database)
+        await asyncio.to_thread(publish, database, "r-4")
+        return first, await collect(stream, 2)
+
+    first, (gap, event) = asyncio.run(run())
+
+    assert first.seq == 1
+    assert gap == Truncated(after_seq=1, through=3)
+    assert (event.seq, event.subject_id) == (4, "r-4")
+
+
+def test_the_sse_stream_announces_a_pruned_range_without_moving_the_event_id(
+    database, db_clock
+):
+    published_then_pruned(database, db_clock)
+    disconnected = iter([True])
+
+    async def is_disconnected():
+        return next(disconnected)
+
+    async def run():
+        stream = sse_stream(
+            EventFeed(database.url),
+            parse_last_event_id("0"),
+            keepalive_seconds=0.05,
+            is_disconnected=is_disconnected,
+        )
+        return [frame async for frame in stream]
+
+    frames = asyncio.run(run())
+
+    assert frames[0] == (
+        'event: truncated\ndata: {"after_seq":0,"pruned_through":2}\n\n'
+    )
+    assert frames[1].split("\n", 1)[0] == "id: 3"
+    assert len(frames) == 2

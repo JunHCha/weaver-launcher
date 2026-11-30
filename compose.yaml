@@ -14,8 +14,9 @@
 # The migrate, api, worker and scheduler services are a reference configuration
 # behind the `reference` profile. Weaver runs them as host processes: phone
 # authentication needs the real socket peer for tailscaled whois, and the
-# subscription CLI login and the vault live on the host. The api, worker and
-# scheduler commands arrive with the execution structure (ADR-054 stage 3).
+# subscription CLI login and the vault live on the host. The worker and
+# scheduler services run `weaver worker` and `weaver scheduler`; the api command
+# arrives later in the execution structure (ADR-054 stage 3).
 
 name: weaver
 

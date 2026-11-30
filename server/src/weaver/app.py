@@ -354,6 +354,26 @@ def _wiki_migrate(
         )
 
 
+ConsoleOption = Annotated[
+    bool | None,
+    typer.Option(
+        "--console/--no-console",
+        help="Mirror logs to stderr (default: TTY outside supervised mode)",
+    ),
+]
+
+
+def _require_database(settings: "ServerConfig") -> None:
+    if settings.database.url is None:
+        typer.echo(
+            "Error: invalid configuration: database.url: not configured "
+            "(set [database] url or WEAVER_DATABASE_URL)",
+            err=True,
+        )
+        _hold_when_supervised()
+        raise typer.Exit(code=EX_CONFIG)
+
+
 @cli.command()
 def run(
     config: ConfigOption = None,
@@ -439,14 +459,7 @@ def run(
     )
     from weaver.runtime.logs import configure_logging
 
-    if settings.database.url is None:
-        typer.echo(
-            "Error: invalid configuration: database.url: not configured "
-            "(set [database] url or WEAVER_DATABASE_URL)",
-            err=True,
-        )
-        _hold_when_supervised()
-        raise typer.Exit(code=EX_CONFIG)
+    _require_database(settings)
     log_file = configure_logging(settings.log_root, console=console)
     logger = logging.getLogger("weaver.runtime")
     try:
@@ -479,6 +492,84 @@ def run(
         raise typer.Exit(code=EXIT_ALREADY_RUNNING) from None
     if code:
         raise typer.Exit(code=code)
+
+
+@cli.command()
+def worker(config: ConfigOption = None, console: ConsoleOption = None) -> None:
+    """Run queued jobs until SIGTERM; one worker per database (ADR-054)."""
+    settings = _load(config)
+    _require_database(settings)
+    import logging
+
+    import psycopg
+
+    from weaver.db.cli import open_database
+    from weaver.instance_lock import EXIT_ALREADY_RUNNING
+    from weaver.jobs import service
+    from weaver.jobs.worker import WorkerAlreadyRunning, WorkerLock
+    from weaver.runtime.logs import configure_logging
+
+    configure_logging(settings.log_root, process="worker", console=console)
+    logger = logging.getLogger("weaver.worker")
+    with open_database(
+        settings,
+        log=logger,
+        max_size=service.worker_pool_size(),
+        idle_in_transaction_timeout=service.IDLE_IN_TRANSACTION_SECONDS,
+    ) as database:
+        lock = WorkerLock(database.url)
+        try:
+            lock.acquire()
+        except WorkerAlreadyRunning:
+            logger.error("another worker holds this database's worker lock; exiting")
+            typer.echo(
+                "Error: another weaver worker is running on this database", err=True
+            )
+            raise typer.Exit(code=EXIT_ALREADY_RUNNING) from None
+        except psycopg.Error as error:
+            logger.error("database unavailable (%s)", type(error).__name__)
+            typer.echo(
+                f"Error: database unavailable ({type(error).__name__})", err=True
+            )
+            raise typer.Exit(code=1) from None
+        try:
+            runner = service.build_worker(database, settings, owner=lock.held)
+            runner.install_signal_handlers()
+            logger.info("worker %s started", runner.worker_id)
+            runner.run()
+            logger.info("worker %s stopped", runner.worker_id)
+        finally:
+            lock.release()
+    if runner.lost_ownership:
+        typer.echo("Error: the worker lost its database lock and stopped", err=True)
+        raise typer.Exit(code=1)
+
+
+@cli.command()
+def scheduler(config: ConfigOption = None, console: ConsoleOption = None) -> None:
+    """Register due scheduled jobs until SIGTERM (ADR-054)."""
+    settings = _load(config)
+    _require_database(settings)
+    import logging
+
+    from weaver.db.cli import open_database
+    from weaver.jobs import service
+    from weaver.jobs.worker import install_stop_signals
+    from weaver.runtime.logs import configure_logging
+
+    configure_logging(settings.log_root, process="scheduler", console=console)
+    logger = logging.getLogger("weaver.scheduler")
+    with open_database(
+        settings,
+        log=logger,
+        max_size=service.SCHEDULER_POOL_SIZE,
+        idle_in_transaction_timeout=service.IDLE_IN_TRANSACTION_SECONDS,
+    ) as database:
+        runner = service.build_scheduler(database, settings)
+        install_stop_signals(runner.stop, "scheduler")
+        logger.info("scheduler started")
+        runner.run()
+        logger.info("scheduler stopped")
 
 
 @cli.command()

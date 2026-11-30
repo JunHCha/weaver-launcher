@@ -5,7 +5,9 @@ server, a schema that does not match this code, or per-file SQLite state that
 was never imported exits 1 before any store is built, without printing the URL
 or its password. A new install (no old files) or an imported area starts.
 State that is rebuilt rather than imported (runtime ledger, pipeline
-progress) never blocks a start.
+progress) never blocks a start. Each command chooses its pool size and how
+long the server lets a transaction sit idle before ending its session; by
+default the pool has four connections and the server's own limit applies.
 """
 
 import logging
@@ -146,3 +148,45 @@ def test_imported_area_starts_even_with_its_old_file(database, tmp_path, db_cloc
 
     with open_database(settings(database.url, tmp_path)) as opened:
         assert not opened.pool.closed
+
+
+def idle_limit(database):
+    with database.connection() as conn:
+        row = conn.execute("SHOW idle_in_transaction_session_timeout").fetchone()
+    return row["idle_in_transaction_session_timeout"]
+
+
+def test_a_command_chooses_its_pool_size_and_idle_transaction_limit(
+    database_url, tmp_path
+):
+    with open_database(
+        settings(database_url, tmp_path), max_size=8, idle_in_transaction_timeout=60
+    ) as opened:
+        assert opened.pool.max_size == 8
+        assert idle_limit(opened) == "1min"
+
+    with open_database(settings(database_url, tmp_path)) as default:
+        assert default.pool.max_size == 4
+        assert idle_limit(default) == "0"
+
+
+def test_a_transaction_left_idle_past_the_limit_ends_its_session(
+    database_url, db_clock
+):
+    import time
+
+    import psycopg
+
+    from weaver.db.database import Database
+
+    with Database(
+        database_url, clock=db_clock, max_size=1, idle_in_transaction_timeout=0.2
+    ) as db:
+        with pytest.raises(psycopg.errors.IdleInTransactionSessionTimeout):
+            with db.uow() as uow:
+                uow.conn.execute("SELECT 1")
+                time.sleep(0.6)
+                uow.conn.execute("SELECT 1")
+        # The pool replaces the ended connection.
+        with db.uow() as uow:
+            assert uow.conn.execute("SELECT 1 AS one").fetchone() == {"one": 1}

@@ -46,8 +46,13 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
 - `_write()` holds `pg_advisory_xact_lock(STORE_NAMESPACE, hashtext(lock_name))`,
   one name per former SQLite file. It replaces `BEGIN IMMEDIATE` and keeps commit
   order for counters (e.g. the phone feed `seq`). Inside a Unit of Work the lock
-  is held until the UoW ends, so a UoW that writes several stores starts their
-  writes in alphabetical order of `lock_name`.
+  is held until the UoW ends, so a UoW that writes several stores first calls
+  `uow.lock_stores(*lock_names)` (takes them all, sorted, each within
+  `lock_timeout`); the stores' own `_write()` locks are then re-entrant no-ops.
+- Inside a UoW use only `Store(uow)`: a `Store(database)` write or a second
+  `database.uow()` on the same thread takes another pooled connection and can
+  deadlock the pool. Tests raise `NestedUnitOfWork` for it
+  (`weaver.db.database.NESTED_UOW_POLICY`); production allows it.
 - Inside `_write()` never call another store's methods or slow I/O (files,
   network, LLM): the production pool has 4 connections.
 - A writer waits at most `lock_timeout` (`Database(lock_timeout=30.0)`, like
@@ -102,6 +107,18 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   at copies and a database URL. A rehearsal on copies whose dictionary is
   bound to the real archive adds `--archive-copied-from <real archive path>`
   (rehearsal only; never use it for the real switch-over).
+- Execution (ADR-054 stage 3): `weaver worker` runs jobs (`weaver.jobs`), one
+  worker per database (session advisory lock; a second exits 3), with a thread
+  per lane (`llm` 1, `wiki` 1, `default` 1). `weaver scheduler` turns schedules
+  (interval or `daily_at` in `[time] timezone`) into jobs. Both stop on
+  SIGTERM/SIGINT and log to `log_root/weaver-<process>.log` (`run` keeps
+  `weaver.log`). Job kinds and schedules are registered in
+  `weaver.jobs.service`. Handlers raise `Defer(run_after)` (no attempt spent),
+  `HoldJob(detail, reason="gate"|"policy"|"manual")` (`LlmGateClosed` is the
+  gate hold; reopening the gate releases only gate holds) or
+  `PermanentJobError`; `register(kind, handler, on_exhausted=...)` runs a
+  callback in the UoW that records the final failure. Closing the LLM gate
+  stops the `llm` and `wiki` lanes.
 - Each process opens one pool: CLIs use `weaver.db.cli.open_database(settings)`
   (refuses missing config, unreachable servers, mismatched schemas and unimported
   SQLite state without printing the URL) and pass the `Database` down. Tests use

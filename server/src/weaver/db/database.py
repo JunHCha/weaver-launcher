@@ -13,12 +13,27 @@ Stores take ``uow.conn`` (rows are dicts) and must not commit or roll back
 themselves. Events are written when the block finishes without an exception,
 just before COMMIT, so the outbox order lock is held as briefly as possible;
 their ``NOTIFY`` is delivered by PostgreSQL only if the transaction commits.
+
+A Unit of Work that writes several stores takes their store locks first, all at
+once and in name order, with ``uow.lock_stores(...)``; two units asking for
+overlapping stores in different orders then cannot deadlock.
+
+Everything inside a Unit of Work uses its connection. Opening another Unit of
+Work of the same ``Database`` on the same thread (``database.uow()``, or a store
+built from the ``Database`` writing) takes a second pooled connection while the
+first waits: with a small pool and a few threads doing it at once, every
+connection ends up waiting for another. ``NESTED_UOW_POLICY`` makes that
+mistake visible: ``raise`` (tests) fails at once with ``NestedUnitOfWork``,
+``warn`` logs it, ``off`` (the default) allows it. ``allow_nested_uow()`` marks
+a known path that still does it.
 """
 
+import logging
+import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from types import TracebackType
-from typing import Self
+from typing import Literal, Self
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
@@ -26,10 +41,46 @@ from psycopg_pool import ConnectionPool
 
 from weaver.db.clock import Clock, system_clock
 from weaver.db.conn import Conn
+from weaver.db.locks import lock
 from weaver.events.outbox import NewEvent, append_events
 from weaver.jobs.queue import JobQueue
 
-__all__ = ["Conn", "Database", "UnitOfWork"]
+__all__ = [
+    "Conn",
+    "Database",
+    "NestedUnitOfWork",
+    "UnitOfWork",
+    "allow_nested_uow",
+]
+
+logger = logging.getLogger(__name__)
+
+NestedPolicy = Literal["off", "warn", "raise"]
+#: What opening a second Unit of Work of one Database on one thread does.
+NESTED_UOW_POLICY: NestedPolicy = "off"
+
+
+class _Depth(threading.local):
+    depth = 0
+
+
+_allowed = _Depth()
+
+
+class NestedUnitOfWork(RuntimeError):
+    """A Unit of Work was opened on a thread already inside one (same Database)."""
+
+
+@contextmanager
+def allow_nested_uow() -> Iterator[None]:
+    """Let this thread open nested Units of Work (a known, tracked exception)."""
+    previous = _allowed.depth
+    _allowed.depth = previous + 1
+    try:
+        yield
+    finally:
+        _allowed.depth = previous
+
 
 # Like SQLite's busy timeout: a writer waits this long for a store lock, then
 # gives up (StoreBusy) instead of holding a pooled connection indefinitely.
@@ -57,6 +108,17 @@ class UnitOfWork:
         """Queue an outbox event that becomes visible only if this work commits."""
         self._events.append(NewEvent(topic, subject_id, dict(payload or {})))
 
+    def lock_stores(self, *names: str) -> None:
+        """Take these store locks for the rest of this unit, in name order.
+
+        Call it before the unit's first store write. Each lock waits at most
+        ``lock_timeout`` and then raises ``StoreBusy`` (the unit rolls back).
+        Asking again for a lock this unit holds is harmless, and so is a store
+        of this unit taking its own lock again when it writes.
+        """
+        for name in sorted(set(names)):
+            lock(self.conn, name, timeout=self.lock_timeout)
+
     def _flush(self) -> None:
         if self._events:
             append_events(self.conn, self._events, self.clock())
@@ -75,11 +137,33 @@ class Database:
         max_size: int = 4,
         timeout: float = 10.0,
         lock_timeout: float = LOCK_TIMEOUT_SECONDS,
+        idle_in_transaction_timeout: float | None = None,
+        nested_uow: NestedPolicy | None = None,
     ) -> None:
+        """``max_size`` bounds the pool (each concurrently working thread needs
+        one connection). ``idle_in_transaction_timeout`` (seconds; 0 disables
+        it) makes the server end a session whose transaction sits idle that
+        long; None keeps the server's setting. ``nested_uow`` overrides
+        ``NESTED_UOW_POLICY`` for this database."""
         self.url = url
         self.clock = clock
         #: Seconds a store write waits for its store lock (see weaver.db.store).
         self.lock_timeout = lock_timeout
+        self.nested_uow = nested_uow
+        self._open_units = _Depth()
+        configure = None
+        if idle_in_transaction_timeout is not None:
+            if idle_in_transaction_timeout < 0:
+                raise ValueError("idle_in_transaction_timeout: expected >= 0")
+            setting = f"{round(idle_in_transaction_timeout * 1000)}ms"
+
+            def configure(conn: Conn) -> None:
+                conn.execute(
+                    "SELECT set_config('idle_in_transaction_session_timeout',"
+                    " %s, false)",
+                    (setting,),
+                )
+
         self.pool: ConnectionPool[Conn] = ConnectionPool(
             url,
             min_size=min_size,
@@ -88,6 +172,7 @@ class Database:
             open=False,
             connection_class=psycopg.Connection[DictRow],
             kwargs={"autocommit": True, "row_factory": dict_row},
+            configure=configure,
             check=ConnectionPool.check_connection,
             name="weaver",
         )
@@ -121,7 +206,26 @@ class Database:
     @contextmanager
     def uow(self) -> Iterator[UnitOfWork]:
         """Commit on normal exit; roll back everything on any exception."""
+        depth = self._open_units.depth
+        if depth:
+            self._nested()
         with self.pool.connection() as conn, conn.transaction():
             work = UnitOfWork(conn, self.clock, lock_timeout=self.lock_timeout)
-            yield work
+            self._open_units.depth = depth + 1
+            try:
+                yield work
+            finally:
+                self._open_units.depth = depth
             work._flush()
+
+    def _nested(self) -> None:
+        policy = self.nested_uow or NESTED_UOW_POLICY
+        if policy == "off" or _allowed.depth:
+            return
+        message = (
+            "Unit of Work opened inside another one on the same thread; "
+            "use the open unit's connection"
+        )
+        if policy == "raise":
+            raise NestedUnitOfWork(message)
+        logger.warning("%s", message)

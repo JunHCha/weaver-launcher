@@ -9,7 +9,13 @@ covered in test_llm_policy.py.
 
 import pytest
 
+from weaver.db import database as _database
 from weaver.llm import policy
+
+# A Unit of Work opened inside another one on the same thread (a store built
+# from the Database writing while a UoW is open) fails at once in tests: with a
+# small pool it deadlocks under load (see weaver.db.database).
+_database.NESTED_UOW_POLICY = "raise"
 
 
 class _AnyOrigin:

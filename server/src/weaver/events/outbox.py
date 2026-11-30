@@ -5,6 +5,11 @@ That row lock is held until COMMIT, so sequence numbers become visible in
 order and without gaps: a reader that has seen ``n`` can never later find a
 committed event below ``n``. The ``NOTIFY`` carries only the newest ``seq``;
 listeners always re-read the table, so a lost notification loses nothing.
+
+Old events are pruned (``prune_events``, the daily ``outbox.prune`` job) from
+the low end only, and the highest pruned ``seq`` is kept in
+``outbox_sequence.pruned_through``. A subscriber resuming from below it has
+missed events that no longer exist; ``Truncated`` tells it so.
 """
 
 from collections.abc import Sequence
@@ -24,6 +29,14 @@ class NewEvent:
     topic: str
     subject_id: str | None
     payload: dict[str, object]
+
+
+@dataclass(frozen=True)
+class Truncated:
+    """Events ``after_seq + 1`` up to ``through`` were pruned before delivery."""
+
+    after_seq: int
+    through: int
 
 
 @dataclass(frozen=True)
@@ -80,3 +93,33 @@ def head_seq(conn: Conn) -> int:
     row = conn.execute("SELECT last_seq FROM outbox_sequence").fetchone()
     assert row is not None
     return int(row["last_seq"])
+
+
+def pruned_through(conn: Conn) -> int:
+    """The highest ``seq`` deleted by pruning (0 when nothing was pruned)."""
+    row = conn.execute("SELECT pruned_through FROM outbox_sequence").fetchone()
+    assert row is not None
+    return int(row["pruned_through"])
+
+
+def prune_events(conn: Conn, before: datetime) -> int:
+    """Delete the oldest events, up to the last one created before ``before``.
+
+    Only a prefix of the sequence is removed, so delivery stays gap-free above
+    ``pruned_through``. Returns how many events were deleted.
+    """
+    row = conn.execute(
+        "SELECT max(seq) AS through FROM outbox_event WHERE created_at < %s",
+        (before,),
+    ).fetchone()
+    if row is None or row["through"] is None:
+        return 0
+    through = int(row["through"])
+    deleted = conn.execute(
+        "DELETE FROM outbox_event WHERE seq <= %s", (through,)
+    ).rowcount
+    conn.execute(
+        "UPDATE outbox_sequence SET pruned_through = greatest(pruned_through, %s)",
+        (through,),
+    )
+    return deleted

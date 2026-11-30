@@ -1,4 +1,9 @@
-"""Foreground stderr selection, formatting and privacy with isolated handlers."""
+"""Foreground stderr selection, formatting and privacy with isolated handlers.
+
+Each process writes its own rotating file in ``log_root``: ``run`` keeps
+``weaver.log`` (the file ``/api/logs`` reads) and the worker and scheduler
+write ``weaver-worker.log`` and ``weaver-scheduler.log``.
+"""
 
 import io
 import logging
@@ -6,7 +11,7 @@ import sys
 
 import pytest
 
-from weaver.runtime.logs import configure_logging
+from weaver.runtime.logs import configure_logging, log_name
 
 
 @pytest.mark.parametrize(
@@ -100,3 +105,27 @@ def test_run_passes_console_override(database, tmp_path, monkeypatch, option, ex
     result = CliRunner().invoke(weaver.app.cli, ["run"] + ([option] if option else []))
     assert result.exit_code == 0, result.exception
     assert calls == [expected]
+
+
+def test_each_process_writes_its_own_log_file(tmp_path):
+    weaver = logging.getLogger("weaver")
+    saved, level, hook = list(weaver.handlers), weaver.level, sys.excepthook
+    weaver.handlers = []
+    try:
+        worker = configure_logging(tmp_path, process="worker", console=False)
+        logging.getLogger("weaver.worker").warning("from the worker")
+        run = configure_logging(tmp_path, console=False)
+        logging.getLogger("weaver.runtime").warning("from run")
+    finally:
+        for handler in weaver.handlers:
+            handler.close()
+        weaver.handlers = saved
+        weaver.setLevel(level)
+        sys.excepthook = hook
+
+    assert (worker.name, run.name) == ("weaver-worker.log", "weaver.log")
+    assert "from the worker" in worker.read_text()
+    assert "from the worker" not in run.read_text()
+    assert log_name("scheduler") == "weaver-scheduler.log"
+    with pytest.raises(ValueError):
+        log_name("../escape")

@@ -5,6 +5,11 @@ with ``Last-Event-ID`` resumes right after the last event it received. Without
 the header a stream starts at the current head (only new events). Idle streams
 send a comment line as keep-alive, which also lets the server notice a
 disconnected client.
+
+When events the client asked for were pruned, the stream first sends one
+``truncated`` event without an ``id`` (so ``Last-Event-ID`` is unchanged) whose
+data names the gap: ``{"after_seq": n, "pruned_through": m}``. The client has
+missed events ``n + 1`` to ``m`` and should reload its state.
 """
 
 import json
@@ -15,7 +20,9 @@ from typing import Protocol
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from weaver.events.outbox import Event
+from weaver.events.outbox import Event, Truncated
+
+TRUNCATED = "truncated"
 
 KEEPALIVE = ": keep-alive\n\n"
 
@@ -23,7 +30,7 @@ KEEPALIVE = ": keep-alive\n\n"
 class Feed(Protocol):
     def follow(
         self, after_seq: int | None, *, idle_timeout: float
-    ) -> AsyncGenerator[Event | None]: ...
+    ) -> AsyncGenerator[Event | Truncated | None]: ...
 
 
 def parse_last_event_id(value: str | None) -> int | None:
@@ -34,6 +41,15 @@ def parse_last_event_id(value: str | None) -> int | None:
     if not (text.isascii() and text.isdigit()):
         raise ValueError("Last-Event-ID: expected a non-negative integer")
     return int(text)
+
+
+def encode_truncated(gap: Truncated) -> str:
+    data = json.dumps(
+        {"after_seq": gap.after_seq, "pruned_through": gap.through},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return f"event: {TRUNCATED}\ndata: {data}\n\n"
 
 
 def encode_event(event: Event) -> str:
@@ -64,6 +80,9 @@ async def sse_stream(
         feed.follow(after_seq, idle_timeout=keepalive_seconds)
     ) as events:
         async for event in events:
+            if isinstance(event, Truncated):
+                yield encode_truncated(event)
+                continue
             if event is not None:
                 yield encode_event(event)
                 continue
