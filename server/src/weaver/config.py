@@ -508,6 +508,45 @@ def _reference_settings(value: object) -> ReferenceSettings:
     return ReferenceSettings(default, tuple(vaults))
 
 
+_DATABASE_SCHEMES = ("postgresql://", "postgres://")
+DATABASE_URL_ENV = "WEAVER_DATABASE_URL"
+
+
+@dataclass(frozen=True)
+class DatabaseSettings:
+    """PostgreSQL connection URL (ADR-054); may carry a password, never printed.
+
+    ``None`` means not configured: commands that need the database refuse.
+    The URL is kept out of ``repr`` so logged settings never reveal it.
+    """
+
+    url: str | None = dataclass_field(default=None, repr=False)
+
+
+def _database_settings(value: object, env: Mapping[str, str]) -> DatabaseSettings:
+    if not isinstance(value, dict) or value.keys() - {"url"}:
+        raise ConfigError("database: expected a table containing only url")
+    if DATABASE_URL_ENV in env:
+        # An explicit but empty override is an error, never a silent fallback.
+        url: object = env[DATABASE_URL_ENV]
+        field = DATABASE_URL_ENV
+    else:
+        url = value.get("url")
+        field = "database.url"
+    if url is None:
+        return DatabaseSettings()
+    if not isinstance(url, str) or not url.startswith(_DATABASE_SCHEMES):
+        raise ConfigError(f"{field}: expected postgresql:// URL")
+    from psycopg import ProgrammingError
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        conninfo_to_dict(url)
+    except ProgrammingError:
+        raise ConfigError(f"{field}: invalid connection URL") from None
+    return DatabaseSettings(url)
+
+
 @dataclass(frozen=True)
 class ServerConfig:
     config_file: Path
@@ -526,6 +565,7 @@ class ServerConfig:
     shepherds: ShepherdSettings = dataclass_field(default_factory=ShepherdSettings)
     privacy: PrivacySettings = PrivacySettings()
     reference: ReferenceSettings = dataclass_field(default_factory=ReferenceSettings)
+    database: DatabaseSettings = DatabaseSettings()
 
     @property
     def spinner(self) -> ComponentConfig:
@@ -718,7 +758,8 @@ def load_config(
     """Validate before use; only explicit initialization may create directories.
 
     Selection: argument > WEAVER_CONFIG > XDG_CONFIG_HOME/weaver/config.toml >
-    ~/.config/weaver/config.toml. No file merging or per-field env overrides.
+    ~/.config/weaver/config.toml. No file merging; the only per-field env
+    override is WEAVER_DATABASE_URL for ``[database] url``.
     Private roots must exist unless init_directories is true. Courier shared
     folders are optional when every transport uses HTTP.
     Initialization creates directories only and never overwrites existing data.
@@ -743,6 +784,7 @@ def load_config(
         "shepherds",
         "privacy",
         "reference",
+        "database",
     }:
         raise ConfigError("config_file: unknown fields")
     roots: dict[str, Path] = {}
@@ -883,6 +925,7 @@ def load_config(
         raise ConfigError("shepherds.courier: port conflicts with default web listener")
     llm = _llm_settings(raw.get("llm", {}), config_file.parent, env)
     privacy = _privacy_settings(raw.get("privacy", {}))
+    database = _database_settings(raw.get("database", {}), env)
     boundaries = dict(roots)
     _check_boundaries(boundaries)
     if wiki.vault_root is not None:
@@ -945,4 +988,5 @@ def load_config(
         shepherds=shepherds,
         privacy=privacy,
         reference=reference,
+        database=database,
     )

@@ -19,6 +19,24 @@ pytest in the `test` group, and lint/type tools in `dev` (which includes `test`)
 Use Ruff E4/E7/E9/F/I/B/UP and its formatter, and mypy strict targeting Python 3.12.
 Mypy configuration lives at the root so the command above loads it automatically.
 Tests must not access real LLMs or user vaults.
+
+### PostgreSQL
+
+The server stores data in PostgreSQL 17 (ADR-054; psycopg 3, no ORM). Run the
+database with `docker compose up -d` (only the `postgres` service starts; data in
+the `weaver-postgres-data` volume, port on 127.0.0.1; put a real
+`WEAVER_POSTGRES_PASSWORD` in `.env`, the committed default is for development).
+Point the server at it with `[database] url` or `WEAVER_DATABASE_URL`, then apply
+schema changes with `uv run --project server python -m weaver.app db migrate`
+(`db status` lists them). Migrations are `server/src/weaver/db/migrations/NNNN_name.sql`;
+add a new file, never edit an applied one.
+
+Tests that use the `database`/`database_url` fixtures start a temporary cluster
+once per session with `initdb` (`WEAVER_TEST_PG_BINDIR`, Homebrew
+`postgresql@17`, then `PATH`) and give each test a fresh migrated database;
+`WEAVER_TEST_DATABASE_URL` uses an existing server instead. Other tests do not
+need PostgreSQL.
+
 Local setup rationale is in `docs/guides/server-development.md`; domain decisions
 are in `docs/domain/decisions/` (these shared local folders are not committed).
 
@@ -61,7 +79,8 @@ PR validation relies on the worker passing the local checks above before opening
 `.github/workflows/ci.yml` runs full verification when preparing release notes, via
 manual `workflow_dispatch` or a release tag push matching `v*`. PRs, branch pushes
 (including main) and schedules do not trigger CI. Every run includes server checks
-on Ubuntu and macOS arm64 with Python 3.12, the pinned uv and `server/uv.lock`
+on Ubuntu and macOS arm64 with Python 3.12, the pinned uv, `server/uv.lock`
+and PostgreSQL 17 binaries for test clusters
 (plus a check that `weaver.schema.export` matches committed `schema/*.schema.json`),
 a web job on Ubuntu with Node 22 (locked pnpm install, token freshness,
 lint, types, tests and static export),

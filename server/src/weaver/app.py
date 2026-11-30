@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated
 
 import typer
 
+from weaver.db.cli import db_cli
 from weaver.mobile.cli import mobile_cli
 from weaver.reference.cli import reference_cli
 from weaver.shepherd.cli import shepherd_cli
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from weaver.config import ServerConfig
 
 cli = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
+cli.add_typer(db_cli, name="db")
 cli.add_typer(mobile_cli, name="mobile")
 cli.add_typer(reference_cli, name="reference")
 cli.add_typer(shepherd_cli, name="shepherd")
