@@ -1,10 +1,13 @@
-"""Private SQL tag/counterpart selection with FTS5 as a fallback, never a corpus prompt."""
+"""Private SQL tag/counterpart selection with FTS5 as a fallback, never a corpus prompt.
+
+The evidence index is rebuilt for every compile from the Threads it is given
+and dropped afterwards, so it lives in an in-memory SQLite database: it is a
+computation, not stored state, and keeps FTS5's tokenizer and ranking.
+"""
 
 import re
 import sqlite3
 from collections.abc import Mapping
-from contextlib import closing
-from pathlib import Path
 from typing import Annotated
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict
@@ -47,24 +50,23 @@ def assignment_map(values: SectionAssignments) -> dict[str, list[str]]:
 class EvidenceIndex:
     def __init__(
         self,
-        path: Path,
         threads: list[Thread],
         dictionary: DictionarySnapshot | None = None,
     ) -> None:
-        self.path = path
         self.areas = (
             {e.name for e in dictionary.entries if e.kind == "area"}
             if dictionary
             else {"업무 운영"}
         )
-        with closing(sqlite3.connect(path)) as db, db:
-            db.execute("DROP TABLE IF EXISTS wiki_evidence")
+        # One private connection per index; check_same_thread off because a
+        # compile may be driven from a worker thread other than its creator.
+        self._db = sqlite3.connect(":memory:", check_same_thread=False)
+        with self._db as db:
             db.executescript("""
-                CREATE TABLE IF NOT EXISTS wiki_evidence (id TEXT PRIMARY KEY, counterpart TEXT);
-                CREATE TABLE IF NOT EXISTS wiki_evidence_tags (id TEXT, tag TEXT, PRIMARY KEY (id, tag));
-                CREATE INDEX IF NOT EXISTS wiki_evidence_tag ON wiki_evidence_tags(tag);
-                CREATE VIRTUAL TABLE IF NOT EXISTS wiki_evidence_fts USING fts5(id UNINDEXED, content);
-                DELETE FROM wiki_evidence; DELETE FROM wiki_evidence_tags; DELETE FROM wiki_evidence_fts;
+                CREATE TABLE wiki_evidence (id TEXT PRIMARY KEY, counterpart TEXT);
+                CREATE TABLE wiki_evidence_tags (id TEXT, tag TEXT, PRIMARY KEY (id, tag));
+                CREATE INDEX wiki_evidence_tag ON wiki_evidence_tags(tag);
+                CREATE VIRTUAL TABLE wiki_evidence_fts USING fts5(id UNINDEXED, content);
             """)
             db.executemany(
                 "INSERT INTO wiki_evidence VALUES (?, ?)",
@@ -88,37 +90,37 @@ class EvidenceIndex:
         self, tags: list[str], counterparts: list[str], text: str = ""
     ) -> set[str]:
         ids: set[str] = set()
-        with closing(sqlite3.connect(self.path)) as db:
-            for tag in tags:
-                if tag in self.areas:
-                    continue
+        db = self._db
+        for tag in tags:
+            if tag in self.areas:
+                continue
+            ids.update(
+                row[0]
+                for row in db.execute(
+                    "SELECT id FROM wiki_evidence_tags WHERE tag=? ORDER BY id",
+                    (tag,),
+                )
+            )
+        for name in counterparts:
+            ids.update(
+                row[0]
+                for row in db.execute(
+                    "SELECT id FROM wiki_evidence WHERE counterpart=? ORDER BY id",
+                    (name,),
+                )
+            )
+        # Lexical overlap only helps when exact business keys find nothing.
+        if not ids:
+            words = re.findall(r"\w{2,}", text)[:12]
+            query = " OR ".join('"' + w + '"' for w in words)
+            if query:
                 ids.update(
                     row[0]
                     for row in db.execute(
-                        "SELECT id FROM wiki_evidence_tags WHERE tag=? ORDER BY id",
-                        (tag,),
+                        "SELECT id FROM wiki_evidence_fts WHERE wiki_evidence_fts MATCH ? ORDER BY rank LIMIT 8",
+                        (query,),
                     )
                 )
-            for name in counterparts:
-                ids.update(
-                    row[0]
-                    for row in db.execute(
-                        "SELECT id FROM wiki_evidence WHERE counterpart=? ORDER BY id",
-                        (name,),
-                    )
-                )
-            # Lexical overlap only helps when exact business keys find nothing.
-            if not ids:
-                words = re.findall(r"\w{2,}", text)[:12]
-                query = " OR ".join('"' + w + '"' for w in words)
-                if query:
-                    ids.update(
-                        row[0]
-                        for row in db.execute(
-                            "SELECT id FROM wiki_evidence_fts WHERE wiki_evidence_fts MATCH ? ORDER BY rank LIMIT 8",
-                            (query,),
-                        )
-                    )
         return ids
 
 

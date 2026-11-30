@@ -193,17 +193,13 @@ def wiki_measure(
     import json
 
     from weaver.context import ContextDictionary
+    from weaver.db.cli import open_database
     from weaver.fabric import FabricStore, ThreadQuery
     from weaver.schema import EventSummary
     from weaver.wiki.measurement import bookmark, measure
     from weaver.wiki.store import WikiStore
 
     settings = _load(config)
-    store = WikiStore.open_readonly(
-        settings.wiki.vault_root or settings.vault_root,
-        settings.state_root,
-        wiki_root=settings.wiki.folder,
-    )
     context = ContextDictionary.open_readonly(settings.state_root / "context.sqlite3")
     fabric = FabricStore.open_readonly(settings.state_root / "fabric.sqlite3")
     summaries: dict[str, EventSummary] = {}
@@ -212,15 +208,20 @@ def wiki_measure(
         previous = summaries.get(summary.source_id)
         if previous is None or summary.created_at > previous.created_at:
             summaries[summary.source_id] = summary
-    result = measure(
-        store,
-        fabric.entries(ThreadQuery()),
-        context.snapshot(),
-        after_seq=after_seq
-        if after_seq is not None
-        else bookmark(settings.state_root / "wiki-compiler.sqlite3"),
-        sources={key: value.body for key, value in summaries.items()},
-    )
+    with open_database(settings) as database:
+        store = WikiStore.open_readonly(
+            database,
+            settings.wiki.vault_root or settings.vault_root,
+            settings.state_root,
+            wiki_root=settings.wiki.folder,
+        )
+        result = measure(
+            store,
+            fabric.entries(ThreadQuery()),
+            context.snapshot(),
+            after_seq=after_seq if after_seq is not None else bookmark(database),
+            sources={key: value.body for key, value in summaries.items()},
+        )
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -246,6 +247,7 @@ def wiki_rebind(
 ) -> None:
     """Move Wiki state to a backup so the next compile starts at the new location."""
     from weaver.config import ConfigError
+    from weaver.db.cli import open_database
     from weaver.runtime import AlreadyRunning, InstanceLock
     from weaver.wiki.home import rebind
 
@@ -262,8 +264,11 @@ def wiki_rebind(
         ):
             raise typer.Exit(2)
     try:
-        with InstanceLock(settings.state_root / "weaver.lock"):
-            moved = rebind(settings.state_root, backup, vault)
+        with (
+            InstanceLock(settings.state_root / "weaver.lock"),
+            open_database(settings) as database,
+        ):
+            moved = rebind(database, settings.state_root, backup, vault)
     except AlreadyRunning:
         typer.echo("Error: another weaver instance is running", err=True)
         raise typer.Exit(code=1) from None
@@ -290,11 +295,7 @@ def wiki_migrate(
     ] = False,
 ) -> None:
     """Separate Wiki metadata; applying requires a preview, backup and confirmation."""
-    import json
-
-    from weaver.fabric import FabricStore, ThreadQuery
-    from weaver.wiki.migration import WikiMigration
-    from weaver.wiki.store import WikiStore
+    from weaver.db.cli import open_database
 
     if (preview is None) == (apply is None):
         raise typer.BadParameter("choose exactly one of --preview or --apply")
@@ -304,7 +305,27 @@ def wiki_migrate(
         )
     settings = _load(config)
     _check_wiki_home(settings)
+    with open_database(settings) as database:
+        _wiki_migrate(settings, database, preview, apply, backup, yes)
+
+
+def _wiki_migrate(
+    settings: "ServerConfig",
+    database: "Database",
+    preview: Path | None,
+    apply: Path | None,
+    backup: Path | None,
+    yes: bool,
+) -> None:
+    import json
+
+    from weaver.context import ContextDictionary
+    from weaver.fabric import FabricStore, ThreadQuery
+    from weaver.wiki.migration import WikiMigration
+    from weaver.wiki.store import WikiStore
+
     store = WikiStore(
+        database,
         settings.wiki.vault_root or settings.vault_root,
         settings.state_root,
         wiki_root=settings.wiki.folder,
@@ -316,8 +337,6 @@ def wiki_migrate(
         if fabric_path.exists()
         else []
     )
-    from weaver.context import ContextDictionary
-
     context_path = settings.state_root / "context.sqlite3"
     dictionary = (
         ContextDictionary.open_readonly(context_path).snapshot()
@@ -607,6 +626,7 @@ def reextract(
                     ),
                     outbox=outbox,
                     spinner=spinner,
+                    database=database,
                     source=source,
                     timezone=settings.time.timezone,
                     default_sphere=settings.reference.default_sphere,

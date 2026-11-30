@@ -2,19 +2,18 @@
 
 import json
 import logging
-import sqlite3
 from collections.abc import Callable
-from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from functools import partial
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
 from weaver.context import DictionarySnapshot
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store, storable
 from weaver.fabric.requests import request_values
 from weaver.schema import Thread
 from weaver.wiki import layout
@@ -101,19 +100,95 @@ def _top(day: date) -> str:
     return f"# {day.isoformat()} ({_WEEKDAYS[day.weekday()]})\n"
 
 
-def card_texts(state_path: Path) -> dict[tuple[str, str], CardText]:
-    """Read stored card texts by (day, key) without creating or locking state."""
-    try:
-        with closing(sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)) as db:
-            rows = db.execute(
-                "SELECT day, key, headline, bullets FROM cards"
+class DigestState(Store):
+    """Digest fingerprints, written summaries and cards (was wiki-digest.sqlite3)."""
+
+    lock_name = "wiki-digest"
+
+    def bookmark(self) -> int:
+        """The last sequence a digest run finished (0 before the first)."""
+        with self._read() as conn:
+            row = conn.execute("SELECT seq FROM wiki_digest_bookmark").fetchone()
+        return 0 if row is None else int(row["seq"])
+
+    def set_bookmark(self, seq: int) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_digest_bookmark (seq) VALUES (%s)"
+                " ON CONFLICT (singleton) DO UPDATE SET seq=excluded.seq",
+                (seq,),
+            )
+
+    def paths(self) -> list[str]:
+        with self._read() as conn:
+            rows = conn.execute(
+                'SELECT path FROM wiki_digest_page ORDER BY path COLLATE "C"'
             ).fetchall()
-    except sqlite3.Error:
-        return {}
-    return {
-        (day, key): CardText(key=key, headline=headline, bullets=json.loads(bullets))
-        for day, key, headline, bullets in rows
-    }
+        return [str(row["path"]) for row in rows]
+
+    def fingerprint(self, path: str) -> str | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT fingerprint FROM wiki_digest_page WHERE path=%s", (path,)
+            ).fetchone()
+        return None if row is None else str(row["fingerprint"])
+
+    def summary(self, path: str) -> str | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT text FROM wiki_digest_summary WHERE path=%s", (path,)
+            ).fetchone()
+        return None if row is None else str(row["text"])
+
+    def written(self, path: str, fingerprint: str, summary: str) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_digest_page (path, fingerprint) VALUES (%s, %s)"
+                " ON CONFLICT (path) DO UPDATE SET fingerprint=excluded.fingerprint",
+                (path, fingerprint),
+            )
+            conn.execute(
+                "INSERT INTO wiki_digest_summary (path, text) VALUES (%s, %s)"
+                " ON CONFLICT (path) DO UPDATE SET text=excluded.text",
+                (path, summary),
+            )
+
+    def forget(self, path: str, day: str) -> None:
+        with self._write() as conn:
+            conn.execute("DELETE FROM wiki_digest_page WHERE path=%s", (path,))
+            conn.execute("DELETE FROM wiki_digest_summary WHERE path=%s", (path,))
+            conn.execute("DELETE FROM wiki_digest_card WHERE day=%s", (day,))
+
+    def replace_cards(self, day: str, cards: list[tuple[str, str, str, str]]) -> None:
+        """(key, headline, bullets JSON, thread_ids JSON) of one day's cards."""
+        with self._write() as conn:
+            conn.execute("DELETE FROM wiki_digest_card WHERE day=%s", (day,))
+            for key, headline, bullets, thread_ids in cards:
+                conn.execute(
+                    "INSERT INTO wiki_digest_card"
+                    " (day, key, headline, bullets, thread_ids)"
+                    " VALUES (%s, %s, %s, %s, %s)",
+                    (day, key, headline, bullets, thread_ids),
+                )
+
+    def cards(self) -> dict[tuple[str, str], CardText]:
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT day, key, headline, bullets FROM wiki_digest_card"
+            ).fetchall()
+        return {
+            (str(row["day"]), str(row["key"])): CardText(
+                key=row["key"],
+                headline=row["headline"],
+                bullets=json.loads(row["bullets"]),
+            )
+            for row in rows
+        }
+
+
+def card_texts(database: Database | UnitOfWork) -> dict[tuple[str, str], CardText]:
+    """Stored card texts by (day, key); empty before the first digest."""
+    return DigestState(database).cards()
 
 
 def _threads_only(inputs: dict[str, object]) -> dict[str, object]:
@@ -126,14 +201,15 @@ class DigestBuilder:
     def __init__(
         self,
         wiki: WikiStore,
-        state_path: Path,
+        database: Database | UnitOfWork,
         timezone: ZoneInfo,
         source_link: Callable[[str], str | None],
         deferred: Callable[[HumanEditPending], None] | None = None,
         source_label: Callable[[str], str | None] | None = None,
         dictionary: Callable[[], DictionarySnapshot] | None = None,
     ) -> None:
-        self.wiki, self.timezone, self.state_path = wiki, timezone, state_path
+        self.wiki, self.timezone = wiki, timezone
+        self.state = DigestState(database)
         self.dictionary = dictionary or (lambda: DictionarySnapshot([]))
         self.deferred = deferred
         self.pending = False
@@ -148,23 +224,7 @@ class DigestBuilder:
             )
 
         self.source_link = normalized_link
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(state_path) as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS pages (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS bookmark (id INTEGER PRIMARY KEY CHECK (id=1), seq INTEGER NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS summaries (path TEXT PRIMARY KEY, text TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS cards (day TEXT NOT NULL, key TEXT NOT NULL, "
-                "headline TEXT NOT NULL, bullets TEXT NOT NULL, thread_ids TEXT NOT NULL, "
-                "PRIMARY KEY (day, key))"
-            )
-        self.cache = GenerationCache(state_path)
+        self.cache = GenerationCache(database, "wiki-digest")
 
     def _local_day(self, t: Thread) -> date:
         return t.occurred_at.astimezone(self.timezone).date()
@@ -282,12 +342,11 @@ class DigestBuilder:
 
     def _retire_stale(self, planned: set[str]) -> None:
         """Remove untouched Digest files Weaver wrote for days no longer planned."""
-        with sqlite3.connect(self.state_path) as db:
-            known = [
-                p
-                for (p,) in db.execute("SELECT path FROM pages")
-                if p.startswith("Digest/") and p not in planned
-            ]
+        known = [
+            p
+            for p in self.state.paths()
+            if p.startswith("Digest/") and p not in planned
+        ]
         for path in known:
             try:
                 _, _, base = self.wiki.read(path)
@@ -300,10 +359,7 @@ class DigestBuilder:
                     self.wiki.retire_summary(path, base)
                 except (FileNotFoundError, HumanEditPending):
                     continue
-            with sqlite3.connect(self.state_path) as db:
-                db.execute("DELETE FROM pages WHERE path=?", (path,))
-                db.execute("DELETE FROM summaries WHERE path=?", (path,))
-                db.execute("DELETE FROM cards WHERE day=?", (path[-13:-3],))
+            self.state.forget(path, path[-13:-3])
 
     def _plan_target(
         self,
@@ -321,13 +377,10 @@ class DigestBuilder:
         key = fingerprint(
             {"inputs": inputs, "rules": RULES_VERSION, "prompt": BATCH_PROMPT}
         )
-        with sqlite3.connect(self.state_path) as db:
-            row = db.execute(
-                "SELECT fingerprint FROM pages WHERE path=?", (path,)
-            ).fetchone()
+        stored = self.state.fingerprint(path)
         try:
             props, previous, base = self.wiki.read(path)
-            if row and row[0] == key:
+            if stored == key:
                 return
         except FileNotFoundError:
             props, previous, base = {}, "", None
@@ -379,21 +432,18 @@ class DigestBuilder:
         return list(cards.values())
 
     def _store_cards(self, target: DigestTarget, cards: list[CardText]) -> None:
-        with sqlite3.connect(self.state_path) as db:
-            db.execute("DELETE FROM cards WHERE day=?", (target.day,))
-            db.executemany(
-                "INSERT INTO cards VALUES (?, ?, ?, ?, ?)",
-                [
-                    (
-                        target.day,
-                        c.key,
-                        c.headline,
-                        json.dumps(c.bullets, ensure_ascii=False),
-                        json.dumps(target.card_keys[c.key], ensure_ascii=False),
-                    )
-                    for c in cards
-                ],
-            )
+        self.state.replace_cards(
+            target.day,
+            [
+                (
+                    c.key,
+                    str(storable(c.headline)),
+                    json.dumps(c.bullets, ensure_ascii=False),
+                    json.dumps(target.card_keys[c.key], ensure_ascii=False),
+                )
+                for c in cards
+            ],
+        )
 
     def apply(
         self, targets: list[DigestTarget], entries: list[DigestEntry], high: int
@@ -452,20 +502,11 @@ class DigestBuilder:
                 if self.deferred:
                     self.deferred(error)
                 continue
-            with sqlite3.connect(self.state_path) as db:
-                db.execute(
-                    "INSERT OR REPLACE INTO pages VALUES (?, ?)",
-                    (target.path, target.fingerprint),
-                )
-                db.execute(
-                    "INSERT OR REPLACE INTO summaries VALUES (?, ?)",
-                    (target.path, summary),
-                )
+            self.state.written(target.path, target.fingerprint, summary)
             if target.period == "daily":
                 self._store_cards(target, cards)
             self.cache.discard(target.path)
-        with sqlite3.connect(self.state_path) as db:
-            db.execute("INSERT OR REPLACE INTO bookmark VALUES (1, ?)", (high,))
+        self.state.set_bookmark(high)
 
     def refresh_tasks(self, rows: list[Thread], high: int) -> list[str]:
         """Rewrite only the checkbox lines of existing daily files; no LLM call."""
@@ -476,11 +517,8 @@ class DigestBuilder:
         changed: list[str] = []
         for day in sorted(days):
             path = _day_path(day)
-            with sqlite3.connect(self.state_path) as db:
-                row = db.execute(
-                    "SELECT text FROM summaries WHERE path=?", (path,)
-                ).fetchone()
-            if row is None:
+            stored = self.state.summary(path)
+            if stored is None:
                 continue
             try:
                 props, body, base = self.wiki.read(path)
@@ -492,7 +530,7 @@ class DigestBuilder:
                 if self.deferred:
                     self.deferred(HumanEditPending(path))
                 continue
-            new = _top(day) + tasks.get(day, "") + "\n" + row[0]
+            new = _top(day) + tasks.get(day, "") + "\n" + stored
             if body.rstrip("\n") == readable_links(NOTICE + new).rstrip("\n"):
                 continue
             try:

@@ -36,6 +36,7 @@ def sync(
         with open_database(settings) as database:
             reports = sync_all(
                 settings,
+                database,
                 sphere=sphere,
                 full=full,
                 reclone=reclone,
@@ -62,11 +63,13 @@ def find(
     limit: Annotated[int, typer.Option("--limit")] = 5,
 ) -> None:
     from weaver.app import _load
+    from weaver.db.cli import open_database
     from weaver.reference import find_references
 
     settings = _load(config)
     try:
-        hits = find_references(settings.state_root, tag or [], query, limit)
+        with open_database(settings) as database:
+            hits = find_references(database, tag or [], query, limit)
     except ValueError as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(2) from None

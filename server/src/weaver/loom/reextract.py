@@ -27,6 +27,7 @@ from weaver.context import (
 )
 from weaver.context.proposals import LocationProposals, ProposalDraft
 from weaver.context.tree import UNCLASSIFIED
+from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.llm.policy import UNKNOWN_WIKI_SOURCE, ScopedClient
 from weaver.llm.types import LlmClient
@@ -793,6 +794,7 @@ def reextract(
     *,
     outbox: ActionOutbox,
     spinner: SpinnerResults,
+    database: Database | UnitOfWork,
     apply: bool = False,
     source: str | None = None,
     timezone: str = "Asia/Seoul",
@@ -847,7 +849,7 @@ def reextract(
     selected, extracted_ids = _reviews(root, report, source)
     try:
         wiki_origins = wiki_source_ids(
-            WikiStore.open_readonly(wiki.parent, root, wiki_root=wiki.name),
+            WikiStore.open_readonly(database, wiki.parent, root, wiki_root=wiki.name),
             {t.thread_id: t.source_id for t in threads},
         )
     except Exception:

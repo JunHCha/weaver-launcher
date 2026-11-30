@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import subprocess
 import tempfile
 import time
@@ -14,11 +13,14 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from pydantic import JsonValue
 
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store
 from weaver.wiki.document import HUMAN_KEYS, NOTICE, readable_links, with_memo
-from weaver.wiki.home import WikiBindingChanged
+from weaver.wiki.home import PAGE_TABLES, WikiBindingChanged, dump_tables
 from weaver.wiki.links import rewrite_links
 
 HASH_KEY = "weaver_content_sha256"
@@ -279,6 +281,274 @@ def _render(properties: dict[str, JsonValue], body: str) -> bytes:
 
 _REBIND_MESSAGE = "Wiki 위치가 바뀌었습니다: weaver wiki-rebind --backup DIR --yes"
 
+_PAGE_COLUMNS = "path, content, rev, readonly, candidate, since, mtime"
+_NEXT_VERSION = "nextval('wiki_page_version')"
+_UPSERT_PAGE = (
+    "INSERT INTO wiki_page (path, content, rev, readonly) VALUES (%s, %s, %s, %s)"
+    " ON CONFLICT (path) DO UPDATE SET content=excluded.content, rev=excluded.rev,"
+    " readonly=excluded.readonly, candidate=NULL, since=NULL, mtime=NULL,"
+    f" version={_NEXT_VERSION}"
+)
+
+type Statement = tuple[str, tuple[object, ...]]
+
+
+@dataclass(frozen=True)
+class PageRow:
+    """A page's committed baseline and the human edit being observed."""
+
+    path: str
+    content: bytes
+    rev: str
+    readonly: bool
+    candidate: str | None
+    since: float | None
+    mtime: float | None
+
+
+def _page(row: Mapping[str, Any]) -> PageRow:
+    return PageRow(
+        str(row["path"]),
+        bytes(row["content"]),
+        str(row["rev"]),
+        bool(row["readonly"]),
+        row["candidate"],
+        row["since"],
+        row["mtime"],
+    )
+
+
+class WikiPages(Store):
+    """Page baselines, identities and human edit delivery (was wiki.sqlite3).
+
+    Git commits and vault writes happen outside these transactions; callers
+    commit to git first and record the result here, as they did before.
+    """
+
+    lock_name = "wiki"
+
+    def binding(self) -> tuple[str, str] | None:
+        with self._read() as conn:
+            row = conn.execute("SELECT vault, folder FROM wiki_binding").fetchone()
+        return None if row is None else (str(row["vault"]), str(row["folder"]))
+
+    def adopt(self, vault: str, folder: str) -> tuple[str, str]:
+        """Record the binding unless one exists; return the stored binding."""
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_binding (vault, folder) VALUES (%s, %s)"
+                " ON CONFLICT DO NOTHING",
+                (vault, folder),
+            )
+            row = conn.execute("SELECT vault, folder FROM wiki_binding").fetchone()
+        assert row is not None
+        return str(row["vault"]), str(row["folder"])
+
+    def normalize(self) -> None:
+        """Repair legacy rows: page identities, NFC paths, non-Markdown pages.
+
+        Keeps an existing canonical baseline; legacy aliases never become new
+        human edits. Safe to repeat.
+        """
+        with self._write() as conn:
+            for row in conn.execute("SELECT path, content FROM wiki_page").fetchall():
+                stored_path = str(row["path"])
+                try:
+                    identity = _properties(bytes(row["content"])).get("weaver")
+                except (ValueError, UnicodeError):
+                    identity = None
+                if not isinstance(identity, str) or not re.fullmatch(
+                    r"[0-9a-f]{24}", identity
+                ):
+                    identity = _hash(normalize_path(stored_path).encode())[:24]
+                conn.execute(
+                    "INSERT INTO wiki_page_id (path, id) VALUES (%s, %s)"
+                    " ON CONFLICT DO NOTHING",
+                    (normalize_path(stored_path), identity),
+                )
+            for row in conn.execute(
+                'SELECT path FROM wiki_page ORDER BY path COLLATE "C"'
+            ).fetchall():
+                path = str(row["path"])
+                if Path(path).suffix != ".md":
+                    conn.execute("DELETE FROM wiki_page WHERE path=%s", (path,))
+                    continue
+                canonical = normalize_path(path)
+                if path != canonical:
+                    conn.execute(
+                        "UPDATE wiki_page SET path=%s WHERE path=%s AND NOT EXISTS"
+                        " (SELECT 1 FROM wiki_page WHERE path=%s)",
+                        (canonical, path, canonical),
+                    )
+                    conn.execute("DELETE FROM wiki_page WHERE path=%s", (path,))
+            for table in ("wiki_pending_edit", "wiki_human_edit"):
+                for row in conn.execute(
+                    f"SELECT rev, payload FROM {table} ORDER BY row_id"
+                ).fetchall():
+                    edit = json.loads(row["payload"])
+                    if Path(edit["path"]).suffix != ".md":
+                        conn.execute(f"DELETE FROM {table} WHERE rev=%s", (row["rev"],))
+                        continue
+                    if edit["path"] != normalize_path(edit["path"]):
+                        edit["path"] = normalize_path(edit["path"])
+                        conn.execute(
+                            f"UPDATE {table} SET payload=%s WHERE rev=%s",
+                            (json.dumps(edit, ensure_ascii=False), row["rev"]),
+                        )
+            conn.execute(
+                "INSERT INTO wiki_human_edit (rev, payload) SELECT rev, payload"
+                " FROM wiki_pending_edit ORDER BY row_id ON CONFLICT DO NOTHING"
+            )
+
+    def page_id(self, path: str) -> str | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT id FROM wiki_page_id WHERE path=%s", (path,)
+            ).fetchone()
+        return None if row is None else str(row["id"])
+
+    def path_of(self, identity: str) -> str | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT path FROM wiki_page_id WHERE id=%s", (identity,)
+            ).fetchone()
+        return None if row is None else str(row["path"])
+
+    def known(self, path: str) -> bool:
+        """Whether the page has both an identity and a baseline."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM wiki_page_id JOIN wiki_page USING (path) WHERE path=%s",
+                (path,),
+            ).fetchone()
+        return row is not None
+
+    def get(self, path: str) -> PageRow | None:
+        with self._read() as conn:
+            row = conn.execute(
+                f"SELECT {_PAGE_COLUMNS} FROM wiki_page WHERE path=%s", (path,)
+            ).fetchone()
+        return None if row is None else _page(row)
+
+    def rows(self, *, readonly: bool | None = None) -> list[PageRow]:
+        where = "" if readonly is None else " WHERE readonly=%s"
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {_PAGE_COLUMNS} FROM wiki_page{where}"
+                ' ORDER BY path COLLATE "C"',
+                () if readonly is None else (readonly,),
+            ).fetchall()
+        return [_page(row) for row in rows]
+
+    def version(self) -> tuple[int, int]:
+        """(count, max version): changes whenever any page row changes."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT count(*) AS n, COALESCE(max(version), 0) AS v FROM wiki_page"
+            ).fetchone()
+        assert row is not None
+        return int(row["n"]), int(row["v"])
+
+    def put_page_id(self, path: str, identity: str, *, replace: bool) -> None:
+        """Record an identity; ``replace`` drops rows holding either key first."""
+        with self._write() as conn:
+            if replace:
+                conn.execute(
+                    "DELETE FROM wiki_page_id WHERE path=%s OR id=%s",
+                    (path, identity),
+                )
+            conn.execute(
+                "INSERT INTO wiki_page_id (path, id) VALUES (%s, %s)"
+                " ON CONFLICT DO NOTHING",
+                (path, identity),
+            )
+
+    def put(self, path: str, data: bytes, rev: str, *, readonly: bool) -> None:
+        """Record a committed baseline and clear any observed edit."""
+        with self._write() as conn:
+            conn.execute(_UPSERT_PAGE, (path, data, rev, readonly))
+
+    def move(self, old: str, path: str, identity: str, rev: str) -> None:
+        """Move a page whose file was renamed, with its undelivered edits."""
+        with self._write() as conn:
+            conn.execute("DELETE FROM wiki_page_id WHERE path=%s", (old,))
+            conn.execute(
+                "DELETE FROM wiki_page_id WHERE path=%s OR id=%s", (path, identity)
+            )
+            conn.execute(
+                "INSERT INTO wiki_page_id (path, id) VALUES (%s, %s)", (path, identity)
+            )
+            conn.execute(
+                "UPDATE wiki_page SET path=%s, rev=%s, mtime=NULL,"
+                f" version={_NEXT_VERSION} WHERE path=%s",
+                (path, rev, old),
+            )
+            for table in ("wiki_pending_edit", "wiki_human_edit"):
+                for row in conn.execute(
+                    f"SELECT rev, payload FROM {table} ORDER BY row_id"
+                ).fetchall():
+                    value = json.loads(row["payload"])
+                    if value["path"] == old:
+                        value["path"] = path
+                        conn.execute(
+                            f"UPDATE {table} SET payload=%s WHERE rev=%s",
+                            (json.dumps(value, ensure_ascii=False), row["rev"]),
+                        )
+
+    def forget(self, path: str) -> None:
+        with self._write() as conn:
+            conn.execute("DELETE FROM wiki_page WHERE path=%s", (path,))
+
+    def apply(self, statements: list[Statement]) -> None:
+        """Run a scan's recorded changes as one transaction."""
+        if not statements:
+            return
+        with self._write() as conn:
+            for query, params in statements:
+                conn.execute(query, params)
+
+    def pending(self) -> list[HumanEdit]:
+        """Confirmed edits not yet acknowledged, in delivery order."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM wiki_pending_edit ORDER BY row_id"
+            ).fetchall()
+        return [HumanEdit(**json.loads(row["payload"])) for row in rows]
+
+    def edit_states(self) -> tuple[list[HumanEdit], list[PageRow]]:
+        """Edit history and current candidates at one point in time."""
+        with self._snapshot() as conn:
+            history = conn.execute(
+                "SELECT payload FROM wiki_human_edit ORDER BY row_id"
+            ).fetchall()
+            candidates = conn.execute(
+                f"SELECT {_PAGE_COLUMNS} FROM wiki_page"
+                " WHERE candidate IS NOT NULL AND NOT readonly"
+                ' ORDER BY path COLLATE "C"'
+            ).fetchall()
+        return (
+            [HumanEdit(**json.loads(row["payload"])) for row in history],
+            [_page(row) for row in candidates],
+        )
+
+    def has_edit(self, path: str) -> bool:
+        """Whether any pending or delivered human edit names ``path``."""
+        with self._snapshot() as conn:
+            for table in ("wiki_pending_edit", "wiki_human_edit"):
+                for row in conn.execute(f"SELECT payload FROM {table}").fetchall():
+                    if json.loads(row["payload"]).get("path") == path:
+                        return True
+        return False
+
+    def acknowledge(self, rev: str) -> None:
+        with self._write() as conn:
+            conn.execute("DELETE FROM wiki_pending_edit WHERE rev=%s", (rev,))
+
+    def dump(self, directory: Path) -> None:
+        """Copy every page table into ``directory`` (a reviewable backup)."""
+        with self._snapshot() as conn:
+            dump_tables(conn, PAGE_TABLES, directory)
+
 
 class WikiStore:
     _readonly: bool = False
@@ -286,10 +556,13 @@ class WikiStore:
 
     ``clock`` returns Unix seconds; ``settle_seconds`` controls the quiet period.
     Paths are relative to the wiki root. A write returns the resulting file hash.
+    Git history and private metadata live in ``state_root/wiki.git``; page
+    baselines and edit delivery in PostgreSQL (``WikiPages``).
     """
 
     def __init__(
         self,
+        database: Database | UnitOfWork,
         vault: Path,
         state_root: Path,
         *,
@@ -319,9 +592,11 @@ class WikiStore:
         state_root.mkdir(parents=True, exist_ok=True)
         if state_root.resolve().is_relative_to(vault.resolve()):
             raise ValueError("state root must be outside vault")
+        self.state_root = state_root
         self.git_dir = state_root / "wiki.git"
         self.clock = clock
         self.settle_seconds = settle_seconds
+        self.pages = WikiPages(database)
         if not self.git_dir.exists():
             subprocess.run(
                 ["git", "init", "--bare", str(self.git_dir)],
@@ -333,108 +608,42 @@ class WikiStore:
             capture_output=True,
         ).returncode:
             self._git("commit", "--allow-empty", "-m", "initialize wiki")
-        self.db_path = state_root / "wiki.sqlite3"
-        with self._db() as db:
-            db.executescript("""CREATE TABLE IF NOT EXISTS page_ids (path TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL);
-                CREATE TABLE IF NOT EXISTS pages (path TEXT PRIMARY KEY, content BLOB NOT NULL, rev TEXT NOT NULL, readonly INTEGER NOT NULL, candidate TEXT, since REAL, mtime REAL);
-                CREATE TABLE IF NOT EXISTS pending (rev TEXT PRIMARY KEY, payload TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS human_edits (rev TEXT PRIMARY KEY, payload TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS binding (vault TEXT NOT NULL, folder TEXT NOT NULL);""")
-            self._check_binding(db, relative_root.as_posix())
-            for stored_path, stored_data in db.execute(
-                "SELECT path, content FROM pages"
-            ).fetchall():
-                try:
-                    identity = _properties(stored_data).get("weaver")
-                except (ValueError, UnicodeError):
-                    identity = None
-                if not isinstance(identity, str) or not re.fullmatch(
-                    r"[0-9a-f]{24}", identity
-                ):
-                    identity = _hash(normalize_path(stored_path).encode())[:24]
-                db.execute(
-                    "INSERT OR IGNORE INTO page_ids VALUES (?, ?)",
-                    (normalize_path(stored_path), identity),
-                )
-            # Keep an existing canonical baseline; legacy aliases must never
-            # become new human edits. This transaction is safe to repeat.
-            for (path,) in db.execute(
-                "SELECT path FROM pages ORDER BY path"
-            ).fetchall():
-                if Path(path).suffix != ".md":
-                    db.execute("DELETE FROM pages WHERE path=?", (path,))
-                    continue
-                canonical = normalize_path(path)
-                if path != canonical:
-                    db.execute(
-                        "UPDATE OR IGNORE pages SET path=? WHERE path=?",
-                        (canonical, path),
-                    )
-                    db.execute("DELETE FROM pages WHERE path=?", (path,))
-            for rev, payload in db.execute(
-                "SELECT rev, payload FROM pending"
-            ).fetchall():
-                edit = json.loads(payload)
-                if Path(edit["path"]).suffix != ".md":
-                    db.execute("DELETE FROM pending WHERE rev=?", (rev,))
-                    continue
-                edit["path"] = normalize_path(edit["path"])
-                db.execute(
-                    "UPDATE pending SET payload=? WHERE rev=?",
-                    (json.dumps(edit, ensure_ascii=False), rev),
-                )
+        self._check_binding(relative_root.as_posix())
+        self.pages.normalize()
 
-            for rev, payload in db.execute(
-                "SELECT rev, payload FROM human_edits"
-            ).fetchall():
-                edit = json.loads(payload)
-                if Path(edit["path"]).suffix != ".md":
-                    db.execute("DELETE FROM human_edits WHERE rev=?", (rev,))
-                    continue
-                edit["path"] = normalize_path(edit["path"])
-                db.execute(
-                    "UPDATE human_edits SET payload=? WHERE rev=?",
-                    (json.dumps(edit, ensure_ascii=False), rev),
-                )
-            db.execute(
-                "INSERT OR IGNORE INTO human_edits SELECT rev, payload FROM pending"
-            )
-
-    def _check_binding(self, db: sqlite3.Connection, folder: str) -> None:
+    def _check_binding(self, folder: str) -> None:
         """Adopt or verify the vault/folder this state belongs to."""
         current = (str(self.vault.resolve()), folder)
-        row = db.execute("SELECT vault, folder FROM binding").fetchone()
-        if row is None:
-            recorded = [p for (p,) in db.execute("SELECT path FROM pages")]
-            if any(not (self.root / path).exists() for path in recorded):
+        recorded = self.pages.binding()
+        if recorded is None:
+            paths = [row.path for row in self.pages.rows()]
+            if any(not (self.root / path).exists() for path in paths):
                 raise WikiBindingChanged(_REBIND_MESSAGE)
-            db.execute("INSERT INTO binding VALUES (?, ?)", current)
-        elif tuple(row) != current:
+            recorded = self.pages.adopt(*current)
+        if recorded != current:
             raise WikiBindingChanged(_REBIND_MESSAGE)
 
     @classmethod
     def open_readonly(
-        cls, vault: Path, state_root: Path, *, wiki_root: str = "Weaver"
+        cls,
+        database: Database | UnitOfWork,
+        vault: Path,
+        state_root: Path,
+        *,
+        wiki_root: str = "Weaver",
     ) -> "WikiStore":
         store = cls.__new__(cls)
         store.vault, store.root = vault, vault / wiki_root
-        store.git_dir, store.db_path = (
-            state_root / "wiki.git",
-            state_root / "wiki.sqlite3",
-        )
+        store.state_root = state_root
+        store.git_dir = state_root / "wiki.git"
+        store.pages = WikiPages(database)
         store.clock, store.settle_seconds = time.time, 0
         store._readonly = True
         return store
 
     def page_id(self, path: str) -> str:
-        with self._db() as db:
-            try:
-                row = db.execute(
-                    "SELECT id FROM page_ids WHERE path=?", (normalize_path(path),)
-                ).fetchone()
-            except sqlite3.OperationalError:
-                row = None
-        return str(row[0]) if row else _hash(normalize_path(path).encode())[:24]
+        identity = self.pages.page_id(normalize_path(path))
+        return identity or _hash(normalize_path(path).encode())[:24]
 
     def bootstrap(self, path: str, body: str) -> None:
         if not path.startswith("pages/") or self.metadata(path).get("sections"):
@@ -453,94 +662,50 @@ class WikiStore:
         if not path.startswith("pages/"):
             return False
         props, body, digest = self.read(path)
-        with self._db() as db:
-            known = db.execute(
-                "SELECT 1 FROM page_ids JOIN pages USING(path) WHERE path=?", (path,)
-            ).fetchone()
-        if known:
+        if self.pages.known(path):
             self.bootstrap(path, body)
             return False
         identity = props.get("weaver")
         if not isinstance(identity, str):
             self.bootstrap(path, body)
             return False
-        with self._db() as db:
-            row = db.execute(
-                "SELECT path FROM page_ids WHERE id=?", (identity,)
-            ).fetchone()
-            if row is None:
-                # Existing v1 metadata used path-derived IDs.
-                candidates = db.execute("SELECT path, content FROM pages").fetchall()
-                row = next(
-                    (
-                        (old,)
-                        for old, data in candidates
-                        if _properties(data).get("weaver") == identity
-                    ),
-                    None,
-                )
-            if row and row[0] != path and not self._path(row[0]).exists():
-                old = row[0]
-                baseline = db.execute(
-                    "SELECT content FROM pages WHERE path=?", (old,)
-                ).fetchone()
-                assert baseline is not None
-                self._commit(old, None, "weaver", "move wiki page")
-                rev = self._commit(path, baseline[0], "weaver", "move wiki page")
-                db.execute("DELETE FROM page_ids WHERE path=?", (old,))
-                db.execute(
-                    "INSERT OR REPLACE INTO page_ids VALUES (?, ?)", (path, identity)
-                )
-                db.execute(
-                    "UPDATE pages SET path=?, rev=?, mtime=NULL WHERE path=?",
-                    (path, rev, old),
-                )
-                for table in ("pending", "human_edits"):
-                    for rev_id, payload in db.execute(
-                        f"SELECT rev, payload FROM {table}"
-                    ).fetchall():
-                        value = json.loads(payload)
-                        if value["path"] == old:
-                            value["path"] = path
-                            db.execute(
-                                f"UPDATE {table} SET payload=? WHERE rev=?",
-                                (json.dumps(value, ensure_ascii=False), rev_id),
-                            )
-                db.commit()
-                # Read the old object directly; metadata() deliberately rejects
-                # documents belonging to another path.
-                raw = self._git("show", f"HEAD:meta/{identity}.json")
-                values = json.loads(raw)
-                self.write_metadata(path, values | {"path": path})
-                return True
-            if row and row[0] != path:
-                identity = uuid.uuid4().hex[:24]
-                db.execute(
-                    "INSERT OR REPLACE INTO page_ids VALUES (?, ?)", (path, identity)
-                )
-                db.commit()
-                data, _ = self.render(
-                    path, {k: v for k, v in props.items() if k in HUMAN_KEYS}, body
-                )
-                self._replace(path, data, digest)
-                rev = self._commit(path, data, "weaver", "assign copied page identity")
-                db.execute(
-                    "INSERT OR REPLACE INTO pages VALUES (?, ?, ?, 0, NULL, NULL, NULL)",
-                    (path, data, rev),
-                )
-                db.commit()
-                self.bootstrap(path, body)
-                return True
-            db.execute("INSERT OR IGNORE INTO page_ids VALUES (?, ?)", (path, identity))
+        old = self.pages.path_of(identity)
+        if old is None:
+            # Existing v1 metadata used path-derived IDs.
+            old = next(
+                (
+                    row.path
+                    for row in self.pages.rows()
+                    if _properties(row.content).get("weaver") == identity
+                ),
+                None,
+            )
+        if old and old != path and not self._path(old).exists():
+            baseline = self.pages.get(old)
+            assert baseline is not None
+            self._commit(old, None, "weaver", "move wiki page")
+            rev = self._commit(path, baseline.content, "weaver", "move wiki page")
+            self.pages.move(old, path, identity, rev)
+            # Read the old object directly; metadata() deliberately rejects
+            # documents belonging to another path.
+            raw = self._git("show", f"HEAD:meta/{identity}.json")
+            values = json.loads(raw)
+            self.write_metadata(path, values | {"path": path})
+            return True
+        if old and old != path:
+            identity = uuid.uuid4().hex[:24]
+            self.pages.put_page_id(path, identity, replace=True)
+            data, _ = self.render(
+                path, {k: v for k, v in props.items() if k in HUMAN_KEYS}, body
+            )
+            self._replace(path, data, digest)
+            rev = self._commit(path, data, "weaver", "assign copied page identity")
+            self.pages.put(path, data, rev, readonly=False)
+            self.bootstrap(path, body)
+            return True
+        self.pages.put_page_id(path, identity, replace=False)
         self.bootstrap(path, body)
         return False
-
-    def _db(self) -> sqlite3.Connection:
-        return (
-            sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
-            if getattr(self, "_readonly", False)
-            else sqlite3.connect(self.db_path)
-        )
 
     def _path(self, path: str) -> Path:
         relative = Path(normalize_path(path))
@@ -663,11 +828,8 @@ class WikiStore:
         """Whether the hash matches the latest recorded version of this page."""
         path = normalize_path(path)
         self._path(path)
-        with self._db() as db:
-            row = db.execute(
-                "SELECT content FROM pages WHERE path=?", (path,)
-            ).fetchone()
-        return row is not None and _hash(row[0]) == digest
+        row = self.pages.get(path)
+        return row is not None and _hash(row.content) == digest
 
     def check_write(self, path: str, base_hash: str | None) -> None:
         """Check hash and quiet period before expensive generation.
@@ -781,11 +943,7 @@ class WikiStore:
         )
         self._replace(path, data, base_hash)
         rev = self._commit(path, data, "weaver", metadata)
-        with self._db() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO pages VALUES (?, ?, ?, ?, NULL, NULL, ?)",
-                (path, data, rev, int(readonly), None),
-            )
+        self.pages.put(path, data, rev, readonly=readonly)
         if (
             path.startswith("pages/")
             or readonly
@@ -813,11 +971,7 @@ class WikiStore:
         """Commit a private metadata document without creating a vault file."""
         key = self.page_id(path)
         current = self.metadata(path)
-        with self._db() as db:
-            db.execute(
-                "INSERT OR IGNORE INTO page_ids VALUES (?, ?)",
-                (normalize_path(path), key),
-            )
+        self.pages.put_page_id(normalize_path(path), key, replace=False)
         updated = current | values | {"id": key, "path": normalize_path(path)}
         if updated != current:
             self._commit(
@@ -829,13 +983,12 @@ class WikiStore:
 
     def repair_links(self, replacements: Mapping[str, str]) -> int:
         """Repair committed pages only; pending human edits are never absorbed."""
-        with self._db() as db:
-            rows = db.execute("SELECT path, content, readonly FROM pages").fetchall()
         repaired = 0
-        for path, baseline, readonly in rows:
+        for row in self.pages.rows():
+            path = row.path
             try:
                 props, body, base = self.read(path)
-                if base != _hash(baseline):
+                if base != _hash(row.content):
                     continue
                 updated = rewrite_links(body, replacements)
                 if updated == body:
@@ -845,7 +998,7 @@ class WikiStore:
                     props,
                     updated,
                     base,
-                    readonly=bool(readonly),
+                    readonly=row.readonly,
                     metadata="repair source links",
                 )
                 repaired += 1
@@ -858,19 +1011,15 @@ class WikiStore:
         path = unicodedata.normalize("NFC", path)
         if not path.startswith(("summaries/", "Digest/")):
             raise ValueError("only generated summaries and digests can be retired")
-        with self._db() as db:
-            row = db.execute(
-                "SELECT content, readonly FROM pages WHERE path=?", (path,)
-            ).fetchone()
-        if row is not None and (not row[1] or _hash(row[0]) != expected):
+        row = self.pages.get(path)
+        if row is not None and (not row.readonly or _hash(row.content) != expected):
             raise HumanEditPending(path)
         target = self._path(path)
         if _hash(target.read_bytes()) != expected:
             raise HumanEditPending(path)
         self._commit(path, None, "weaver", "retire duplicate source summary")
         # Forget before unlinking so an interrupted cleanup cannot resurrect it.
-        with self._db() as db:
-            db.execute("DELETE FROM pages WHERE path=?", (path,))
+        self.pages.forget(path)
         if _hash(target.read_bytes()) != expected:
             raise HumanEditPending(path)
         target.unlink()
@@ -880,36 +1029,30 @@ class WikiStore:
         path = unicodedata.normalize("NFC", path)
         if not (path.startswith("pages/") or path in ("index.md", "log.md")):
             raise ValueError("only generated pages can be retired")
-        with self._db() as db:
-            row = db.execute(
-                "SELECT content FROM pages WHERE path=?", (path,)
-            ).fetchone()
-        if row is None or _hash(row[0]) != expected:
+        row = self.pages.get(path)
+        if row is None or _hash(row.content) != expected:
             raise HumanEditPending(path)
         target = self._path(path)
         if _hash(target.read_bytes()) != expected:
             raise HumanEditPending(path)
         self._commit(path, None, "weaver", "retire superseded wiki page")
         # Forget before unlinking so an interrupted cleanup cannot resurrect it.
-        with self._db() as db:
-            db.execute("DELETE FROM pages WHERE path=?", (path,))
+        self.pages.forget(path)
         if _hash(target.read_bytes()) != expected:
             raise HumanEditPending(path)
         target.unlink()
 
     def published_pages(self) -> list[tuple[str, bytes, datetime]]:
         """Committed full-file versions only; pending human edits are not outputs."""
-        with self._db() as db:
-            rows = db.execute("SELECT path, content FROM pages").fetchall()
         result = []
-        for path, baseline in rows:
+        for row in self.pages.rows():
             try:
-                target = self._path(path)
-                if target.is_file() and target.read_bytes() == baseline:
+                target = self._path(row.path)
+                if target.is_file() and target.read_bytes() == row.content:
                     result.append(
                         (
-                            path,
-                            baseline,
+                            row.path,
+                            row.content,
                             datetime.fromtimestamp(target.stat().st_mtime, UTC),
                         )
                     )
@@ -923,192 +1066,186 @@ class WikiStore:
         Unlike ``published_pages`` this keeps a page with an unsettled human
         edit visible at its committed version, for read-only viewers.
         """
-        with self._db() as db:
-            rows = db.execute("SELECT path, content FROM pages").fetchall()
         result = []
-        for path, baseline in rows:
+        for row in self.pages.rows():
             try:
-                target = self._path(path)
+                target = self._path(row.path)
                 if target.is_file():
                     modified = datetime.fromtimestamp(target.stat().st_mtime, UTC)
-                    result.append((path, baseline, modified))
+                    result.append((row.path, row.content, modified))
             except (ValueError, OSError):
                 continue
         return result
 
     def scan(self, now: float) -> list[HumanEdit]:
-        """Confirm stable human edits and return all unacknowledged edits."""
+        """Confirm stable human edits and return all unacknowledged edits.
+
+        Git commits happen while files are examined; every row change of one
+        scan is recorded in a single transaction afterwards, so a failed scan
+        records nothing (its commits are repeated by the next scan).
+        """
         for file in sorted((self.root / "pages").rglob("*.md")):
             path = normalize_path(file.relative_to(self.root).as_posix())
             try:
                 self._discover_identity(path)
             except (ValueError, UnicodeError, FileNotFoundError):
                 continue
-        with self._db() as db:
-            known = {row[0] for row in db.execute("SELECT path FROM pages")}
-            for directory, dirs, files in os.walk(self.root, followlinks=False):
-                base = Path(directory)
-                dirs[:] = [
-                    name
-                    for name in dirs
-                    if not name.startswith(".") and not (base / name).is_symlink()
-                ]
-                for name in files:
-                    if Path(name).suffix != ".md":
-                        continue
-                    path = normalize_path(
-                        (base / name).relative_to(self.root).as_posix()
-                    )
-                    if path in known:
-                        continue
-                    try:
-                        target = self._path(path)
-                        if target.is_file():
-                            db.execute(
-                                "INSERT INTO pages VALUES (?, ?, ?, 0, NULL, NULL, NULL)",
-                                (path, b"", self._git("rev-parse", "HEAD")),
-                            )
-                            known.add(path)
-                    except ValueError:
-                        continue
-            rows = db.execute(
-                "SELECT path, content, rev, readonly, candidate, since, mtime FROM pages"
-            ).fetchall()
-            for path, baseline, base_rev, readonly, candidate, since, mtime in rows:
-                if readonly:
+        rows = self.pages.rows()
+        known = {row.path for row in rows}
+        changes: list[Statement] = []
+        for directory, dirs, files in os.walk(self.root, followlinks=False):
+            base = Path(directory)
+            dirs[:] = [
+                name
+                for name in dirs
+                if not name.startswith(".") and not (base / name).is_symlink()
+            ]
+            for name in files:
+                if Path(name).suffix != ".md":
+                    continue
+                path = normalize_path((base / name).relative_to(self.root).as_posix())
+                if path in known:
                     continue
                 try:
                     target = self._path(path)
-                    stat = target.stat()
-                    if not target.is_file():
-                        continue
-                    if candidate is None and stat.st_mtime == mtime:
-                        continue
-                    data = target.read_bytes()
-                    digest = _hash(data)
-                    if normalize_path(data.decode("utf-8")) == normalize_path(
-                        baseline.decode("utf-8")
-                    ):
-                        db.execute(
-                            "UPDATE pages SET candidate=NULL, since=NULL, mtime=? WHERE path=?",
-                            (stat.st_mtime, path),
-                        )
-                    elif digest != candidate:
-                        db.execute(
-                            "UPDATE pages SET candidate=?, since=?, mtime=? WHERE path=?",
-                            (digest, now, stat.st_mtime, path),
-                        )
-                    elif (
-                        since is not None
-                        and now - since >= self.settle_seconds
-                        and now - stat.st_mtime >= self.settle_seconds
-                    ):
-                        if _hash(target.read_bytes()) != digest:
-                            continue
+                    if target.is_file():
                         head = self._git("rev-parse", "HEAD")
-                        entry = self._git("ls-tree", "-z", head, "--", path)
-                        if entry:
-                            blob = entry.split("\t", 1)[0].split()[2]
-                            committed = subprocess.check_output(
-                                [
-                                    "git",
-                                    "--git-dir",
-                                    str(self.git_dir),
-                                    "cat-file",
-                                    "blob",
-                                    blob,
-                                ]
+                        changes.append(
+                            (
+                                "INSERT INTO wiki_page (path, content, rev, readonly)"
+                                " VALUES (%s, %s, %s, false)",
+                                (path, b"", head),
                             )
-                            if normalize_path(
-                                committed.decode("utf-8")
-                            ) == normalize_path(data.decode("utf-8")):
-                                db.execute(
-                                    "UPDATE pages SET content=?, rev=?, candidate=NULL, since=NULL, mtime=? WHERE path=?",
-                                    (data, head, stat.st_mtime, path),
-                                )
-                                continue
-                        before, after = _properties(baseline), _properties(data)
-                        new_rev = self._commit(
-                            path, data, "human", f"human edit: {path}"
                         )
-                        diff = self._git("diff", base_rev, new_rev, "--", path)
-                        edit = HumanEdit(
-                            path,
-                            base_rev,
-                            new_rev,
-                            diff,
-                            before,
-                            after,
-                            since,
-                            now,
-                            baseline.decode("utf-8").split("\n---\n", 1)[-1]
-                            if baseline.startswith(b"---\n")
-                            else baseline.decode("utf-8"),
-                            data.decode("utf-8").split("\n---\n", 1)[-1]
-                            if data.startswith(b"---\n")
-                            else data.decode("utf-8"),
-                        )
-                        db.execute(
-                            "UPDATE pages SET content=?, rev=?, candidate=NULL, since=NULL, mtime=? WHERE path=?",
-                            (data, new_rev, stat.st_mtime, path),
-                        )
-                        db.execute(
-                            "INSERT OR IGNORE INTO pending VALUES (?, ?)",
-                            (new_rev, json.dumps(asdict(edit), ensure_ascii=False)),
-                        )
-                        db.execute(
-                            "INSERT OR IGNORE INTO human_edits VALUES (?, ?)",
-                            (new_rev, json.dumps(asdict(edit), ensure_ascii=False)),
-                        )
-                except (FileNotFoundError, ValueError, UnicodeDecodeError):
+                        rows.append(PageRow(path, b"", head, False, None, None, None))
+                        known.add(path)
+                except ValueError:
                     continue
-            pending = db.execute(
-                "SELECT payload FROM pending ORDER BY rowid"
-            ).fetchall()
-        return [HumanEdit(**json.loads(row[0])) for row in pending]
+        observe = (
+            "UPDATE wiki_page SET candidate=%s, since=%s, mtime=%s,"
+            f" version={_NEXT_VERSION} WHERE path=%s"
+        )
+        settle = (
+            "UPDATE wiki_page SET content=%s, rev=%s, candidate=NULL, since=NULL,"
+            f" mtime=%s, version={_NEXT_VERSION} WHERE path=%s"
+        )
+        for row in rows:
+            path, baseline, base_rev = row.path, row.content, row.rev
+            candidate, since, mtime = row.candidate, row.since, row.mtime
+            if row.readonly:
+                continue
+            try:
+                target = self._path(path)
+                stat = target.stat()
+                if not target.is_file():
+                    continue
+                if candidate is None and stat.st_mtime == mtime:
+                    continue
+                data = target.read_bytes()
+                digest = _hash(data)
+                if normalize_path(data.decode("utf-8")) == normalize_path(
+                    baseline.decode("utf-8")
+                ):
+                    changes.append((observe, (None, None, stat.st_mtime, path)))
+                elif digest != candidate:
+                    changes.append((observe, (digest, now, stat.st_mtime, path)))
+                elif (
+                    since is not None
+                    and now - since >= self.settle_seconds
+                    and now - stat.st_mtime >= self.settle_seconds
+                ):
+                    if _hash(target.read_bytes()) != digest:
+                        continue
+                    head = self._git("rev-parse", "HEAD")
+                    entry = self._git("ls-tree", "-z", head, "--", path)
+                    if entry:
+                        blob = entry.split("\t", 1)[0].split()[2]
+                        committed = subprocess.check_output(
+                            [
+                                "git",
+                                "--git-dir",
+                                str(self.git_dir),
+                                "cat-file",
+                                "blob",
+                                blob,
+                            ]
+                        )
+                        if normalize_path(committed.decode("utf-8")) == normalize_path(
+                            data.decode("utf-8")
+                        ):
+                            changes.append((settle, (data, head, stat.st_mtime, path)))
+                            continue
+                    before, after = _properties(baseline), _properties(data)
+                    new_rev = self._commit(path, data, "human", f"human edit: {path}")
+                    diff = self._git("diff", base_rev, new_rev, "--", path)
+                    edit = HumanEdit(
+                        path,
+                        base_rev,
+                        new_rev,
+                        diff,
+                        before,
+                        after,
+                        since,
+                        now,
+                        baseline.decode("utf-8").split("\n---\n", 1)[-1]
+                        if baseline.startswith(b"---\n")
+                        else baseline.decode("utf-8"),
+                        data.decode("utf-8").split("\n---\n", 1)[-1]
+                        if data.startswith(b"---\n")
+                        else data.decode("utf-8"),
+                    )
+                    payload = json.dumps(asdict(edit), ensure_ascii=False)
+                    changes.append((settle, (data, new_rev, stat.st_mtime, path)))
+                    for table in ("wiki_pending_edit", "wiki_human_edit"):
+                        changes.append(
+                            (
+                                f"INSERT INTO {table} (rev, payload) VALUES (%s, %s)"
+                                " ON CONFLICT DO NOTHING",
+                                (new_rev, payload),
+                            )
+                        )
+            except (FileNotFoundError, ValueError, UnicodeDecodeError):
+                continue
+        self.pages.apply(changes)
+        return self.pages.pending()
 
     def edit_states(self) -> list[WikiEditState]:
         """Read stable edit history and current candidates without advancing delivery."""
-        with self._db() as db:
-            history = db.execute(
-                "SELECT payload FROM human_edits ORDER BY rowid"
-            ).fetchall()
-            candidates = db.execute(
-                "SELECT path, content, rev, since FROM pages WHERE candidate IS NOT NULL AND readonly=0"
-            ).fetchall()
-        states = []
-        for (raw,) in history:
-            edit = HumanEdit(**json.loads(raw))
-            states.append(
-                WikiEditState(
-                    edit.path,
-                    edit.base_rev,
-                    edit.detected_at,
-                    None,
-                    edit,
-                    edit.frontmatter_before,
-                    edit.frontmatter_after,
-                )
+        history, candidates = self.pages.edit_states()
+        states = [
+            WikiEditState(
+                edit.path,
+                edit.base_rev,
+                edit.detected_at,
+                None,
+                edit,
+                edit.frontmatter_before,
+                edit.frontmatter_after,
             )
-        for path, baseline, rev, since in candidates:
+            for edit in history
+        ]
+        for row in candidates:
             before, after = {}, {}
             ready_at = None
             try:
-                before = _properties(baseline)
-                target = self._path(path)
+                before = _properties(row.content)
+                target = self._path(row.path)
                 after = _properties(target.read_bytes())
-                ready_at = max(since or 0, target.stat().st_mtime) + self.settle_seconds
+                ready_at = (
+                    max(row.since or 0, target.stat().st_mtime) + self.settle_seconds
+                )
             except (OSError, ValueError, UnicodeDecodeError):
                 pass  # Keep the observed edit pending when the file is temporarily unreadable.
             states.append(
-                WikiEditState(path, rev, since, ready_at, None, before, after)
+                WikiEditState(
+                    row.path, row.rev, row.since, ready_at, None, before, after
+                )
             )
         return states
 
     def acknowledge(self, edit: HumanEdit) -> None:
         """Stop delivering a previously confirmed edit; repeated calls are safe."""
-        with self._db() as db:
-            db.execute("DELETE FROM pending WHERE rev=?", (edit.new_rev,))
+        self.pages.acknowledge(edit.new_rev)
 
     def path_for(self, path: str) -> Path:
         """Absolute file for a wiki-relative path; raises ValueError if unsafe."""
@@ -1116,13 +1253,7 @@ class WikiStore:
 
     def readonly_pages(self) -> list[tuple[str, bytes]]:
         """Registered read-only pages with their committed bytes."""
-        with self._db() as db:
-            return [
-                (str(path), bytes(content))
-                for path, content in db.execute(
-                    "SELECT path, content FROM pages WHERE readonly=1"
-                ).fetchall()
-            ]
+        return [(row.path, row.content) for row in self.pages.rows(readonly=True)]
 
     def restore_readonly(
         self, on_change: Callable[[str, bytes | None, bytes], bool] | None = None
@@ -1133,32 +1264,28 @@ class WikiStore:
         settle window is skipped (a person may still be writing), and a False
         return defers that file's restore.
         """
-        with self._db() as db:
-            for path, content in db.execute(
-                "SELECT path, content FROM pages WHERE readonly=1"
-            ).fetchall():
-                try:
-                    target = self._path(path)
-                    current = target.read_bytes() if target.exists() else None
-                    if current == content:
-                        continue
-                    if current is not None:
-                        normalized = _editor_normalized(current)
-                        if normalized is not None and normalized == _editor_normalized(
-                            content
-                        ):
-                            continue
-                    if on_change is not None:
-                        if (
-                            current is not None
-                            and self.clock() - target.stat().st_mtime
-                            < self.settle_seconds
-                        ):
-                            continue
-                        if not on_change(path, current, bytes(content)):
-                            continue
-                    self._replace(
-                        path, content, None if current is None else _hash(current)
-                    )
-                except (ValueError, HumanEditPending):
+        for path, content in self.readonly_pages():
+            try:
+                target = self._path(path)
+                current = target.read_bytes() if target.exists() else None
+                if current == content:
                     continue
+                if current is not None:
+                    normalized = _editor_normalized(current)
+                    if normalized is not None and normalized == _editor_normalized(
+                        content
+                    ):
+                        continue
+                if on_change is not None:
+                    if (
+                        current is not None
+                        and self.clock() - target.stat().st_mtime < self.settle_seconds
+                    ):
+                        continue
+                    if not on_change(path, current, content):
+                        continue
+                self._replace(
+                    path, content, None if current is None else _hash(current)
+                )
+            except (ValueError, HumanEditPending):
+                continue

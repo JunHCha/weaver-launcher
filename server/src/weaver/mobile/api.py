@@ -164,11 +164,11 @@ def create_app(
         max_payload_bytes=mobile.max_payload_bytes,
         staging_days=mobile.staging_days,
     )
-    read = ReadModel(config, archive, clock)
+    read = ReadModel(config, archive, clock, database=database)
     results = ResultModel(read)
     request_edits = RequestEditService(config, store)
     edits = EditService(config, store, archive)
-    feedback_store = FeedbackStore(config.state_root / "wiki-feedback.sqlite3")
+    feedback_store = FeedbackStore(database)
     feedback = FeedbackService(config, store, feedback_store, results)
     feed = FeedProducer(
         store,

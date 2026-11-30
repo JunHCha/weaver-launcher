@@ -1,15 +1,15 @@
 """Periodic consumers of the Fabric log."""
 
 import logging
-import sqlite3
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from weaver.context import ContextDictionary
 from weaver.context.proposals import LocationProposals
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store
 from weaver.fabric import Fabric, ThreadQuery
 from weaver.llm.errors import LlmError
 from weaver.llm.types import LlmClient
@@ -31,6 +31,25 @@ from .wiki_progress import WikiEditPublisher
 logger = logging.getLogger(__name__)
 
 
+class QueryBookmark(Store):
+    """Fabric sequence the query pages last covered (was wiki-queries.sqlite3)."""
+
+    lock_name = "wiki-queries"
+
+    def get(self) -> int:
+        with self._read() as conn:
+            row = conn.execute("SELECT seq FROM wiki_query_bookmark").fetchone()
+        return 0 if row is None else int(row["seq"])
+
+    def set(self, seq: int) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_query_bookmark (seq) VALUES (%s)"
+                " ON CONFLICT (singleton) DO UPDATE SET seq=excluded.seq",
+                (seq,),
+            )
+
+
 class WikiJob:
     """Run independent consumers, retrying protected pages on the next interval."""
 
@@ -40,7 +59,7 @@ class WikiJob:
         fabric: Fabric,
         context: ContextDictionary,
         client: LlmClient,
-        state: Path,
+        database: Database | UnitOfWork,
         zone: ZoneInfo,
         lookup: SummaryLookup,
         journal: PipelineJournal | None = None,
@@ -57,27 +76,19 @@ class WikiJob:
         )
         # A vault tree selects the bundled PARA documents; older installs keep
         # the section-based pages.
-        legacy_state = state / "wiki-compiler.sqlite3"
         self.compiler: BatchCompiler | DocumentCompiler
         if context.snapshot().has_tree:
             # Own state and bookmark from 0, so the backlog compiles in chunks.
             self.compiler = DocumentCompiler(
-                store,
-                fabric,
-                context,
-                client,
-                state / "wiki-documents.sqlite3",
-                lookup,
-                default_sphere,
-                lifecycle_path=legacy_state,
+                store, fabric, context, client, database, lookup, default_sphere
             )
         else:
             self.compiler = BatchCompiler(
-                store, fabric, context, client, legacy_state, lookup, default_sphere
+                store, fabric, context, client, database, lookup, default_sphere
             )
         self.feedback: FeedbackProcessor | None = None
         if isinstance(self.compiler, DocumentCompiler):
-            feedback_store = FeedbackStore(state / "wiki-feedback.sqlite3")
+            feedback_store = FeedbackStore(database)
             # A saved directive changes the document's compile fingerprint.
             self.compiler.directives = feedback_store.directives
             self.feedback = FeedbackProcessor(
@@ -87,7 +98,7 @@ class WikiJob:
         self.compiler.location_proposals = location_proposals
         self.digest = DigestBuilder(
             store,
-            state / "wiki-digest.sqlite3",
+            database,
             zone,
             self.source_link,
             lambda error: self._deferred("digest", error),
@@ -95,9 +106,7 @@ class WikiJob:
             dictionary=context.snapshot,
         )
         self.compiler.digest = self.digest
-        self.watcher = CheckboxWatcher(
-            store, fabric, state / "wiki-checkbox.sqlite3", zone, publish_alert
-        )
+        self.watcher = CheckboxWatcher(store, fabric, database, zone, publish_alert)
         if isinstance(self.compiler, DocumentCompiler):
             self.compiler.watcher = self.watcher
         self._waiting: dict[str, tuple[str, float | None]] = {}
@@ -109,11 +118,7 @@ class WikiJob:
         )
         if self.observer is not None:
             self.compiler.on_progress = self.observer.publish
-        self.state_path = state / "wiki-queries.sqlite3"
-        with sqlite3.connect(self.state_path) as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS bookmark (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL)"
-            )
+        self.queries = QueryBookmark(database)
 
     def source_label(self, source_id: str) -> str | None:
         try:
@@ -268,9 +273,7 @@ class WikiJob:
             self._copy_summaries()
         except HumanEditPending as error:
             self._deferred("digest", error)
-        with sqlite3.connect(self.state_path) as db:
-            row = db.execute("SELECT seq FROM bookmark WHERE id=1").fetchone()
-            new = self.fabric.entries(ThreadQuery(after_seq=row[0] if row else 0))
+        new = self.fabric.entries(ThreadQuery(after_seq=self.queries.get()))
         try:
             # Calendar views also change when the date changes without new threads.
             write_pages(
@@ -285,12 +288,8 @@ class WikiJob:
             self._deferred("queries", error)
             return
         self._waiting.pop("queries", None)
-        with sqlite3.connect(self.state_path) as db:
-            if new:
-                db.execute(
-                    "INSERT OR REPLACE INTO bookmark VALUES (1, ?)",
-                    (max(t.seq for t in new),),
-                )
+        if new:
+            self.queries.set(max(t.seq for t in new))
         try:
             self.compiler.refresh_index()
         except HumanEditPending as error:

@@ -198,7 +198,7 @@ HTTP 유지보수 로그 `waiting_review_devices`는 보존 본문 중 하나라
 (files 구간에 snapshot을 받은 폰이 놓치지 않게 한다). `wiki`는 files 경로가 없어 롤백 대상이 아니다.
 Alert hint는 `/alerts`가 서빙하는 본문(보존 중인 `alert_delivery` 행, `AlertHistory.bodies/body`)과 같은 집합이며, 본문이 만료되면 tombstone이다.
 tombstone은 리소스 제거(review/action 종료, 만료된 Alert 본문, 사라진 Wiki 페이지·pipeline 항목)만 뜻한다. 원천(PostgreSQL `pipeline_item`,
-wiki.sqlite3)을 일시적으로 읽지 못하면 그 kind는 갱신을 건너뛰고 기존 항목을 보존한다(누락을 삭제로 해석하지 않는다).
+`wiki_page`)을 일시적으로 읽지 못하면 그 kind는 갱신을 건너뛰고 기존 항목을 보존한다(누락을 삭제로 해석하지 않는다).
 페이지는 `limit`개 또는 `max_feed_bytes`(4 MiB, 항목 JSON의 UTF-8 바이트 기준)에서 끊기고 `has_more=true`이며 `next_cursor`로 이어 간다(최소 1개는 항상 보낸다).
 영속 `seq`+`feed_epoch`, 리소스별 최신
 항목만 남는 압축 로그이므로 **cursor 없이 부르면 곧 스냅샷**이다. epoch가 다르거나 head보다 앞선 cursor는

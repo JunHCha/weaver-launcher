@@ -1,10 +1,10 @@
 """Issue #166: isolated synthetic corpora, real private Git, and fake LLMs only."""
 
 import json
-import sqlite3
 from datetime import UTC, datetime
 
 import pytest
+from server.tests.wiki.sql import rows
 
 from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore, ThreadQuery
@@ -114,8 +114,10 @@ class Model:
         raise AssertionError("structured calls only")
 
 
-def setup(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def setup(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     fabric = FabricStore(tmp_path / "fabric.db")
     fabric.append([draft("one", "네트워크"), draft("two", "도구")])
     context = ContextDictionary(tmp_path / "context", archive=None)
@@ -127,7 +129,7 @@ def setup(tmp_path):
         fabric,
         context,
         model,
-        tmp_path / "state/wiki-compiler.sqlite3",
+        database,
         lambda _: Summary("11/18 합성 통화", "합성 요약"),
     )
     compiler.run()
@@ -145,14 +147,18 @@ def settle_edit(store, compiler, transform):
 
 
 def records(compiler, rev):
-    with sqlite3.connect(compiler.state_path) as db:
-        return db.execute(
-            "SELECT classification FROM edit_hunks WHERE rev=? ORDER BY hunk", (rev,)
-        ).fetchall()
+    return rows(
+        compiler.database,
+        "SELECT classification FROM wiki_compiler_edit_hunk"
+        " WHERE scope=%s AND rev=%s ORDER BY hunk",
+        (compiler.scope, rev),
+    )
 
 
-def test_partial_compile_changes_only_selected_section_and_preserves_memo(tmp_path):
-    store, fabric, model, compiler = setup(tmp_path)
+def test_partial_compile_changes_only_selected_section_and_preserves_memo(
+    database, tmp_path
+):
+    store, fabric, model, compiler = setup(database, tmp_path)
     settle_edit(
         store, compiler, lambda text: text + "절대로 모델에 보내지 않는 내 메모\n"
     )
@@ -172,8 +178,10 @@ def test_partial_compile_changes_only_selected_section_and_preserves_memo(tmp_pa
     assert store.metadata(PATH)["sections"]["## 도구"]["thread_ids"] == ["two"]
 
 
-def test_human_wording_in_selected_section_is_preserved_with_latest_record(tmp_path):
-    store, fabric, model, compiler = setup(tmp_path)
+def test_human_wording_in_selected_section_is_preserved_with_latest_record(
+    database, tmp_path
+):
+    store, fabric, model, compiler = setup(database, tmp_path)
     settle_edit(
         store,
         compiler,
@@ -186,8 +194,8 @@ def test_human_wording_in_selected_section_is_preserved_with_latest_record(tmp_p
     assert "사람이 신중하게 쓴 문장" in body and "⚠ 최신 기록:" in body
 
 
-def test_unselected_model_section_rejected_before_any_write(tmp_path):
-    store, fabric, model, compiler = setup(tmp_path)
+def test_unselected_model_section_rejected_before_any_write(database, tmp_path):
+    store, fabric, model, compiler = setup(database, tmp_path)
     before = (store.root / PATH).read_bytes()
     fabric.append([draft("three", "네트워크")])
     model.extra_section = True
@@ -197,8 +205,10 @@ def test_unselected_model_section_rejected_before_any_write(tmp_path):
     assert compiler.bookmark() == 2
 
 
-def test_bounded_input_token_estimate_is_smaller_than_full_synthetic_corpus(tmp_path):
-    store, fabric, model, compiler = setup(tmp_path)
+def test_bounded_input_token_estimate_is_smaller_than_full_synthetic_corpus(
+    database, tmp_path
+):
+    store, fabric, model, compiler = setup(database, tmp_path)
     unrelated = [
         draft(f"other-{i}", f"다른 업무 {i}").model_copy(
             update={"content": "unrelated synthetic evidence " * 100}
@@ -206,8 +216,7 @@ def test_bounded_input_token_estimate_is_smaller_than_full_synthetic_corpus(tmp_
         for i in range(200)
     ]
     fabric.append(unrelated)
-    with sqlite3.connect(compiler.state_path) as db:
-        db.execute("UPDATE bookmark SET seq=202")
+    compiler.state.set_bookmark(202)
     fabric.append([draft("three", "네트워크")])
     compiler.run()
     payload = json.dumps(model.calls[-1][1], ensure_ascii=False)
@@ -239,8 +248,8 @@ def test_bounded_input_token_estimate_is_smaller_than_full_synthetic_corpus(tmp_
         ("content", lambda text: text.replace("초기 상태", "새로운 사실"), 1),
     ],
 )
-def test_code_first_hunk_call_counts(tmp_path, kind, transform, calls):
-    store, fabric, model, compiler = setup(tmp_path)
+def test_code_first_hunk_call_counts(database, tmp_path, kind, transform, calls):
+    store, fabric, model, compiler = setup(database, tmp_path)
     model.calls.clear()
     edit = settle_edit(store, compiler, transform)
     assert len(model.calls) == calls
@@ -252,8 +261,8 @@ def test_code_first_hunk_call_counts(tmp_path, kind, transform, calls):
         assert store.metadata(PATH)["state_tag"] is None
 
 
-def test_frontmatter_value_change_creates_thread_without_llm(tmp_path):
-    store, fabric, model, compiler = setup(tmp_path)
+def test_frontmatter_value_change_creates_thread_without_llm(database, tmp_path):
+    store, fabric, model, compiler = setup(database, tmp_path)
     store.write_metadata(PATH, {"state_tag": "네트워크"})
     model.calls.clear()
     edit = settle_edit(
@@ -267,8 +276,8 @@ def test_frontmatter_value_change_creates_thread_without_llm(tmp_path):
     assert ("frontmatter",) in records(compiler, edit.new_rev)
 
 
-def test_mixed_hunks_use_one_call_and_record_each_verdict_once(tmp_path):
-    store, fabric, model, compiler = setup(tmp_path)
+def test_mixed_hunks_use_one_call_and_record_each_verdict_once(database, tmp_path):
+    store, fabric, model, compiler = setup(database, tmp_path)
     model.verdict = "fact"
     model.calls.clear()
     edit = settle_edit(
@@ -290,8 +299,8 @@ def test_mixed_hunks_use_one_call_and_record_each_verdict_once(tmp_path):
     assert len(records(compiler, edit.new_rev)) == 3
 
 
-def test_structure_verdict_updates_correspondence_without_thread(tmp_path):
-    store, fabric, model, compiler = setup(tmp_path)
+def test_structure_verdict_updates_correspondence_without_thread(database, tmp_path):
+    store, fabric, model, compiler = setup(database, tmp_path)
     model.verdict = "structure"
     model.calls.clear()
     edit = settle_edit(
@@ -306,8 +315,8 @@ def test_structure_verdict_updates_correspondence_without_thread(tmp_path):
     assert all(row == ("structure",) for row in records(compiler, edit.new_rev))
 
 
-def test_machine_region_reverted_and_readonly_restored_without_llm(tmp_path):
-    store, _, model, compiler = setup(tmp_path)
+def test_machine_region_reverted_and_readonly_restored_without_llm(database, tmp_path):
+    store, _, model, compiler = setup(database, tmp_path)
     original = store.read(PATH)[1]
     model.calls.clear()
     settle_edit(
@@ -326,8 +335,10 @@ def test_machine_region_reverted_and_readonly_restored_without_llm(tmp_path):
     assert model.calls == []
 
 
-def test_private_metadata_and_publication_keep_pipeline_page_contract(tmp_path):
-    store, _, _, _ = setup(tmp_path)
+def test_private_metadata_and_publication_keep_pipeline_page_contract(
+    database, tmp_path
+):
+    store, _, _, _ = setup(database, tmp_path)
     props, body, digest = store.read(PATH)
     assert set(props).issubset(HUMAN_KEYS | {"weaver"})
     assert "null" not in (store.root / PATH).read_text()
@@ -351,14 +362,16 @@ def test_sql_counterpart_and_fts_are_supplementary_selectors(tmp_path):
     two = draft("two", "도구").model_copy(update={"content": "unique_search_word"})
     fabric = FabricStore(tmp_path / "fabric.db")
     threads = fabric.append([one, two])
-    index = EvidenceIndex(tmp_path / "index.db", threads)
+    index = EvidenceIndex(threads)
     assert index.related([], ["합성 사람"]) == {"one"}
     assert index.related([], [], "unique_search_word") == {"two"}
     assert index.related(["네트워크"], [], "unique_search_word") == {"one"}
 
 
-def test_migration_preview_backup_apply_and_idempotency(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_migration_preview_backup_apply_and_idempotency(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     legacy = _render(
         {
             "state_tag": "네트워크",
@@ -382,7 +395,9 @@ def test_migration_preview_backup_apply_and_idempotency(tmp_path):
     assert not backup.exists()
     assert migration.apply(plan, backup, confirmed=True) == 1
     assert (backup / "files" / PATH).read_bytes() == legacy
-    assert (backup / "wiki.git/HEAD").exists() and (backup / "wiki.sqlite3").exists()
+    assert (backup / "wiki.git/HEAD").exists()
+    assert (backup / "postgres" / "wiki_page.copy").exists()
+    assert "Weaver" in (backup / "postgres" / "wiki_binding.copy").read_text()
     assert "사람 메모" in file.read_text()
     assert store.metadata(PATH)["sections"]["## 네트워크"]["thread_ids"] == []
     assert migration.preview()["changes"] == []
@@ -393,8 +408,10 @@ def test_migration_preview_backup_apply_and_idempotency(tmp_path):
     assert not (tmp_path / "unused-backup").exists()
 
 
-def test_stale_migration_plan_fails_before_backup_or_write(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_stale_migration_plan_fails_before_backup_or_write(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     file = store._path(PATH)
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text("# 운영\n이전\n")
@@ -407,8 +424,10 @@ def test_stale_migration_plan_fails_before_backup_or_write(tmp_path):
     assert file.read_text().endswith("사람이 방금 수정\n")
 
 
-def test_memo_subheadings_and_fenced_headings_never_enter_the_prompt(tmp_path):
-    store, fabric, model, compiler = setup(tmp_path)
+def test_memo_subheadings_and_fenced_headings_never_enter_the_prompt(
+    database, tmp_path
+):
+    store, fabric, model, compiler = setup(database, tmp_path)
     settle_edit(
         store,
         compiler,
@@ -431,13 +450,13 @@ def test_sql_selector_does_not_miss_new_evidence_after_64_old_matches(tmp_path):
         [draft(f"old-{i}", "동일 업무") for i in range(100)]
         + [draft("zzz-new", "동일 업무")]
     )
-    index = EvidenceIndex(tmp_path / "index.db", threads)
+    index = EvidenceIndex(threads)
     meta = {"sections": {"## 현재": {"tags": ["동일 업무"], "thread_ids": ["old-0"]}}}
     assert affected(meta, [threads[-1]], index) == {"## 현재"}
 
 
-def test_refresh_index_keeps_unaffected_pages_after_partial_compile(tmp_path):
-    store, fabric, _, compiler = setup(tmp_path)
+def test_refresh_index_keeps_unaffected_pages_after_partial_compile(database, tmp_path):
+    store, fabric, _, compiler = setup(database, tmp_path)
     store.write(
         "pages/다른 문서.md",
         {"page_role": "reference", "summary": "기존 기술 문서"},
@@ -451,7 +470,7 @@ def test_refresh_index_keeps_unaffected_pages_after_partial_compile(tmp_path):
     assert "[[pages/다른 문서]]" in body and "[[pages/운영]]" in body
 
 
-def test_initial_compilation_uses_a_bounded_sequence_window(tmp_path):
+def test_initial_compilation_uses_a_bounded_sequence_window(database, tmp_path):
     from weaver.wiki.selection import MAX_NEW_THREADS
 
     class InitialModel(Model):
@@ -475,7 +494,9 @@ def test_initial_compilation_uses_a_bounded_sequence_window(tmp_path):
                 }
             )
 
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     fabric = FabricStore(tmp_path / "fabric.db")
     fabric.append([draft(f"thread-{i}", "합성 업무") for i in range(100)])
     model = InitialModel()
@@ -484,7 +505,7 @@ def test_initial_compilation_uses_a_bounded_sequence_window(tmp_path):
         fabric,
         ContextDictionary(tmp_path / "context", archive=None),
         model,
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("합성 통화", "합성 요약"),
     )
     compiler.run()
@@ -492,8 +513,10 @@ def test_initial_compilation_uses_a_bounded_sequence_window(tmp_path):
     assert compiler.bookmark() == MAX_NEW_THREADS
 
 
-def test_migration_with_legacy_links_is_idempotent(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_migration_with_legacy_links_is_idempotent(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     file = store._path(PATH)
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_bytes(
@@ -507,8 +530,10 @@ def test_migration_with_legacy_links_is_idempotent(tmp_path):
     assert migration.preview()["changes"] == []
 
 
-def test_missing_hunk_verdict_is_retried_without_fact_or_acknowledgement(tmp_path):
-    store, _, model, compiler = setup(tmp_path)
+def test_missing_hunk_verdict_is_retried_without_fact_or_acknowledgement(
+    database, tmp_path
+):
+    store, _, model, compiler = setup(database, tmp_path)
     from weaver.wiki.compiler import EditResult
 
     model.generate_json = lambda *args: EditResult(changes=[])
@@ -519,8 +544,10 @@ def test_missing_hunk_verdict_is_retried_without_fact_or_acknowledgement(tmp_pat
     assert records(compiler, edit.new_rev) == []
 
 
-def test_migration_preserves_precise_maps_of_already_converted_pages(tmp_path):
-    store, fabric, _, _ = setup(tmp_path)
+def test_migration_preserves_precise_maps_of_already_converted_pages(
+    database, tmp_path
+):
+    store, fabric, _, _ = setup(database, tmp_path)
     before = store.metadata(PATH)
     migration = WikiMigration(store, fabric.entries(ThreadQuery()))
     assert migration.preview()["changes"] == []

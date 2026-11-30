@@ -1,45 +1,39 @@
-"""SQLite FTS5 (trigram) index of reference vault chunks."""
+"""Index of reference vault chunks, searched like the SQLite FTS5 trigram index.
+
+A query keeps its words of three or more characters. A chunk matches when one
+of them occurs case-insensitively inside its heading, text, tags or folder (a
+substring match, as FTS5's trigram tokenizer gave). Matches rank by FTS5's
+bm25 formula over the same trigram document lengths, then by path and ordinal.
+PostgreSQL's pg_trgm index only speeds up the substring test.
+"""
 
 import hashlib
 import json
 import os
 import re
-import sqlite3
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
+from psycopg.types.json import Jsonb
 from pydantic import JsonValue
 
+from weaver.db.conn import Conn
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store, storable
 from weaver.llm.policy import mask_secrets
-from weaver.reference.chunks import EXCLUDED_DIRS, indexable, parse
+from weaver.reference.chunks import EXCLUDED_DIRS, Document, indexable, parse
 from weaver.wiki.store import normalize_path
 
-DB_NAME = "reference.sqlite3"
 MAX_LIMIT = 20
 _TOKEN = re.compile(r"\w+")
+# FTS5 bm25 parameters (fts5_aux.c).
+_K1 = 1.2
+_B = 0.75
 
 Mapper = Callable[[Sequence[str], str], tuple[str, ...]]
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS files(
-  sphere TEXT NOT NULL, path TEXT NOT NULL, digest TEXT NOT NULL,
-  PRIMARY KEY(sphere, path));
-CREATE TABLE IF NOT EXISTS chunks(
-  id INTEGER PRIMARY KEY, sphere TEXT NOT NULL, path TEXT NOT NULL,
-  heading TEXT NOT NULL, ordinal INTEGER NOT NULL, text TEXT NOT NULL,
-  tags_json TEXT NOT NULL, folder TEXT NOT NULL, links_json TEXT NOT NULL,
-  frontmatter_json TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS chunks_path ON chunks(sphere, path);
-CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-  heading, text, tags, folder,
-  content='chunks', content_rowid='id', tokenize='trigram');
-CREATE TABLE IF NOT EXISTS vault_state(
-  sphere TEXT PRIMARY KEY, last_commit TEXT, indexed_at TEXT NOT NULL);
-"""
 
 
 @dataclass(frozen=True)
@@ -65,17 +59,6 @@ class SyncReport:
     indexed: int
     removed: int
     skipped: int
-
-
-def fts5_trigram_available() -> bool:
-    db = sqlite3.connect(":memory:")
-    try:
-        db.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='trigram')")
-    except sqlite3.OperationalError:
-        return False
-    finally:
-        db.close()
-    return True
 
 
 def walk(root: Path, wiki_folder: str | None, include: Sequence[str] = ()) -> list[str]:
@@ -116,63 +99,83 @@ def _mask_json(value: JsonValue) -> JsonValue:
     return value
 
 
-def _match_query(query: str) -> str:
-    tokens = [
-        t for t in _TOKEN.findall(unicodedata.normalize("NFC", query)) if len(t) >= 3
+def _fold(text: str) -> str:
+    """Case-fold one character at a time, keeping the length (FTS5 trigram)."""
+    return "".join(lower if len(lower := char.lower()) == 1 else char for char in text)
+
+
+def _trigrams(text: str) -> int:
+    return max(0, len(text) - 2)
+
+
+def _search_columns(heading: str, text: str, tags: str, folder: str) -> tuple[str, int]:
+    """The folded searchable text and its trigram count (bm25 document length).
+
+    Columns are joined by a newline: a search word (``\\w+``) never spans one.
+    """
+    columns = [_fold(value) for value in (heading, text, tags, folder)]
+    return "\n".join(columns), sum(_trigrams(value) for value in columns)
+
+
+def _match_tokens(query: str) -> list[str]:
+    """Search words of three or more characters, folded, in query order."""
+    return [
+        _fold(t)
+        for t in _TOKEN.findall(unicodedata.normalize("NFC", query))
+        if len(t) >= 3
     ]
-    return " OR ".join(f'"{t}"' for t in tokens)
+
+
+def _like(token: str) -> str:
+    escaped = token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 def _depth(path: str) -> int:
     return path.count("/") + 1
 
 
-class ReferenceIndex:
-    def __init__(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
-        os.chmod(path, 0o600)
-        self._path = path
-        db = self._connect()
-        try:
-            db.executescript(_SCHEMA)
-        finally:
-            db.close()
+@dataclass(frozen=True)
+class _Indexed:
+    """One file read outside the write transaction.
 
-    def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self._path, isolation_level=None, timeout=30)
-        return db
+    ``doc`` is None when the file did not parse; ``unchanged`` when its digest
+    matched the index as it was read.
+    """
 
-    @contextmanager
-    def _txn(self) -> Iterator[sqlite3.Connection]:
-        db = self._connect()
-        try:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
-        finally:
-            db.close()
+    key: str
+    digest: str
+    doc: Document | None
+    tags: tuple[str, ...] = ()
+    folder: str = ""
+    unchanged: bool = False
+
+
+class ReferenceIndex(Store):
+    """Reference chunks (was reference.sqlite3).
+
+    Vault files are read before the write transaction; the transaction then
+    applies every change of one sync, comparing digests again.
+    """
+
+    lock_name = "reference"
 
     @staticmethod
-    def _delete(db: sqlite3.Connection, sphere: str, path: str) -> bool:
-        rows = db.execute(
-            "SELECT id, heading, text, tags_json, folder FROM chunks"
-            " WHERE sphere=? AND path=?",
-            (sphere, path),
-        ).fetchall()
-        for id_, heading, text, tags_json, folder in rows:
-            db.execute(
-                "INSERT INTO chunks_fts(chunks_fts, rowid, heading, text, tags, folder)"
-                " VALUES('delete', ?, ?, ?, ?, ?)",
-                (id_, heading, text, " ".join(json.loads(tags_json)), folder),
-            )
-        db.execute("DELETE FROM chunks WHERE sphere=? AND path=?", (sphere, path))
-        cur = db.execute("DELETE FROM files WHERE sphere=? AND path=?", (sphere, path))
+    def _delete(conn: Conn, sphere: str, path: str) -> bool:
+        conn.execute(
+            "DELETE FROM reference_chunk WHERE sphere=%s AND path=%s", (sphere, path)
+        )
+        cur = conn.execute(
+            "DELETE FROM reference_file WHERE sphere=%s AND path=%s", (sphere, path)
+        )
         return cur.rowcount > 0
+
+    def _digests(self, sphere: str) -> dict[str, str]:
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT path, digest FROM reference_file WHERE sphere=%s", (sphere,)
+            ).fetchall()
+        return {str(row["path"]): str(row["digest"]) for row in rows}
 
     def index_files(
         self,
@@ -191,131 +194,126 @@ class ReferenceIndex:
         """
         full = paths is None
         names = walk(root, wiki_folder, include) if paths is None else list(paths)
+        # A full sync clears the sphere first, so nothing counts as unchanged.
+        known = {} if full else self._digests(sphere)
+        work: list[_Indexed | str] = []  # str: a path to remove
+        for raw in names:
+            key = normalize_path(raw)
+            pure = PurePosixPath(key)
+            file = root / raw
+            if (
+                ".." in pure.parts
+                or pure.is_absolute()
+                or not indexable(pure, wiki_folder=wiki_folder)
+                or file.is_symlink()
+                or not file.is_file()
+            ):
+                work.append(key)
+                continue
+            data = file.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            if known.get(key) == digest:
+                work.append(_Indexed(key, digest, None, unchanged=True))
+                continue
+            doc = parse(key, data)
+            folder = pure.parent.as_posix() if pure.parent.parts else ""
+            tags = (
+                mapper([mask_secrets(t) for t in doc.tags], folder)
+                if doc is not None
+                else ()
+            )
+            work.append(_Indexed(key, digest, doc, tags, folder))
         indexed = skipped = 0
-        with self._txn() as db:
+        with self._write() as conn:
             if full:
-                for (path,) in db.execute(
-                    "SELECT path FROM files WHERE sphere=?", (sphere,)
-                ).fetchall():
-                    self._delete(db, sphere, path)
-            for raw in names:
-                key = normalize_path(raw)
-                pure = PurePosixPath(key)
-                file = root / raw
-                if (
-                    ".." in pure.parts
-                    or pure.is_absolute()
-                    or not indexable(pure, wiki_folder=wiki_folder)
-                    or file.is_symlink()
-                    or not file.is_file()
-                ):
-                    self._delete(db, sphere, key)
+                conn.execute("DELETE FROM reference_chunk WHERE sphere=%s", (sphere,))
+                conn.execute("DELETE FROM reference_file WHERE sphere=%s", (sphere,))
+            for item in work:
+                if isinstance(item, str):
+                    self._delete(conn, sphere, item)
                     skipped += 1
                     continue
-                data = file.read_bytes()
-                digest = hashlib.sha256(data).hexdigest()
-                known = db.execute(
-                    "SELECT digest FROM files WHERE sphere=? AND path=?", (sphere, key)
+                stored = conn.execute(
+                    "SELECT digest FROM reference_file WHERE sphere=%s AND path=%s",
+                    (sphere, item.key),
                 ).fetchone()
-                if known and known[0] == digest:
+                if item.unchanged or (stored and stored["digest"] == item.digest):
+                    # Unchanged (a concurrent sync's newer row is kept too).
                     continue
-                doc = parse(key, data)
-                self._delete(db, sphere, key)
-                if doc is None:
+                self._delete(conn, sphere, item.key)
+                if item.doc is None:
                     skipped += 1
                     continue
-                folder = pure.parent.as_posix() if pure.parent.parts else ""
-                tags = mapper([mask_secrets(t) for t in doc.tags], folder)
-                front = json.dumps(_mask_json(doc.frontmatter), ensure_ascii=False)
-                for chunk in doc.chunks:
-                    heading = _mask_links(chunk.heading)
-                    body = _mask_links(chunk.text)
-                    cur = db.execute(
-                        "INSERT INTO chunks(sphere, path, heading, ordinal, text,"
-                        " tags_json, folder, links_json, frontmatter_json)"
-                        " VALUES(?,?,?,?,?,?,?,?,?)",
-                        (
-                            sphere,
-                            key,
-                            heading,
-                            chunk.ordinal,
-                            body,
-                            json.dumps(tags, ensure_ascii=False),
-                            folder,
-                            json.dumps(
-                                [mask_secrets(x) for x in doc.links], ensure_ascii=False
-                            ),
-                            front,
-                        ),
-                    )
-                    db.execute(
-                        "INSERT INTO chunks_fts(rowid, heading, text, tags, folder)"
-                        " VALUES(?,?,?,?,?)",
-                        (
-                            cur.lastrowid,
-                            heading,
-                            body,
-                            " ".join(tags),
-                            folder,
-                        ),
-                    )
-                db.execute(
-                    "INSERT OR REPLACE INTO files VALUES(?,?,?)", (sphere, key, digest)
+                self._insert(conn, sphere, item)
+                conn.execute(
+                    "INSERT INTO reference_file (sphere, path, digest)"
+                    " VALUES (%s, %s, %s) ON CONFLICT (sphere, path)"
+                    " DO UPDATE SET digest=excluded.digest",
+                    (sphere, item.key, item.digest),
                 )
                 indexed += 1
-            db.execute(
-                "INSERT OR REPLACE INTO vault_state VALUES(?,?,datetime('now'))",
-                (sphere, commit),
-            )
+            _set_commit(conn, sphere, commit, self.clock())
         return SyncReport(sphere, commit, full, indexed, 0, skipped)
 
+    @staticmethod
+    def _insert(conn: Conn, sphere: str, item: _Indexed) -> None:
+        assert item.doc is not None
+        doc = item.doc
+        front = json.dumps(_mask_json(doc.frontmatter), ensure_ascii=False)
+        links = [mask_secrets(x) for x in doc.links]
+        tags = [str(storable(tag)) for tag in item.tags]
+        for chunk in doc.chunks:
+            heading = str(storable(_mask_links(chunk.heading)))
+            body = str(storable(_mask_links(chunk.text)))
+            folder = str(storable(item.folder))
+            search, token_count = _search_columns(heading, body, " ".join(tags), folder)
+            conn.execute(
+                "INSERT INTO reference_chunk (sphere, path, heading, ordinal, text,"
+                " tags, folder, links, frontmatter, search, token_count)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (
+                    sphere,
+                    item.key,
+                    heading,
+                    chunk.ordinal,
+                    body,
+                    Jsonb(tags),
+                    folder,
+                    Jsonb(storable(links)),
+                    front,
+                    search,
+                    token_count,
+                ),
+            )
+
     def remove(self, sphere: str, paths: Iterable[str]) -> int:
-        with self._txn() as db:
-            return sum(self._delete(db, sphere, normalize_path(p)) for p in paths)
+        with self._write() as conn:
+            return sum(self._delete(conn, sphere, normalize_path(p)) for p in paths)
 
     def known_paths(self, sphere: str) -> set[str]:
-        db = self._connect()
-        try:
-            return {
-                p
-                for (p,) in db.execute(
-                    "SELECT path FROM files WHERE sphere=?", (sphere,)
-                )
-            }
-        finally:
-            db.close()
+        return set(self._digests(sphere))
 
     def last_commit(self, sphere: str) -> str | None:
-        db = self._connect()
-        try:
-            row = db.execute(
-                "SELECT last_commit FROM vault_state WHERE sphere=?", (sphere,)
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT last_commit FROM reference_vault_state WHERE sphere=%s",
+                (sphere,),
             ).fetchone()
-        finally:
-            db.close()
-        return None if row is None else row[0]
+        return None if row is None else row["last_commit"]
 
     def set_last_commit(self, sphere: str, commit: str | None) -> None:
         """Test hook and repair tool: overwrite the stored commit."""
-        with self._txn() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO vault_state VALUES(?,?,datetime('now'))",
-                (sphere, commit),
-            )
+        with self._write() as conn:
+            _set_commit(conn, sphere, commit, self.clock())
 
     def tree_tags(self, sphere: str) -> set[str]:
-        db = self._connect()
-        try:
-            return {
-                v
-                for (v,) in db.execute(
-                    "SELECT DISTINCT t.value FROM chunks c, json_each(c.tags_json) t"
-                    " WHERE c.sphere=?",
-                    (sphere,),
-                )
-            }
-        finally:
-            db.close()
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT jsonb_array_elements_text(tags) AS tag"
+                " FROM reference_chunk WHERE sphere=%s",
+                (sphere,),
+            ).fetchall()
+        return {str(row["tag"]) for row in rows}
 
     def find_references(
         self, tags: Sequence[str], query: str, limit: int = 5
@@ -325,53 +323,49 @@ class ReferenceIndex:
         wanted = [
             normalize_path(t).strip("/") for t in tags if normalize_path(t).strip("/")
         ]
-        db = self._connect()
-        try:
-            found: dict[tuple[str, str, int], RefChunk] = {}
-            tag_hits = self._by_tag(db, wanted)
-            for chunk in tag_hits:
+        found: dict[tuple[str, str, int], RefChunk] = {}
+        with self._snapshot() as conn:
+            for chunk in self._by_tag(conn, wanted):
                 found.setdefault((chunk.sphere, chunk.path, chunk.ordinal), chunk)
-            match = _match_query(query)
-            if match:
-                for chunk in self._by_fts(db, match, limit + len(found)):
+            tokens = _match_tokens(query)
+            if tokens:
+                for chunk in self._by_text(conn, tokens, limit + len(found)):
                     found.setdefault((chunk.sphere, chunk.path, chunk.ordinal), chunk)
-        finally:
-            db.close()
         return list(found.values())[:limit]
 
     _COLUMNS = (
-        "c.sphere, c.path, c.heading, c.ordinal, c.text, c.tags_json, c.folder,"
-        " c.links_json, (SELECT last_commit FROM vault_state v WHERE v.sphere=c.sphere)"
+        "c.sphere, c.path, c.heading, c.ordinal, c.text, c.tags, c.folder,"
+        " c.links, (SELECT last_commit FROM reference_vault_state v"
+        " WHERE v.sphere=c.sphere) AS last_commit"
     )
 
     @staticmethod
     def _row(
-        row: tuple[object, ...], score: float, kind: Literal["tag", "fts"]
+        row: Mapping[str, Any], score: float, kind: Literal["tag", "fts"]
     ) -> RefChunk:
-        sphere, path, heading, ordinal, text, tags, folder, links, commit = row
         return RefChunk(
-            str(sphere),
-            str(path),
-            str(heading),
-            int(str(ordinal)),
-            str(text),
-            tuple(json.loads(str(tags))),
-            str(folder),
-            tuple(json.loads(str(links))),
-            None if commit is None else str(commit),
+            str(row["sphere"]),
+            str(row["path"]),
+            str(row["heading"]),
+            int(row["ordinal"]),
+            str(row["text"]),
+            tuple(row["tags"]),
+            str(row["folder"]),
+            tuple(row["links"]),
+            None if row["last_commit"] is None else str(row["last_commit"]),
             score,
             kind,
         )
 
-    def _by_tag(self, db: sqlite3.Connection, wanted: list[str]) -> list[RefChunk]:
+    def _by_tag(self, conn: Conn, wanted: list[str]) -> list[RefChunk]:
         if not wanted:
             return []
-        rows = db.execute(
-            f"SELECT {self._COLUMNS} FROM chunks c WHERE c.tags_json != '[]'"
+        rows = conn.execute(
+            f"SELECT {self._COLUMNS} FROM reference_chunk c WHERE c.tags <> '[]'::jsonb"
         ).fetchall()
         ranked: list[tuple[int, str, int, RefChunk]] = []
         for row in rows:
-            doc_tags = json.loads(row[5])
+            doc_tags = row["tags"]
             best = max(
                 (
                     _depth(p)
@@ -382,27 +376,89 @@ class ReferenceIndex:
             )
             if best:
                 ranked.append(
-                    (best, row[1], row[3], self._row(row, float(best), "tag"))
+                    (
+                        best,
+                        str(row["path"]),
+                        int(row["ordinal"]),
+                        self._row(row, float(best), "tag"),
+                    )
                 )
         ranked.sort(key=lambda r: (-r[0], r[1], r[2]))
         return [r[3] for r in ranked]
 
-    def _by_fts(self, db: sqlite3.Connection, match: str, limit: int) -> list[RefChunk]:
-        rows = db.execute(
-            f"SELECT {self._COLUMNS}, bm25(chunks_fts) AS rank FROM chunks_fts"
-            " JOIN chunks c ON c.id = chunks_fts.rowid"
-            " WHERE chunks_fts MATCH ? ORDER BY rank, c.path, c.ordinal LIMIT ?",
-            (match, limit),
+    def _by_text(self, conn: Conn, tokens: list[str], limit: int) -> list[RefChunk]:
+        """Chunks holding any token, best bm25 first (FTS5's formula and order)."""
+        rows = conn.execute(
+            f"""
+            WITH q AS (
+                SELECT t.ord, t.tok, t.pat,
+                       '(?=' || t.tok || ')' AS ahead
+                FROM unnest(%(toks)s::text[], %(pats)s::text[])
+                     WITH ORDINALITY AS t(tok, pat, ord)
+            ),
+            stats AS (
+                SELECT count(*)::float8 AS n,
+                       sum(token_count)::float8 / greatest(count(*), 1)::float8
+                           AS avgdl
+                FROM reference_chunk
+            ),
+            idf AS (
+                SELECT q.ord, q.pat, q.ahead,
+                       CASE WHEN w.v > 0 THEN w.v ELSE 1e-6::float8 END AS w
+                FROM q CROSS JOIN stats
+                CROSS JOIN LATERAL (
+                    SELECT count(*)::float8 AS hit FROM reference_chunk h
+                    WHERE h.search LIKE q.pat
+                ) h
+                CROSS JOIN LATERAL (
+                    SELECT ln((stats.n - h.hit + 0.5::float8) / (h.hit + 0.5::float8))
+                        AS v
+                ) w
+            ),
+            scored AS (
+                SELECT c.id, sum(
+                    idf.w * (
+                        (f.f * ({_K1}::float8 + 1.0::float8))
+                        / (f.f + {_K1}::float8 * (
+                            (1::float8 - {_B}::float8)
+                            + {_B}::float8 * c.token_count::float8 / stats.avgdl
+                        ))
+                    ) ORDER BY idf.ord
+                ) AS score
+                FROM reference_chunk c
+                JOIN idf ON c.search LIKE idf.pat
+                CROSS JOIN stats
+                CROSS JOIN LATERAL (
+                    SELECT regexp_count(c.search, idf.ahead)::float8 AS f
+                ) f
+                GROUP BY c.id
+            )
+            SELECT {self._COLUMNS}, -s.score AS rank
+            FROM scored s JOIN reference_chunk c ON c.id = s.id
+            ORDER BY rank, c.path COLLATE "C", c.ordinal
+            LIMIT %(limit)s
+            """,
+            {
+                "toks": tokens,
+                "pats": [_like(token) for token in tokens],
+                "limit": limit,
+            },
         ).fetchall()
-        return [self._row(row[:9], -float(row[9]), "fts") for row in rows]
+        return [self._row(row, -float(row["rank"]), "fts") for row in rows]
+
+
+def _set_commit(conn: Conn, sphere: str, commit: str | None, at: object) -> None:
+    conn.execute(
+        "INSERT INTO reference_vault_state (sphere, last_commit, indexed_at)"
+        " VALUES (%s, %s, %s) ON CONFLICT (sphere) DO UPDATE"
+        " SET last_commit=excluded.last_commit, indexed_at=excluded.indexed_at",
+        (sphere, commit, at),
+    )
 
 
 def find_references(
-    state_root: Path, tags: Sequence[str], query: str, limit: int = 5
+    database: Database | UnitOfWork, tags: Sequence[str], query: str, limit: int = 5
 ) -> list[RefChunk]:
     if not 1 <= limit <= MAX_LIMIT:
         raise ValueError(f"limit must be 1..{MAX_LIMIT}")
-    path = state_root / DB_NAME
-    if not path.exists():
-        return []
-    return ReferenceIndex(path).find_references(tags, query, limit)
+    return ReferenceIndex(database).find_references(tags, query, limit)

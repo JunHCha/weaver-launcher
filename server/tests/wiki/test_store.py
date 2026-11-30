@@ -5,13 +5,18 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pytest
+from server.tests.wiki.sql import rows, run
 
 from weaver.wiki.store import HASH_KEY, HumanEdit, HumanEditPending, WikiStore
 
 
-def test_write_guards_and_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_write_guards_and_race(
+    database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     now = [10000.0]
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", clock=lambda: now[0])
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", clock=lambda: now[0]
+    )
     rev = store.write("page.md", {"title": "hello"}, "one", None)
     path = store.root / "page.md"
     assert f"{HASH_KEY}:" in path.read_text()
@@ -27,9 +32,11 @@ def test_write_guards_and_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert path.read_text() == "human edit"
 
 
-def test_human_stability_delivery_and_authors(tmp_path: Path) -> None:
+def test_human_stability_delivery_and_authors(database, tmp_path: Path) -> None:
     now = [10000.0]
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", clock=lambda: now[0])
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", clock=lambda: now[0]
+    )
     store.write("page.md", {"title": "old"}, "original", None)
     path = store.root / "page.md"
     os.utime(path, (now[0], now[0]))
@@ -50,7 +57,9 @@ def test_human_stability_delivery_and_authors(tmp_path: Path) -> None:
     assert "first" not in edits[0].diff
     assert edits[0].frontmatter_before["title"] == "old"
     assert edits[0].frontmatter_after["title"] == "new"
-    reopened = WikiStore(tmp_path / "vault", tmp_path / "state", clock=lambda: now[0])
+    reopened = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", clock=lambda: now[0]
+    )
     assert reopened.scan(now[0]) == edits
     reopened.acknowledge(edits[0])
     assert reopened.scan(now[0]) == []
@@ -65,8 +74,8 @@ def test_human_stability_delivery_and_authors(tmp_path: Path) -> None:
     assert not (store.root / ".git").exists()
 
 
-def test_readonly_restore_and_paths(tmp_path: Path) -> None:
-    store = WikiStore(tmp_path / "vault", tmp_path / "state")
+def test_readonly_restore_and_paths(database, tmp_path: Path) -> None:
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "state")
     store.write("copy.md", {}, "original", None, readonly=True)
     path = store.root / "copy.md"
     path.write_text("changed")
@@ -80,9 +89,11 @@ def test_readonly_restore_and_paths(tmp_path: Path) -> None:
         store.write("link/escape", {}, "x", None)
 
 
-def test_new_human_page_and_ignored_paths(tmp_path: Path) -> None:
+def test_new_human_page_and_ignored_paths(database, tmp_path: Path) -> None:
     now = 10000.0
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", clock=lambda: now)
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", clock=lambda: now
+    )
     (store.root / "human.md").write_text("hello")
     os.utime(store.root / "human.md", (now, now))
     (store.root / ".hidden").write_text("ignored")
@@ -93,15 +104,22 @@ def test_new_human_page_and_ignored_paths(tmp_path: Path) -> None:
     assert len(edits) == 1 and edits[0].path == "human.md"
     assert "+hello" in edits[0].diff
     with pytest.raises(ValueError):
-        WikiStore(tmp_path / "vault", tmp_path / "other", wiki_root="../escape")
+        WikiStore(
+            database,
+            tmp_path / "vault",
+            tmp_path / "other",
+            wiki_root="../escape",
+        )
 
 
 @pytest.mark.parametrize("suffix", [".png", ".apk", ".txt", ".json", ".csv", ".MD"])
 def test_scan_silently_ignores_non_markdown(
-    tmp_path: Path, caplog, suffix: str
+    database, tmp_path: Path, caplog, suffix: str
 ) -> None:
     now = 10000.0
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", clock=lambda: now)
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", clock=lambda: now
+    )
     folder = store.root / "attachments.md"
     folder.mkdir()
     path = folder / f"attachment{suffix}"
@@ -112,17 +130,18 @@ def test_scan_silently_ignores_non_markdown(
 
     assert store.scan(now) == []
     assert store.scan(now + 1801) == []
-    with store._db() as db:
-        assert db.execute("SELECT path FROM pages").fetchall() == []
-        assert db.execute("SELECT * FROM human_edits").fetchall() == []
+    assert rows(database, "SELECT path FROM wiki_page") == []
+    assert rows(database, "SELECT * FROM wiki_human_edit") == []
     assert store._git("rev-parse", "HEAD") == head
     assert path.read_bytes() == data
     assert caplog.records == []
 
 
 @pytest.mark.parametrize("readonly", [False, True])
-def test_startup_removes_legacy_non_markdown_rows_only(tmp_path: Path, readonly: bool):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state")
+def test_startup_removes_legacy_non_markdown_rows_only(
+    database, tmp_path: Path, readonly: bool
+):
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "state")
     store.write("kept.md", {}, "synthetic markdown", None)
     (store.root / "kept.md").unlink()
     head = store._git("rev-parse", "HEAD")
@@ -138,19 +157,21 @@ def test_startup_removes_legacy_non_markdown_rows_only(tmp_path: Path, readonly:
             (store.root / name).write_bytes(b"synthetic attachment")
         # Include a historical git entry to prove migration never removes it.
         head = store._commit(name, b"synthetic attachment", "human", "legacy file")
-        with store._db() as db:
-            db.execute(
-                "INSERT INTO pages VALUES (?, ?, ?, ?, 'candidate', 100, 100)",
-                (name, b"", head, int(readonly)),
-            )
-    with store._db() as db:
-        markdown_row = db.execute("SELECT * FROM pages WHERE path='kept.md'").fetchone()
+        run(
+            database,
+            "INSERT INTO wiki_page (path, content, rev, readonly, candidate, since,"
+            " mtime) VALUES (%s, %s, %s, %s, 'candidate', 100, 100)",
+            (name, b"", head, readonly),
+        )
+    columns = "path, content, rev, readonly, candidate, since, mtime"
+    [markdown_row] = rows(
+        database, f"SELECT {columns} FROM wiki_page WHERE path='kept.md'"
+    )
     tree = store._git("ls-tree", "-r", "HEAD")
 
     for _ in range(2):
-        store = WikiStore(tmp_path / "vault", tmp_path / "state")
-        with store._db() as db:
-            assert db.execute("SELECT * FROM pages").fetchall() == [markdown_row]
+        store = WikiStore(database, tmp_path / "vault", tmp_path / "state")
+        assert rows(database, f"SELECT {columns} FROM wiki_page") == [markdown_row]
         store.restore_readonly()
         assert store.scan(10000) == []
         assert store.scan(11801) == []
@@ -162,31 +183,33 @@ def test_startup_removes_legacy_non_markdown_rows_only(tmp_path: Path, readonly:
         assert not (store.root / "kept.md").exists()
 
 
-def test_startup_preserves_only_markdown_edit_delivery_and_history(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state")
+def test_startup_preserves_only_markdown_edit_delivery_and_history(database, tmp_path):
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "state")
     edits = [
         HumanEdit(path, "base", path, "synthetic diff", {}, {})
         for path in ("kept.md", "notes.txt", "data.json", "upper.MD")
     ]
-    with store._db() as db:
-        for edit in edits:
-            payload = json.dumps(asdict(edit))
-            db.execute("INSERT INTO pending VALUES (?, ?)", (edit.new_rev, payload))
-            db.execute("INSERT INTO human_edits VALUES (?, ?)", (edit.new_rev, payload))
+    for edit in edits:
+        payload = json.dumps(asdict(edit))
+        for table in ("wiki_pending_edit", "wiki_human_edit"):
+            run(
+                database,
+                f"INSERT INTO {table} (rev, payload) VALUES (%s, %s)",
+                (edit.new_rev, payload),
+            )
 
     for _ in range(2):
-        store = WikiStore(tmp_path / "vault", tmp_path / "state")
+        store = WikiStore(database, tmp_path / "vault", tmp_path / "state")
         assert store.scan(10000) == [edits[0]]
         assert [state.path for state in store.edit_states()] == ["kept.md"]
-        with store._db() as db:
-            assert db.execute("SELECT rev FROM pending").fetchall() == [("kept.md",)]
-            assert db.execute("SELECT rev FROM human_edits").fetchall() == [
-                ("kept.md",)
-            ]
+        assert rows(database, "SELECT rev FROM wiki_pending_edit") == [("kept.md",)]
+        assert rows(database, "SELECT rev FROM wiki_human_edit") == [("kept.md",)]
 
 
-def test_scan_detects_markdown_beside_ignored_files_and_in_subfolders(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state")
+def test_scan_detects_markdown_beside_ignored_files_and_in_subfolders(
+    database, tmp_path
+):
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "state")
     for directory in (store.root, store.root / "nested"):
         directory.mkdir(exist_ok=True)
         for name in ("page.md", "image.png", "notes.txt", "data.json", "upper.MD"):
@@ -198,18 +221,51 @@ def test_scan_detects_markdown_beside_ignored_files_and_in_subfolders(tmp_path):
     edits = store.scan(11801)
     assert {edit.path for edit in edits} == {"page.md", "nested/page.md"}
     assert all("+synthetic content" in edit.diff for edit in edits)
-    with store._db() as db:
-        assert {row[0] for row in db.execute("SELECT path FROM pages")} == {
-            "page.md",
-            "nested/page.md",
-        }
+    assert {row[0] for row in rows(database, "SELECT path FROM wiki_page")} == {
+        "page.md",
+        "nested/page.md",
+    }
 
 
 @pytest.mark.parametrize("digest", ["0b" + "a" * 62, "0e" + "1" * 62, "1" * 64])
-def test_internal_hash_remains_text_even_when_it_looks_numeric(tmp_path, digest):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_internal_hash_remains_text_even_when_it_looks_numeric(
+    database, tmp_path, digest
+):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     page = store.root / "hash.md"
     page.write_text(f"---\n{HASH_KEY}: {digest}\n---\n본문\n")
     props, body, _ = store.read("hash.md")
     assert props[HASH_KEY] == digest
     assert body == "본문\n"
+
+
+def test_scan_records_nothing_when_the_human_commit_fails(
+    database, tmp_path, monkeypatch
+):
+    now = [10000.0]
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", clock=lambda: now[0]
+    )
+    store.write("page.md", {}, "original", None)
+    path = store.root / "page.md"
+    path.write_text("human change")
+    os.utime(path, (now[0], now[0]))
+    assert store.scan(now[0]) == []
+    now[0] += 1801
+    real = store._commit
+
+    def failing(path, data, author, message):
+        if author == "human":
+            raise subprocess.CalledProcessError(1, "git commit")
+        return real(path, data, author, message)
+
+    monkeypatch.setattr(store, "_commit", failing)
+    with pytest.raises(subprocess.CalledProcessError):
+        store.scan(now[0])
+    [state] = store.edit_states()
+    assert state.edit is None and state.path == "page.md"
+    monkeypatch.setattr(store, "_commit", real)
+    [edit] = store.scan(now[0])
+    assert "+human change" in edit.diff

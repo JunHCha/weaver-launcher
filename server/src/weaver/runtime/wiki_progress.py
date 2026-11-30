@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import sqlite3
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
@@ -65,11 +64,9 @@ class WikiEditPublisher:
     def _drafts(self, state: WikiEditState) -> list[ThreadDraft] | None:
         if state.edit is None:
             return None
-        with sqlite3.connect(self.compiler.state_path) as db:
-            rows = db.execute(
-                "SELECT rev, drafts FROM edits WHERE rev IN (?, ?)",
-                (state.edit.new_rev, state.edit.new_rev + ":code"),
-            ).fetchall()
+        rows = self.compiler.state.drafts_for(
+            state.edit.new_rev, state.edit.new_rev + ":code"
+        )
         if not any(rev == state.edit.new_rev for rev, _ in rows):
             return None
         drafts = [

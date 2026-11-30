@@ -2,12 +2,8 @@
 
 import hashlib
 import logging
-import sqlite3
 import unicodedata
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from pydantic import (
@@ -23,6 +19,8 @@ from pydantic import (
 from weaver.context import ContextDictionary, DictionarySnapshot, _key
 from weaver.context.proposals import LocationProposals, nearest_parent
 from weaver.context.tree import UNCLASSIFIED, root_of
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store
 from weaver.fabric import Fabric, ThreadQuery
 from weaver.fabric.state import project
 from weaver.schema import TagCorrection, Thread, ThreadDraft
@@ -94,91 +92,148 @@ def activity(records: list[Thread]) -> datetime:
     return max(min(t.occurred_at, t.recorded_at) for t in records)
 
 
+class PromotionHistory(Store):
+    """Promotion journal, its prepared corrections and archive baselines.
+
+    Kept with the section compiler's state (``wiki-compiler``) for both
+    compilers, as the SQLite journal was.
+    """
+
+    lock_name = "wiki-compiler"
+
+    def history(self) -> list[tuple[str, str, bool]]:
+        """(name, payload, rejected) in recording order."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT name, payload, rejected FROM wiki_compiler_promotion"
+                " ORDER BY row_id"
+            ).fetchall()
+        return [(str(r["name"]), str(r["payload"]), bool(r["rejected"])) for r in rows]
+
+    def payload(self, name: str) -> str | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT payload FROM wiki_compiler_promotion WHERE name=%s", (name,)
+            ).fetchone()
+        return None if row is None else str(row["payload"])
+
+    def corrections(self) -> list[tuple[str, str, str]]:
+        """(thread_id, name, payload) of prepared corrections in recording order."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT thread_id, name, payload FROM wiki_compiler_project_correction"
+                " ORDER BY row_id"
+            ).fetchall()
+        return [(str(r["thread_id"]), str(r["name"]), str(r["payload"])) for r in rows]
+
+    def reject(self, names: list[str]) -> None:
+        if not names:
+            return
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE wiki_compiler_promotion SET rejected=true WHERE name = ANY(%s)",
+                (names,),
+            )
+
+    def record(
+        self, name: str, payload: str, corrections: list[tuple[str, str]]
+    ) -> None:
+        """Save a promotion and its (thread_id, draft) corrections together."""
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_compiler_promotion (name, payload) VALUES (%s, %s)"
+                " ON CONFLICT (name) DO UPDATE SET payload=excluded.payload",
+                (name, payload),
+            )
+            for key, draft in corrections:
+                conn.execute(
+                    "INSERT INTO wiki_compiler_project_correction"
+                    " (thread_id, name, payload) VALUES (%s, %s, %s)"
+                    " ON CONFLICT DO NOTHING",
+                    (key, name, draft),
+                )
+
+    def archive_seq(self, name: str) -> int | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT archive_seq FROM wiki_compiler_project_activity WHERE name=%s",
+                (name,),
+            ).fetchone()
+        return None if row is None else int(row["archive_seq"])
+
+    def set_archive_seq(self, name: str, seq: int) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_compiler_project_activity (name, archive_seq)"
+                " VALUES (%s, %s) ON CONFLICT (name)"
+                " DO UPDATE SET archive_seq=excluded.archive_seq",
+                (name, seq),
+            )
+
+
 class ProjectLifecycle:
     def __init__(
         self,
-        path: Path,
+        database: Database | UnitOfWork,
         context: ContextDictionary,
         fabric: Fabric,
         timezone: ZoneInfo | None = None,
         default_sphere: str = "회사",
     ) -> None:
         self.default_sphere = default_sphere
-        self.path, self.context, self.fabric, self.timezone = (
-            path,
+        self.journal = PromotionHistory(database)
+        self.context, self.fabric, self.timezone = (
             context,
             fabric,
             timezone or ZoneInfo("UTC"),
         )
-        with self._db() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS wiki_promotions "
-                "(name TEXT PRIMARY KEY, payload TEXT NOT NULL, rejected INTEGER NOT NULL DEFAULT 0)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS wiki_project_corrections "
-                "(thread_id TEXT PRIMARY KEY, name TEXT NOT NULL, payload TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS wiki_project_activity "
-                "(name TEXT PRIMARY KEY, archive_seq INTEGER NOT NULL)"
-            )
-
-    @contextmanager
-    def _db(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path)) as db, db:
-            yield db
 
     def _history(self) -> dict[str, tuple[ProjectPromotion, bool]]:
-        with self._db() as db:
-            return {
-                name: (ProjectPromotion.model_validate_json(raw), bool(rejected))
-                for name, raw, rejected in db.execute("SELECT * FROM wiki_promotions")
-            }
+        return {
+            name: (ProjectPromotion.model_validate_json(raw), rejected)
+            for name, raw, rejected in self.journal.history()
+        }
 
     def _blocked(self, threads: list[Thread]) -> set[str]:
         """Only rename, retraction and tag removal veto this project's history."""
         dictionary = self.context.snapshot()
-        with self._db() as db:
-            corrections = dict(
-                db.execute("SELECT thread_id, name FROM wiki_project_corrections")
-            )
-            blocked = set()
-            for name, (candidate, rejected) in self._history().items():
-                entry = dictionary.resolve(candidate.name)
-                renamed = entry is not None and entry.name != candidate.name
+        corrections = {key: name for key, name, _ in self.journal.corrections()}
+        blocked: set[str] = set()
+        for name, (candidate, rejected) in self._history().items():
+            entry = dictionary.resolve(candidate.name)
+            renamed = entry is not None and entry.name != candidate.name
 
-                def removed(
-                    label: str,
-                    expected: str = _key(entry.name if entry else candidate.name),
-                ) -> bool:
-                    resolved = dictionary.resolve(label)
-                    return _key(resolved.name if resolved else label) == expected
+            def removed(
+                label: str,
+                expected: str = _key(entry.name if entry else candidate.name),
+            ) -> bool:
+                resolved = dictionary.resolve(label)
+                return _key(resolved.name if resolved else label) == expected
 
-                reverted = any(
-                    t.actor == "human"
-                    and (
-                        corrections.get(t.retracts or "") == name
-                        or (
-                            t.correction is not None
-                            and t.correction.target in candidate.thread_ids
-                            and any(removed(label) for label in t.correction.remove)
-                        )
+            reverted = any(
+                t.actor == "human"
+                and (
+                    corrections.get(t.retracts or "") == name
+                    or (
+                        t.correction is not None
+                        and t.correction.target in candidate.thread_ids
+                        and any(removed(label) for label in t.correction.remove)
                     )
-                    for t in threads
                 )
-                if rejected or renamed or reverted:
-                    db.execute(
-                        "UPDATE wiki_promotions SET rejected=1 WHERE name=?", (name,)
+                for t in threads
+            )
+            if rejected or renamed or reverted:
+                blocked.add(name)
+                if reverted and entry is not None and entry.kind == "project":
+                    self.context.set_project_lifecycle(
+                        entry.name,
+                        promoted=False,
+                        archived=entry.archived,
+                        reverted=True,
                     )
-                    blocked.add(name)
-                    if reverted and entry is not None and entry.kind == "project":
-                        self.context.set_project_lifecycle(
-                            entry.name,
-                            promoted=False,
-                            archived=entry.archived,
-                            reverted=True,
-                        )
+        # The dictionary commits first, as it did inside the SQLite journal's
+        # transaction.
+        self.journal.reject(sorted(blocked))
         return blocked
 
     def _is_blocked(
@@ -220,13 +275,12 @@ class ProjectLifecycle:
     def stable_threads(self, threads: list[Thread]) -> list[Thread]:
         """Remove only our own side effects from the generation cache identity."""
         additions: dict[str, set[str]] = {}
-        with self._db() as db:
-            for (raw,) in db.execute("SELECT payload FROM wiki_project_corrections"):
-                draft = ThreadDraft.model_validate_json(raw)
-                assert draft.correction is not None
-                additions.setdefault(draft.correction.target, set()).update(
-                    draft.correction.add
-                )
+        for _, _, raw in self.journal.corrections():
+            draft = ThreadDraft.model_validate_json(raw)
+            assert draft.correction is not None
+            additions.setdefault(draft.correction.target, set()).update(
+                draft.correction.add
+            )
         return [
             t.model_copy(
                 update={
@@ -279,19 +333,10 @@ class ProjectLifecycle:
             if not records:
                 continue
             latest_seq = max(t.seq for t in records)
-            with self._db() as db:
-                row = db.execute(
-                    "SELECT archive_seq FROM wiki_project_activity WHERE name=?",
-                    (_key(entry.name),),
-                ).fetchone()
-            baseline = int(row[0]) if row else 0
+            baseline = self.journal.archive_seq(_key(entry.name)) or 0
             if entry.archived and latest_seq > baseline:
                 self.context.set_project_lifecycle(entry.name, archived=False)
-                with self._db() as db:
-                    db.execute(
-                        "INSERT OR REPLACE INTO wiki_project_activity VALUES (?, ?)",
-                        (_key(entry.name), latest_seq),
-                    )
+                self.journal.set_archive_seq(_key(entry.name), latest_seq)
                 continue
             if entry.archived:
                 continue
@@ -308,11 +353,7 @@ class ProjectLifecycle:
             stale = entry.promoted and activity(records) <= now - timedelta(days=30)
             if complete or stale:
                 self.context.set_project_lifecycle(entry.name, archived=True)
-                with self._db() as db:
-                    db.execute(
-                        "INSERT OR REPLACE INTO wiki_project_activity VALUES (?, ?)",
-                        (_key(entry.name), latest_seq),
-                    )
+                self.journal.set_archive_seq(_key(entry.name), latest_seq)
 
     def eligible(
         self,
@@ -410,60 +451,50 @@ class ProjectLifecycle:
             if proposals is not None:
                 self._propose(proposals, candidate, active, now)
                 continue
-            with self._db() as db:
-                previous = db.execute(
-                    "SELECT payload FROM wiki_promotions WHERE name=?", (name,)
-                ).fetchone()
-                if previous:
-                    old = ProjectPromotion.model_validate_json(previous[0])
-                    old_area, new_area = (
-                        dictionary.resolve(old.area),
-                        dictionary.resolve(candidate.area),
-                    )
-                    if not old_area or not new_area or old_area.name != new_area.name:
-                        continue
-                    candidate = candidate.model_copy(
-                        update={
-                            "thread_ids": sorted(
-                                set(old.thread_ids + candidate.thread_ids)
-                            )
-                        }
-                    )
-                db.execute(
-                    "INSERT INTO wiki_promotions VALUES (?, ?, 0) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
-                    (name, candidate.model_dump_json()),
+            previous = self.journal.payload(name)
+            if previous:
+                old = ProjectPromotion.model_validate_json(previous)
+                old_area, new_area = (
+                    dictionary.resolve(old.area),
+                    dictionary.resolve(candidate.area),
                 )
-                for target in active:
-                    if target.thread_id not in candidate.thread_ids or any(
-                        (e := dictionary.resolve(tag)) and e.name == candidate.name
-                        for tag in target.tags
-                    ):
-                        continue
-                    key = PROJECT_THREAD_PREFIX + fingerprint(
-                        {"name": name, "target": target.thread_id}
-                    )
-                    draft = ThreadDraft(
-                        thread_id=key,
-                        kind="태그정정",
-                        content="Wiki 프로젝트 승격",
-                        tags=[],
-                        source_id=target.source_id,
-                        actor="system",
-                        occurred_at=now,
-                        recorded_at=now,
-                        field=None,
-                        value=None,
-                        direction=None,
-                        resolves=None,
-                        retracts=None,
-                        correction=TagCorrection(
-                            target=target.thread_id, add=[candidate.name], remove=[]
-                        ),
-                    )
-                    db.execute(
-                        "INSERT OR IGNORE INTO wiki_project_corrections VALUES (?, ?, ?)",
-                        (key, name, draft.model_dump_json()),
-                    )
+                if not old_area or not new_area or old_area.name != new_area.name:
+                    continue
+                candidate = candidate.model_copy(
+                    update={
+                        "thread_ids": sorted(set(old.thread_ids + candidate.thread_ids))
+                    }
+                )
+            prepared: list[tuple[str, str]] = []
+            for target in active:
+                if target.thread_id not in candidate.thread_ids or any(
+                    (e := dictionary.resolve(tag)) and e.name == candidate.name
+                    for tag in target.tags
+                ):
+                    continue
+                key = PROJECT_THREAD_PREFIX + fingerprint(
+                    {"name": name, "target": target.thread_id}
+                )
+                draft = ThreadDraft(
+                    thread_id=key,
+                    kind="태그정정",
+                    content="Wiki 프로젝트 승격",
+                    tags=[],
+                    source_id=target.source_id,
+                    actor="system",
+                    occurred_at=now,
+                    recorded_at=now,
+                    field=None,
+                    value=None,
+                    direction=None,
+                    resolves=None,
+                    retracts=None,
+                    correction=TagCorrection(
+                        target=target.thread_id, add=[candidate.name], remove=[]
+                    ),
+                )
+                prepared.append((key, draft.model_dump_json()))
+            self.journal.record(name, candidate.model_dump_json(), prepared)
         if replay:
             self.refresh(now)
 
@@ -500,10 +531,7 @@ class ProjectLifecycle:
         existing_ids = {t.thread_id for t in threads}
         active = active_records(threads)
         by_id = {t.thread_id: t for t in active}
-        with self._db() as db:
-            rows = db.execute(
-                "SELECT name, payload FROM wiki_project_corrections"
-            ).fetchall()
+        rows = [(name, raw) for _, name, raw in self.journal.corrections()]
         history = self._history()
         for name, raw in rows:
             draft = ThreadDraft.model_validate_json(raw)

@@ -17,7 +17,9 @@ from pathlib import Path
 from weaver.db.conn import Conn
 
 # Rebuilt rather than imported (ADR-054), so their old files never block a
-# start: runtime.sqlite3 (runtime ledger) and pipeline.sqlite3 (progress).
+# start: runtime.sqlite3 (runtime ledger), pipeline.sqlite3 (progress) and
+# wiki-queries.sqlite3 (the query pages' bookmark; the pages are regenerated
+# from Fabric on the next run).
 LEGACY_FILES: Mapping[str, str] = {
     "llm": "llm.sqlite3",
     "alert": "alerts.sqlite3",
@@ -25,6 +27,13 @@ LEGACY_FILES: Mapping[str, str] = {
     "action": "action-outbox.sqlite3",
     "spinner": "spinner.sqlite3",
     "webex": "webex-provenance.sqlite3",
+    "wiki": "wiki.sqlite3",
+    "wiki_compiler": "wiki-compiler.sqlite3",
+    "wiki_documents": "wiki-documents.sqlite3",
+    "wiki_digest": "wiki-digest.sqlite3",
+    "wiki_feedback": "wiki-feedback.sqlite3",
+    "wiki_checkbox": "wiki-checkbox.sqlite3",
+    "reference": "reference.sqlite3",
 }
 # Areas whose old file is under ``archive_root`` instead.
 ARCHIVE_LEGACY_FILES: Mapping[str, str] = {

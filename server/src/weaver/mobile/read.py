@@ -9,19 +9,20 @@ the web cannot drift apart.
 import hashlib
 import json
 import os
-import sqlite3
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Literal
 
+import psycopg
 from pydantic import BaseModel, JsonValue
 
 from weaver.archive import ArchiveStore, SourceNotFound
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary, DictionarySnapshot
 from weaver.context.proposals import LocationProposals, Status
+from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import FabricStore
 from weaver.fabric.requests import request_values
 from weaver.fabric.state import InvalidSetOperation, project
@@ -234,15 +235,19 @@ class ReadModel:
         config: ServerConfig,
         archive: ArchiveStore | None = None,
         clock: Callable[[], datetime] | None = None,
+        *,
+        database: Database | UnitOfWork | None = None,
     ) -> None:
         self.config = config
         self.archive = archive
+        # Wiki state lives in PostgreSQL; without a database there is no Wiki.
+        self.database = database
         self.clock = clock or (lambda: datetime.now(config.time.zone))
         self._lock = threading.Lock()
         self._snapshot_cache: Snapshot | None = None
         self._labels: dict[str, str] = {}
         self._proposals: LocationProposals | None = None
-        self._wiki_cache: tuple[tuple[int, ...], dict[str, str]] | None = None
+        self._wiki_cache: tuple[tuple[int, int], dict[str, str]] | None = None
 
     # ---- Fabric ----------------------------------------------------------------
 
@@ -558,8 +563,12 @@ class ReadModel:
 
     # ---- Wiki --------------------------------------------------------------------
 
-    def _wiki(self) -> WikiStore:
+    def _wiki(self) -> WikiStore | None:
+        """The Wiki read-only, or None before a Wiki was ever written."""
+        if self.database is None or not (self.config.state_root / "wiki.git").is_dir():
+            return None
         return WikiStore.open_readonly(
+            self.database,
             self.config.wiki.vault_root or self.config.vault_root,
             self.config.state_root,
             wiki_root=self.config.wiki.folder,
@@ -567,7 +576,7 @@ class ReadModel:
 
     def _pages(self) -> list[tuple[str, WikiPage]]:
         store = self._wiki()
-        if not (self.config.state_root / "wiki.sqlite3").is_file():
+        if store is None:
             return []
         pages = []
         for path, data, modified in store.baseline_pages():
@@ -613,29 +622,26 @@ class ReadModel:
     def wiki_hints(self) -> dict[str, str] | None:
         """Page ID -> content sha256, or None while the Wiki baseline is unreadable.
 
-        Cached on the database's stat so a polled feed does not rehash every page.
-        None must never be read as "all pages were removed".
+        Cached on the page rows' (count, max version) so a polled feed does not
+        rehash every page. None must never be read as "all pages were removed".
         """
-        path = self.config.state_root / "wiki.sqlite3"
-        if not path.is_file():
+        store = self._wiki()
+        if store is None:
             return None
-        key: list[int] = []
-        for suffix in ("", "-wal"):
-            try:
-                info = os.stat(str(path) + suffix)
-                key += [info.st_mtime_ns, info.st_size, info.st_ino]
-            except OSError:
-                key += [0, 0, 0]
+        try:
+            key = store.pages.version()
+        except psycopg.Error:
+            return None
         with self._lock:
             cached = self._wiki_cache
-            if cached is not None and cached[0] == tuple(key):
+            if cached is not None and cached[0] == key:
                 return cached[1]
         try:
             hints = {page.id: page.sha256 for _, page in self._pages()}
-        except (OSError, sqlite3.Error):
+        except (OSError, psycopg.Error):
             return None
         with self._lock:
-            self._wiki_cache = (tuple(key), hints)
+            self._wiki_cache = (key, hints)
         return hints
 
     def wiki_page(self, page_id: str) -> WikiPage:

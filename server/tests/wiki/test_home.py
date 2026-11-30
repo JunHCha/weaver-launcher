@@ -1,6 +1,7 @@
 import subprocess
 
 import pytest
+from server.tests.wiki.sql import rows, run
 
 from weaver.wiki.home import (
     VaultNotIgnored,
@@ -46,45 +47,63 @@ def test_gitignore_fallback_without_git(tmp_path, monkeypatch):
     check_vault_ignored(home, "Weaver")
 
 
-def test_binding_change_requires_rebind(tmp_path):
+def test_binding_change_requires_rebind(database, tmp_path):
     state, backup = tmp_path / "state", tmp_path / "backup"
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir()
     b.mkdir()
-    store = WikiStore(a, state)
+    store = WikiStore(database, a, state)
     store.write("pages/x.md", {}, "본문", None)
-    WikiStore(a, state)  # same location reopens
+    WikiStore(database, a, state)  # same location reopens
     with pytest.raises(WikiBindingChanged, match="wiki-rebind"):
-        WikiStore(b, state)
-    moved = rebind(state, backup)
-    assert "wiki.git" in moved
+        WikiStore(database, b, state)
+    moved = rebind(database, state, backup)
+    assert moved[0] == "wiki.git" and {"wiki_page", "wiki_binding"} <= set(moved)
     assert (backup / "wiki.git").exists()
-    fresh = WikiStore(b, state)
+    assert rows(database, "SELECT count(*) FROM wiki_page") == [(0,)]
+    copied = (backup / "postgres" / "wiki_page.copy").read_text()
+    assert "pages/x.md" in copied
+    fresh = WikiStore(database, b, state)
     assert not (fresh.root / "pages/x.md").exists()
 
 
-def test_unbound_state_adopts_only_when_pages_exist(tmp_path):
-    import sqlite3
+def test_rebind_backup_restores_the_previous_wiki(database, tmp_path):
+    state, backup = tmp_path / "state", tmp_path / "backup"
+    a = tmp_path / "a"
+    a.mkdir()
+    store = WikiStore(database, a, state)
+    digest = store.write("pages/x.md", {}, "본문", None)
+    rebind(database, state, backup)
+    with database.connection() as conn:
+        for table in ("wiki_page", "wiki_page_id", "wiki_binding"):
+            with (backup / "postgres" / f"{table}.copy").open("rb") as data:
+                with conn.cursor().copy(f"COPY {table} FROM STDIN") as copy:
+                    copy.write(data.read())
+    (backup / "wiki.git").rename(state / "wiki.git")
+    restored = WikiStore(database, a, state)
+    assert restored.is_tracked_version("pages/x.md", digest)
 
+
+def test_unbound_state_adopts_only_when_pages_exist(database, tmp_path):
     state = tmp_path / "state"
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir()
     b.mkdir()
-    WikiStore(a, state).write("pages/x.md", {}, "본문", None)
-    with sqlite3.connect(state / "wiki.sqlite3") as db:
-        db.execute("DROP TABLE binding")
-    WikiStore(a, state)  # legacy state adopted
-    with sqlite3.connect(state / "wiki.sqlite3") as db:
-        db.execute("DELETE FROM binding")
+    WikiStore(database, a, state).write("pages/x.md", {}, "본문", None)
+    run(database, "DELETE FROM wiki_binding")
+    WikiStore(database, a, state)  # legacy state adopted
+    assert rows(database, "SELECT folder FROM wiki_binding") == [("Weaver",)]
+    run(database, "DELETE FROM wiki_binding")
     with pytest.raises(WikiBindingChanged):
-        WikiStore(b, state)
+        WikiStore(database, b, state)
 
 
-def test_wiki_rebind_command(tmp_path):
+def test_wiki_rebind_command(database, tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
     from weaver.app import cli
 
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config = tmp_path / "server.toml"
     config.write_text(
         "\n".join(
@@ -95,7 +114,7 @@ def test_wiki_rebind_command(tmp_path):
     from weaver.config import load_config
 
     settings = load_config(config, init_directories=True)
-    (settings.state_root / "wiki.sqlite3").write_text("")
+    WikiStore(database, settings.vault_root, settings.state_root)
     runner = CliRunner()
     backup = tmp_path / "bk"
     refused = runner.invoke(
@@ -106,8 +125,10 @@ def test_wiki_rebind_command(tmp_path):
         cli, ["wiki-rebind", "--config", str(config), "--backup", str(backup), "--yes"]
     )
     assert done.exit_code == 0, done.output
-    assert (backup / "wiki.sqlite3").exists()
-    assert not (settings.state_root / "wiki.sqlite3").exists()
+    assert (backup / "wiki.git").is_dir()
+    assert (backup / "postgres" / "wiki_binding.copy").read_text()
+    assert not (settings.state_root / "wiki.git").exists()
+    assert rows(database, "SELECT count(*) FROM wiki_binding") == [(0,)]
 
 
 def test_gitignore_negation_rejected_without_git(tmp_path, monkeypatch):
@@ -123,12 +144,13 @@ def test_gitignore_negation_rejected_without_git(tmp_path, monkeypatch):
         check_vault_ignored(home, "Weaver")
 
 
-def test_wiki_rebind_refuses_backup_inside_vault(tmp_path):
+def test_wiki_rebind_refuses_backup_inside_vault(database, tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
     from weaver.app import cli
     from weaver.config import ConfigError, load_config
 
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config = tmp_path / "server.toml"
     config.write_text(
         "\n".join(
@@ -137,15 +159,16 @@ def test_wiki_rebind_refuses_backup_inside_vault(tmp_path):
         )
     )
     settings = load_config(config, init_directories=True)
-    (settings.state_root / "wiki.sqlite3").write_text("")
+    WikiStore(database, settings.vault_root, settings.state_root)
     inside = settings.vault_root / "bk"
     result = CliRunner().invoke(
         cli, ["wiki-rebind", "--config", str(config), "--backup", str(inside), "--yes"]
     )
     assert result.exit_code != 0 and not inside.exists()
-    assert (settings.state_root / "wiki.sqlite3").exists()
+    assert (settings.state_root / "wiki.git").is_dir()
+    assert rows(database, "SELECT count(*) FROM wiki_binding") == [(1,)]
     with pytest.raises(ConfigError):
-        rebind(settings.state_root, inside, settings.vault_root)
+        rebind(database, settings.state_root, inside, settings.vault_root)
 
 
 def test_vault_nested_in_larger_git_repo_needs_ignore_rule(tmp_path):

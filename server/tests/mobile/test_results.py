@@ -3,8 +3,6 @@
 Every name and value is invented.
 """
 
-import sqlite3
-from contextlib import closing
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -24,6 +22,8 @@ from weaver.schema.models import (
     TreeNodeView,
 )
 from weaver.wiki import layout
+from weaver.wiki.compiler import CompilerState
+from weaver.wiki.digest import DigestState
 from weaver.wiki.layout import block_id
 from weaver.wiki.store import WikiStore
 
@@ -50,28 +50,9 @@ def setup(databases, tmp_path):
     return h, h.pair("read")
 
 
-def state_db(h, name, statements):
-    with closing(sqlite3.connect(h.config.state_root / name)) as db, db:
-        for sql, args in statements:
-            db.execute(sql, args)
-
-
 def bookmarks(h, documents, digest):
-    for name, seq in (
-        ("wiki-documents.sqlite3", documents),
-        ("wiki-digest.sqlite3", digest),
-    ):
-        state_db(
-            h,
-            name,
-            [
-                (
-                    "CREATE TABLE IF NOT EXISTS bookmark (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL)",
-                    (),
-                ),
-                ("INSERT OR REPLACE INTO bookmark VALUES (1, ?)", (seq,)),
-            ],
-        )
+    CompilerState(h.database, "wiki-documents").set_bookmark(documents)
+    DigestState(h.database).set_bookmark(digest)
 
 
 def cards(h, headers, window="today", at=NOON):
@@ -178,27 +159,8 @@ def test_card_text_from_digest_or_fallback_and_reflecting(databases, tmp_path):
         ]
     )
     bookmarks(h, documents=2, digest=2)
-    state_db(
-        h,
-        "wiki-digest.sqlite3",
-        [
-            (
-                "CREATE TABLE IF NOT EXISTS cards (day TEXT NOT NULL, key TEXT NOT NULL, "
-                "headline TEXT NOT NULL, bullets TEXT NOT NULL, thread_ids TEXT NOT NULL, "
-                "PRIMARY KEY (day, key))",
-                (),
-            ),
-            (
-                "INSERT INTO cards VALUES (?, ?, ?, ?, ?)",
-                (
-                    "2026-11-20",
-                    NETWORK,
-                    "네트워크 견적 도착",
-                    '["장비 2종"]',
-                    '["a1","a2"]',
-                ),
-            ),
-        ],
+    DigestState(h.database).replace_cards(
+        "2026-11-20", [(NETWORK, "네트워크 견적 도착", '["장비 2종"]', '["a1","a2"]')]
     )
     by_key = {c["key"]: c for c in cards(h, headers)["items"]}
     assert by_key[NETWORK]["headline"] == "네트워크 견적 도착"
@@ -272,7 +234,10 @@ def test_around_window_and_due_label(databases, tmp_path):
 
 def write_document(h, page_key, bullets, title):
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     path = f"pages/{page_key}.md"
     store.write(path, {"kind": "area"}, "# 문서\n", None)
@@ -449,7 +414,6 @@ def test_read_endpoints_create_no_files(databases, tmp_path):
         ]
     )
     root = h.config.state_root
-    assert not (root / "wiki-digest.sqlite3").exists()
     assert not (root / "wiki.git").exists()
     # The first request may build lazily created stores shared with other routes
     # (Fabric, dictionary); only the wiki and compile state must stay absent.
@@ -470,9 +434,18 @@ def test_read_endpoints_create_no_files(databases, tmp_path):
         response = h.client.get(f"{READ}/{route}", headers=headers, params=params)
         assert response.status_code in (200, 404), (route, response.text)
     assert snapshot_files(root) == before
-    assert not (root / "wiki-digest.sqlite3").exists()
-    assert not (root / "wiki-documents.sqlite3").exists()
     assert not (root / "wiki.git").exists()
+    with h.database.connection() as conn:
+        for table in (
+            "wiki_binding",
+            "wiki_page",
+            "wiki_compiler_bookmark",
+            "wiki_digest_bookmark",
+            "wiki_digest_card",
+        ):
+            assert conn.execute(f"SELECT count(*) AS n FROM {table}").fetchone() == {
+                "n": 0
+            }, table
 
 
 def test_zone_boundary_is_the_next_day_in_seoul(databases, tmp_path):
@@ -501,7 +474,10 @@ DAILY = "Digest/2026/11/2026-11-20.md"
 
 def doc_store(h):
     return WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
 
 

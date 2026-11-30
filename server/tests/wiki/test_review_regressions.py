@@ -1,11 +1,11 @@
 """PR #171 review reproductions exp1..exp6 plus approved operating decisions."""
 
 import json
-import sqlite3
 from datetime import UTC, datetime
 
 import pytest
 from server.tests.wiki import test_sections as T
+from server.tests.wiki.sql import rows, run
 
 from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore, ThreadQuery
@@ -24,36 +24,35 @@ def legacy(store, body="# 운영\n\n## 현재\n원래 문장\n", props=None):
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_bytes(data)
     rev = store._commit(T.PATH, data, "weaver", "legacy baseline")
-    with store._db() as db:
-        db.execute(
-            "INSERT INTO pages VALUES (?, ?, ?, 0, NULL, NULL, NULL)",
-            (T.PATH, data, rev),
-        )
+    store.pages.put(T.PATH, data, rev, readonly=False)
     return file, data
 
 
 @pytest.mark.parametrize(
     "state", ["hash", "candidate", "pending", "human_edits", "legacy_hash"]
 )
-def test_exp1_migration_never_absorbs_unprocessed_human_edits(tmp_path, state):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_exp1_migration_never_absorbs_unprocessed_human_edits(
+    database, tmp_path, state
+):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     file, baseline = legacy(store)
     if state == "hash":
         file.write_bytes(baseline.replace("원래".encode(), "사람".encode()))
     elif state == "candidate":
-        with store._db() as db:
-            db.execute("UPDATE pages SET candidate='observed'")
+        run(database, "UPDATE wiki_page SET candidate='observed'")
     elif state in ("pending", "human_edits"):
-        with store._db() as db:
-            db.execute(
-                f"INSERT INTO {state} VALUES (?, ?)",
-                ("human-rev", json.dumps({"path": T.PATH})),
-            )
+        table = {"pending": "wiki_pending_edit", "human_edits": "wiki_human_edit"}
+        run(
+            database,
+            f"INSERT INTO {table[state]} (rev, payload) VALUES (%s, %s)",
+            ("human-rev", json.dumps({"path": T.PATH})),
+        )
     else:
         bad = baseline.replace("원래".encode(), "수정".encode())
         file.write_bytes(bad)
-        with store._db() as db:
-            db.execute("UPDATE pages SET content=?", (bad,))
+        run(database, "UPDATE wiki_page SET content=%s", (bad,))
     before = file.read_bytes()
     migration = WikiMigration(store, [])
     plan = migration.preview()
@@ -64,8 +63,10 @@ def test_exp1_migration_never_absorbs_unprocessed_human_edits(tmp_path, state):
     assert not (tmp_path / "backup").exists()
 
 
-def test_exp1_apply_rechecks_edits_after_preview(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_exp1_apply_rechecks_edits_after_preview(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     file, before = legacy(store)
     migration = WikiMigration(store, [])
     plan = migration.preview()
@@ -75,8 +76,10 @@ def test_exp1_apply_rechecks_edits_after_preview(tmp_path):
     assert "사람의 새 문장" in file.read_text()
 
 
-def test_exp2_page_move_uses_id_without_model_or_thread(tmp_path, monkeypatch):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_exp2_page_move_uses_id_without_model_or_thread(
+    database, tmp_path, monkeypatch
+):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     old_meta = store.metadata(T.PATH)
     new = "pages/운영 개편.md"
     (store.root / T.PATH).rename(store.root / new)
@@ -94,8 +97,10 @@ def test_exp2_page_move_uses_id_without_model_or_thread(tmp_path, monkeypatch):
     assert not (store.root / "pages/운영.md").exists()
 
 
-def test_exp2_duplicate_id_gets_new_identity_without_copying_metadata(tmp_path):
-    store, fabric, model, _ = T.setup(tmp_path)
+def test_exp2_duplicate_id_gets_new_identity_without_copying_metadata(
+    database, tmp_path
+):
+    store, fabric, model, _ = T.setup(database, tmp_path)
     new = "pages/운영 복사.md"
     (store.root / new).write_bytes((store.root / T.PATH).read_bytes())
     model.calls.clear()
@@ -120,17 +125,17 @@ def test_exp3_shared_area_does_not_select_unrelated_sections(tmp_path):
         {"__intro__": [], "## 네트워크": ["one"], "## 도구": ["two"]},
     )
     new = fabric.append([T.draft("three", "도구")])
-    index = EvidenceIndex(tmp_path / "index.db", old + new, dictionary.snapshot())
+    index = EvidenceIndex(old + new, dictionary.snapshot())
     assert affected({"sections": mapping}, new, index) == {"## 도구"}
     unrelated = fabric.append([T.draft("four", "백업")])
-    index = EvidenceIndex(
-        tmp_path / "index.db", old + new + unrelated, dictionary.snapshot()
-    )
+    index = EvidenceIndex(old + new + unrelated, dictionary.snapshot())
     assert affected({"sections": mapping}, unrelated, index) == set()
 
 
-def test_exp4_identical_query_render_does_not_commit_or_touch_mtime(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_exp4_identical_query_render_does_not_commit_or_touch_mtime(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     fabric, context = (
         FabricStore(tmp_path / "fabric.db"),
         ContextDictionary(tmp_path / "context", archive=None),
@@ -144,8 +149,10 @@ def test_exp4_identical_query_render_does_not_commit_or_touch_mtime(tmp_path):
     assert {p.name: p.stat().st_mtime_ns for p in store.root.glob("*.md")} == mtimes
 
 
-def test_exp5_partial_compile_keeps_evidence_before_memo_and_adds_new_source(tmp_path):
-    store, fabric, _, compiler = T.setup(tmp_path)
+def test_exp5_partial_compile_keeps_evidence_before_memo_and_adds_new_source(
+    database, tmp_path
+):
+    store, fabric, _, compiler = T.setup(database, tmp_path)
     T.settle_edit(store, compiler, lambda text: text + "개인 메모\n")
     new_source = "src_01ARZ3NDEKTSV4RRFFQ69G5FAW"
     fabric.append(
@@ -159,9 +166,10 @@ def test_exp5_partial_compile_keeps_evidence_before_memo_and_adds_new_source(tmp
 
 
 def test_exp6_heading_rename_moves_mapping_in_code_and_next_compile_updates_it(
+    database,
     tmp_path,
 ):
-    store, fabric, model, compiler = T.setup(tmp_path)
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     model.calls.clear()
     model.verdict = "expression"
     edit = T.settle_edit(
@@ -179,8 +187,8 @@ def test_exp6_heading_rename_moves_mapping_in_code_and_next_compile_updates_it(
     assert compiler.bookmark() == 3
 
 
-def test_code_hunks_commit_before_a_failing_content_model(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_code_hunks_commit_before_a_failing_content_model(database, tmp_path):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
 
     def failure(*args):
         raise RuntimeError("synthetic outage")
@@ -205,8 +213,8 @@ def test_code_hunks_commit_before_a_failing_content_model(tmp_path):
     assert store.scan(store.clock() + 2)[0].new_rev == edit.new_rev
 
 
-def test_unknown_field_scope_stays_pending(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_unknown_field_scope_stays_pending(database, tmp_path):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     store.write_metadata(T.PATH, {"state_tag": None, "thread_ids": []})
     model.calls.clear()
     edit = T.settle_edit(
@@ -219,8 +227,10 @@ def test_unknown_field_scope_stays_pending(tmp_path):
     assert model.calls == []
 
 
-def test_migration_reports_parse_errors_and_unmapped_sections(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_migration_reports_parse_errors_and_unmapped_sections(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     legacy(
         store,
         props={
@@ -255,9 +265,10 @@ def test_formatting_rules_and_fenced_links():
 
 
 def test_measurement_is_read_only_with_realistic_shared_areas_and_skewed_topics(
+    database,
     tmp_path,
 ):
-    store, fabric, _, compiler = T.setup(tmp_path)
+    store, fabric, _, compiler = T.setup(database, tmp_path)
     context = compiler.context
     for i in range(4):
         context.add_entry(f"영역{i}", "area")
@@ -278,7 +289,7 @@ def test_measurement_is_read_only_with_realistic_shared_areas_and_skewed_topics(
         for p in (store.root).rglob("*")
         if p.is_file()
     }
-    readonly = WikiStore.open_readonly(store.vault, store.db_path.parent)
+    readonly = WikiStore.open_readonly(database, store.vault, store.state_root)
     result = measure(
         readonly, fabric.entries(ThreadQuery()), context.snapshot(), after_seq=2
     )
@@ -310,8 +321,10 @@ def test_measurement_is_read_only_with_realistic_shared_areas_and_skewed_topics(
     }
 
 
-def test_two_failed_section_attempts_mark_review_pending_and_advance(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_two_failed_section_attempts_mark_review_pending_and_advance(
+    database, tmp_path
+):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     model.extra_section = True
     fabric.append([T.draft("three", "네트워크")])
     from weaver.wiki.batch import WikiValidationError
@@ -326,8 +339,8 @@ def test_two_failed_section_attempts_mark_review_pending_and_advance(tmp_path):
     assert store.read(T.PATH)[1] == before
 
 
-def test_model_cannot_change_existing_frontmatter(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_model_cannot_change_existing_frontmatter(database, tmp_path):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     props, body, base = store.read(T.PATH)
     store.write(
         T.PATH,
@@ -351,15 +364,16 @@ def test_model_cannot_change_existing_frontmatter(tmp_path):
     assert props["tags"] == ["사람 태그"] and props["area"] == "업무 운영"
 
 
-def test_large_section_uses_merge_only_with_old_body_and_new_evidence(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_large_section_uses_merge_only_with_old_body_and_new_evidence(
+    database, tmp_path
+):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     more = fabric.append([T.draft(f"old-{i}", "네트워크") for i in range(65)])
     meta = store.metadata(T.PATH)
     mapping = meta["sections"]
     mapping["## 네트워크"]["thread_ids"] = ["one", *(t.thread_id for t in more)]
     store.write_metadata(T.PATH, {"sections": mapping})
-    with sqlite3.connect(compiler.state_path) as db:
-        db.execute("UPDATE bookmark SET seq=67")
+    compiler.state.set_bookmark(67)
     model.calls.clear()
     fabric.append([T.draft("new", "네트워크")])
     compiler.run()
@@ -376,8 +390,10 @@ def test_large_section_uses_merge_only_with_old_body_and_new_evidence(tmp_path):
     }
 
 
-def test_full_page_fallback_when_more_than_half_sections_selected(tmp_path, caplog):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_full_page_fallback_when_more_than_half_sections_selected(
+    database, tmp_path, caplog
+):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     mapping = store.metadata(T.PATH)["sections"]
     mapping["## 도구"]["thread_ids"] = ["one"]
     mapping["## 도구"]["tags"] = ["네트워크"]
@@ -390,8 +406,8 @@ def test_full_page_fallback_when_more_than_half_sections_selected(tmp_path, capl
     assert "exceed half" in caplog.text
 
 
-def test_unclassified_queue_waits_for_three_threads_or_seven_days(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_unclassified_queue_waits_for_three_threads_or_seven_days(database, tmp_path):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     model.calls.clear()
     fabric.append([T.draft("u1", "아직 없는 주제")])
     compiler.run()
@@ -426,8 +442,10 @@ def test_unclassified_queue_waits_for_three_threads_or_seven_days(tmp_path):
     assert len(model.calls) == before + 1
 
 
-def test_new_sections_can_be_published_without_rewriting_old_sections(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_new_sections_can_be_published_without_rewriting_old_sections(
+    database, tmp_path
+):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     before = {p.key: p.text for p in sections(store.read(T.PATH)[1])}
 
     def add_section(task, system, user, schema):
@@ -454,22 +472,25 @@ def test_new_sections_can_be_published_without_rewriting_old_sections(tmp_path):
     assert after[MEMO] == before[MEMO]
 
 
-def test_migration_seeds_surviving_human_sentences_from_git(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_migration_seeds_surviving_human_sentences_from_git(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     file, baseline = legacy(store)
     human = _render({"thread_ids": ["one"]}, "# 운영\n\n## 현재\n사람이 남긴 판단\n")
     file.write_bytes(human)
     rev = store._commit(T.PATH, human, "human", "processed human edit")
-    with store._db() as db:
-        db.execute("UPDATE pages SET content=?, rev=?", (human, rev))
+    run(database, "UPDATE wiki_page SET content=%s, rev=%s", (human, rev))
     migration = WikiMigration(store, [])
     plan = migration.preview()
     spans = plan["changes"][0]["metadata"]["human_spans"]
     assert any("사람이 남긴 판단" in span["text"] for span in spans)
 
 
-def test_evidence_is_reinserted_but_human_created_evidence_is_not_erased(tmp_path):
-    store, _, model, compiler = T.setup(tmp_path)
+def test_evidence_is_reinserted_but_human_created_evidence_is_not_erased(
+    database, tmp_path
+):
+    store, _, model, compiler = T.setup(database, tmp_path)
     T.settle_edit(
         store, compiler, lambda text: text.replace("## 근거\n", "## 바꾼 근거\n")
     )
@@ -487,8 +508,8 @@ def test_evidence_is_reinserted_but_human_created_evidence_is_not_erased(tmp_pat
     assert "사람이 만든 근거" in store.read(other)[1]
 
 
-def test_memo_variants_renames_and_order_moves_are_code_only(tmp_path):
-    store, _, model, compiler = T.setup(tmp_path)
+def test_memo_variants_renames_and_order_moves_are_code_only(database, tmp_path):
+    store, _, model, compiler = T.setup(database, tmp_path)
     model.calls.clear()
     T.settle_edit(store, compiler, lambda text: text.replace(MEMO, "## 내   메모 ##"))
     assert model.calls == []
@@ -500,7 +521,7 @@ def test_memo_variants_renames_and_order_moves_are_code_only(tmp_path):
 
 
 def test_wiki_measure_cli_does_not_initialize_stores_or_call_models(
-    tmp_path, monkeypatch
+    database, tmp_path, monkeypatch
 ):
     from typer.testing import CliRunner
 
@@ -519,21 +540,26 @@ def test_wiki_measure_cli_does_not_initialize_stores_or_call_models(
     ContextDictionary(settings.state_root, archive=None)
     fabric = FabricStore(settings.state_root / "fabric.sqlite3")
     fabric.append([T.draft("one", "네트워크")])
-    store = WikiStore(settings.vault_root, settings.state_root, settle_seconds=0)
+    store = WikiStore(
+        database, settings.vault_root, settings.state_root, settle_seconds=0
+    )
     store.write(T.PATH, {}, "# 운영\n\n## 현재\n본문\n", None)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("measurement must not initialize a writable store")
 
     monkeypatch.setattr(WikiStore, "__init__", forbidden)
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     result = CliRunner().invoke(cli, ["wiki-measure", "--config", str(config)])
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)
     assert data["dry_run"] and data["llm_calls"] == 0 and len(data["cycles"]) == 1
 
 
-def test_drifted_scope_keys_are_removed_and_unused_intro_is_rejected(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_drifted_scope_keys_are_removed_and_unused_intro_is_rejected(
+    database, tmp_path
+):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     meta = store.metadata(T.PATH)
     meta["sections"]["## 사라진 제목"] = dict(meta["sections"]["## 네트워크"])
     store.write_metadata(T.PATH, {"sections": meta["sections"]})
@@ -558,16 +584,16 @@ def test_drifted_scope_keys_are_removed_and_unused_intro_is_rejected(tmp_path):
 
 
 def test_digest_uses_full_period_and_promotion_validation_uses_full_active_log(
-    tmp_path, monkeypatch
+    database, tmp_path, monkeypatch
 ):
     from zoneinfo import ZoneInfo
 
     from weaver.wiki.digest import DigestBuilder
     from weaver.wiki.promotion import ProjectLifecycle
 
-    store, fabric, model, compiler = T.setup(tmp_path)
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     compiler.digest = DigestBuilder(
-        store, tmp_path / "digest.db", ZoneInfo("UTC"), lambda _: "summaries/합성"
+        store, database, ZoneInfo("UTC"), lambda _: "summaries/합성"
     )
     observed = []
     original_apply = ProjectLifecycle.apply
@@ -592,8 +618,8 @@ def test_digest_uses_full_period_and_promotion_validation_uses_full_active_log(
     assert observed[-1] == {"one", "two", "three"}
 
 
-def test_hunk_history_records_produced_thread_identifiers(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_hunk_history_records_produced_thread_identifiers(database, tmp_path):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     model.verdict = "fact"
     edit = T.settle_edit(
         store,
@@ -602,22 +628,16 @@ def test_hunk_history_records_produced_thread_identifiers(tmp_path):
             "---\n", '---\ndeadline: "2026-12-01"\n', 1
         ),
     )
-    with sqlite3.connect(compiler.state_path) as db:
-        rows = [
-            json.loads(raw)
-            for (raw,) in db.execute(
-                "SELECT payload FROM edit_hunks WHERE rev=?", (edit.new_rev,)
-            )
-        ]
-    recorded_ids = {key for row in rows for key in row.get("thread_ids", [])}
+    recorded = [json.loads(raw) for _, raw in compiler.state.hunks(edit.new_rev)]
+    recorded_ids = {key for row in recorded for key in row.get("thread_ids", [])}
     actual_ids = {
         t.thread_id for t in fabric.entries(ThreadQuery()) if t.actor == "human"
     }
     assert recorded_ids == actual_ids and len(actual_ids) == 2
 
 
-def test_known_page_connection_key_edit_cannot_steal_other_metadata(tmp_path):
-    store, _, model, compiler = T.setup(tmp_path)
+def test_known_page_connection_key_edit_cannot_steal_other_metadata(database, tmp_path):
+    store, _, model, compiler = T.setup(database, tmp_path)
     other = "pages/다른 문서.md"
     store.write(other, {}, "# 다른 문서\n본문\n", None)
     first_id, other_id = store.read(T.PATH)[0]["weaver"], store.read(other)[0]["weaver"]
@@ -626,8 +646,10 @@ def test_known_page_connection_key_edit_cannot_steal_other_metadata(tmp_path):
     assert store.read(other)[0]["weaver"] == other_id
 
 
-def test_renamed_memo_with_new_private_text_never_enters_model_input(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_renamed_memo_with_new_private_text_never_enters_model_input(
+    database, tmp_path
+):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     model.calls.clear()
     T.settle_edit(
         store,
@@ -643,12 +665,14 @@ def test_renamed_memo_with_new_private_text_never_enters_model_input(tmp_path):
     assert store.read(T.PATH)[1].endswith("개인적인 새 판단\n")
 
 
-def test_full_page_fallback_counts_full_digest_input_above_60k(tmp_path, caplog):
+def test_full_page_fallback_counts_full_digest_input_above_60k(
+    database, tmp_path, caplog
+):
     from zoneinfo import ZoneInfo
 
     from weaver.wiki.digest import DigestBuilder
 
-    store, fabric, model, compiler = T.setup(tmp_path)
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     fabric.append(
         [
             T.draft(f"large-{i}", "다른 주제").model_copy(
@@ -657,10 +681,9 @@ def test_full_page_fallback_counts_full_digest_input_above_60k(tmp_path, caplog)
             for i in range(30)
         ]
     )
-    with sqlite3.connect(compiler.state_path) as db:
-        db.execute("UPDATE bookmark SET seq=32")
+    compiler.state.set_bookmark(32)
     compiler.digest = DigestBuilder(
-        store, tmp_path / "digest.db", ZoneInfo("UTC"), lambda _: "summaries/합성"
+        store, database, ZoneInfo("UTC"), lambda _: "summaries/합성"
     )
     fabric.append([T.draft("three", "네트워크")])
     with caplog.at_level("INFO"):
@@ -671,8 +694,10 @@ def test_full_page_fallback_counts_full_digest_input_above_60k(tmp_path, caplog)
     assert {"one", "two", "three"} <= {t["thread_id"] for t in payload["threads"]}
 
 
-def test_quote_strike_and_latin_spacing_content_require_one_model_call(tmp_path):
-    store, _, model, compiler = T.setup(tmp_path)
+def test_quote_strike_and_latin_spacing_content_require_one_model_call(
+    database, tmp_path
+):
+    store, _, model, compiler = T.setup(database, tmp_path)
     model.calls.clear()
     T.settle_edit(
         store, compiler, lambda text: text.replace("초기 상태", "> ~~server one~~")
@@ -683,10 +708,12 @@ def test_quote_strike_and_latin_spacing_content_require_one_model_call(tmp_path)
     assert len(model.calls) == 1
 
 
-def test_metadata_git_failure_is_not_reported_as_missing(tmp_path, monkeypatch):
+def test_metadata_git_failure_is_not_reported_as_missing(
+    database, tmp_path, monkeypatch
+):
     import subprocess
 
-    store, _, _, _ = T.setup(tmp_path)
+    store, _, _, _ = T.setup(database, tmp_path)
     original = store._git
 
     def broken(*args, **kwargs):
@@ -699,8 +726,8 @@ def test_metadata_git_failure_is_not_reported_as_missing(tmp_path, monkeypatch):
         store.metadata(T.PATH)
 
 
-def test_order_only_moves_are_recorded_in_code(tmp_path):
-    store, _, model, compiler = T.setup(tmp_path)
+def test_order_only_moves_are_recorded_in_code(database, tmp_path):
+    store, _, model, compiler = T.setup(database, tmp_path)
     parts = {part.key: part.text for part in sections(store.read(T.PATH)[1])}
     model.calls.clear()
     edit = T.settle_edit(
@@ -716,13 +743,13 @@ def test_order_only_moves_are_recorded_in_code(tmp_path):
     assert sections("##내메모\n비공개\n")[0].key == MEMO
 
 
-def test_query_and_digest_use_the_same_original_summary_label(tmp_path):
+def test_query_and_digest_use_the_same_original_summary_label(database, tmp_path):
     from zoneinfo import ZoneInfo
 
     from weaver.wiki.digest import DigestBuilder, DigestEntry
     from weaver.wiki.links import summary_path
 
-    store, fabric, _, compiler = T.setup(tmp_path)
+    store, fabric, _, compiler = T.setup(database, tmp_path)
     title = "11/18 합성 통화"
     path = summary_path(title, T.SOURCE).removesuffix(".md")
     link = f"[[{path}|{title}]]"
@@ -744,7 +771,7 @@ def test_query_and_digest_use_the_same_original_summary_label(tmp_path):
     assert link in store.read("열린 요청.md")[1]
     builder = DigestBuilder(
         store,
-        tmp_path / "digest.db",
+        database,
         ZoneInfo("UTC"),
         lambda _: path,
         source_label=lambda _: title,
@@ -764,8 +791,10 @@ def test_query_and_digest_use_the_same_original_summary_label(tmp_path):
     assert link in store.read(T.PATH)[1]
 
 
-def test_migration_does_not_assign_shared_area_to_every_section(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_migration_does_not_assign_shared_area_to_every_section(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     legacy(store, body="# 운영\n\n## 첫째\n업무 운영\n\n## 둘째\n업무 운영\n")
     fabric = FabricStore(tmp_path / "fabric.db")
     facts = fabric.append([T.draft("one", "네트워크"), T.draft("two", "도구")])
@@ -779,8 +808,8 @@ def test_migration_does_not_assign_shared_area_to_every_section(tmp_path):
     )
 
 
-def test_page_without_metadata_gets_heading_bootstrap(tmp_path):
-    store, _, model, _ = T.setup(tmp_path)
+def test_page_without_metadata_gets_heading_bootstrap(database, tmp_path):
+    store, _, model, _ = T.setup(database, tmp_path)
     path = "pages/기존 사람 문서.md"
     file = store._path(path)
     file.write_text("# 기존 사람 문서\n\n## 현재\n현재 문장\n\n## 다음\n다음 문장\n")
@@ -792,8 +821,10 @@ def test_page_without_metadata_gets_heading_bootstrap(tmp_path):
     assert model.calls == []
 
 
-def test_heading_rename_and_fact_edit_split_code_structure_from_model_content(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_heading_rename_and_fact_edit_split_code_structure_from_model_content(
+    database, tmp_path
+):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     model.calls.clear()
     model.verdict = "fact"
     edit = T.settle_edit(
@@ -815,8 +846,8 @@ def test_heading_rename_and_fact_edit_split_code_structure_from_model_content(tm
     assert len([t for t in fabric.entries(ThreadQuery()) if t.actor == "human"]) == 1
 
 
-def test_each_fact_hunk_records_only_its_own_produced_threads(tmp_path):
-    store, _, model, compiler = T.setup(tmp_path)
+def test_each_fact_hunk_records_only_its_own_produced_threads(database, tmp_path):
+    store, _, model, compiler = T.setup(database, tmp_path)
     model.verdict = "fact"
     edit = T.settle_edit(
         store,
@@ -825,33 +856,29 @@ def test_each_fact_hunk_records_only_its_own_produced_threads(tmp_path):
             "사람이 고른 문장을 그대로 둡니다.", "새 도구 사실"
         ),
     )
-    with sqlite3.connect(compiler.state_path) as db:
-        records = [
-            json.loads(raw)
-            for (raw,) in db.execute(
-                "SELECT payload FROM edit_hunks WHERE rev=? AND classification='fact' ORDER BY hunk",
-                (edit.new_rev,),
-            )
-        ]
+    query = (
+        "SELECT payload FROM wiki_compiler_edit_hunk WHERE scope=%s AND rev=%s"
+        " AND classification='fact' ORDER BY hunk"
+    )
+    records = [
+        json.loads(raw)
+        for (raw,) in rows(database, query, (compiler.scope, edit.new_rev))
+    ]
     assert len(records) == 2
     assert all(len(record["thread_ids"]) == 1 for record in records)
     assert set(records[0]["thread_ids"]).isdisjoint(records[1]["thread_ids"])
     compiler._edit(edit)
-    with sqlite3.connect(compiler.state_path) as db:
-        retried = [
-            json.loads(raw)
-            for (raw,) in db.execute(
-                "SELECT payload FROM edit_hunks WHERE rev=? AND classification='fact' ORDER BY hunk",
-                (edit.new_rev,),
-            )
-        ]
+    retried = [
+        json.loads(raw)
+        for (raw,) in rows(database, query, (compiler.scope, edit.new_rev))
+    ]
     assert [row["thread_ids"] for row in retried] == [
         row["thread_ids"] for row in records
     ]
 
 
-def test_promotion_prompt_uses_compact_full_cluster_summary(tmp_path):
-    _, fabric, _, compiler = T.setup(tmp_path)
+def test_promotion_prompt_uses_compact_full_cluster_summary(database, tmp_path):
+    _, fabric, _, compiler = T.setup(database, tmp_path)
     historic = fabric.append(
         [
             T.draft(f"prior-{i}", "네트워크").model_copy(
@@ -874,8 +901,8 @@ def test_promotion_prompt_uses_compact_full_cluster_summary(tmp_path):
     assert len(target["summary"]) <= 323
 
 
-def test_section_cap_counts_old_and_new_evidence_together(tmp_path):
-    store, fabric, model, compiler = T.setup(tmp_path)
+def test_section_cap_counts_old_and_new_evidence_together(database, tmp_path):
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     older = fabric.append([T.draft(f"prior-{i}", "네트워크") for i in range(62)])
     mapping = store.metadata(T.PATH)["sections"]
     mapping["## 네트워크"]["thread_ids"] = [
@@ -883,8 +910,7 @@ def test_section_cap_counts_old_and_new_evidence_together(tmp_path):
         *(thread.thread_id for thread in older),
     ]
     store.write_metadata(T.PATH, {"sections": mapping})
-    with sqlite3.connect(compiler.state_path) as db:
-        db.execute("UPDATE bookmark SET seq=64")
+    compiler.state.set_bookmark(64)
     fabric.append([T.draft("new-a", "네트워크"), T.draft("new-b", "네트워크")])
     compiler.run()
     payload = model.calls[-1][1]
@@ -896,9 +922,9 @@ def test_section_cap_counts_old_and_new_evidence_together(tmp_path):
 
 @pytest.mark.parametrize("anchor", [MEMO, "## 근거"])
 def test_new_sections_cannot_be_inserted_inside_personal_or_managed_tail(
-    tmp_path, anchor
+    database, tmp_path, anchor
 ):
-    store, fabric, model, compiler = T.setup(tmp_path)
+    store, fabric, model, compiler = T.setup(database, tmp_path)
     before = store.read(T.PATH)[1]
 
     def unsafe(task, system, user, schema):

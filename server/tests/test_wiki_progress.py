@@ -55,6 +55,7 @@ class Client:
 def setup(tmp_path, database):
     clock = [2_000_000_000.0]
     store = WikiStore(
+        database,
         tmp_path / "vault",
         tmp_path / "state",
         settle_seconds=10,
@@ -79,7 +80,7 @@ def setup(tmp_path, database):
         fabric,
         context,
         client,
-        tmp_path / "compiler.sqlite3",
+        database,
         no_summary,
     )
     journal = PipelineJournal(database, tmp_path / "proposals")
@@ -316,7 +317,7 @@ def test_document_compiler_keeps_wiki_edit_progress_working(database, tmp_path):
         fabric,
         context,
         DocumentClient(),
-        tmp_path / "doc-compiler.sqlite3",
+        database,
         lambda _: (_ for _ in ()).throw(LookupError("none")),
     )
     publisher = WikiEditPublisher(journal, store, compiler, fabric, tmp_path / "vault")

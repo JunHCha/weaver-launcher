@@ -588,7 +588,10 @@ def wiki(databases, tmp: Path) -> Recorder:
     h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read")
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     store.write(
         "pages/방화벽 교체.md",
@@ -688,7 +691,10 @@ def results(databases, tmp: Path) -> Recorder:
         ]
     )
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     zone = ZoneInfo("Asia/Seoul")
     path = f"pages/{network}.md"
@@ -958,7 +964,10 @@ def read_shapes(databases, tmp: Path) -> Recorder:
         ]
     )
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     store.write(
         "pages/합성 문서.md",
@@ -1307,7 +1316,10 @@ def changes_kinds(databases, tmp: Path) -> Recorder:
     history.projected(body.alert_id)
     receive_pipeline(h, at=NOW)
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     store.write("pages/네트워크.md", {"kind": "area"}, "사내망 영역", None)
     r = Recorder(

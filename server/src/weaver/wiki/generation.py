@@ -2,9 +2,12 @@
 
 import hashlib
 import json
-import sqlite3
 from collections.abc import Callable
-from pathlib import Path
+
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store, storable
+
+SCOPES = ("wiki-compiler", "wiki-documents", "wiki-digest")
 
 
 def fingerprint(value: object) -> str:
@@ -14,35 +17,45 @@ def fingerprint(value: object) -> str:
     ).hexdigest()
 
 
-class GenerationCache:
-    """Keep the latest validated result until its page write succeeds."""
+class GenerationCache(Store):
+    """Keep the latest validated result until its page write succeeds.
 
-    def __init__(self, state_path: Path) -> None:
-        self.state_path = state_path
-        with sqlite3.connect(state_path) as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS generations "
-                "(path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL)"
-            )
+    ``scope`` is the consumer's former SQLite file and store lock.
+    """
+
+    def __init__(self, source: Database | UnitOfWork, scope: str) -> None:
+        super().__init__(source)
+        if scope not in SCOPES:
+            raise ValueError(f"unknown generation scope: {scope}")
+        self.scope = scope
+        self.lock_name = scope
 
     def get(self, path: str, inputs: object, generate: Callable[[], str]) -> str:
         key = fingerprint(inputs)
-        with sqlite3.connect(self.state_path) as db:
-            row = db.execute(
-                "SELECT result FROM generations WHERE path=? AND fingerprint=?",
-                (path, key),
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT result FROM wiki_generation"
+                " WHERE scope=%s AND path=%s AND fingerprint=%s",
+                (self.scope, path, key),
             ).fetchone()
         if row is not None:
-            return str(row[0])
-        result = generate()
-        with sqlite3.connect(self.state_path) as db:
-            db.execute(
-                "INSERT OR REPLACE INTO generations VALUES (?, ?, ?)",
-                (path, key, result),
+            return str(row["result"])
+        # Model output may hold NUL, which text rejects: cache and return the
+        # same storable text so a replay writes identical bytes.
+        result = str(storable(generate()))
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_generation (scope, path, fingerprint, result)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT (scope, path) DO UPDATE"
+                " SET fingerprint=excluded.fingerprint, result=excluded.result",
+                (self.scope, path, key, result),
             )
         return result
 
     def discard(self, path: str) -> None:
         """Remove a result only after its write has completed."""
-        with sqlite3.connect(self.state_path) as db:
-            db.execute("DELETE FROM generations WHERE path=?", (path,))
+        with self._write() as conn:
+            conn.execute(
+                "DELETE FROM wiki_generation WHERE scope=%s AND path=%s",
+                (self.scope, path),
+            )

@@ -1,4 +1,4 @@
-"""Reference vaults: company clone sync and the FTS5 reference index.
+"""Reference vaults: company clone sync and the reference chunk index.
 
 Exports load lazily so importing the CLI stays free of heavy dependencies.
 """
@@ -13,7 +13,6 @@ if TYPE_CHECKING:
         ReferenceIndex,
         SyncReport,
         find_references,
-        fts5_trigram_available,
     )
     from weaver.reference.sync import sync_all
 
@@ -24,7 +23,6 @@ _EXPORTS = {
     "ReferenceIndex": "index",
     "SyncReport": "index",
     "find_references": "index",
-    "fts5_trigram_available": "index",
     "sync_all": "sync",
 }
 __all__ = [
@@ -34,7 +32,6 @@ __all__ = [
     "ReferenceSyncError",
     "SyncReport",
     "find_references",
-    "fts5_trigram_available",
     "sync_all",
 ]
 

@@ -251,7 +251,7 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(database, tmp_path, ca
     assert "observation unavailable" not in caplog.text
     after = PipelineItem.model_validate_json(path.read_bytes())
     assert [t.kind for t in after.threads] == ["기록"]
-    store = WikiStore(config.vault_root, config.state_root, settle_seconds=0)
+    store = WikiStore(database, config.vault_root, config.state_root, settle_seconds=0)
     restarted.publisher.progress.wiki = store
     restarted.publisher.progress.vault = config.vault_root
     store.write("pages/예시.md", {}, f"가상 결과 [[summary {package.source_id}]]", None)

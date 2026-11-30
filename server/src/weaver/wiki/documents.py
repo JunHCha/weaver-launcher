@@ -8,20 +8,20 @@ Thread IDs from its own document's input or it is dropped.
 import json
 import logging
 import re
-import sqlite3
 import unicodedata
 from collections.abc import Callable, Iterable
-from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import psycopg
 from pydantic import BaseModel, ConfigDict, JsonValue
 
 from weaver.context import ContextDictionary, DictionarySnapshot
 from weaver.context.tree import node_kind
+from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import ThreadQuery
 from weaver.fabric.store import Fabric
 from weaver.llm.errors import InvalidJson, MissingOutput, Refusal, SchemaMismatch
@@ -32,7 +32,7 @@ from weaver.schema import Thread
 from weaver.wiki import layout
 from weaver.wiki.batch import PromotionItem
 from weaver.wiki.checkbox import CheckboxWatcher
-from weaver.wiki.compiler import Compiler, Summary
+from weaver.wiki.compiler import Compiler, CompilerState, Summary
 from weaver.wiki.digest import DigestBuilder, DigestEntry
 from weaver.wiki.generation import fingerprint
 from weaver.wiki.promotion import PROJECT_THREAD_PREFIX, ProjectLifecycle
@@ -112,12 +112,106 @@ def _sha(text: str) -> str:
     return fingerprint(text)
 
 
+class DocumentState(CompilerState):
+    """The PARA document compiler's state (was wiki-documents.sqlite3)."""
+
+    def __init__(self, source: Database | UnitOfWork) -> None:
+        super().__init__(source, "wiki-documents")
+
+    def stored(self, key: str) -> tuple[str, str, str, str] | None:
+        """(fingerprint, title, bullets JSON, cautions JSON) of one document."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT fingerprint, title, bullets, cautions FROM wiki_document"
+                " WHERE key=%s",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return (
+            str(row["fingerprint"]),
+            str(row["title"]),
+            str(row["bullets"]),
+            str(row["cautions"]),
+        )
+
+    def keys(self) -> set[str]:
+        with self._read() as conn:
+            rows = conn.execute("SELECT key FROM wiki_document").fetchall()
+        return {str(row["key"]) for row in rows}
+
+    def save(
+        self, key: str, fingerprint: str, title: str, bullets: str, cautions: str
+    ) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_document (key, fingerprint, title, bullets, cautions)"
+                " VALUES (%s, %s, %s, %s, %s) ON CONFLICT (key) DO UPDATE"
+                " SET fingerprint=excluded.fingerprint, title=excluded.title,"
+                " bullets=excluded.bullets, cautions=excluded.cautions",
+                (key, fingerprint, title, bullets, cautions),
+            )
+
+    def dirty(self) -> set[str]:
+        with self._read() as conn:
+            rows = conn.execute("SELECT key FROM wiki_document_dirty").fetchall()
+        return {str(row["key"]) for row in rows}
+
+    def mark_dirty(self, key: str) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_document_dirty (key) VALUES (%s)"
+                " ON CONFLICT DO NOTHING",
+                (key,),
+            )
+
+    def clean(self, key: str) -> None:
+        with self._write() as conn:
+            conn.execute("DELETE FROM wiki_document_dirty WHERE key=%s", (key,))
+
+    def failures(self, fingerprint: str) -> int:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT attempts FROM wiki_document_failure WHERE fingerprint=%s",
+                (fingerprint,),
+            ).fetchone()
+        return 0 if row is None else int(row["attempts"])
+
+    def fail(self, fingerprint: str) -> int:
+        """Count one more failure; returns the attempts so far."""
+        with self._write() as conn:
+            row = conn.execute(
+                "INSERT INTO wiki_document_failure (fingerprint, attempts)"
+                " VALUES (%s, 1) ON CONFLICT (fingerprint) DO UPDATE"
+                " SET attempts = wiki_document_failure.attempts + 1"
+                " RETURNING attempts",
+                (fingerprint,),
+            ).fetchone()
+        assert row is not None
+        return int(row["attempts"])
+
+    def kept_old(self) -> set[str]:
+        with self._read() as conn:
+            rows = conn.execute("SELECT path FROM wiki_document_kept_old").fetchall()
+        return {str(row["path"]) for row in rows}
+
+    def keep_old(self, path: str) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_document_kept_old (path) VALUES (%s)"
+                " ON CONFLICT DO NOTHING",
+                (path,),
+            )
+
+
 class DocumentCompiler(Compiler):
     """One LLM call per chunk of keys; validate every bullet before writing."""
 
     digest: DigestBuilder | None = None
     watcher: CheckboxWatcher | None = None
     timezone: ZoneInfo = ZoneInfo("UTC")
+    scope = "wiki-documents"
+    state: DocumentState
 
     def __init__(
         self,
@@ -125,37 +219,23 @@ class DocumentCompiler(Compiler):
         fabric: Fabric,
         context: ContextDictionary,
         llm: LlmClient,
-        state_path: Path,
+        database: Database | UnitOfWork,
         summary: Callable[[str], Summary],
         default_sphere: str = "회사",
         directives: Callable[[str], list[str]] = lambda key: [],
         references: Callable[[str, str], list[layout.RefLink]] | None = None,
-        lifecycle_path: Path | None = None,
     ) -> None:
-        super().__init__(
-            store, fabric, context, llm, state_path, summary, default_sphere
-        )
+        super().__init__(store, fabric, context, llm, database, summary, default_sphere)
         self.directives = directives
-        # Promotion history predates this compiler's own state file.
-        self.lifecycle_path = lifecycle_path or state_path
         self.references = references or self._default_references
-        with closing(sqlite3.connect(state_path)) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS documents (key TEXT PRIMARY KEY, "
-                "fingerprint TEXT NOT NULL, title TEXT NOT NULL, "
-                "bullets TEXT NOT NULL, cautions TEXT NOT NULL)"
-            )
-            db.execute("CREATE TABLE IF NOT EXISTS dirty (key TEXT PRIMARY KEY)")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS doc_failures "
-                "(fingerprint TEXT PRIMARY KEY, attempts INTEGER NOT NULL)"
-            )
-            db.execute("CREATE TABLE IF NOT EXISTS kept_old (path TEXT PRIMARY KEY)")
+
+    def _state(self, database: Database | UnitOfWork) -> CompilerState:
+        return DocumentState(database)
 
     def _default_references(self, key: str, title: str) -> list[layout.RefLink]:
         try:
-            chunks = find_references(self.state_path.parent, [key], title, limit=5)
-        except (sqlite3.Error, ValueError):
+            chunks = find_references(self.database, [key], title, limit=5)
+        except (psycopg.Error, ValueError):
             logger.warning("document references unavailable")
             return []
         links: list[layout.RefLink] = []
@@ -174,12 +254,7 @@ class DocumentCompiler(Compiler):
     # -- stored documents ---------------------------------------------------
 
     def _stored(self, key: str) -> tuple[str, str, list[BulletText], list[CautionText]]:
-        with closing(sqlite3.connect(self.state_path)) as db:
-            row = db.execute(
-                "SELECT fingerprint, title, bullets, cautions FROM documents "
-                "WHERE key=?",
-                (key,),
-            ).fetchone()
+        row = self.state.stored(key)
         if row is None:
             return "", "", [], []
         return (
@@ -195,11 +270,10 @@ class DocumentCompiler(Compiler):
 
     def mark_dirty(self, key: str) -> None:
         """Recompile this document on the next run even without new Threads."""
-        self._sql("INSERT OR IGNORE INTO dirty VALUES (?)", (key,))
+        self.state.mark_dirty(key)
 
     def _known_keys(self) -> set[str]:
-        with closing(sqlite3.connect(self.state_path)) as db:
-            return {key for (key,) in db.execute("SELECT key FROM documents")}
+        return self.state.keys()
 
     # -- inputs -------------------------------------------------------------
 
@@ -436,10 +510,6 @@ class DocumentCompiler(Compiler):
 
     # -- bookkeeping --------------------------------------------------------
 
-    def _sql(self, query: str, args: tuple[object, ...] = ()) -> list[tuple[Any, ...]]:
-        with closing(sqlite3.connect(self.state_path)) as db, db:
-            return db.execute(query, args).fetchall()
-
     def _writable(self, key: str) -> bool:
         """Whether a write would pass now, checked before any model call."""
         path = f"pages/{key}.md"
@@ -466,7 +536,7 @@ class DocumentCompiler(Compiler):
             for p in (self.store.root / "pages").glob("*.md")
         )
         found += [p for p in _OLD_ROOT_PAGES if (self.store.root / p).exists()]
-        kept = {row[0] for row in self._sql("SELECT path FROM kept_old")}
+        kept = self.state.kept_old()
         for path in found:
             path = unicodedata.normalize("NFC", path)
             try:
@@ -477,18 +547,15 @@ class DocumentCompiler(Compiler):
             except (FileNotFoundError, HumanEditPending):
                 if path not in kept:
                     logger.warning("old wiki page kept: edited by a person")
-                    self._sql("INSERT OR IGNORE INTO kept_old VALUES (?)", (path,))
+                    self.state.keep_old(path)
 
     def _store_result(self, inputs: _Inputs, doc: DocumentText) -> None:
-        self._sql(
-            "INSERT OR REPLACE INTO documents VALUES (?, ?, ?, ?, ?)",
-            (
-                inputs.key,
-                inputs.fingerprint,
-                doc.title,
-                json.dumps([b.model_dump() for b in doc.current], ensure_ascii=False),
-                json.dumps([c.model_dump() for c in doc.cautions], ensure_ascii=False),
-            ),
+        self.state.save(
+            inputs.key,
+            inputs.fingerprint,
+            doc.title,
+            json.dumps([b.model_dump() for b in doc.current], ensure_ascii=False),
+            json.dumps([c.model_dump() for c in doc.cautions], ensure_ascii=False),
         )
 
     # -- run ----------------------------------------------------------------
@@ -496,18 +563,10 @@ class DocumentCompiler(Compiler):
     def _cap_dirty(self, keys: set[str], inputs: dict[str, _Inputs]) -> None:
         """Stop retrying a dirty key whose input never yields a valid document."""
         for key in keys:
-            identity = inputs[key].fingerprint
-            self._sql(
-                "INSERT INTO doc_failures VALUES (?, 1) "
-                "ON CONFLICT(fingerprint) DO UPDATE SET attempts=attempts+1",
-                (identity,),
-            )
-            attempts = self._sql(
-                "SELECT attempts FROM doc_failures WHERE fingerprint=?", (identity,)
-            )[0][0]
+            attempts = self.state.fail(inputs[key].fingerprint)
             if attempts >= MAX_ATTEMPTS:
                 logger.warning("wiki document dropped from retry: no valid bullets")
-                self._sql("DELETE FROM dirty WHERE key=?", (key,))
+                self.state.clean(key)
 
     def _call(
         self,
@@ -521,10 +580,7 @@ class DocumentCompiler(Compiler):
                 "digests": sorted(t.fingerprint for t in targets),
             }
         )
-        row = self._sql(
-            "SELECT attempts FROM doc_failures WHERE fingerprint=?", (identity,)
-        )
-        if row and row[0][0] >= MAX_ATTEMPTS:
+        if self.state.failures(identity) >= MAX_ATTEMPTS:
             logger.warning("wiki documents skipped: repeated failure")
             return None
         payload = {
@@ -540,14 +596,7 @@ class DocumentCompiler(Compiler):
                 DocumentBatch,
             )
         except _CONTENT_FAILURES as error:
-            self._sql(
-                "INSERT INTO doc_failures VALUES (?, 1) "
-                "ON CONFLICT(fingerprint) DO UPDATE SET attempts=attempts+1",
-                (identity,),
-            )
-            attempts = self._sql(
-                "SELECT attempts FROM doc_failures WHERE fingerprint=?", (identity,)
-            )[0][0]
+            attempts = self.state.fail(identity)
             logger.warning("wiki documents failed: %s", type(error).__name__)
             if attempts < MAX_ATTEMPTS:
                 raise
@@ -568,7 +617,7 @@ class DocumentCompiler(Compiler):
             self.store.restore_readonly()
         self._retire_old_pages()
         lifecycle = ProjectLifecycle(
-            self.lifecycle_path,
+            self.database,
             self.context,
             self.fabric,
             self.timezone,
@@ -587,7 +636,7 @@ class DocumentCompiler(Compiler):
             ),
             key=lambda t: t.seq,
         )[:MAX_NEW_THREADS]
-        dirty = {row[0] for row in self._sql("SELECT key FROM dirty")}
+        dirty = self.state.dirty()
         if not new and not dirty:
             self._sync_pages()
             return
@@ -615,13 +664,13 @@ class DocumentCompiler(Compiler):
             if found is not None:
                 inputs[key] = found
         for key in dirty - inputs.keys():
-            self._sql("DELETE FROM dirty WHERE key=?", (key,))
+            self.state.clean(key)
         # A file inside its settle window (or with a person's edit) cannot be
         # written now. Decide that before paying for a model call and retry the
         # key later from the dirty list.
         blocked = {key for key in inputs if not self._writable(key)}
         for key in blocked:
-            self._sql("INSERT OR IGNORE INTO dirty VALUES (?)", (key,))
+            self.state.mark_dirty(key)
         pending = [
             i
             for key, i in inputs.items()
@@ -702,13 +751,13 @@ class DocumentCompiler(Compiler):
                     now,
                 )
             except HumanEditPending:
-                self._sql("INSERT OR IGNORE INTO dirty VALUES (?)", (key,))
+                self.state.mark_dirty(key)
             else:
-                self._sql("DELETE FROM dirty WHERE key=?", (key,))
+                self.state.clean(key)
         # Nested documents are not synced as dictionary pages: the vault tree
         # already supplies those entries. Only leftover flat pages are seen.
         self._sync_pages()
-        self._sql("UPDATE bookmark SET seq=?", (high,))
+        self.state.set_bookmark(high)
         lifecycle.refresh(now)
 
     def refresh_index(self) -> None:

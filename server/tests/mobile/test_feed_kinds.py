@@ -39,7 +39,10 @@ def seed(h):
     history.projected(body.alert_id)
     journal = receive_pipeline(h)
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     store.write("pages/네트워크.md", {"kind": "area"}, "사내망 영역", None)
     return history, body, journal, store
