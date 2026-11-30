@@ -68,14 +68,14 @@ def retraction(key: str, target: str) -> ThreadDraft:
 
 
 class Rig:
-    """Fabric and Courier root in a temporary directory; outbox in PostgreSQL."""
+    """Courier root in a temporary directory; Fabric and outbox in PostgreSQL."""
 
     def __init__(self, tmp_path, database):
         self.tmp_path = tmp_path
         self.database = database
         self.root = tmp_path / "sync"
         self.root.mkdir(exist_ok=True)
-        self.fabric = FabricStore(tmp_path / "fabric.sqlite3")
+        self.fabric = FabricStore(database)
         self.open()
 
     def open(self) -> None:

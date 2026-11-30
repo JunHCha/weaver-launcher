@@ -15,7 +15,7 @@ from weaver.loom.summary import SummaryDrafts
 from weaver.loom.summary_batch import BatchResult, BatchSource, generate_batch
 from weaver.loom.summary_review import Prepared, SummaryReview
 from weaver.loom.summary_state import SummaryState
-from weaver.schema import Alert, EventSummary, ReviewPackage, Source, Thread, Verdict
+from weaver.schema import Alert, EventSummary, Source, Thread, Verdict
 from weaver.spinner import Spinner
 from weaver.spinner.webex import WebexProvenanceStore
 from weaver.webex.review_rule import (
@@ -93,38 +93,27 @@ class ReviewAdapter:
 
     def _recover_legacy_feedback(self) -> None:
         # Only already-prepared legacy decisions may bypass the current contract.
-        with self.review.state.connect() as db:
-            rows = db.execute(
-                "SELECT id, revision, verdict FROM reviews WHERE stage='PREPARED'"
-            ).fetchall()
-        for package_id, revision, raw in rows:
-            data = json.loads(raw)
+        for record in self.review.state.reviews("PREPARED"):
+            data = json.loads(record.verdict)
             if data.get("action") != "feedback":
                 continue
-            package, script = self.review.state.load_package(package_id, revision)
+            package, script = self.review.state.load_package(
+                record.package_id, record.revision
+            )
             self.review.apply(package, script, Verdict.model_construct(**data))
 
     def latest_rev(self, package_id: str) -> int | None:
-        with self.review.state.connect() as db:
-            row = db.execute(
-                "SELECT MAX(revision) FROM packages WHERE id=?", (package_id,)
-            ).fetchone()
-        return None if row is None or row[0] is None else int(row[0])
+        return self.review.state.latest_revision(package_id)
 
     def is_applied(self, package_id: str, rev: int) -> bool:
-        with self.review.state.connect() as db:
-            row = db.execute(
-                "SELECT stage FROM reviews WHERE id=? AND revision=?", (package_id, rev)
-            ).fetchone()
-        return row is not None and row[0] == "APPLIED"
+        record = self.review.state.review(package_id, rev)
+        return record is not None and record.stage == "APPLIED"
 
     def validate_verdict(self, verdict: Verdict) -> None:
-        with self.review.state.connect() as db:
-            row = db.execute(
-                "SELECT verdict FROM reviews WHERE id=? AND revision=?",
-                (verdict.package_id, verdict.revision),
-            ).fetchone()
-        if row is not None and json.loads(row[0]) != verdict.model_dump(mode="json"):
+        record = self.review.state.review(verdict.package_id, verdict.revision)
+        if record is not None and json.loads(record.verdict) != verdict.model_dump(
+            mode="json"
+        ):
             raise ValueError("conflicting verdict")
 
     def apply(self, verdict: Verdict) -> None:
@@ -231,13 +220,9 @@ class SummaryProcessor:
                 and self._correction_decision(source).action != "review"
             ):
                 return None
-            with self.drafts.state.connect() as db:
-                rows = db.execute(
-                    "SELECT package FROM packages WHERE revision=1"
-                ).fetchall()
             if any(
-                ReviewPackage.model_validate_json(raw).source_id == source.source_id
-                for (raw,) in rows
+                package.source_id == source.source_id
+                for package in self.drafts.state.first_revisions()
             ):
                 return None
             candidates = self.drafts.context.candidates(
@@ -351,19 +336,10 @@ class SummaryProcessor:
                 self.drafts.projection.recover(self.drafts.state)
                 return "done"
             # A Verdict already arrived for it: it stays a normal review.
-        with self.drafts.state.connect() as db:
-            rows = db.execute(
-                "SELECT package FROM packages WHERE revision=1"
-            ).fetchall()
-        for (raw,) in rows:
-            package = ReviewPackage.model_validate_json(raw)
+        for package in self.drafts.state.first_revisions():
             if package.source_id == source.source_id:
-                with self.drafts.state.connect() as db:
-                    applied = db.execute(
-                        "SELECT 1 FROM reviews WHERE id=? AND revision=1 AND stage='APPLIED'",
-                        (package.package_id,),
-                    ).fetchone()
-                if not applied:
+                review = self.drafts.state.review(package.package_id, 1)
+                if review is None or review.stage != "APPLIED":
                     if self.progress is not None:
                         self.progress.observe_package(package)
                     self.drafts.projection.recover(self.drafts.state)
@@ -443,15 +419,13 @@ class ObservationPublisher:
 
     def publish(self) -> None:
         if self.alerts is not None:
-            with self.state.connect() as db:
-                rows = db.execute(
-                    "SELECT id, prepared FROM reviews WHERE stage='APPLIED'"
-                ).fetchall()
+            records = self.state.reviews("APPLIED")
             snapshot = self.fabric.entries(ThreadQuery())
             by_id = {thread.thread_id: thread for thread in snapshot}
             approvals = []
-            for package_id, raw in rows:
-                prepared = Prepared.model_validate_json(raw)
+            for record in records:
+                package_id = record.package_id
+                prepared = Prepared.model_validate_json(record.prepared)
                 if prepared.summary is None:
                     continue
                 selected = [

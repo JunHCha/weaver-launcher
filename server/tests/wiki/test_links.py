@@ -81,7 +81,7 @@ def test_runtime_repairs_existing_hash_links_without_llm(database, tmp_path, act
     store = WikiStore(
         database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     fabric.append(
         [
             ThreadDraft(
@@ -110,7 +110,7 @@ def test_runtime_repairs_existing_hash_links_without_llm(database, tmp_path, act
     job = WikiJob(
         store,
         fabric,
-        ContextDictionary(tmp_path / "context", archive=None),
+        ContextDictionary(database, archive=None),
         NoLlm(),
         database,
         ZoneInfo("UTC"),

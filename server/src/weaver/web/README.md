@@ -1,8 +1,8 @@
 # Local web edits
 
 The Typer `web` command binds only to loopback and retains TrustedHost validation
-and umask 077. GET endpoints open existing state read-only; neither session nor
-dictionary reads initialize missing databases. SQLite WAL sidecars are permitted.
+and umask 077. GET endpoints only read PostgreSQL; they never take a store lock,
+so they answer while another process is writing.
 
 Fetch `GET /api/session` (non-cacheable JSON `{token}`) before writing. Every write
 requires `X-Weaver-Token` and a same-origin loopback `Origin`, falling back to
@@ -34,17 +34,17 @@ exceeded). Add/remove lists and the kinds map each allow at most 100 elements;
 names, aliases and merge targets allow 1–256 characters (422 when exceeded).
 
 Dictionary writes use the public transactional ContextDictionary API. Fabric
-writes use its append-only transaction. Existing v2 dictionary edits need no
-resident-daemon lock. When the dictionary is v1, the web writer must acquire
-`state_root/weaver.lock` and hold it through initialization/migration. If a daemon
-holds that lock, writes refuse the upgrade with 503 and a message asking to stop
-the daemon first; GETs and no-op edits remain read-only. This prevents upgrading
-state behind a running v1 daemon. Web provenance and dismissed pairs use additive tables without changing shared Thread schemas.
+writes use its append-only transaction. Each holds its store lock until it
+commits, so a write made while the loop or the phone API is writing the same
+store waits for it instead of failing. Tag edits validate targets and register
+new dictionary entries before Fabric's write transaction, which then rebuilds
+the corrections from the locked log. Web provenance (`fabric_web_tag_correction`)
+and dismissed pairs live beside the shared Thread schema without changing it.
 Dictionary registration precedes append, so a failed append may leave a valid,
-unused human dictionary entry; reload the dictionary and retry using the existing name. Database lock errors return 503
+unused human dictionary entry; reload the dictionary and retry using the existing name. An unavailable database returns 503
 with `Retry-After: 1`; known name/alias collisions return 422 naming the conflicting canonical entry;
 other dictionary ValueErrors return a fixed 422 message without exception text. That translation applies only to write handlers in the edit
-router; unrelated failures remain 500 and SQLite/schema failures remain 503.
+router; unrelated failures remain 500 and database outages remain 503.
 Thread lookup errors return 404 and missing token or invalid origin returns 403.
 
 Thread and state reads resolve effective tags through one dictionary snapshot,

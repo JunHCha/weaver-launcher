@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Annotated
 
 import typer
 
@@ -19,18 +20,29 @@ def main() -> None:
 
 @app.command("summary")
 def summary_command(
+    database_url: Annotated[
+        str,
+        typer.Option(
+            "--database-url",
+            envvar="WEAVER_EVAL_DATABASE_URL",
+            help="Migrated PostgreSQL database; every write is rolled back",
+        ),
+    ],
     cases: Path = SUMMARY_CASES,
     output: Path = Path("reports/summary-evals.json"),
 ) -> None:
     """Replay summary evaluation fixtures without accessing external services."""
+    from weaver.db.database import Database
+
     try:
         dataset = json.loads(cases.read_text(encoding="utf-8"))
         if dataset["version"] != 1 or not dataset["cases"]:
             raise ValueError("unsupported or empty summary dataset")
-        rows = [
-            evaluate_summary(case, ReplayClient(case["responses"]))
-            for case in dataset["cases"]
-        ]
+        with Database(database_url) as database:
+            rows = [
+                evaluate_summary(case, ReplayClient(case["responses"]), database)
+                for case in dataset["cases"]
+            ]
         report = {"version": 1, "cases": rows}
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(

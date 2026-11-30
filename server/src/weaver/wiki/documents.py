@@ -114,7 +114,7 @@ def _sha(text: str) -> str:
 
 
 class DocumentState(CompilerState):
-    """The PARA document compiler's state (was wiki-documents.sqlite3)."""
+    """The PARA document compiler's state (``wiki_document_*`` tables)."""
 
     def __init__(self, source: Database | UnitOfWork) -> None:
         super().__init__(source, "wiki-documents")

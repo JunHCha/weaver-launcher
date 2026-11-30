@@ -78,8 +78,10 @@ def prepare(context, llm):
     ).prepare(package, package.draft_body, verdict, now=NOW)
 
 
-def test_existing_area_curated_project_and_canonical_counterpart(tmp_path, caplog):
-    context = ContextDictionary(tmp_path, archive=None)
+def test_existing_area_curated_project_and_canonical_counterpart(
+    tmp_path, caplog, database
+):
+    context = ContextDictionary(database, archive=None)
     context.sync_from_pages(
         [Page("자동 사건", "project"), Page("사람이 고른 사업", "project")]
     )
@@ -105,8 +107,8 @@ def test_existing_area_curated_project_and_canonical_counterpart(tmp_path, caplo
 
 
 @pytest.mark.parametrize("tags", [[], ["자료 관리", "외부 협력"]])
-def test_exactly_one_area_required(tmp_path, tags, caplog):
-    context = ContextDictionary(tmp_path, archive=None)
+def test_exactly_one_area_required(tmp_path, tags, caplog, database):
+    context = ContextDictionary(database, archive=None)
     for name in ("자료 관리", "외부 협력"):
         context.add_entry(name, "area")
     with pytest.raises(SchemaMismatch):
@@ -116,8 +118,10 @@ def test_exactly_one_area_required(tmp_path, tags, caplog):
 
 
 @pytest.mark.parametrize("counterpart", [None, "자료 관리", "없는 상대"])
-def test_counterpart_null_or_person_organization_only(tmp_path, counterpart, caplog):
-    context = ContextDictionary(tmp_path, archive=None)
+def test_counterpart_null_or_person_organization_only(
+    tmp_path, counterpart, caplog, database
+):
+    context = ContextDictionary(database, archive=None)
     context.add_entry("자료 관리", "area")
     result = prepare(context, Llm(["자료 관리"], counterpart))
     assert result.threads[0].counterpart is None
@@ -126,8 +130,8 @@ def test_counterpart_null_or_person_organization_only(tmp_path, counterpart, cap
     )
 
 
-def test_new_area_and_counterpart_only_entry_are_kept(tmp_path):
-    context = ContextDictionary(tmp_path, archive=None)
+def test_new_area_and_counterpart_only_entry_are_kept(tmp_path, database):
+    context = ContextDictionary(database, archive=None)
     llm = Llm(
         ["자료 관리"],
         "가상연구소",
@@ -141,8 +145,10 @@ def test_new_area_and_counterpart_only_entry_are_kept(tmp_path):
     assert result.threads[0].counterpart == "가상연구소"
 
 
-def test_counterpart_is_added_to_tags_and_not_warned_as_untagged(tmp_path, caplog):
-    context = ContextDictionary(tmp_path, archive=None)
+def test_counterpart_is_added_to_tags_and_not_warned_as_untagged(
+    tmp_path, caplog, database
+):
+    context = ContextDictionary(database, archive=None)
     context.add_entry("資料管理", "area")
     context.add_entry("김철수", "person", ("김 박사",))
     result = prepare(context, Llm(["資料管理"], "김 박사"))
@@ -153,10 +159,10 @@ def test_counterpart_is_added_to_tags_and_not_warned_as_untagged(tmp_path, caplo
 # --- path tree mode ---------------------------------------------------------
 
 
-def tree_context(tmp_path, extra=()):
+def tree_context(database, tmp_path, extra=()):
     from weaver.context.tree import expand
 
-    context = ContextDictionary(tmp_path, archive=None)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree(
         "회사",
         expand(
@@ -179,9 +185,9 @@ def decide(context, values, **kwargs):
     return business_tags(context.snapshot(), [], {}, values, **kwargs)
 
 
-def test_tree_subject_project_and_mentions(tmp_path, caplog):
+def test_tree_subject_project_and_mentions(tmp_path, caplog, database):
     result = decide(
-        tree_context(tmp_path),
+        tree_context(database, tmp_path),
         [
             "회사/infra/network/router",
             "회사/project/26-12-라우터-교체",
@@ -199,15 +205,19 @@ def test_tree_subject_project_and_mentions(tmp_path, caplog):
     assert "dropped free tag" in caplog.text
 
 
-def test_unknown_path_and_free_words_fall_back(tmp_path):
-    result = decide(tree_context(tmp_path), ["회사/infra/storage/nas", "가끔"])
+def test_unknown_path_and_free_words_fall_back(tmp_path, database):
+    result = decide(
+        tree_context(database, tmp_path), ["회사/infra/storage/nas", "가끔"]
+    )
     assert result.tags == ["회사/미분류"]
     assert result.unknown_paths == ["회사/infra/storage/nas"]
     assert result.fallback == "회사/미분류"
 
 
-def test_limits(tmp_path, caplog):
-    context = tree_context(tmp_path, ["회사/infra/network/switch", "회사/stacks/go"])
+def test_limits(tmp_path, caplog, database):
+    context = tree_context(
+        database, tmp_path, ["회사/infra/network/switch", "회사/stacks/go"]
+    )
     result = decide(
         context,
         [
@@ -226,19 +236,19 @@ def test_limits(tmp_path, caplog):
     assert "dropped extra" in caplog.text
 
 
-def test_no_path_uses_default_sphere(tmp_path):
-    result = decide(tree_context(tmp_path), ["홍길동"], default_sphere="가족")
+def test_no_path_uses_default_sphere(tmp_path, database):
+    result = decide(tree_context(database, tmp_path), ["홍길동"], default_sphere="가족")
     assert result.tags == ["가족/미분류", "홍길동"]
 
 
-def test_namespace_and_root_are_not_subjects(tmp_path):
-    context = tree_context(tmp_path)
+def test_namespace_and_root_are_not_subjects(tmp_path, database):
+    context = tree_context(database, tmp_path)
     for value in ("회사/infra", "회사"):
         assert decide(context, [value]).fallback == "회사/미분류"
 
 
-def test_bare_root_or_namespace_tag_names_the_fallback_sphere(tmp_path):
-    context = tree_context(tmp_path, ["가족/건강"])
+def test_bare_root_or_namespace_tag_names_the_fallback_sphere(tmp_path, database):
+    context = tree_context(database, tmp_path, ["가족/건강"])
     assert decide(context, ["가족"]).tags == ["가족/미분류"]
     assert decide(context, ["가족"]).fallback == "가족/미분류"
     assert decide(context, ["가족", "홍길동"]).tags == ["가족/미분류", "홍길동"]
@@ -247,25 +257,27 @@ def test_bare_root_or_namespace_tag_names_the_fallback_sphere(tmp_path):
     assert result.fallback == "회사/미분류"
 
 
-def test_explicit_unclassified_path_is_kept(tmp_path):
-    context = tree_context(tmp_path, ["가족/미분류"])
+def test_explicit_unclassified_path_is_kept(tmp_path, database):
+    context = tree_context(database, tmp_path, ["가족/미분류"])
     result = decide(context, ["가족/미분류", "홍길동"])
     assert result.tags == ["가족/미분류", "홍길동"]
     assert result.fallback is None
 
 
-def test_unclassified_nodes_survive_a_tight_path_budget(tmp_path, monkeypatch):
+def test_unclassified_nodes_survive_a_tight_path_budget(
+    tmp_path, monkeypatch, database
+):
     from weaver.loom import tagging
 
-    context = tree_context(tmp_path, ["가족/건강", "가족/미분류"])
+    context = tree_context(database, tmp_path, ["가족/건강", "가족/미분류"])
     monkeypatch.setattr(tagging, "PATH_BUDGET", 120)
     paths = tagging.tag_context(context.snapshot(), "스크립트", [])["paths"]
     assert "가족/미분류" in paths and "회사/미분류" in paths
     assert tagging.TAG_RULES.count("미분류") >= 1
 
 
-def test_legacy_mode_returns_decision_without_unknowns(tmp_path):
-    context = ContextDictionary(tmp_path, archive=None)
+def test_legacy_mode_returns_decision_without_unknowns(tmp_path, database):
+    context = ContextDictionary(database, archive=None)
     context.add_entry("자료 관리", "area")
     result = decide(context, ["자료 관리"])
     assert (result.tags, result.unknown_paths, result.fallback) == (
@@ -275,11 +287,11 @@ def test_legacy_mode_returns_decision_without_unknowns(tmp_path):
     )
 
 
-def test_tree_node_new_entries_dropped(tmp_path, caplog):
+def test_tree_node_new_entries_dropped(tmp_path, caplog, database):
     from weaver.loom.tagging import NewEntry, proposals
 
     added, names = proposals(
-        tree_context(tmp_path).snapshot(),
+        tree_context(database, tmp_path).snapshot(),
         [
             NewEntry(name="회사/infra/x", kind="topic"),
             NewEntry(name="박철수", kind="person"),
@@ -289,18 +301,18 @@ def test_tree_node_new_entries_dropped(tmp_path, caplog):
     assert "dropped tree node proposal" in caplog.text
     assert (
         proposals(
-            tree_context(tmp_path / "b").snapshot(),
+            tree_context(database, tmp_path / "b").snapshot(),
             [NewEntry(name="회사/infra/x", kind="topic")],
         )[0]
         == []
     )
 
 
-def test_tag_context_paths_bounded(tmp_path):
+def test_tag_context_paths_bounded(tmp_path, database):
     from weaver.context.tree import expand
     from weaver.loom.tagging import tag_context
 
-    context = ContextDictionary(tmp_path, archive=None)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree(
         "회사",
         expand(

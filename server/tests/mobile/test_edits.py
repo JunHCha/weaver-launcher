@@ -11,7 +11,7 @@ DICT = "/mobile/v1/edits/dictionary"
 
 
 def seed(h):
-    dictionary = ContextDictionary(h.config.state_root, archive=None)
+    dictionary = ContextDictionary(h.database, archive=None)
     dictionary.add_entry("Alpha", "project", ("A",))
     dictionary.add_entry("Beta", "person")
     dictionary.add_entry("Gamma", "person")
@@ -97,11 +97,7 @@ def test_new_tags_need_a_kind_and_are_registered_as_human_entries(databases, tmp
     assert (missing.status_code, missing.json()["code"]) == (422, "kind_required")
     ok = edit(h, headers, "client-edit-0002", add=["Delta"], kinds={"Delta": "topic"})
     assert ok.status_code == 200
-    entry = (
-        ContextDictionary.open_readonly(h.config.state_root / "context.sqlite3")
-        .snapshot()
-        .resolve("Delta")
-    )
+    entry = ContextDictionary(h.database, archive=None).snapshot().resolve("Delta")
     assert entry.kind == "topic" and entry.human_edited
 
 
@@ -207,9 +203,7 @@ def test_tag_edit_endpoint_validation(databases, tmp_path):
 
 
 def snapshot(h):
-    return ContextDictionary.open_readonly(
-        h.config.state_root / "context.sqlite3"
-    ).snapshot()
+    return ContextDictionary(h.database, archive=None).snapshot()
 
 
 def test_dictionary_rename_alias_kind_and_merge(databases, tmp_path):
@@ -281,7 +275,7 @@ def test_edit_service_is_serialized_for_concurrent_duplicate_requests(
 
     h = Harness(databases, tmp_path)
     seed(h)
-    service = EditService(h.config, h.store)
+    service = EditService(h.database, h.store)
     results = []
 
     def run():

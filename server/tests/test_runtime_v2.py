@@ -219,7 +219,7 @@ def test_capture_approval_and_restart(database, tmp_path):
     runtime._tick(threading.Event())
     assert not list(config.courier.decisions.glob("*.json"))
     assert len(list((config.archive_root / "summaries").glob("*/*.json"))) == 1
-    assert FabricStore.from_config(config).entries(ThreadQuery()) == []
+    assert FabricStore(database).entries(ThreadQuery()) == []
 
 
 def test_review_budget_gate_stops_repeat_calls(database, tmp_path):
@@ -544,7 +544,7 @@ def test_capture_to_wiki_and_human_feedback(database, tmp_path, monkeypatch):
     runtime._tick(threading.Event())
     assert not list(config.courier.decisions.glob("*.json"))
     assert len(list((config.archive_root / "summaries").glob("*/*.json"))) == 1
-    fabric = FabricStore.from_config(config)
+    fabric = FabricStore(database)
     assert len(fabric.entries(ThreadQuery())) == 1
     root = config.vault_root / "Weaver"
     copy = next((root / "summaries").glob("*.md"))
@@ -688,7 +688,7 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(
         )
     )
     tick(runtime)
-    fabric = FabricStore.from_config(config)
+    fabric = FabricStore(database)
     request, schedule = fabric.entries(ThreadQuery())
     actions = config.sync_root / "actions"
     # Blocked by an open request: nothing is published, and no legacy file either.
@@ -948,9 +948,8 @@ def test_http_runtime_processes_capture_without_shared_folders(
         plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     runtime._tick(threading.Event())
-    state = SummaryState(config.state_root, spinner=None)
-    with state.connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM packages").fetchone()[0] == 1
+    state = SummaryState(database, config.state_root, spinner=None)
+    assert len(state.package_rows()) == 1
     item = PipelineJournal(database, config.courier.proposals, publish_files=False).get(
         source.source_id
     )

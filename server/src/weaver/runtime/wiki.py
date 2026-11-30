@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 
 class QueryBookmark(Store):
-    """Fabric sequence the query pages last covered (was wiki-queries.sqlite3)."""
+    """Fabric sequence the query pages last covered (``wiki_query_bookmark``)."""
 
     lock_name = "wiki-queries"
 

@@ -1,16 +1,14 @@
 # Context dictionary
 
-`ContextDictionary(state_root)` upgrades `context.sqlite3` v1 to v2 in one
-transaction and applies mode 0600 with `fchmod` after successful initialization.
-The wiki, wiki_alias, learned and corrections tables retain their v1 rows; v2
-adds edit payloads. An interrupted upgrade rolls back its DDL and version change,
-and concurrent openers serialize at `BEGIN IMMEDIATE`. Reopening is idempotent.
-`open_readonly(path)` reads v1 and v2 without migration, chmod or writes.
-**Older v1 daemons cannot read v2: this upgrade has no rollback.**
+`ContextDictionary(database, archive=...)` keeps the dictionary in PostgreSQL
+(`context_*` tables, migration 0006). Constructing it writes nothing. Every
+read-modify-write holds the `context` store lock until it commits, so edits from
+the loop, the loopback web UI and the phone API are serialized, and bumps
+`context_revision`, which readers use as a snapshot cache key.
 
 Public API for CLI and web callers:
 
-- `snapshot()` reads the dictionary once in a transaction and returns a
+- `snapshot()` reads the dictionary once at one point in time and returns a
   `DictionarySnapshot` for repeated in-memory `resolve(name)` and `candidates`.
   Canonical names take precedence over aliases, compared in NFC with Unicode
   casefold with all Unicode whitespace removed; canonical and alias collisions
@@ -34,7 +32,7 @@ Public API for CLI and web callers:
   correction (never a tag alias). `set_kind(name, kind)`,
   `add_alias(name, alias, human_edited=True)`, `remove_alias(name, alias)` and `merge(source, target)`
   return the updated entry and mark it `human_edited`. Every edit reads and writes
-  within one `BEGIN IMMEDIATE` transaction. Merge retains the target kind,
+  within one transaction holding the store lock. Merge retains the target kind,
   combined aliases and learned corrections.
 - Human edits store only name/kind overrides and added/removed alias sets.
   Summaries and unedited aliases follow the current wiki snapshot; a rename alone
@@ -55,15 +53,13 @@ Automatic alias insertion uses `add_alias(name, alias, human_edited=False)`.
 It preserves the existing human-edit flag, follows subsequent wiki kind/summary
 changes, and cannot restore an alias a human explicitly removed. Collisions
 still raise ValueError. Alias-only automatic payloads use an optional
-`automatic_aliases` field in v2 edited rows; readers must use this updated
-implementation after applying such aliases. Existing v1/v2 payloads without
-that field remain readable. Normal add_entry retry semantics are unchanged;
+`automatic_aliases` field in edit rows; payloads without that field remain
+readable. Normal add_entry retry semantics are unchanged;
 callers must explicitly add aliases to an already existing canonical entry.
 
 Kinds follow PARA: `project` is a curated project, `area` a broad ongoing
 responsibility, and `topic` a resource; `person` and `organization` identify
-parties. Existing SQLite tables store kind labels without a closed SQL enum,
-so `area` needs no data rewrite or database version change. Wiki page roles map
+parties. Kind labels are stored without a closed SQL enum. Wiki page roles map
 `project → project`, `operation → area`, `reference → topic`, and person and
 organization unchanged. `page_role` takes precedence over a legacy `kind` field
 when synchronizing pages. Web dictionary edits and `/api/tags` accept `area`.
@@ -80,9 +76,7 @@ Wiki sync and follow human renames/merges through historical aliases. Archived
 projects remain resolvable but are excluded from all extraction tag hints and
 validation. Human-reverted promotions set `promotion_reverted=True` and
 `promoted=False`, which excludes even learned or human-edited entries from tag
-candidates. The additive lifecycle table accepts earlier rows without `reverted`;
-readers default it to false and writers add the column transactionally. Older
-v1/v2 read-only dictionaries without the additive lifecycle table return false flags; writers create the table transactionally. See
+candidates. See
 [`wiki/README.md`](../wiki/README.md) for promotion and suppression journaling.
 
 ## tree source
@@ -94,6 +88,14 @@ is its full path (`회사/infra/network/router`), so it never collides with othe
 sources, whose names contain no `/`. Its kind comes from the namespace in
 `context/tree.py` (`node_kind`), not from a stored choice, and nodes have no
 aliases. `sync_tree(sphere, nodes)` replaces one sphere's rows in a transaction
-(table `tree_nodes`, created with `IF NOT EXISTS`; `user_version` stays 2 and
-older readers ignore the table). Tree nodes carry no transcript lineage, so they
-are skipped by origin recording and `policy_origins`.
+(`context_tree_node`). Tree nodes carry no transcript lineage, so they are
+skipped by origin recording and `policy_origins`.
+
+## LLM policy lineage
+
+Each write records the Sources whose content it carries in
+`context_entry_origin` (ADR-046). A write without known lineage sets
+`unknown_webex` to whether a Webex Source might exist, which the dictionary asks
+the archive before its write transaction opens. `policy_origins()` reads entries
+and origins at one point in time; an entry without an origin row, or flagged
+unknown while Webex existed, makes the dictionary unknown lineage (fail-closed).

@@ -135,7 +135,7 @@ def sync_all(
     if sphere is not None and not vaults:
         raise ReferenceSyncError("unknown reference sphere")
     index = ReferenceIndex(database)
-    dictionary = ContextDictionary(config.state_root, archive=archive)
+    dictionary = ContextDictionary(database, archive=archive)
     reports: list[SyncReport] = []
     for vault in vaults:
         if vault.source == "git":

@@ -16,6 +16,7 @@ from weaver.runtime.assemble import build_runtime
 from .helpers import (
     BODY,
     Harness,
+    record_review,
     result,
     schedule,
     verdict,
@@ -303,15 +304,10 @@ def test_failed_review_rollback_keeps_recorded_transport_for_retry(
     assert (h.config.courier.proposals / "pkg_a.r1.json").is_file()
 
 
-@pytest.mark.parametrize("stage", ["PREPARED", "apply_stopped"])
-def test_rollback_does_not_republish_a_recorded_verdict(databases, tmp_path, stage):
+def test_rollback_does_not_republish_a_recorded_verdict(databases, tmp_path):
     h = Harness(databases, tmp_path, HTTP)
     h.add_package()
-    with h.summary.connect() as db:
-        db.execute(
-            "INSERT INTO reviews VALUES (?, ?, ?, ?, ?)",
-            ("pkg_a", 1, json.dumps(verdict()), "{}", stage),
-        )
+    record_review(h.database, "pkg_a", 1, json.dumps(verdict()), "PREPARED")
     assert h.reviews.republish(h.config.courier.proposals) == []
     assert not (h.config.courier.proposals / "pkg_a.r1.json").exists()
 

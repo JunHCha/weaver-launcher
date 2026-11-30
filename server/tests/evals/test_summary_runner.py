@@ -6,9 +6,15 @@ from typer.testing import CliRunner
 from weaver.evals.__main__ import app
 
 
-def test_summary_replay_scores_draft_questions_and_threads(tmp_path: Path) -> None:
+def test_summary_replay_scores_draft_questions_and_threads(
+    tmp_path: Path, database
+) -> None:
     output = tmp_path / "report.json"
-    result = CliRunner().invoke(app, ["summary", "--output", str(output)])
+    before = rows(database)
+    result = CliRunner().invoke(
+        app,
+        ["summary", "--output", str(output), "--database-url", database.url],
+    )
     assert result.exit_code == 0, result.output
     report = json.loads(output.read_text())
     assert report["cases"][0]["metrics"] == {
@@ -20,20 +26,35 @@ def test_summary_replay_scores_draft_questions_and_threads(tmp_path: Path) -> No
         "loom.summary",
         "loom.approve",
     ]
+    assert rows(database) == before  # the evaluation's writes are rolled back
 
 
-def test_summary_replay_reports_mismatch(tmp_path: Path) -> None:
+def rows(database) -> list[object]:
+    with database.connection() as conn:
+        return [
+            conn.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
+            for table in (
+                "summary_package",
+                "summary_review",
+                "context_learned_entry",
+                "context_edit",
+                "context_correction",
+            )
+        ]
+
+
+def test_summary_replay_reports_mismatch(tmp_path: Path, database) -> None:
     from weaver.evals.client import ReplayClient
     from weaver.evals.summary_runner import SUMMARY_CASES, evaluate_summary
 
     case = json.loads(SUMMARY_CASES.read_text())["cases"][0]
     case["expected"]["body"] = "다른 요약"
-    row = evaluate_summary(case, ReplayClient(case["responses"]))
+    row = evaluate_summary(case, ReplayClient(case["responses"]), database)
     assert not row["metrics"]["draft.exact"]
     assert row["metrics"]["threads.exact"]
 
 
-def test_summary_eval_passes_case_source_time_to_approval():
+def test_summary_eval_passes_case_source_time_to_approval(database):
     from weaver.evals.client import ReplayClient
     from weaver.evals.summary_runner import SUMMARY_CASES, evaluate_summary
 
@@ -48,6 +69,6 @@ def test_summary_eval_passes_case_source_time_to_approval():
     case = json.loads(SUMMARY_CASES.read_text())["cases"][0]
     case["source_occurred_at"] = "2026-11-11T16:30:00Z"
     client = RecordingClient(case["responses"])
-    evaluate_summary(case, client)
+    evaluate_summary(case, client, database)
     assert client.approval["source_occurred_at"] == "2026-11-12T01:30:00+09:00"
     assert client.approval["source_time_is_fallback"] is False

@@ -56,6 +56,9 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   visible or hashed use `COLLATE "C"` (SQLite byte order).
 - `rowid` order -> `row_id bigint GENERATED ALWAYS AS IDENTITY` and `ORDER BY row_id`;
   `AUTOINCREMENT`/`lastrowid` -> an identity column read with `RETURNING`.
+  A sequence that readers bookmark (Fabric `seq`) is instead issued as
+  `max + 1` under the store lock, so it has no gaps and never commits out of
+  order.
 - Instants the store writes are `timestamptz` from the store's clock (never SQL
   `now()`), converted back to the strings callers saw (`astimezone(UTC)`). Domain
   values keep their form: local day/month keys stay `text`, epoch seconds stay

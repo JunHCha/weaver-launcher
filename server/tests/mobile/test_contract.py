@@ -205,10 +205,10 @@ def test_thread_pages_reuse_one_snapshot_until_the_data_changes(
     seed_read(h)
     headers = h.pair("read")
     calls = []
-    real = read_module.canonical_threads
+    real = read_module.canonicalize
     monkeypatch.setattr(
         read_module,
-        "canonical_threads",
+        "canonicalize",
         lambda *a, **k: calls.append(1) or real(*a, **k),
     )
     cursor, pages = None, 0
@@ -238,13 +238,13 @@ def test_now_reads_the_snapshot_once(databases, tmp_path, monkeypatch):
     h = Harness(databases, tmp_path)
     seed_read(h)
     calls = []
-    real = read_module.canonical_threads
+    real = read_module.canonicalize
     monkeypatch.setattr(
         read_module,
-        "canonical_threads",
+        "canonicalize",
         lambda *a, **k: calls.append(1) or real(*a, **k),
     )
-    read_module.ReadModel(h.config).now(at("12", 8))
+    read_module.ReadModel(h.config, database=h.database).now(at("12", 8))
     assert len(calls) == 1
 
 

@@ -128,7 +128,7 @@ def test_sync_imports_tree_nodes(
     seed(origin)
     config, _ = make_config(company_toml(origin))
     sync_all(config, database)
-    snapshot = ContextDictionary(config.state_root, archive=None).snapshot()
+    snapshot = ContextDictionary(database, archive=None).snapshot()
     network = snapshot.resolve("회사/infra/network")
     assert network is not None and network.kind == "area"
     assert snapshot.resolve("회사/미분류") is not None

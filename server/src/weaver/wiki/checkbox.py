@@ -51,7 +51,7 @@ def _neutral(text: str) -> str:
 
 
 class CheckboxState(Store):
-    """Blocks Weaver rendered done and edits already alerted (was wiki-checkbox.sqlite3)."""
+    """Blocks Weaver rendered done and edits already alerted (``wiki_checkbox_*``)."""
 
     lock_name = "wiki-checkbox"
 

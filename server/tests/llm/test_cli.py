@@ -388,7 +388,7 @@ def test_batch_summary_consumes_one_daily_call(
     )
     result = generate_batch(
         client,
-        ContextDictionary(tmp_path, archive=None),
+        ContextDictionary(database, archive=None),
         [
             BatchSource(str(i), f"구별되는 합성 원문 내용 번호 {i:03d}입니다")
             for i in range(5)

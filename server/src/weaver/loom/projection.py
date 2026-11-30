@@ -62,19 +62,8 @@ class ReviewProjection:
         if not self.enabled:
             return []
         # lock() is not reentrant. Snapshot only; no shared-folder I/O under it.
-        with state.lock(), state.connect() as db:
-            rows = db.execute(
-                "SELECT p.package, previous.prepared FROM packages p"
-                " JOIN (SELECT id, MAX(revision) AS r FROM packages GROUP BY id) m"
-                " ON p.id=m.id AND p.revision=m.r"
-                " LEFT JOIN reviews v ON v.id=p.id AND v.revision=p.revision"
-                " LEFT JOIN reviews previous ON previous.id=p.id"
-                " AND previous.revision=p.revision-1 AND previous.stage='APPLIED'"
-                " WHERE v.verdict IS NULL ORDER BY p.id"
-            ).fetchall()
-            completed = db.execute(
-                "SELECT package FROM pending_projections ORDER BY id, revision"
-            ).fetchall()
+        with state.lock():
+            rows, completed = state.unpublished()
         superseded = state.superseded_sources()
         publications: list[tuple[ReviewPackage, str | None, bool]] = []
         for raw, prepared in rows:
@@ -89,7 +78,7 @@ class ReviewProjection:
                     diff = value.get("diff", "")
             publications.append((package, diff, False))
         publications.extend(
-            (ReviewPackage.model_validate_json(raw), None, True) for (raw,) in completed
+            (ReviewPackage.model_validate_json(raw), None, True) for raw in completed
         )
         written = []
         writer = ReviewProjection(self.directory, strict=True)
@@ -106,11 +95,7 @@ class ReviewProjection:
             if pending:
                 # A matching file is also a successful publication. Keep the marker
                 # on failure/crash, but never resurrect consumed files on later ticks.
-                with state.connect() as db:
-                    db.execute(
-                        "DELETE FROM pending_projections WHERE id=? AND revision=?",
-                        (package.package_id, package.revision),
-                    )
+                state.projected(package.package_id, package.revision)
             if changed:
                 written.append(f"{package.package_id}.r{package.revision}.json")
         return written

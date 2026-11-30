@@ -97,7 +97,6 @@ def _selector(
         excluded: dict[str, str] = {}
         targets = select_targets(
             database,
-            settings.state_root,
             status=status,
             error_class=error_class,
             since=start,
@@ -134,8 +133,6 @@ def _refuse(rows: str, risk: str, option: str) -> None:
 
 @contextmanager
 def _errors(action: str) -> Iterator[None]:
-    import sqlite3
-
     import psycopg
 
     from weaver.runtime import EXIT_ALREADY_RUNNING, AlreadyRunning
@@ -145,7 +142,7 @@ def _errors(action: str) -> Iterator[None]:
     except AlreadyRunning:
         typer.echo(f"Error: stop the Weaver server before applying {action}.", err=True)
         raise typer.Exit(EXIT_ALREADY_RUNNING) from None
-    except (ValueError, OSError, sqlite3.Error, psycopg.Error) as error:
+    except (ValueError, OSError, psycopg.Error) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(1) from None
 
@@ -269,7 +266,7 @@ def reprocess(
 
         def plan_now() -> "Plan":
             unreadable_threads.clear()
-            approved = service.approved_sources(settings.state_root, unreadable_threads)
+            approved = service.approved_sources(database, unreadable_threads)
             if unreadable_threads:
                 typer.echo(
                     f"Unreadable Fabric rows: {len(unreadable_threads)} skipped"

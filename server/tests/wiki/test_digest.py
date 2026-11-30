@@ -35,7 +35,7 @@ def draft(key, at, **changes):
 
 
 def setup(database, tmp_path):
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     wiki = WikiStore(
         database,
         tmp_path / "vault",

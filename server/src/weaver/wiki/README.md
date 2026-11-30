@@ -63,9 +63,7 @@ it; a saved archive sequence prevents an older completion status immediately
 archiving it again. No web unarchive action is provided.
 
 Dictionary lifecycle flags preserve human provenance and survive wiki sync.
-Read-only readers accept earlier v1/v2 dictionaries without lifecycle fields;
-writable initialization adds the tables/column transactionally. All lifecycle
-and batch SQLite connections close explicitly. Archived tags remain readable in
+Archived tags remain readable in
 history and the dictionary but are excluded from extraction candidates. The web
 project grouping hides archived project lanes by default, offers a display toggle,
 and puts facts whose project tags are all hidden in the `프로젝트 없음` lane.
@@ -133,7 +131,7 @@ uv run --project server python -m weaver.app wiki-migrate --config /path/server.
 ```
 
 Application takes the compiler lock, rejects stale previews, preflights all
-files, and saves the original files, private Git repository, SQLite backup and
+files, and saves the original files, private Git repository, a page-table dump and
 plan before publication. Backup destinations must be new and outside both vault
 and server state. Repeating a completed migration has no changes. An interrupted
 application keeps its complete backup; generate a fresh preview before retrying.

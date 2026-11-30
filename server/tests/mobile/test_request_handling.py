@@ -276,6 +276,15 @@ def test_scope_dates_and_already_resolved(databases, tmp_path):
     )
 
 
+def replace_fabric(database):
+    """The Fabric log restored from another server: a new, empty generation."""
+    with database.connection() as conn, conn.transaction():
+        conn.execute("ALTER TABLE fabric_thread DISABLE TRIGGER USER")
+        conn.execute("DELETE FROM fabric_thread")
+        conn.execute("ALTER TABLE fabric_thread ENABLE TRIGGER USER")
+        conn.execute("DELETE FROM fabric_meta")
+
+
 def test_seq_recent_server_zone_and_epoch(databases, tmp_path):
     h = Harness(databases, tmp_path)
     h.fabric.append(
@@ -287,7 +296,7 @@ def test_seq_recent_server_zone_and_epoch(databases, tmp_path):
             )
         ]
     )
-    read = ReadModel(h.config)
+    read = ReadModel(h.config, database=h.database)
     legacy = read.now(at=datetime(2026, 11, 19, tzinfo=UTC))
     assert legacy.recent == []
     seq = read.now(
@@ -297,7 +306,7 @@ def test_seq_recent_server_zone_and_epoch(databases, tmp_path):
     )
     assert [x.thread.thread_id for x in seq.recent] == ["old"]
     assert seq.timezone == str(h.config.time.zone) and seq.head == 1
-    assert seq.fabric_epoch == FabricStore.from_config(h.config).epoch()
+    assert seq.fabric_epoch == FabricStore(h.database).epoch()
     assert read.now(after_seq=1, fabric_epoch=seq.fabric_epoch).recent == []
     auth = h.pair("read")
     assert (
@@ -311,9 +320,6 @@ def test_seq_recent_server_zone_and_epoch(databases, tmp_path):
     assert (
         h.client.get(f"{ROOT}/read/now?after_seq=-1", headers=auth).status_code == 422
     )
-    prior = seq.fabric_epoch
-    h.fabric.path.unlink()
-    assert FabricStore.from_config(h.config).epoch() != prior
 
 
 def test_amends_validation_and_append_order(databases, tmp_path):
@@ -340,7 +346,10 @@ def test_amends_validation_and_append_order(databases, tmp_path):
     )
     h.fabric.append([later, draft])
     # Later appends win even when their occurrence clock moved backwards.
-    assert ReadModel(h.config).thread("req").effective_deadline == "2026-12-10"
+    assert (
+        ReadModel(h.config, database=h.database).thread("req").effective_deadline
+        == "2026-12-10"
+    )
 
 
 def test_undo_one_resolve_preserves_another_and_new_deadline_blocks_old_undo(
@@ -366,7 +375,7 @@ def test_undo_one_resolve_preserves_another_and_new_deadline_blocks_old_undo(
     assert undone.status_code == 200
     assert not h.client.get(f"{ROOT}/read/threads/req", headers=auth).json()["open"]
     h.fabric.append([thread("undo-other", kind="결정", retracts="another-resolution")])
-    current = ReadModel(h.config).thread("req")
+    current = ReadModel(h.config, database=h.database).thread("req")
     one = post(
         h,
         auth,
@@ -416,12 +425,12 @@ def test_tag_correction_does_not_conflict_but_retracted_request_does(
             )
         ]
     )
-    assert ReadModel(h.config).thread("req").revision == 1
+    assert ReadModel(h.config, database=h.database).thread("req").revision == 1
     response = post(h, auth, thread_id="req", expected_revision=1, content="완료")
     assert response.status_code == 200
     assert rows(h)[-1].tags == ["work", "new"]
     h.fabric.append([thread("retraction", kind="결정", retracts="req")])
-    target = ReadModel(h.config).thread("req")
+    target = ReadModel(h.config, database=h.database).thread("req")
     response = post(
         h,
         auth,
@@ -470,7 +479,10 @@ def test_undo_previous_deadline_after_undoing_newer_amendment(databases, tmp_pat
         expected_revision=second["revision"],
     )
     assert second_undo.status_code == 200, second_undo.text
-    assert ReadModel(h.config).thread("req").effective_deadline == "2027-01-01"
+    assert (
+        ReadModel(h.config, database=h.database).thread("req").effective_deadline
+        == "2027-01-01"
+    )
     first_undo = post(
         h,
         auth,
@@ -480,7 +492,10 @@ def test_undo_previous_deadline_after_undoing_newer_amendment(databases, tmp_pat
         expected_revision=second_undo.json()["result"]["revision"],
     )
     assert first_undo.status_code == 200, first_undo.text
-    assert ReadModel(h.config).thread("req").effective_deadline == "2026-11-01"
+    assert (
+        ReadModel(h.config, database=h.database).thread("req").effective_deadline
+        == "2026-11-01"
+    )
     undo_thread = next(
         t
         for t in rows(h)
@@ -502,8 +517,8 @@ def test_now_requires_matching_epoch_even_if_replacement_head_is_not_smaller(
     assert (
         missing.status_code == 422 and missing.json()["code"] == "fabric_epoch_required"
     )
-    h.fabric.path.unlink()
-    replacement = FabricStore.from_config(h.config)
+    replace_fabric(h.database)
+    replacement = FabricStore(h.database)
     replacement.append([thread(f"replacement-{i}") for i in range(replacement_size)])
     mismatch = h.client.get(
         f"{ROOT}/read/now",
@@ -594,7 +609,10 @@ def test_amendment_uses_seq_even_when_request_occurs_in_the_future(databases, tm
             )
         ]
     )
-    assert ReadModel(h.config).thread("req").effective_deadline == "2027-01-01"
+    assert (
+        ReadModel(h.config, database=h.database).thread("req").effective_deadline
+        == "2027-01-01"
+    )
 
 
 def test_another_device_cannot_undo_request_edit(databases, tmp_path):
@@ -615,7 +633,7 @@ def test_another_device_cannot_undo_request_edit(databases, tmp_path):
         expected_revision=result["revision"],
     )
     assert refused.status_code == 422 and refused.json()["code"] == "edit_not_undoable"
-    assert not ReadModel(h.config).thread("req").open
+    assert not ReadModel(h.config, database=h.database).thread("req").open
     assert len(rows(h)) == 2
 
 

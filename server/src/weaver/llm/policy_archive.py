@@ -3,20 +3,19 @@
 Shared dictionary prose lacks complete per-entry lineage. Check the superset
 of approved/prepared review and Fabric origins; unprocessed raw captures are
 not shared context. Wiki also supplies its private page/section origins.
-The archive index and Webex provenance are read from PostgreSQL; Fabric,
-review and dictionary state still from their SQLite files.
+Everything is read from PostgreSQL; a failed read raises, so the policy treats
+it as unknown lineage and never as permission.
 """
 
-import sqlite3
-from contextlib import closing
-from pathlib import Path
+import json
 
 from weaver.archive import ArchiveIndex, SourceNotFound
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
-from weaver.db.database import Database
-from weaver.readonly import connect_snapshot
-from weaver.schema import ReviewPackage, Source, ThreadDraft
+from weaver.db.database import Database, UnitOfWork
+from weaver.fabric import FabricStore
+from weaver.loom.summary_state import SummaryJournal
+from weaver.schema import Source, ThreadDraft
 from weaver.spinner.webex import WebexProvenanceStore
 
 from .policy import (
@@ -34,13 +33,11 @@ class ArchiveProvenanceResolver:
         archive: ArchiveIndex,
         webex: WebexProvenanceStore,
         *,
-        snapshot: bool = False,
-        state_root: Path | None = None,
+        fabric: FabricStore | None = None,
     ) -> None:
         self.archive = archive
         self.webex = webex
-        self.snapshot = snapshot
-        self.state_root = state_root
+        self.fabric = fabric
 
     def _webex_space(self, source: Source) -> str | None:
         """Space ID from Webex's private store."""
@@ -65,22 +62,13 @@ class ArchiveProvenanceResolver:
         # These sets live for this evaluation only. Missing/read-failed archive
         # state must raise, before any human ID can be treated as non-Webex.
         archived = set(self.archive.source_ids())
-        if self.state_root is None:
+        if self.fabric is None:
             return {}
-        path = self.state_root / "fabric.sqlite3"
-        if not path.is_file():
-            return {}
-        db = (
-            connect_snapshot(path)
-            if self.snapshot
-            else sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        )
         human: set[str] = set()
         nonhuman: set[str] = set()
-        with closing(db):
-            for (raw,) in db.execute("SELECT payload FROM threads"):
-                thread = ThreadDraft.model_validate_json(raw)
-                (human if thread.actor == "human" else nonhuman).add(thread.source_id)
+        for _, raw in self.fabric.payloads():
+            thread = ThreadDraft.model_validate_json(raw)
+            (human if thread.actor == "human" else nonhuman).add(thread.source_id)
         return {
             sid: UNKNOWN_WIKI_SOURCE
             for sid in source_ids & (human - nonhuman - archived - UNKNOWN_LINEAGE)
@@ -107,57 +95,30 @@ class ArchiveProvenanceResolver:
 
 
 def configured_policy(
-    config: ServerConfig, database: Database, *, snapshot: bool = False
+    config: ServerConfig, database: Database | UnitOfWork
 ) -> LlmPolicy:
-    """``snapshot`` reads the SQLite state (Fabric, reviews, dictionary) as an
-    immutable snapshot; PostgreSQL reads are always consistent."""
+    """The central LLM gate over this server's archive, Fabric, reviews and
+    dictionary (ADR-046)."""
+    fabric = FabricStore(database)
     resolver = ArchiveProvenanceResolver(
-        ArchiveIndex(database),
-        WebexProvenanceStore(database),
-        snapshot=snapshot,
-        state_root=config.state_root,
+        ArchiveIndex(database), WebexProvenanceStore(database), fabric=fabric
     )
 
     def shared_sources() -> tuple[str, ...]:
-        ids: set[str] = set()
-        fabric = config.state_root / "fabric.sqlite3"
-        if fabric.is_file():
-            db = (
-                connect_snapshot(fabric)
-                if snapshot
-                else sqlite3.connect(f"{fabric.resolve().as_uri()}?mode=ro", uri=True)
-            )
-            with closing(db):
-                # Fabric stores drafts; the append sequence lives in its own column.
-                ids.update(
-                    ThreadDraft.model_validate_json(raw).source_id
-                    for (raw,) in db.execute("SELECT payload FROM threads")
-                )
-        reviews = config.state_root / "summary.sqlite3"
-        if reviews.is_file():
-            db = (
-                connect_snapshot(reviews)
-                if snapshot
-                else sqlite3.connect(f"{reviews.resolve().as_uri()}?mode=ro", uri=True)
-            )
-            with closing(db):
-                ids.update(
-                    ReviewPackage.model_validate_json(raw).source_id
-                    for (raw,) in db.execute(
-                        "SELECT p.package FROM packages p JOIN reviews r "
-                        "ON p.id=r.id AND p.revision=r.revision "
-                        "WHERE r.stage IN ('PREPARED','APPLIED') "
-                        "AND json_extract(r.verdict, '$.action') IN ('approve','edit')"
-                    )
-                )
-        dictionary = config.state_root / "context.sqlite3"
-        if dictionary.is_file():
-            origins, unknown = ContextDictionary.open_readonly(
-                dictionary
-            ).policy_origins()
-            ids.update(origins)
-            if unknown:
-                ids.add(UNKNOWN_DICTIONARY_SOURCE)
+        # Fabric stores drafts; the append sequence lives in its own column.
+        ids = {
+            ThreadDraft.model_validate_json(raw).source_id
+            for _, raw in fabric.payloads()
+        }
+        ids.update(
+            package.source_id
+            for package, verdict in SummaryJournal(database).decided_packages()
+            if json.loads(verdict).get("action") in ("approve", "edit")
+        )
+        origins, unknown = ContextDictionary(database, archive=None).policy_origins()
+        ids.update(origins)
+        if unknown:
+            ids.add(UNKNOWN_DICTIONARY_SOURCE)
         return tuple(sorted(ids))
 
     return LlmPolicy(

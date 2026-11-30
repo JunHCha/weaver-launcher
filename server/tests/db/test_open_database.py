@@ -109,7 +109,13 @@ def test_unimported_archive_index_is_refused_naming_the_file(
 
 
 @pytest.mark.parametrize(
-    "name", ["runtime.sqlite3", "pipeline.sqlite3", "wiki-queries.sqlite3"]
+    "name",
+    [
+        "runtime.sqlite3",
+        "pipeline.sqlite3",
+        "wiki-queries.sqlite3",
+        "reextract.sqlite3",
+    ],
 )
 def test_rebuilt_state_files_never_block_a_start(database_url, tmp_path, name):
     (tmp_path / name).write_bytes(b"old progress")

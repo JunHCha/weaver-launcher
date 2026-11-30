@@ -117,8 +117,8 @@ def setup(database, tmp_path, references=None, directives=None, settle=0, clock=
         settle_seconds=settle,
         clock=clock or (lambda: FIXED_NOW),
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context", archive=None)
+    fabric = FabricStore(database)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree("회사", [TreeNode(n, node_kind(n)) for n in TREE])
     llm = Llm()
 
@@ -408,20 +408,20 @@ def test_digest_targets_share_the_single_call(database, tmp_path):
     assert len(llm.calls) == 1
 
 
-def test_wikijob_selects_compiler_by_tree(databases, tmp_path):
+def test_wikijob_selects_compiler_by_tree(databases, tmp_path, database):
     from weaver.runtime.wiki import WikiJob
     from weaver.wiki.batch import BatchCompiler
 
     def job(root, with_tree):
         # Two servers: each has its own Wiki state.
         database = databases(root)
-        context = ContextDictionary(root / "context", archive=None)
+        context = ContextDictionary(database, archive=None)
         if with_tree:
             context.sync_tree("회사", [TreeNode(n, node_kind(n)) for n in TREE])
         store = WikiStore(database, root / "vault", root / "wstate", settle_seconds=0)
         return WikiJob(
             store,
-            FabricStore(root / "fabric.db"),
+            FabricStore(database),
             context,
             Llm(),
             database,

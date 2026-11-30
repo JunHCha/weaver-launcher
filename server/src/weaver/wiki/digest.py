@@ -101,7 +101,7 @@ def _top(day: date) -> str:
 
 
 class DigestState(Store):
-    """Digest fingerprints, written summaries and cards (was wiki-digest.sqlite3)."""
+    """Digest fingerprints, written summaries and cards (``wiki_digest_*`` tables)."""
 
     lock_name = "wiki-digest"
 

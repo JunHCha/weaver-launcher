@@ -1,13 +1,11 @@
 """Local HTTP views and authenticated human tag edits.
 
-GETs open existing SQLite databases read-only (normal WAL sidecars are
-permitted) and only read PostgreSQL. The web command sets umask 077, including
-for files created by explicit writes.
+GETs only read PostgreSQL (and log files). The web command sets umask 077,
+including for files created by explicit writes.
 """
 
 import logging
 import re
-import sqlite3
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -25,12 +23,10 @@ from starlette.types import Scope
 from weaver.archive import ArchiveIndex
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
-from weaver.context import SchemaVersionError as ContextSchemaError
 from weaver.db.database import Database
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.fabric.requests import request_values
 from weaver.fabric.state import project
-from weaver.fabric.store import SchemaVersionError as FabricSchemaError
 from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.progress import PipelineJournal
 from weaver.schema import PipelineItem, Thread
@@ -232,17 +228,6 @@ def create_app(
         www_redirect=False,
     )
 
-    @app.exception_handler(FabricSchemaError)
-    @app.exception_handler(ContextSchemaError)
-    async def schema_error(_request: Request, _error: Exception) -> JSONResponse:
-        return JSONResponse(
-            {
-                "detail": "Unsupported state database schema; update Weaver before viewing this state."
-            },
-            status_code=503,
-        )
-
-    @app.exception_handler(sqlite3.OperationalError)
     @app.exception_handler(psycopg.OperationalError)
     async def state_unavailable(_request: Request, _error: Exception) -> JSONResponse:
         return JSONResponse(
@@ -252,8 +237,6 @@ def create_app(
         )
 
     def snapshot(include_executions: bool = False) -> list[Thread]:
-        if not (config.state_root / "fabric.sqlite3").is_file():
-            return []
         return [
             t.model_copy(
                 update={
@@ -261,14 +244,14 @@ def create_app(
                     "recorded_at": t.recorded_at.astimezone(config.time.zone),
                 }
             )
-            for t in FabricStore.open_readonly(
-                config.state_root / "fabric.sqlite3"
-            ).entries(ThreadQuery(include_executions=include_executions))
+            for t in FabricStore(database).entries(
+                ThreadQuery(include_executions=include_executions)
+            )
         ]
 
     @app.get("/api/threads")
     def threads(include_executions: bool = False) -> list[PresentedThread]:
-        rows = canonical_threads(config, snapshot(include_executions))
+        rows = canonical_threads(database, snapshot(include_executions))
         deadlines, _ = request_values(rows)
         return [
             PresentedThread(
@@ -282,15 +265,10 @@ def create_app(
     @app.get("/api/tags")
     def tags() -> list[dict[str, str | bool | None]]:
         names = sorted({tag for thread in snapshot(True) for tag in thread.tags})
-        context = (
-            ContextDictionary.open_readonly(config.state_root / "context.sqlite3")
-            if (config.state_root / "context.sqlite3").is_file()
-            else None
-        )
-        dictionary = context.snapshot() if context else None
+        dictionary = ContextDictionary(database, archive=None).snapshot()
         result: list[dict[str, str | bool | None]] = []
         for name in names:
-            entry = dictionary.resolve(name) if dictionary else None
+            entry = dictionary.resolve(name)
             result.append(
                 {
                     "name": name,
@@ -306,7 +284,7 @@ def create_app(
     def states(
         tag: Annotated[list[str] | None, Query()] = None,
     ) -> dict[str, JsonValue]:
-        full = canonical_threads(config, snapshot(True))
+        full = canonical_threads(database, snapshot(True))
         result: dict[str, JsonValue] = {}
         for name in tag or sorted({tag for t in full for tag in t.tags}):
             state = project(name, full)
@@ -355,7 +333,7 @@ def create_app(
             }
         return result
 
-    app.include_router(editing_router(config, ArchiveIndex(database)))
+    app.include_router(editing_router(database, ArchiveIndex(database)))
 
     if static_dir is not None:
         app.mount("/", ExportFiles(directory=static_dir, html=True))

@@ -44,7 +44,7 @@ def when(day: str, hour: int = 9) -> datetime:
 
 def setup(databases, tmp_path):
     h = Harness(databases, tmp_path)
-    ContextDictionary(h.config.state_root, archive=None).sync_tree(
+    ContextDictionary(h.database, archive=None).sync_tree(
         "회사", [TreeNode(n, node_kind(n)) for n in TREE]
     )
     return h, h.pair("read")
@@ -774,7 +774,7 @@ def test_evidence_unknown_bullet_404(databases, tmp_path):
 
 
 def seed_sources(h):
-    ContextDictionary(h.config.state_root, archive=None).sync_tree(
+    ContextDictionary(h.database, archive=None).sync_tree(
         "가족", [TreeNode(n, node_kind(n)) for n in ("가족", "가족/집안일")]
     )
     src_c = "src_01ARZ3NDEKTSV4RRFFQ69G5FAX"

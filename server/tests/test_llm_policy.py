@@ -319,7 +319,7 @@ class CheckedFake:
         return self.fake.generate_text(task, system, user)
 
 
-def test_summary_polish_and_resummary_keep_source_lineage(tmp_path):
+def test_summary_polish_and_resummary_keep_source_lineage(tmp_path, database):
     from weaver.context import ContextDictionary
     from weaver.loom.summary import SummaryDrafts
 
@@ -332,8 +332,9 @@ def test_summary_polish_and_resummary_keep_source_lineage(tmp_path):
     state = tmp_path / "state"
     drafts = SummaryDrafts(
         checked,
-        ContextDictionary(state, archive=None),
+        ContextDictionary(database, archive=None),
         tmp_path / "proposals",
+        database=database,
         state_root=state,
         revision_threshold=1,
     )
@@ -380,10 +381,10 @@ def test_reextract_bootstrap_and_approval_keep_original_source(database, tmp_pat
     from .loom.test_reextract import SOURCE, FakeLlm, seed
 
     state = tmp_path / "state"
-    ContextDictionary(state, archive=None)
+    ContextDictionary(database, archive=None)
     wiki = tmp_path / "wiki"
     wiki.mkdir()
-    seed(state)
+    seed(database, state)
     resolver = Resolver()
     resolver.origins[SOURCE] = ("webex", "allowed-space")
     checked = CheckedFake(FakeLlm(), policy_for(resolver, shared_sources=lambda: ()))
@@ -639,10 +640,10 @@ def test_loom_approval_blocks_then_resumes_through_the_real_policy(database, tmp
     from .loom.test_reextract import SOURCE, FakeLlm, seed
 
     state = tmp_path / "state"
-    ContextDictionary(state, archive=None)
+    ContextDictionary(database, archive=None)
     wiki = tmp_path / "wiki"
     wiki.mkdir()
-    seed(state)
+    seed(database, state)
     resolver = Resolver()
     resolver.origins[SOURCE] = ("webex", "private-space")
     ledger = Ledger(database)

@@ -58,9 +58,10 @@ class ScheduleLlm:
 def wire_domain(h, llm):
     review = SummaryReview(
         llm,
-        ContextDictionary(h.config.state_root, archive=None),
+        ContextDictionary(h.database, archive=None),
         h.fabric,
         h.config.archive_root / "summaries",
+        database=h.database,
         state_root=h.config.state_root,
         proposals=h.config.courier.proposals,
     )

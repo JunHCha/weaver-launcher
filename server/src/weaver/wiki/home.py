@@ -19,9 +19,8 @@ if TYPE_CHECKING:
     from weaver.db.conn import Conn
     from weaver.db.database import Database
 
-# Wiki state a rebind sets aside: the history repository and the tables that
-# replaced wiki.sqlite3, wiki-compiler.sqlite3, wiki-documents.sqlite3,
-# wiki-digest.sqlite3 and wiki-queries.sqlite3. Feedback and checkbox state
+# Wiki state a rebind sets aside: the history repository and the page,
+# compiler, document, digest and query tables. Feedback and checkbox state
 # belong to documents, not to a location, and stay.
 STATE_FILES = ("wiki.git",)
 PAGE_TABLES = (

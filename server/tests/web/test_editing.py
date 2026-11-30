@@ -1,8 +1,10 @@
 """Write contracts tested only with private synthetic state."""
 
-import sqlite3
+import threading
+import time
 from unittest.mock import patch
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
@@ -10,14 +12,14 @@ from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.web import create_app
 
-from .test_web import config_at, draft
+from .test_web import config_at, draft, stored, writers_holding_locks
 
 
 @pytest.fixture
 def state(tmp_path, database):
     config = config_at(tmp_path)
-    FabricStore.from_config(config).append([draft("record", tags=["Alpha", "old"])])
-    dictionary = ContextDictionary(config.state_root, archive=None)
+    FabricStore(database).append([draft("record", tags=["Alpha", "old"])])
+    dictionary = ContextDictionary(database, archive=None)
     dictionary.add_entry("Alpha", "project", ("A",))
     dictionary.add_entry("Beta", "person")
     client = TestClient(create_app(config, database), base_url="http://127.0.0.1")
@@ -42,17 +44,17 @@ def state(tmp_path, database):
         {"Origin": "http://127.0.0.1/path"},
     ],
 )
-def test_rejects_missing_token_or_foreign_origin(state, headers):
+def test_rejects_missing_token_or_foreign_origin(state, headers, database):
     config, client, valid = state
     supplied = {"X-Weaver-Token": valid["X-Weaver-Token"], **headers}
     if headers == {"Origin": "http://127.0.0.1"}:
         supplied.pop("X-Weaver-Token")
-    before = (config.state_root / "fabric.sqlite3").read_bytes()
+    before = stored(database)
     response = client.post(
         "/api/threads/record/tags", json={"add": ["A"]}, headers=supplied
     )
     assert response.status_code == 403
-    assert (config.state_root / "fabric.sqlite3").read_bytes() == before
+    assert stored(database) == before
 
 
 def test_token_process_scope_and_referer_fallback(database, state):
@@ -82,7 +84,7 @@ def test_token_process_scope_and_referer_fallback(database, state):
     )
 
 
-def test_tag_correction_and_usage(state):
+def test_tag_correction_and_usage(state, database):
     config, client, headers = state
     response = client.post(
         "/api/threads/record/tags",
@@ -104,10 +106,10 @@ def test_tag_correction_and_usage(state):
         "add": ["New"],
         "remove": ["old"],
     }
-    rows = FabricStore.from_config(config).entries(ThreadQuery())
+    rows = FabricStore(database).entries(ThreadQuery())
     assert len(rows) == 2
     assert rows[0].tags == ["Alpha", "New"]
-    entry = ContextDictionary(config.state_root, archive=None).resolve("New")
+    entry = ContextDictionary(database, archive=None).resolve("New")
     assert entry and entry.human_edited and entry.kind == "topic"
     entries = {e["name"]: e for e in client.get("/api/dictionary").json()}
     assert entries["Alpha"]["usage_count"] == 1
@@ -124,13 +126,13 @@ def test_tag_correction_and_usage(state):
         {"add": ["A"], "remove": ["Alpha"]},
     ],
 )
-def test_invalid_tags_do_not_append(state, edit):
+def test_invalid_tags_do_not_append(state, edit, database):
     config, client, headers = state
     assert (
         client.post("/api/threads/record/tags", headers=headers, json=edit).status_code
         == 422
     )
-    assert len(FabricStore.from_config(config).entries(ThreadQuery())) == 1
+    assert len(FabricStore(database).entries(ThreadQuery())) == 1
     assert (
         client.post(
             "/api/threads/missing/tags", headers=headers, json={"add": ["A"]}
@@ -139,7 +141,7 @@ def test_invalid_tags_do_not_append(state, edit):
     )
 
 
-def test_all_dictionary_edits_and_effective_names(state):
+def test_all_dictionary_edits_and_effective_names(state, database):
     config, client, headers = state
     assert (
         client.patch(
@@ -174,7 +176,7 @@ def test_all_dictionary_edits_and_effective_names(state):
         ).status_code
         == 200
     )
-    entry = ContextDictionary(config.state_root, archive=None).resolve("Alpha")
+    entry = ContextDictionary(database, archive=None).resolve("Alpha")
     assert (
         entry and entry.name == "Beta" and entry.kind == "person" and entry.human_edited
     )
@@ -210,17 +212,12 @@ def test_dictionary_errors_and_csrf_on_every_endpoint(state, method, path, body)
 @pytest.mark.parametrize(
     "endpoint", ["session", "dictionary", "threads", "tags", "states"]
 )
-def test_gets_remain_readonly_under_daemon_writer(state, endpoint):
+def test_gets_remain_readonly_under_daemon_writer(state, endpoint, database):
     config, client, _ = state
-    paths = [config.state_root / name for name in ("fabric.sqlite3", "context.sqlite3")]
-    before = [(p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode) for p in paths]
-    with sqlite3.connect(paths[0]) as fabric, sqlite3.connect(paths[1]) as dictionary:
-        fabric.execute("BEGIN IMMEDIATE")
-        dictionary.execute("BEGIN IMMEDIATE")
+    before = stored(database)
+    with writers_holding_locks(database, "fabric", "context"):
         assert client.get("/api/" + endpoint).status_code == 200
-    assert before == [
-        (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode) for p in paths
-    ]
+    assert stored(database) == before
 
 
 @pytest.mark.parametrize(
@@ -232,7 +229,7 @@ def test_gets_remain_readonly_under_daemon_writer(state, endpoint):
 )
 def test_locked_write_has_retry_hint(database, state, store):
     _, client, headers = state
-    with patch(store, side_effect=sqlite3.OperationalError("database is locked")):
+    with patch(store, side_effect=psycopg.OperationalError("connection lost")):
         if store.endswith("web_edit"):
             response = client.post(
                 "/api/threads/record/tags", headers=headers, json={"add": ["Beta"]}
@@ -281,44 +278,55 @@ def test_development_proxy_keeps_origin_and_token_checks(state):
     )
 
 
-@pytest.mark.parametrize("state_file", ["fabric.sqlite3", "context.sqlite3"])
-def test_real_writer_lock_returns_503_without_lost_data(state, state_file, monkeypatch):
+@pytest.mark.parametrize("store", ["fabric", "context"])
+def test_a_write_waits_for_a_concurrent_writer_and_loses_nothing(
+    state, store, database
+):
     config, client, headers = state
-    connect = sqlite3.connect
-    path = config.state_root / state_file
-    before = path.read_bytes()
-    with connect(path) as writer:
-        writer.execute("BEGIN IMMEDIATE")
+    responses = []
 
-        def bounded_connect(*args, **kwargs):
-            if kwargs.get("timeout") == 30:
-                kwargs["timeout"] = 0.01
-            return connect(*args, **kwargs)
-
-        monkeypatch.setattr(sqlite3, "connect", bounded_connect)
-        if state_file == "fabric.sqlite3":
-            response = client.post(
-                "/api/threads/record/tags", headers=headers, json={"add": ["Beta"]}
+    def write():
+        if store == "fabric":
+            responses.append(
+                client.post(
+                    "/api/threads/record/tags", headers=headers, json={"add": ["Beta"]}
+                )
             )
         else:
-            response = client.patch(
-                "/api/dictionary",
-                headers=headers,
-                json={"entry": "Alpha", "name": "Renamed"},
+            responses.append(
+                client.patch(
+                    "/api/dictionary",
+                    headers=headers,
+                    json={"entry": "Alpha", "name": "Renamed"},
+                )
             )
-        assert response.status_code == 503
-        assert response.headers["retry-after"] == "1"
-        writer.rollback()
-    assert path.read_bytes() == before
-    assert (
-        client.post(
-            "/api/threads/record/tags", headers=headers, json={"add": ["Beta"]}
-        ).status_code
-        == 200
-    )
+
+    with writers_holding_locks(database, store):
+        writer = threading.Thread(target=write)
+        writer.start()
+        deadline = time.monotonic() + 10
+        while not waiting_for_lock(database) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert waiting_for_lock(database) and responses == []
+    writer.join(timeout=10)
+    assert [r.status_code for r in responses] == [200]
+    if store == "fabric":
+        tags = client.get("/api/threads").json()[0]["tags"]
+        assert "Beta" in tags
+    else:
+        assert ContextDictionary(database, archive=None).resolve("Renamed")
 
 
-def test_invalid_overlap_does_not_create_dictionary_entries(state):
+def waiting_for_lock(database) -> bool:
+    with database.connection() as conn:
+        row = conn.execute(
+            "SELECT count(*) AS n FROM pg_locks"
+            " WHERE locktype = 'advisory' AND NOT granted"
+        ).fetchone()
+    return bool(row["n"])
+
+
+def test_invalid_overlap_does_not_create_dictionary_entries(state, database):
     config, client, headers = state
     response = client.post(
         "/api/threads/record/tags",
@@ -326,12 +334,12 @@ def test_invalid_overlap_does_not_create_dictionary_entries(state):
         json={"add": ["New"], "remove": ["New"], "kinds": {"New": "topic"}},
     )
     assert response.status_code == 422
-    assert ContextDictionary(config.state_root, archive=None).resolve("New") is None
+    assert ContextDictionary(database, archive=None).resolve("New") is None
 
 
-def test_usage_counts_effective_active_tags_once(state):
+def test_usage_counts_effective_active_tags_once(state, database):
     config, client, headers = state
-    FabricStore.from_config(config).append(
+    FabricStore(database).append(
         [
             draft("duplicate", tags=["A", "Alpha"]),
             draft("retracted", tags=["Beta"]),
@@ -350,21 +358,21 @@ def test_usage_counts_effective_active_tags_once(state):
 
 
 @pytest.mark.parametrize("edit", [{}, {"add": ["A", "old"], "remove": ["absent"]}])
-def test_noop_returns_current_state_without_writes(state, edit):
+def test_noop_returns_current_state_without_writes(state, edit, database):
     config, client, headers = state
-    before = {p: p.read_bytes() for p in config.state_root.glob("*.sqlite3")}
+    before = stored(database)
     with patch(
-        "weaver.web.editing.writable_dictionary",
+        "weaver.context.ContextDictionary._write",
         side_effect=AssertionError("must not open for writing"),
     ):
         response = client.post("/api/threads/record/tags", headers=headers, json=edit)
     assert response.status_code == 200
     assert response.json()["thread_id"] == "record"
     assert response.json()["tags"] == ["Alpha", "old"]
-    assert before == {p: p.read_bytes() for p in before}
+    assert before == stored(database)
 
 
-def test_noop_after_effective_correction_and_duplicate_requests(state):
+def test_noop_after_effective_correction_and_duplicate_requests(state, database):
     config, client, headers = state
     edit = {"add": ["Beta"], "remove": ["old"]}
     first = client.post("/api/threads/record/tags", headers=headers, json=edit)
@@ -373,12 +381,12 @@ def test_noop_after_effective_correction_and_duplicate_requests(state):
     assert second.status_code == 200
     assert second.json()["thread_id"] == "record"
     assert second.json()["tags"] == ["Alpha", "Beta"]
-    assert len(FabricStore.from_config(config).entries(ThreadQuery())) == 2
+    assert len(FabricStore(database).entries(ThreadQuery())) == 2
 
 
-def test_slash_names_in_every_dictionary_write(state):
+def test_slash_names_in_every_dictionary_write(state, database):
     config, client, headers = state
-    ContextDictionary(config.state_root, archive=None).add_entry("a/b", "topic")
+    ContextDictionary(database, archive=None).add_entry("a/b", "topic")
     assert (
         client.patch(
             "/api/dictionary", headers=headers, json={"entry": "a/b", "name": "c/d"}
@@ -416,16 +424,14 @@ def test_slash_names_in_every_dictionary_write(state):
         ).status_code
         == 200
     )
-    assert (
-        ContextDictionary(config.state_root, archive=None).resolve("a/b").name == "Beta"
-    )
+    assert ContextDictionary(database, archive=None).resolve("a/b").name == "Beta"
 
 
-def test_unknown_entry_checked_before_write_and_combined_edit_rejected(state):
+def test_unknown_entry_checked_before_write_and_combined_edit_rejected(state, database):
     config, client, headers = state
-    before = (config.state_root / "context.sqlite3").read_bytes()
+    before = stored(database)
     with patch(
-        "weaver.web.editing.writable_dictionary",
+        "weaver.context.ContextDictionary._write",
         side_effect=AssertionError("must not write"),
     ):
         missing = client.patch(
@@ -440,7 +446,7 @@ def test_unknown_entry_checked_before_write_and_combined_edit_rejected(state):
             json={"entry": "Alpha", "name": "renamed", "kind": "topic"},
         )
         assert combined.status_code == 422
-    assert (config.state_root / "context.sqlite3").read_bytes() == before
+    assert stored(database) == before
 
 
 def test_value_errors_are_fixed_messages_and_only_edit_routes_translate(
@@ -485,61 +491,6 @@ def test_value_errors_are_fixed_messages_and_only_edit_routes_translate(
 
 
 @pytest.mark.parametrize(
-    ("method", "path", "body"),
-    [
-        (
-            "POST",
-            "/api/threads/record/tags",
-            {"add": ["New"], "kinds": {"New": "topic"}},
-        ),
-        ("PATCH", "/api/dictionary", {"entry": "Alpha", "name": "Renamed"}),
-        ("POST", "/api/dictionary/aliases", {"entry": "Alpha", "alias": "alias"}),
-        ("DELETE", "/api/dictionary/aliases", {"entry": "Alpha", "alias": "A"}),
-        (
-            "POST",
-            "/api/dictionary/merge",
-            {"entry": "Alpha", "target": "Beta", "kind": "person"},
-        ),
-    ],
-)
-def test_running_v1_daemon_blocks_upgrade_on_every_write(
-    database, tmp_path, method, path, body
-):
-    from weaver.runtime.loop import InstanceLock
-
-    config = config_at(tmp_path)
-    FabricStore.from_config(config).append([draft("record", tags=["Alpha"])])
-    context_db = config.state_root / "context.sqlite3"
-    with sqlite3.connect(context_db) as db:
-        db.executescript("""
-            CREATE TABLE wiki(name TEXT PRIMARY KEY, kind TEXT, summary TEXT);
-            CREATE TABLE wiki_alias(name TEXT, alias TEXT, PRIMARY KEY(name,alias));
-            CREATE TABLE learned(name TEXT PRIMARY KEY, kind TEXT);
-            CREATE TABLE corrections(observed TEXT PRIMARY KEY, name TEXT);
-            INSERT INTO wiki VALUES ('Alpha','project','');
-            INSERT INTO wiki VALUES ('Beta','person','');
-            INSERT INTO wiki_alias VALUES ('Alpha','A');
-            PRAGMA user_version=1;
-        """)
-    client = TestClient(create_app(config, database), base_url="http://127.0.0.1")
-    headers = {
-        "Origin": "http://127.0.0.1",
-        "X-Weaver-Token": client.get("/api/session").json()["token"],
-    }
-    before = context_db.read_bytes()
-    with InstanceLock(config.state_root / "weaver.lock"):
-        assert client.get("/api/dictionary").status_code == 200
-        response = client.request(method, path, headers=headers, json=body)
-        assert response.status_code == 503
-        assert "데몬을 종료" in response.json()["detail"]
-        assert response.headers["retry-after"] == "1"
-        assert context_db.read_bytes() == before
-    assert client.request(method, path, headers=headers, json=body).status_code == 200
-    with sqlite3.connect(context_db) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
-
-
-@pytest.mark.parametrize(
     "body",
     [
         {"add": ["Beta"] * 101},
@@ -549,14 +500,14 @@ def test_running_v1_daemon_blocks_upgrade_on_every_write(
         {"kinds": {str(i): "topic" for i in range(101)}},
     ],
 )
-def test_tag_caps_reject_before_writing(state, body):
+def test_tag_caps_reject_before_writing(state, body, database):
     config, client, headers = state
-    before = (config.state_root / "fabric.sqlite3").read_bytes()
+    before = stored(database)
     assert (
         client.post("/api/threads/record/tags", headers=headers, json=body).status_code
         == 422
     )
-    assert (config.state_root / "fabric.sqlite3").read_bytes() == before
+    assert stored(database) == before
 
 
 @pytest.mark.parametrize(
@@ -593,11 +544,11 @@ def test_body_limit_applies_to_streamed_bodies_and_boundary(state):
         assert response.status_code == 413
 
 
-def test_archived_projects_remain_readable_with_lifecycle_flags(state):
+def test_archived_projects_remain_readable_with_lifecycle_flags(state, database):
     config, client, _ = state
-    dictionary = ContextDictionary(config.state_root, archive=None)
+    dictionary = ContextDictionary(database, archive=None)
     dictionary.set_project_lifecycle("Alpha", promoted=True, archived=True)
-    before = (config.state_root / "context.sqlite3").read_bytes()
+    before = stored(database)
     tag = next(t for t in client.get("/api/tags").json() if t["name"] == "Alpha")
     assert tag == {"name": "Alpha", "kind": "project", "archived": True}
     entry = next(
@@ -605,10 +556,12 @@ def test_archived_projects_remain_readable_with_lifecycle_flags(state):
     )
     assert entry["archived"] and entry["promoted"] and entry["usage_count"] == 1
     assert client.get("/api/threads").json()[0]["tags"] == ["Alpha", "old"]
-    assert (config.state_root / "context.sqlite3").read_bytes() == before
+    assert stored(database) == before
 
 
-def test_undo_tag_correction_appends_retraction_and_preserves_later_edits(state):
+def test_undo_tag_correction_appends_retraction_and_preserves_later_edits(
+    state, database
+):
     config, client, headers = state
     first = client.post(
         "/api/threads/record/tags",
@@ -634,7 +587,7 @@ def test_undo_tag_correction_appends_retraction_and_preserves_later_edits(state)
     assert undo["retracts"] == first["thread_id"]
     assert undo["actor"] == "human"
     assert client.post(endpoint, headers=headers, json={}).json() == undo
-    rows = FabricStore.from_config(config).entries(ThreadQuery())
+    rows = FabricStore(database).entries(ThreadQuery())
     assert len(rows) == 4
     assert rows[0].tags == ["Alpha", "old", "New"]
     assert rows[2].thread_id == later["thread_id"]
@@ -651,12 +604,12 @@ def test_undo_rejects_non_corrections(state, target, status):
     )
 
 
-def test_dictionary_last_used_tracks_effective_active_threads(state):
+def test_dictionary_last_used_tracks_effective_active_threads(state, database):
     config, client, headers = state
     from datetime import UTC, datetime
 
     recent = datetime(2026, 11, 18, tzinfo=UTC)
-    FabricStore.from_config(config).append(
+    FabricStore(database).append(
         [
             draft("recent", tags=["A"], occurred_at=recent),
             draft("retired", tags=["Beta"], occurred_at=recent),
@@ -673,9 +626,9 @@ def test_dictionary_last_used_tracks_effective_active_threads(state):
     assert entries["Alpha"]["last_used_at"] == draft("record").occurred_at.isoformat()
 
 
-def test_batch_atomic_counts_limit_and_unknown_removal(state):
+def test_batch_atomic_counts_limit_and_unknown_removal(state, database):
     config, client, headers = state
-    store = FabricStore.from_config(config)
+    store = FabricStore(database)
     store.append([draft("second", tags=["Beta", "old"])])
     endpoint = "/api/threads/tags/batch"
     body = {"thread_ids": ["record", "second"], "add": ["Beta"], "remove": ["old"]}
@@ -758,10 +711,12 @@ def test_batch_atomic_counts_limit_and_unknown_removal(state):
         },
     ],
 )
-def test_history_rejects_single_and_batch_without_side_effects(state, changes):
+def test_history_rejects_single_and_batch_without_side_effects(
+    state, changes, database
+):
     config, client, headers = state
     item = draft("history", **changes)
-    store = FabricStore.from_config(config)
+    store = FabricStore(database)
     store.append([item])
     before = store.entries(ThreadQuery(include_executions=True))
     edit = {"add": ["NewHistory"], "kinds": {"NewHistory": "topic"}}
@@ -780,18 +735,18 @@ def test_history_rejects_single_and_batch_without_side_effects(state, changes):
         == 422
     )
     assert store.entries(ThreadQuery(include_executions=True)) == before
-    assert (
-        ContextDictionary(config.state_root, archive=None).resolve("NewHistory") is None
-    )
+    assert ContextDictionary(database, archive=None).resolve("NewHistory") is None
 
 
-def test_concurrent_undo_has_one_retraction_and_requires_explicit_provenance(state):
+def test_concurrent_undo_has_one_retraction_and_requires_explicit_provenance(
+    state, database
+):
     from concurrent.futures import ThreadPoolExecutor
 
     from weaver.schema import TagCorrection
 
     config, client, headers = state
-    store = FabricStore.from_config(config)
+    store = FabricStore(database)
     store.append(
         [
             draft(
@@ -821,9 +776,7 @@ def test_concurrent_undo_has_one_retraction_and_requires_explicit_provenance(sta
     assert len({response.json()["thread_id"] for response in responses}) == 1
     rows = store.entries(ThreadQuery())
     assert sum(row.retracts == correction["thread_id"] for row in rows) == 1
-    assert (
-        ContextDictionary(config.state_root, archive=None).resolve("Beta") is not None
-    )
+    assert ContextDictionary(database, archive=None).resolve("Beta") is not None
 
 
 def test_dismissal_persists_in_dictionary_and_cross_kind_merge_needs_choice(
@@ -851,7 +804,7 @@ def test_dismissal_persists_in_dictionary_and_cross_kind_merge_needs_choice(
         ).status_code
         == 200
     )
-    entry = ContextDictionary(config.state_root, archive=None).resolve("Alpha")
+    entry = ContextDictionary(database, archive=None).resolve("Alpha")
     assert (
         entry
         and entry.name == "Beta"
@@ -860,7 +813,7 @@ def test_dismissal_persists_in_dictionary_and_cross_kind_merge_needs_choice(
     )
 
 
-def test_new_tag_conflict_names_existing_entry_and_preserves_kind(state):
+def test_new_tag_conflict_names_existing_entry_and_preserves_kind(state, database):
     config, client, headers = state
     response = client.post(
         "/api/threads/record/tags",
@@ -869,25 +822,33 @@ def test_new_tag_conflict_names_existing_entry_and_preserves_kind(state):
     )
     assert response.status_code == 422
     assert "Alpha" in response.json()["detail"]
-    assert (
-        ContextDictionary(config.state_root, archive=None).resolve("A").kind
-        == "project"
-    )
+    assert ContextDictionary(database, archive=None).resolve("A").kind == "project"
     response = client.post(
         "/api/dictionary/aliases", headers=headers, json={"entry": "Beta", "alias": "A"}
     )
     assert response.status_code == 422 and "Alpha" in response.json()["detail"]
 
 
-def test_batch_rolls_back_first_insert_when_second_insert_fails(state):
+def test_batch_rolls_back_first_insert_when_second_insert_fails(state, database):
     config, client, headers = state
-    store = FabricStore.from_config(config)
+    store = FabricStore(database)
     store.append([draft("second", tags=[])])
     before = store.entries(ThreadQuery())
-    with sqlite3.connect(store.path) as db:
-        db.execute("""CREATE TRIGGER synthetic_batch_failure BEFORE INSERT ON threads
-            WHEN json_extract(NEW.payload, '$.correction.target') = 'second'
-            BEGIN SELECT RAISE(ABORT, 'synthetic second insert failure'); END""")
+    with database.connection() as conn:
+        conn.execute("""
+            CREATE FUNCTION synthetic_batch_failure() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.payload::jsonb -> 'correction' ->> 'target' = 'second' THEN
+                    RAISE EXCEPTION 'synthetic second insert failure';
+                END IF;
+                RETURN NEW;
+            END;
+            $$""")
+        conn.execute(
+            "CREATE TRIGGER synthetic_batch_failure BEFORE INSERT ON fabric_thread"
+            " FOR EACH ROW EXECUTE FUNCTION synthetic_batch_failure()"
+        )
     safe_client = TestClient(
         client.app, base_url="http://127.0.0.1", raise_server_exceptions=False
     )
@@ -898,10 +859,8 @@ def test_batch_rolls_back_first_insert_when_second_insert_fails(state):
     )
     assert response.status_code == 500
     assert store.entries(ThreadQuery()) == before
-    with sqlite3.connect(store.path) as db:
-        assert (
-            db.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name='web_tag_corrections'"
-            ).fetchone()[0]
-            == 0
-        )
+    with database.connection() as conn:
+        row = conn.execute(
+            "SELECT count(*) AS n FROM fabric_web_tag_correction"
+        ).fetchone()
+    assert row["n"] == 0

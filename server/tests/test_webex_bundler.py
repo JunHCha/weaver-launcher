@@ -478,8 +478,9 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     provenance = WebexProvenanceStore(database)
     drafts = SummaryDrafts(
         llm,
-        ContextDictionary(state_root, archive=None),
+        ContextDictionary(database, archive=None),
         tmp_path / "proposals",
+        database=database,
         state_root=state_root,
     )
     processor = SummaryProcessor(
@@ -504,10 +505,11 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     assert len(packages) == len(original)  # one page per part Source
     approved = packages[0].read_bytes()
     first_package = json.loads(approved)
-    with drafts.state.connect() as db:
-        db.execute(
-            "INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,?)",
-            (first_package["package_id"], 1, "{}", "{}", "APPLIED"),
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+            " VALUES (%s, 1, '{}', '{}', 'APPLIED')",
+            (first_package["package_id"],),
         )
 
     # A late edit after approval: its own linked Source and its own review page.
@@ -539,12 +541,7 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     after = sorted(drafts.proposals.glob("*.r1.json"))
     assert len(after) == len(original) + len(corrections)
     assert packages[0].read_bytes() == approved
-    with drafts.state.connect() as db:
-        stage = db.execute(
-            "SELECT stage FROM reviews WHERE id=? AND revision=1",
-            (first_package["package_id"],),
-        ).fetchone()
-    assert stage == ("APPLIED",)
+    assert drafts.state.review(first_package["package_id"], 1).stage == "APPLIED"
     # Processing the same Source again never makes a second page.
     assert processor.process(new[0], threading.Event()) == "done"
     assert len(list(drafts.proposals.glob("*.r1.json"))) == len(after)

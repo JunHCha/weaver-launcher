@@ -10,9 +10,7 @@ fake LLM only.
 
 import hashlib
 import json
-import sqlite3
 import threading
-from contextlib import closing
 
 import pytest
 from server.tests.fake_responses import fixture_response
@@ -83,9 +81,14 @@ def capture(config, number):
     (config.courier.outbox / (cap + ".json")).write_text(json.dumps(manifest))
 
 
-def query(path, sql, *args):
-    with closing(sqlite3.connect(path)) as db, db:
-        return db.execute(sql, args).fetchall()
+PACKAGE = (
+    "INSERT INTO summary_package (id, revision, package, script)"
+    " VALUES ('pkg', 1, %s, 'script')"
+)
+THREAD = (
+    "INSERT INTO fabric_thread (seq, thread_id, payload)"
+    " SELECT COALESCE(max(seq), 0) + 1, 'thr', %s FROM fabric_thread"
+)
 
 
 def pg(database, sql, *args):
@@ -295,17 +298,9 @@ def test_protected_sources_are_excluded_before_the_limit(world, protection):
     if protection == "done":
         world.ledger.record(first, "done")
     elif protection == "package":
-        query(
-            world.state / "summary.sqlite3",
-            "INSERT INTO packages VALUES ('pkg', 1, ?, 'script')",
-            json.dumps({"source_id": first}),
-        )
+        pg(world.database, PACKAGE, json.dumps({"source_id": first}))
     else:
-        query(
-            world.state / "fabric.sqlite3",
-            "INSERT INTO threads(thread_id, payload) VALUES ('thr', ?)",
-            json.dumps({"source_id": first}),
-        )
+        pg(world.database, THREAD, json.dumps({"source_id": first}))
     before = world.derived(first)
     result = world.invoke("--apply", "--limit", "1", input="y\n")
     assert result.exit_code == 0, result.output
@@ -336,10 +331,8 @@ def test_reprocessed_source_is_spun_again_and_gets_a_review_package(database, wo
     tick(database, world.config, client)
     assert client.tasks == ["loom.summary"]
     assert pg(database, stages, first) == [{"n": 2}]
-    ((package,),) = query(
-        world.state / "summary.sqlite3", "SELECT package FROM packages"
-    )
-    assert json.loads(package)["source_id"] == first
+    (row,) = pg(database, "SELECT package FROM summary_package")
+    assert json.loads(row["package"])["source_id"] == first
     assert world.ledger.counts() == {"done": 1, "failed": 1}
     item = json.loads((world.projections / f"{first}.json").read_text())
     assert item["status"] == "review"
@@ -347,7 +340,7 @@ def test_reprocessed_source_is_spun_again_and_gets_a_review_package(database, wo
 
 @pytest.mark.parametrize("stage", ["projection", "items", "results", "sources"])
 def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
-    world, monkeypatch, stage
+    world, monkeypatch, stage, database
 ):
     tables = {
         "items": "pipeline_item",
@@ -395,7 +388,9 @@ def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
         )
 
 
-def test_llm_estimate_counts_correction_calls_for_long_or_unknown_scripts(world):
+def test_llm_estimate_counts_correction_calls_for_long_or_unknown_scripts(
+    world, database
+):
     first, second = world.ids
     [row] = pg(
         world.database, "SELECT parsed FROM spinner_result WHERE source_id=%s", first
@@ -412,7 +407,7 @@ def test_llm_estimate_counts_correction_calls_for_long_or_unknown_scripts(world)
     assert "review documents: 3..4 " in result.output, result.output
 
 
-def test_damaged_spinner_cache_is_deleted_not_an_obstacle(world):
+def test_damaged_spinner_cache_is_deleted_not_an_obstacle(world, database):
     pg(
         world.database,
         "UPDATE spinner_result SET parsed='not json' WHERE source_id=%s",
@@ -427,22 +422,12 @@ def test_damaged_spinner_cache_is_deleted_not_an_obstacle(world):
 @pytest.mark.parametrize(
     "store, sql, label, option",
     [
-        (
-            "summary",
-            "INSERT INTO packages VALUES ('pkg', 1, 'not json', 'script')",
-            "package",
-            "--allow-unreadable-packages",
-        ),
-        (
-            "fabric",
-            "INSERT INTO threads(thread_id, payload) VALUES ('thr', 'not json')",
-            "Fabric",
-            "--allow-unreadable-threads",
-        ),
+        ("summary", PACKAGE, "package", "--allow-unreadable-packages"),
+        ("fabric", THREAD, "Fabric", "--allow-unreadable-threads"),
     ],
 )
 def test_unreadable_protection_rows_refuse_apply(world, store, sql, label, option):
-    query(world.state / f"{store}.sqlite3", sql)
+    pg(world.database, sql, "not json")
     before = [world.derived(sid) for sid in world.ids]
     result = world.invoke()
     assert result.exit_code == 0, result.output
@@ -459,11 +444,7 @@ def test_unreadable_protection_rows_refuse_apply(world, store, sql, label, optio
 
 def test_preview_explains_each_excluded_source_id(world):
     first, second = world.ids
-    query(
-        world.state / "fabric.sqlite3",
-        "INSERT INTO threads(thread_id, payload) VALUES ('thr', ?)",
-        json.dumps({"source_id": first}),
-    )
+    pg(world.database, THREAD, json.dumps({"source_id": first}))
     result = world.invoke("--source-id", first, "--source-id", "src_typo")
     assert result.exit_code == 0, result.output
     assert f"Excluded {first}: has a Fabric Thread" in result.output
@@ -508,7 +489,7 @@ def test_rebuilt_card_is_newer_than_the_one_the_phone_keeps(database, world):
     assert rebuilt["capture_id"] == kept["capture_id"]
 
 
-def test_revision_floor_never_goes_down_when_applied_again(world):
+def test_revision_floor_never_goes_down_when_applied_again(world, database):
     first = world.ids[0]
     floor = "SELECT revision FROM pipeline_revision_floor WHERE source_id=%s"
     for revision, expected in ((9, 9), (2, 9), (12, 12)):

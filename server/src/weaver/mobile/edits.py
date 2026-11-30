@@ -14,8 +14,8 @@ from typing import Annotated, Any
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from weaver.config import ServerConfig
 from weaver.context import EntryAlreadyExists, WebexPresence
+from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.web.editing import (
     AliasEdit,
@@ -56,11 +56,11 @@ class MobileMergeEdit(MergeEdit):
 class EditService:
     def __init__(
         self,
-        config: ServerConfig,
+        database: Database | UnitOfWork,
         store: MobileStore,
         archive: WebexPresence | None = None,
     ) -> None:
-        self.config = config
+        self.database = database
         self.store = store
         self.archive = archive
 
@@ -147,7 +147,7 @@ class EditService:
             def run() -> dict[str, object]:
                 plain = BatchTagEdit(**edit.model_dump(exclude={"client_id"}))
                 result = apply_tags(
-                    self.config,
+                    self.database,
                     plain.thread_ids,
                     plain,
                     archive=self.archive,
@@ -158,7 +158,7 @@ class EditService:
                 # written; report them by their deterministic IDs, not as skipped.
                 existing = {
                     t.thread_id
-                    for t in FabricStore.from_config(self.config).entries(
+                    for t in FabricStore(self.database).entries(
                         ThreadQuery(include_executions=True)
                     )
                 }
@@ -188,18 +188,22 @@ class EditService:
             def run() -> dict[str, object]:
                 if name in ("rename", "kind"):
                     return dict(
-                        edit_entry(self.config, EntryEdit(**raw), archive=self.archive)
+                        edit_entry(
+                            self.database, EntryEdit(**raw), archive=self.archive
+                        )
                     )
                 if name == "alias-add":
                     return dict(
-                        add_alias(self.config, AliasEdit(**raw), archive=self.archive)
+                        add_alias(self.database, AliasEdit(**raw), archive=self.archive)
                     )
                 if name == "alias-remove":
                     return dict(
                         remove_alias(
-                            self.config, AliasEdit(**raw), archive=self.archive
+                            self.database, AliasEdit(**raw), archive=self.archive
                         )
                     )
-                return dict(merge(self.config, MergeEdit(**raw), archive=self.archive))
+                return dict(
+                    merge(self.database, MergeEdit(**raw), archive=self.archive)
+                )
 
             return self._finish(operation, run)

@@ -1,24 +1,36 @@
-"""Durable journal for summary drafts and review side effects."""
+"""Durable journal for summary drafts and review side effects (``summary_*``).
+
+The journal lives in PostgreSQL. Each method is its own transaction (or joins
+a Unit of Work); writes hold the ``summary`` store lock. ``SummaryState`` adds
+the ``summary.lock`` file lock that serializes whole review operations, which
+include LLM calls and file writes and therefore never run inside a database
+transaction.
+"""
 
 import fcntl
 import json
 import logging
 import os
-import sqlite3
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import TypeAdapter
 
-from weaver.readonly import connect_snapshot
+from weaver.db.conn import Conn
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store, storable
 from weaver.schema import ReviewPackage
 from weaver.schema.models import Timestamp
 
 logger = logging.getLogger(__name__)
+
+LOCK_NAME = "summary.lock"
+
+type Stage = Literal["PREPARED", "APPLIED"]
 
 
 @dataclass(frozen=True)
@@ -27,78 +39,50 @@ class SourceReference:
     is_fallback: bool = False
 
 
+@dataclass(frozen=True)
+class ReviewRecord:
+    """A received Verdict and its prepared side effects (serialized JSON)."""
+
+    package_id: str
+    revision: int
+    verdict: str
+    prepared: str
+    stage: Stage
+
+
+@dataclass(frozen=True)
+class AppliedReview:
+    """An applied review joined with its package."""
+
+    package_id: str
+    package: str
+    script: str
+    verdict: str
+    prepared: str
+
+
 class SpinnerSources(Protocol):
     """Spinner's recorded Sources (``weaver.spinner.pipeline.SpinnerResults``)."""
 
     def sources_for(self, source_id: str) -> list[str]: ...
 
 
-class SummaryState:
-    """Serialize review operations and persist their inputs and prepared outputs.
+def _review(row: Mapping[str, Any]) -> ReviewRecord:
+    return ReviewRecord(
+        str(row["id"]),
+        int(row["revision"]),
+        str(row["verdict"]),
+        str(row["prepared"]),
+        "APPLIED" if row["stage"] == "APPLIED" else "PREPARED",
+    )
 
-    ``spinner`` lets legacy packages recover the archived hint and source time
-    that Spinner recorded; ``None`` consults only this journal.
-    """
 
-    def __init__(self, root: Path, *, spinner: SpinnerSources | None) -> None:
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.path = root / "summary.sqlite3"
-        self.spinner = spinner
-        with self.lock(), self.connect() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS packages (id TEXT, revision INTEGER, package TEXT NOT NULL, script TEXT NOT NULL, PRIMARY KEY(id, revision))"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS source_times (id TEXT PRIMARY KEY, occurred_at TEXT NOT NULL)"
-            )
-            if "is_fallback" not in {
-                row[1] for row in db.execute("PRAGMA table_info(source_times)")
-            }:
-                # Existing rows did not distinguish occurrence from capture.
-                # Conservatively preserve historical values for these rows.
-                db.execute(
-                    "ALTER TABLE source_times ADD COLUMN is_fallback INTEGER NOT NULL DEFAULT 1"
-                )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS contacts (id TEXT PRIMARY KEY, name TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS reviews (id TEXT, revision INTEGER, verdict TEXT NOT NULL, prepared TEXT NOT NULL, stage TEXT NOT NULL, PRIMARY KEY(id, revision))"
-            )
+class SummaryJournal(Store):
+    """Packages, review decisions and their bookkeeping rows."""
 
-            # Review-state only ("대체됨"): never deletes a Source, package or Thread.
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS superseded ("
-                "source_id TEXT PRIMARY KEY, by_source_id TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS pending_projections ("
-                "id TEXT, revision INTEGER, package TEXT NOT NULL, "
-                "PRIMARY KEY(id, revision))"
-            )
+    lock_name = "summary"
 
-    @contextmanager
-    def lock(self) -> Iterator[None]:
-        # flock is not reentrant: never call a lock-taking helper under this lock.
-        fd = os.open(self.path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
-
-    @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
-        db = sqlite3.connect(self.path, timeout=30)
-        try:
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute("PRAGMA fullfsync=ON")
-            with db:
-                yield db
-        finally:
-            db.close()
+    # ---- packages --------------------------------------------------------------
 
     def save_package(
         self,
@@ -110,20 +94,23 @@ class SummaryState:
         source_time_is_fallback: bool = False,
     ) -> None:
         """Persist an immutable revision, rejecting conflicting snapshots."""
-        with self.connect() as db:
+        script = storable(script)
+        with self._write() as conn:
             if source_occurred_at is not None:
                 timestamp = TypeAdapter(Timestamp).validate_python(source_occurred_at)
-                row = db.execute(
-                    "SELECT occurred_at, is_fallback FROM source_times WHERE id=?",
+                row = conn.execute(
+                    "SELECT occurred_at, is_fallback FROM summary_source_time"
+                    " WHERE id=%s",
                     (package.package_id,),
                 ).fetchone()
                 if row and (
-                    datetime.fromisoformat(row[0]) != timestamp
-                    or bool(row[1]) != source_time_is_fallback
+                    datetime.fromisoformat(row["occurred_at"]) != timestamp
+                    or row["is_fallback"] != source_time_is_fallback
                 ):
                     raise ValueError("conflicting source reference time")
-                db.execute(
-                    "INSERT OR IGNORE INTO source_times (id, occurred_at, is_fallback) VALUES (?, ?, ?)",
+                conn.execute(
+                    "INSERT INTO summary_source_time (id, occurred_at, is_fallback)"
+                    " VALUES (%s, %s, %s) ON CONFLICT (id) DO NOTHING",
                     (
                         package.package_id,
                         timestamp.isoformat(),
@@ -131,20 +118,24 @@ class SummaryState:
                     ),
                 )
             if contact_name:
-                db.execute(
-                    "INSERT OR IGNORE INTO contacts VALUES (?, ?)",
-                    (package.package_id, contact_name),
+                conn.execute(
+                    "INSERT INTO summary_contact (id, name) VALUES (%s, %s)"
+                    " ON CONFLICT (id) DO NOTHING",
+                    (package.package_id, storable(contact_name)),
                 )
-            row = db.execute(
-                "SELECT package, script FROM packages WHERE id=? AND revision=?",
+            row = conn.execute(
+                "SELECT package, script FROM summary_package"
+                " WHERE id=%s AND revision=%s",
                 (package.package_id, package.revision),
             ).fetchone()
             if row is not None and (
-                ReviewPackage.model_validate_json(row[0]) != package or row[1] != script
+                ReviewPackage.model_validate_json(row["package"]) != package
+                or row["script"] != script
             ):
                 raise ValueError("conflicting package revision")
-            db.execute(
-                "INSERT OR IGNORE INTO packages VALUES (?, ?, ?, ?)",
+            conn.execute(
+                "INSERT INTO summary_package (id, revision, package, script)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT (id, revision) DO NOTHING",
                 (
                     package.package_id,
                     package.revision,
@@ -155,31 +146,303 @@ class SummaryState:
 
     def load_package(self, package_id: str, revision: int) -> tuple[ReviewPackage, str]:
         """Load the exact draft and Script after a restart."""
-        with self.connect() as db:
-            row = db.execute(
-                "SELECT package, script FROM packages WHERE id=? AND revision=?",
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT package, script FROM summary_package"
+                " WHERE id=%s AND revision=%s",
                 (package_id, revision),
             ).fetchone()
         if row is None:
             raise ValueError("unknown package revision")
-        return ReviewPackage.model_validate_json(row[0]), str(row[1])
+        return ReviewPackage.model_validate_json(row["package"]), str(row["script"])
+
+    def latest_revision(self, package_id: str) -> int | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT max(revision) AS revision FROM summary_package WHERE id=%s",
+                (package_id,),
+            ).fetchone()
+        return None if row is None or row["revision"] is None else int(row["revision"])
+
+    def first_revisions(self) -> list[ReviewPackage]:
+        """Revision 1 of every package, in the order they were saved."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT package FROM summary_package WHERE revision=1 ORDER BY row_id"
+            ).fetchall()
+        return [ReviewPackage.model_validate_json(row["package"]) for row in rows]
+
+    def packages_newest_first(self) -> list[ReviewPackage]:
+        """Every package revision, highest revision first."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT package FROM summary_package ORDER BY revision DESC, row_id"
+            ).fetchall()
+        return [ReviewPackage.model_validate_json(row["package"]) for row in rows]
+
+    def package_rows(self) -> list[tuple[int, str]]:
+        """(row_id, package JSON) of every revision, unvalidated, in save order.
+
+        For readers that must report damaged rows instead of failing on them.
+        """
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT row_id, package FROM summary_package ORDER BY row_id"
+            ).fetchall()
+        return [(int(row["row_id"]), str(row["package"])) for row in rows]
+
+    def open_packages(self) -> list[ReviewPackage]:
+        """Latest revision of each package whose review is not yet applied."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT p.package FROM summary_package p"
+                " JOIN (SELECT id, max(revision) AS r FROM summary_package"
+                "  GROUP BY id) m ON p.id = m.id AND p.revision = m.r"
+                " LEFT JOIN summary_review v"
+                "  ON v.id = p.id AND v.revision = p.revision"
+                " WHERE v.stage IS NULL OR v.stage != 'APPLIED'"
+                ' ORDER BY p.id COLLATE "C"'
+            ).fetchall()
+        return [ReviewPackage.model_validate_json(row["package"]) for row in rows]
+
+    # ---- optional package metadata ------------------------------------------------
+
+    def contact(self, package_id: str) -> str | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT name FROM summary_contact WHERE id=%s", (package_id,)
+            ).fetchone()
+        return None if row is None else str(row["name"])
+
+    def source_time(self, package_id: str) -> tuple[str, bool] | None:
+        """The recorded Source time (as given) and whether it is a fallback."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT occurred_at, is_fallback FROM summary_source_time WHERE id=%s",
+                (package_id,),
+            ).fetchone()
+        return (
+            None if row is None else (str(row["occurred_at"]), bool(row["is_fallback"]))
+        )
+
+    # ---- reviews -----------------------------------------------------------------
+
+    def review(self, package_id: str, revision: int) -> ReviewRecord | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT id, revision, verdict, prepared, stage FROM summary_review"
+                " WHERE id=%s AND revision=%s",
+                (package_id, revision),
+            ).fetchone()
+        return None if row is None else _review(row)
+
+    def reviews(self, stage: Stage) -> list[ReviewRecord]:
+        """Reviews at ``stage`` in the order their Verdicts were received."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT id, revision, verdict, prepared, stage FROM summary_review"
+                " WHERE stage=%s ORDER BY row_id",
+                (stage,),
+            ).fetchall()
+        return [_review(row) for row in rows]
+
+    def prepare_review(
+        self, package_id: str, revision: int, verdict: str, prepared: str
+    ) -> None:
+        """Record a Verdict and its side-effect payload (stage PREPARED)."""
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+                " VALUES (%s, %s, %s, %s, 'PREPARED')",
+                (package_id, revision, verdict, prepared),
+            )
+
+    def finish_review(
+        self, package_id: str, revision: int, projection: ReviewPackage | None
+    ) -> None:
+        """Mark a review APPLIED, with its pending file projection if any."""
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE summary_review SET stage='APPLIED' WHERE id=%s AND revision=%s",
+                (package_id, revision),
+            )
+            if projection is not None:
+                conn.execute(
+                    "INSERT INTO summary_pending_projection (id, revision, package)"
+                    " VALUES (%s, %s, %s) ON CONFLICT (id, revision)"
+                    " DO UPDATE SET package=excluded.package",
+                    (package_id, revision, projection.model_dump_json()),
+                )
 
     def review_received(self, source_id: str) -> bool:
         """True once a Verdict was accepted for any package of this Source."""
-        with self.connect() as db:
-            rows = db.execute(
-                "SELECT p.package FROM packages p JOIN reviews r"
-                " ON r.id=p.id AND r.revision=p.revision"
+        with self._read() as conn:
+            return _review_received(conn, source_id)
+
+    def decided_packages(self) -> list[tuple[ReviewPackage, str]]:
+        """(package, Verdict JSON) of every prepared or applied review."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT p.package, r.verdict FROM summary_package p"
+                " JOIN summary_review r ON p.id=r.id AND p.revision=r.revision"
+                " WHERE r.stage IN ('PREPARED', 'APPLIED') ORDER BY r.row_id"
             ).fetchall()
-        return any(
-            ReviewPackage.model_validate_json(raw).source_id == source_id
-            for (raw,) in rows
-        )
+        return [
+            (ReviewPackage.model_validate_json(row["package"]), str(row["verdict"]))
+            for row in rows
+        ]
+
+    def applied_reviews(self) -> list[AppliedReview]:
+        """Applied reviews with their packages, highest revision first."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT p.id, p.package, p.script, r.verdict, r.prepared"
+                " FROM summary_package p JOIN summary_review r"
+                " ON p.id=r.id AND p.revision=r.revision WHERE r.stage='APPLIED'"
+                ' ORDER BY p.revision DESC, p.id COLLATE "C"'
+            ).fetchall()
+        return [
+            AppliedReview(
+                str(row["id"]),
+                str(row["package"]),
+                str(row["script"]),
+                str(row["verdict"]),
+                str(row["prepared"]),
+            )
+            for row in rows
+        ]
+
+    # ---- supersession and projections -------------------------------------------
 
     def superseded_sources(self) -> dict[str, str]:
         """Source ID -> the Source that replaced its pending review (persistent)."""
-        with self.connect() as db:
-            return dict(db.execute("SELECT source_id, by_source_id FROM superseded"))
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT source_id, by_source_id FROM summary_superseded_source"
+                " ORDER BY row_id"
+            ).fetchall()
+        return {str(row["source_id"]): str(row["by_source_id"]) for row in rows}
+
+    def _supersede(self, source_id: str, by_source_id: str) -> bool:
+        with self._write() as conn:
+            if _review_received(conn, source_id):
+                return False
+            conn.execute(
+                "INSERT INTO summary_superseded_source (source_id, by_source_id)"
+                " VALUES (%s, %s) ON CONFLICT (source_id) DO NOTHING",
+                (source_id, by_source_id),
+            )
+        return True
+
+    def unpublished(self) -> tuple[list[tuple[str, str | None]], list[str]]:
+        """Review files still to write, read at one point in time.
+
+        Returns each latest undecided package (with the prepared payload of
+        its applied previous revision, if any) and the finished packages
+        whose projection is pending.
+        """
+        with self._snapshot() as conn:
+            rows = conn.execute(
+                "SELECT p.package, previous.prepared FROM summary_package p"
+                " JOIN (SELECT id, max(revision) AS r FROM summary_package"
+                "  GROUP BY id) m ON p.id=m.id AND p.revision=m.r"
+                " LEFT JOIN summary_review v ON v.id=p.id AND v.revision=p.revision"
+                " LEFT JOIN summary_review previous ON previous.id=p.id"
+                "  AND previous.revision=p.revision-1 AND previous.stage='APPLIED'"
+                ' WHERE v.verdict IS NULL ORDER BY p.id COLLATE "C"'
+            ).fetchall()
+            completed = conn.execute(
+                "SELECT package FROM summary_pending_projection"
+                ' ORDER BY id COLLATE "C", revision'
+            ).fetchall()
+        return (
+            [(str(row["package"]), row["prepared"]) for row in rows],
+            [str(row["package"]) for row in completed],
+        )
+
+    def projected(self, package_id: str, revision: int) -> None:
+        """The finished package's file was written; forget the marker."""
+        with self._write() as conn:
+            conn.execute(
+                "DELETE FROM summary_pending_projection WHERE id=%s AND revision=%s",
+                (package_id, revision),
+            )
+
+    def fingerprint_rows(self) -> list[tuple[object, ...]]:
+        """Every journal row at one point in time."""
+        tables = (
+            ("summary_package", "id, revision, package, script", "id, revision"),
+            ("summary_source_time", "id, occurred_at, is_fallback", "id"),
+            ("summary_contact", "id, name", "id"),
+            (
+                "summary_review",
+                "id, revision, verdict, prepared, stage",
+                "id, revision",
+            ),
+            ("summary_superseded_source", "source_id, by_source_id", "source_id"),
+            ("summary_pending_projection", "id, revision, package", "id, revision"),
+        )
+        result: list[tuple[object, ...]] = []
+        with self._snapshot() as conn:
+            for table, columns, key in tables:
+                order = ", ".join(
+                    column if column == "revision" else f'{column} COLLATE "C"'
+                    for column in key.split(", ")
+                )
+                result.extend(
+                    (table, *row.values())
+                    for row in conn.execute(
+                        f"SELECT {columns} FROM {table} ORDER BY {order}"
+                    ).fetchall()
+                )
+        return result
+
+
+def _review_received(conn: Conn, source_id: str) -> bool:
+    rows = conn.execute(
+        "SELECT p.package FROM summary_package p JOIN summary_review r"
+        " ON r.id=p.id AND r.revision=p.revision"
+    ).fetchall()
+    return any(
+        ReviewPackage.model_validate_json(row["package"]).source_id == source_id
+        for row in rows
+    )
+
+
+class SummaryState(SummaryJournal):
+    """Serialize review operations and persist their inputs and prepared outputs.
+
+    ``root`` holds ``summary.lock``. ``spinner`` lets legacy packages recover
+    the archived hint and source time that Spinner recorded; ``None`` consults
+    only this journal.
+    """
+
+    def __init__(
+        self,
+        source: Database | UnitOfWork,
+        root: Path,
+        *,
+        spinner: SpinnerSources | None,
+    ) -> None:
+        super().__init__(source)
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.root = root
+        self.spinner = spinner
+
+    @contextmanager
+    def lock(self) -> Iterator[None]:
+        """Serialize whole review operations across processes.
+
+        They call the LLM and write files, so a file lock (never a database
+        transaction or pooled connection) is held while they run. flock is not
+        reentrant: never call a lock-taking helper under this lock.
+        """
+        fd = os.open(self.root / LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
     def supersede(self, source_id: str, by_source_id: str) -> bool:
         """Take a not-yet-decided review out of the waiting list.
@@ -189,77 +452,62 @@ class SummaryState:
         archive stay untouched.
         """
         with self.lock():
-            if self.review_received(source_id):
-                return False
-            with self.connect() as db:
-                db.execute(
-                    "INSERT OR IGNORE INTO superseded VALUES (?, ?)",
-                    (source_id, by_source_id),
-                )
-        return True
+            return self._supersede(source_id, by_source_id)
 
     def contact_name(self, package_id: str, source_id: str) -> str | None:
         return read_contact_name(
-            self.path.parent, package_id, source_id, spinner=self.spinner
+            self._source, package_id, source_id, spinner=self.spinner
         )
+
+    def source_reference(self, package: ReviewPackage) -> "SourceReference":
+        return read_source_reference(self._source, package, spinner=self.spinner)
 
 
 def read_contact_name(
-    root: Path,
+    source: Database | UnitOfWork,
     package_id: str,
     source_id: str,
     *,
     spinner: SpinnerSources | None = None,
 ) -> str | None:
     """Read optional metadata; legacy packages can recover Spinner's archived hint."""
-    with closing(connect_snapshot(root / "summary.sqlite3")) as db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='contacts'").fetchone():
-            row = db.execute(
-                "SELECT name FROM contacts WHERE id=?", (package_id,)
-            ).fetchone()
-            if row:
-                return str(row[0])
+    stored = SummaryJournal(source).contact(package_id)
+    if stored:
+        return stored
     if spinner is None:
         return None
     for raw in spinner.sources_for(source_id):
-        source = json.loads(raw)
-        counterpart = source.get("hints", {}).get("counterpart")
+        value = json.loads(raw)
+        counterpart = value.get("hints", {}).get("counterpart")
         if isinstance(counterpart, str) and counterpart.strip():
             return counterpart
     return None
 
 
 def read_source_reference(
-    root: Path, package: ReviewPackage, *, spinner: SpinnerSources | None = None
+    source: Database | UnitOfWork,
+    package: ReviewPackage,
+    *,
+    spinner: SpinnerSources | None = None,
 ) -> SourceReference:
     """Recover immutable source time, never the current processing clock.
 
     Source metadata in Spinner retains captured_at when occurrence is unknown.
     Old/imported packages without Source metadata use their earliest stage time.
     """
-    with closing(connect_snapshot(root / "summary.sqlite3")) as db:
-        if db.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='source_times'"
-        ).fetchone():
-            has_flag = "is_fallback" in {
-                row[1] for row in db.execute("PRAGMA table_info(source_times)")
-            }
-            columns = "occurred_at, is_fallback" if has_flag else "occurred_at, 1"
-            row = db.execute(
-                f"SELECT {columns} FROM source_times WHERE id=?", (package.package_id,)
-            ).fetchone()
-            if row:
-                return SourceReference(
-                    TypeAdapter(Timestamp).validate_python(row[0]), bool(row[1])
-                )
+    stored = SummaryJournal(source).source_time(package.package_id)
+    if stored is not None:
+        return SourceReference(
+            TypeAdapter(Timestamp).validate_python(stored[0]), stored[1]
+        )
     if spinner is not None:
         for raw in spinner.sources_for(package.source_id):
-            source = json.loads(raw)
-            timestamp = source.get("occurred_at") or source.get("captured_at")
+            value = json.loads(raw)
+            timestamp = value.get("occurred_at") or value.get("captured_at")
             if timestamp is not None:
                 return SourceReference(
                     TypeAdapter(Timestamp).validate_python(timestamp),
-                    source.get("occurred_at") is None,
+                    value.get("occurred_at") is None,
                 )
     if not package.stage_times:
         raise ValueError("missing source reference time")
@@ -268,7 +516,10 @@ def read_source_reference(
 
 
 def read_source_occurred_at(
-    root: Path, package: ReviewPackage, *, spinner: SpinnerSources | None = None
+    source: Database | UnitOfWork,
+    package: ReviewPackage,
+    *,
+    spinner: SpinnerSources | None = None,
 ) -> datetime:
     """Compatibility accessor for callers that only need the timestamp."""
-    return read_source_reference(root, package, spinner=spinner).occurred_at
+    return read_source_reference(source, package, spinner=spinner).occurred_at
