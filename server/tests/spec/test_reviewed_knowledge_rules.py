@@ -198,7 +198,9 @@ def test_new_dictionary_entries_respect_count_and_length_limits(entries):
         ApprovedResponse.model_validate(response)
 
 
-def test_approval_prompt_asks_for_noun_phrase_facts_and_schedule_titles(tmp_path):
+def test_approval_prompt_asks_for_noun_phrase_facts_and_schedule_titles(
+    tmp_path, database
+):
     seen: list[str] = []
 
     class Llm(FakeLlm):
@@ -210,9 +212,10 @@ def test_approval_prompt_asks_for_noun_phrase_facts_and_schedule_titles(tmp_path
 
     SummaryReview(
         Llm(),
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         FakeSink(),
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
     ).approve(package(), "원문", _approve_verdict(), now=NOW)
     (prompt,) = seen

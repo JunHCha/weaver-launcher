@@ -21,13 +21,14 @@ from typing import Any
 import psycopg
 
 from weaver.db.database import Database
+from weaver.fabric import FabricStore
 from weaver.loom.summary import REVISION_THRESHOLD
 from weaver.schema import Script
 from weaver.spinner.pipeline import SpinnerResults
 
 from .ledger import RuntimeLedger
 from .progress import PipelineJournal
-from .source_retry import RetryTarget, query_readonly, reset_targets
+from .source_retry import RetryTarget, reset_targets
 
 type Row = dict[str, Any]
 
@@ -45,17 +46,16 @@ class Plan:
     projections: list[Path]
 
 
-def approved_sources(state_root: Path, unreadable: list[str] | None = None) -> set[str]:
+def approved_sources(
+    database: Database, unreadable: list[str] | None = None
+) -> set[str]:
     """Sources with any Fabric Thread: their results are never discarded.
 
     Damaged Thread rows are described in ``unreadable``; they cannot protect a
     Source because its ID is unknown.
     """
-    path = state_root / "fabric.sqlite3"
-    if not path.exists():
-        return set()
     found = set()
-    for seq, raw in query_readonly(path, "SELECT seq, payload FROM threads"):
+    for seq, raw in FabricStore(database).payloads():
         try:
             sid = json.loads(raw)["source_id"]
             if not isinstance(sid, str):

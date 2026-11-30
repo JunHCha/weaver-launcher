@@ -1,23 +1,25 @@
 """Canonical tag dictionary and transcript name candidates.
 
-Wiki snapshots and learned corrections retain their v1 tables. Version 2 adds
-durable edits and hidden source names; initialization upgrades v1 in place.
-Explicit edits take precedence over later wiki snapshots.
+The dictionary lives in PostgreSQL (``context_*`` tables): Wiki snapshots,
+learned names and corrections, read-only tree nodes, and durable explicit
+edits, which take precedence over later Wiki snapshots.
 """
 
 import json
 import logging
-import os
 import re
-import sqlite3
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
 import psycopg
+from psycopg.rows import DictRow
+
+from weaver.db.conn import Conn
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store, storable
 
 if TYPE_CHECKING:
     from weaver.context.tree import TreeNode
@@ -25,7 +27,6 @@ if TYPE_CHECKING:
 Kind = Literal["person", "organization", "project", "area", "topic"]
 Source = Literal["learn", "wiki", "contact", "tree"]
 _KINDS = {"person", "organization", "project", "area", "topic"}
-_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -61,12 +62,9 @@ class WebexPresence(Protocol):
     def has_webex_source(self) -> bool: ...
 
 
-class SchemaVersionError(RuntimeError):
-    """The stored dictionary is not a supported schema version."""
-
-
 def _nfc(value: str) -> str:
-    return unicodedata.normalize("NFC", value)
+    # NUL cannot be stored in PostgreSQL text; names keep a marked character.
+    return unicodedata.normalize("NFC", value).replace("\x00", "\ufffd")
 
 
 def _key(value: str) -> str:
@@ -231,158 +229,86 @@ class EntryAlreadyExists(ValueError):
         super().__init__(f"dictionary name or alias collision: {name}")
 
 
-class ContextDictionary:
-    """SQLite dictionary; read/modify/write operations share a write transaction."""
+class ContextDictionary(Store):
+    """The dictionary in PostgreSQL; read/modify/write operations hold the
+    ``context`` store lock until they commit, so edits from the loop, the web
+    UI and the phone API are serialized."""
 
-    def __init__(self, state_root: Path, *, archive: "WebexPresence | None") -> None:
+    lock_name = "context"
+
+    def __init__(
+        self, source: Database | UnitOfWork, *, archive: "WebexPresence | None"
+    ) -> None:
         """``archive`` is the archive index; ``None`` treats unknown lineage as
         possibly Webex (fail-closed)."""
-        self._readonly = False
+        super().__init__(source)
         self._archive = archive
-        state_root.mkdir(parents=True, exist_ok=True)
-        self._path = state_root / "context.sqlite3"
-        # One PostgreSQL read, before the SQLite write transaction opens.
-        webex = int(self._has_webex())
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0:
-                if db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table'"
-                ).fetchone():
-                    raise SchemaVersionError("unversioned context database")
-                db.execute(
-                    "CREATE TABLE wiki (name TEXT PRIMARY KEY, kind TEXT NOT NULL, summary TEXT NOT NULL)"
-                )
-                db.execute(
-                    "CREATE TABLE wiki_alias (name TEXT NOT NULL, alias TEXT NOT NULL, PRIMARY KEY(name, alias))"
-                )
-                db.execute(
-                    "CREATE TABLE learned (name TEXT PRIMARY KEY, kind TEXT NOT NULL)"
-                )
-                db.execute(
-                    "CREATE TABLE corrections (observed TEXT PRIMARY KEY, name TEXT NOT NULL)"
-                )
-            if version in (0, 1):
-                self._upgrade(db)
-            elif version != _VERSION:
-                raise SchemaVersionError("unsupported context database version")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS tree_nodes "
-                "(name TEXT PRIMARY KEY, kind TEXT NOT NULL, sphere TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS origin_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS project_lifecycle "
-                "(name TEXT PRIMARY KEY, promoted INTEGER NOT NULL, archived INTEGER NOT NULL)"
-            )
-            columns = {
-                row[1] for row in db.execute("PRAGMA table_info(project_lifecycle)")
-            }
-            if "reverted" not in columns:
-                db.execute(
-                    "ALTER TABLE project_lifecycle ADD COLUMN reverted INTEGER NOT NULL DEFAULT 0"
-                )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS entry_origins (name TEXT PRIMARY KEY, source_ids TEXT NOT NULL, unknown_at TEXT)"
-            )
-            columns = {row[1] for row in db.execute("PRAGMA table_info(entry_origins)")}
-            if "unknown_webex" not in columns:
-                db.execute("ALTER TABLE entry_origins ADD COLUMN unknown_webex INTEGER")
-                db.execute(
-                    "UPDATE entry_origins SET unknown_webex=? WHERE unknown_at IS NOT NULL",
-                    (webex,),
-                )
-            for entry in self._load(db)[0].entries:
-                db.execute(
-                    "INSERT OR IGNORE INTO entry_origins (name, source_ids, unknown_webex) VALUES (?, '[]', ?)",
-                    (_key(entry.name), webex),
-                )
-        with self._path.open("rb") as file:
-            os.fchmod(file.fileno(), 0o600)
-
-    @staticmethod
-    def _upgrade(db: sqlite3.Connection) -> None:
-        # DDL and version change remain in the caller's single transaction.
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS edited (name TEXT PRIMARY KEY, payload TEXT NOT NULL)"
-        )
-        db.execute("CREATE TABLE IF NOT EXISTS hidden (name TEXT PRIMARY KEY)")
-        db.execute(f"PRAGMA user_version = {_VERSION}")
-
-    @classmethod
-    def open_readonly(cls, path: Path) -> "ContextDictionary":
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        dictionary = cls.__new__(cls)
-        dictionary._path = path.resolve()
-        dictionary._readonly = True
-        return dictionary
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        db = (
-            sqlite3.connect(f"{self._path.as_uri()}?mode=ro", uri=True, timeout=0.1)
-            if self._readonly
-            else sqlite3.connect(self._path, timeout=30)
-        )
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+    def _write(self) -> Iterator[Conn]:
+        # Every write bumps the revision readers cache their snapshot by.
+        with super()._write() as conn:
+            conn.execute("UPDATE context_revision SET revision = revision + 1")
+            yield conn
 
-    def _load(
-        self, db: sqlite3.Connection
-    ) -> tuple[DictionarySnapshot, dict[str, _Edit]]:
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (1, _VERSION):
-            raise SchemaVersionError("unsupported context database version")
+    def revision(self) -> int:
+        """Changes with every dictionary write (snapshot cache key)."""
+        with self._read() as conn:
+            row = conn.execute("SELECT revision FROM context_revision").fetchone()
+        assert row is not None
+        return int(row["revision"])
+
+    @staticmethod
+    def _load(conn: Conn) -> tuple[DictionarySnapshot, dict[str, _Edit]]:
         entries: dict[str, ContextEntry] = {}
         # Tree nodes load first, so any later source with the same key wins.
-        if db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tree_nodes'"
-        ).fetchone():
-            for n, k in db.execute("SELECT name, kind FROM tree_nodes ORDER BY name"):
-                entries[_key(n)] = ContextEntry(_nfc(n), k, source="tree")
+        for row in conn.execute(
+            'SELECT name, kind FROM context_tree_node ORDER BY name COLLATE "C"'
+        ).fetchall():
+            entries[_key(row["name"])] = ContextEntry(
+                _nfc(row["name"]), row["kind"], source="tree"
+            )
         entries.update(
             {
-                _key(n): ContextEntry(_nfc(n), k, source="learn")
-                for n, k in db.execute(
-                    "SELECT name, kind FROM learned ORDER BY name DESC"
+                _key(row["name"]): ContextEntry(
+                    _nfc(row["name"]), row["kind"], source="learn"
                 )
+                for row in conn.execute(
+                    "SELECT name, kind FROM context_learned_entry"
+                    ' ORDER BY name COLLATE "C" DESC'
+                ).fetchall()
             }
         )
         wiki = {
-            _key(n): ContextEntry(_nfc(n), k, summary=summary)
-            for n, k, summary in db.execute(
-                "SELECT name, kind, summary FROM wiki ORDER BY name DESC"
+            _key(row["name"]): ContextEntry(
+                _nfc(row["name"]), row["kind"], summary=row["summary"]
             )
+            for row in conn.execute(
+                "SELECT name, kind, summary FROM context_wiki_page"
+                ' ORDER BY name COLLATE "C" DESC'
+            ).fetchall()
         }
         aliases: dict[str, list[str]] = {}
         corrections: dict[str, list[str]] = {}
-        for name, alias in db.execute(
-            "SELECT name, alias FROM wiki_alias ORDER BY alias"
-        ):
-            aliases.setdefault(_key(name), []).append(_nfc(alias))
-        for observed, name in db.execute(
-            "SELECT observed, name FROM corrections ORDER BY observed"
-        ):
-            corrections.setdefault(_key(name), []).append(_nfc(observed))
+        for row in conn.execute(
+            'SELECT name, alias FROM context_wiki_alias ORDER BY alias COLLATE "C"'
+        ).fetchall():
+            aliases.setdefault(_key(row["name"]), []).append(_nfc(row["alias"]))
+        for row in conn.execute(
+            "SELECT observed, name FROM context_correction"
+            ' ORDER BY observed COLLATE "C"'
+        ).fetchall():
+            corrections.setdefault(_key(row["name"]), []).append(_nfc(row["observed"]))
         wiki = {
             k: replace(e, aliases=tuple(aliases.get(k, ()))) for k, e in wiki.items()
         }
         entries.update(wiki)
-        edits = (
-            {
-                _key(k): _decode_edit(p)
-                for k, p in db.execute("SELECT name, payload FROM edited ORDER BY name")
-            }
-            if version == _VERSION
-            else {}
-        )
+        edits = {
+            _key(row["name"]): _decode_edit(row["payload"])
+            for row in conn.execute(
+                'SELECT name, payload FROM context_edit ORDER BY name COLLATE "C"'
+            ).fetchall()
+        }
         # Only a renamed/merged source is hidden, never an unrelated page whose
         # canonical name happens to equal an edited alias. Canonical names win.
         for key, edit in edits.items():
@@ -434,42 +360,71 @@ class ContextDictionary:
             k: replace(e, misrecognitions=tuple(corrections.get(k, ())))
             for k, e in entries.items()
         }
-        if db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_lifecycle'"
-        ).fetchone():
-            columns = {
-                row[1] for row in db.execute("PRAGMA table_info(project_lifecycle)")
-            }
-            lifecycle = {
-                row[0]: tuple(bool(value) for value in row[1:])
-                for row in db.execute(
-                    "SELECT name, promoted, archived, "
-                    + ("reverted" if "reverted" in columns else "0")
-                    + " FROM project_lifecycle"
+        lifecycle = {
+            row["name"]: (row["promoted"], row["archived"], row["reverted"])
+            for row in conn.execute(
+                "SELECT name, promoted, archived, reverted"
+                " FROM context_project_lifecycle"
+            ).fetchall()
+        }
+        for key, entry in entries.items():
+            values = [
+                lifecycle[label]
+                for label in (key, *map(_key, entry.aliases))
+                if label in lifecycle
+            ]
+            if key in lifecycle:
+                values = [lifecycle[key]]
+            if values:
+                entries[key] = replace(
+                    entry,
+                    promoted=any(v[0] for v in values),
+                    archived=any(v[1] for v in values),
+                    promotion_reverted=any(v[2] for v in values),
                 )
-            }
-            for key, entry in entries.items():
-                values = [
-                    lifecycle[label]
-                    for label in (key, *map(_key, entry.aliases))
-                    if label in lifecycle
-                ]
-                if key in lifecycle:
-                    values = [lifecycle[key]]
-                if values:
-                    entries[key] = replace(
-                        entry,
-                        promoted=any(v[0] for v in values),
-                        archived=any(v[1] for v in values),
-                        promotion_reverted=any(v[2] for v in values),
-                    )
         return DictionarySnapshot(sorted(entries.values(), key=lambda e: e.name)), edits
 
     def snapshot(self) -> DictionarySnapshot:
-        """Read once in a transaction, then resolve names/candidates in memory."""
-        with self._connect() as db:
-            db.execute("BEGIN")
-            return self._load(db)[0]
+        """Read once at one point in time, then resolve names/candidates in memory."""
+        with self._snapshot() as conn:
+            return self._load(conn)[0]
+
+    def fingerprint_rows(self) -> list[tuple[object, ...]]:
+        """Every stored dictionary row at one point in time (not the revision)."""
+        tables = (
+            ("context_wiki_page", "name"),
+            ("context_wiki_alias", "name, alias"),
+            ("context_learned_entry", "name"),
+            ("context_correction", "observed"),
+            ("context_tree_node", "name"),
+            ("context_edit", "name"),
+            ("context_project_lifecycle", "name"),
+            ("context_entry_origin", "name"),
+            ("context_dismissed_pair", "a, b"),
+        )
+        result: list[tuple[object, ...]] = []
+        with self._snapshot() as conn:
+            for table, key in tables:
+                order = ", ".join(f'{column} COLLATE "C"' for column in key.split(", "))
+                columns = "*" if table != "context_learned_entry" else "name, kind"
+                result.extend(
+                    (table, *row.values())
+                    for row in conn.execute(
+                        f"SELECT {columns} FROM {table} ORDER BY {order}"
+                    ).fetchall()
+                )
+        return result
+
+    def removed_aliases(self) -> dict[str, set[str]]:
+        """Folded aliases each edited entry removed, keyed by the folded name."""
+        with self._read() as conn:
+            rows = conn.execute("SELECT name, payload FROM context_edit").fetchall()
+        return {
+            str(row["name"]): {
+                _key(a) for a in json.loads(row["payload"]).get("removed", [])
+            }
+            for row in rows
+        }
 
     def list_entries(self, limit: int | None = None) -> list[ContextEntry]:
         if limit is not None and limit < 0:
@@ -496,14 +451,18 @@ class ContextDictionary:
         page_origins: dict[str, tuple[str, ...]] | None = None,
         *,
         human: bool = False,
-    ) -> Iterator[tuple[sqlite3.Connection, DictionarySnapshot, dict[str, _Edit]]]:
+        webex: bool | None = None,
+    ) -> Iterator[tuple[Conn, DictionarySnapshot, dict[str, _Edit]]]:
         from weaver.llm.policy import HUMAN_DICTIONARY_SOURCE
 
         claimed = set(source_ids).union(*(page_origins or {}).values())
         if HUMAN_DICTIONARY_SOURCE in claimed and not human:
             raise ValueError("human dictionary source requires a human edit")
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        # Ask the archive before the write transaction: no other store is
+        # called while the dictionary lock is held.
+        if webex is None:
+            webex = self._has_webex()
+        with self._write() as db:
             snapshot, edits = self._load(db)
             yield db, snapshot, edits
             before = {_key(e.name): e for e in snapshot.entries}
@@ -518,10 +477,11 @@ class ContextDictionary:
                     )
 
                 if prior is None or content(prior) != content(entry):
-                    self._record_origin(
+                    _record_origin(
                         db,
                         entry.name,
                         (page_origins or {}).get(_key(entry.name), source_ids),
+                        webex=webex,
                     )
 
     def _has_webex(self) -> bool:
@@ -532,51 +492,29 @@ class ContextDictionary:
         except psycopg.Error:
             return True
 
-    def _record_origin(
-        self, db: sqlite3.Connection, name: str, source_ids: tuple[str, ...]
-    ) -> None:
-        from weaver.llm.policy import UNKNOWN_LINEAGE
-
-        row = db.execute(
-            "SELECT source_ids, unknown_webex FROM entry_origins WHERE name=?",
-            (_key(name),),
-        ).fetchone()
-        origins = set(json.loads(row[0])) if row else set()
-        origins.update(set(source_ids) - UNKNOWN_LINEAGE)
-        unknown = row[1] if row else None
-        if not source_ids or UNKNOWN_LINEAGE.intersection(source_ids):
-            unknown = int(bool(unknown) or self._has_webex())
-        db.execute(
-            "INSERT OR REPLACE INTO entry_origins (name, source_ids, unknown_webex) VALUES (?, ?, ?)",
-            (_key(name), json.dumps(sorted(origins)), unknown),
-        )
-
     def policy_origins(self) -> tuple[set[str], bool]:
-        """A persisted write-time flag proves unknown content non-Webex."""
+        """A persisted write-time flag proves unknown content non-Webex.
+
+        An entry without an origin row is unknown (fail-closed).
+        """
         ids: set[str] = set()
         unknown = False
-        with self._connect() as db:
-            db.execute("BEGIN")
-            entries = self._load(db)[0].entries
-            exists = any(
-                row[1] == "unknown_webex"
-                for row in db.execute("PRAGMA table_info(entry_origins)")
-            )
-            for entry in entries:
-                if entry.source == "tree":
-                    continue
-                row = (
-                    db.execute(
-                        "SELECT source_ids, unknown_webex FROM entry_origins WHERE name=?",
-                        (_key(entry.name),),
-                    ).fetchone()
-                    if exists
-                    else None
-                )
-                if row:
-                    ids.update(json.loads(row[0]))
-                if row is None or row[1] == 1:
-                    unknown = True
+        with self._snapshot() as conn:
+            entries = self._load(conn)[0].entries
+            origins = {
+                row["name"]: row
+                for row in conn.execute(
+                    "SELECT name, source_ids, unknown_webex FROM context_entry_origin"
+                ).fetchall()
+            }
+        for entry in entries:
+            if entry.source == "tree":
+                continue
+            row = origins.get(_key(entry.name))
+            if row:
+                ids.update(json.loads(row["source_ids"]))
+            if row is None or row["unknown_webex"] is True:
+                unknown = True
         return ids, unknown
 
     @staticmethod
@@ -601,7 +539,7 @@ class ContextDictionary:
 
     def _save(
         self,
-        db: sqlite3.Connection,
+        db: Conn,
         snapshot: DictionarySnapshot,
         edit: _Edit,
         hidden: tuple[str, ...] = (),
@@ -629,33 +567,40 @@ class ContextDictionary:
             ) or new_aliases & other_labels:
                 raise EntryAlreadyExists(other.name)
         hidden_keys = {_key(edit.name), *map(_key, hidden)}
-        for (stored_key,) in db.execute("SELECT name FROM edited").fetchall():
-            if _key(stored_key) in hidden_keys:
-                db.execute("DELETE FROM edited WHERE name=?", (stored_key,))
+        for row in db.execute("SELECT name FROM context_edit").fetchall():
+            if _key(row["name"]) in hidden_keys:
+                db.execute("DELETE FROM context_edit WHERE name=%s", (row["name"],))
         learned = [
-            (name, kind)
-            for name, kind in db.execute("SELECT name, kind FROM learned")
-            if _key(name) in own_keys
+            (row["name"], row["kind"])
+            for row in db.execute(
+                "SELECT name, kind FROM context_learned_entry ORDER BY row_id"
+            ).fetchall()
+            if _key(row["name"]) in own_keys
         ]
         if learned:
             fallback = next(
                 (kind for name, kind in learned if _key(name) == _key(edit.name)),
                 learned[0][1],
             )
-            db.executemany(
-                "DELETE FROM learned WHERE name=?", [(name,) for name, _ in learned]
+            db.execute(
+                "DELETE FROM context_learned_entry WHERE name = ANY(%s)",
+                ([name for name, _ in learned],),
             )
-            db.execute("INSERT INTO learned VALUES (?, ?)", (edit.name, fallback))
-        for observed, name in db.execute(
-            "SELECT observed, name FROM corrections"
+            db.execute(
+                "INSERT INTO context_learned_entry (name, kind) VALUES (%s, %s)",
+                (edit.name, fallback),
+            )
+        for row in db.execute(
+            "SELECT observed, name FROM context_correction"
         ).fetchall():
-            if _key(name) in own_keys:
+            if _key(row["name"]) in own_keys:
                 db.execute(
-                    "UPDATE corrections SET name=? WHERE observed=?",
-                    (edit.name, observed),
+                    "UPDATE context_correction SET name=%s WHERE observed=%s",
+                    (edit.name, row["observed"]),
                 )
         db.execute(
-            "INSERT INTO edited VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
+            "INSERT INTO context_edit (name, payload) VALUES (%s, %s)"
+            " ON CONFLICT (name) DO UPDATE SET payload=excluded.payload",
             (_key(edit.name), json.dumps(asdict(edit), ensure_ascii=False)),
         )
         return self._require(self._load(db)[0], edit.name)
@@ -675,7 +620,12 @@ class ContextDictionary:
         from weaver.llm.policy import HUMAN_DICTIONARY_SOURCE
 
         _validate(name, kind)
-        with self._writing(source_ids, human=human_edited) as (db, snapshot, _):
+        webex = self._has_webex()
+        with self._writing(source_ids, human=human_edited, webex=webex) as (
+            db,
+            snapshot,
+            _,
+        ):
             existing = snapshot.resolve(name)
             if existing:
                 if require_new:
@@ -685,7 +635,7 @@ class ContextDictionary:
                 # Attaching sources to an existing entry is not a human edit.
                 carried = tuple(s for s in source_ids if s != HUMAN_DICTIONARY_SOURCE)
                 if carried:
-                    self._record_origin(db, existing.name, carried)
+                    _record_origin(db, existing.name, carried, webex=webex)
                 return existing
             normalized = tuple(sorted({_nfc(a) for a in aliases}))
             if drop_conflicting_aliases:
@@ -716,8 +666,10 @@ class ContextDictionary:
             if entry.kind != "project":
                 raise ValueError("lifecycle requires a project")
             db.execute(
-                "INSERT INTO project_lifecycle VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(name) DO UPDATE SET promoted=excluded.promoted, archived=excluded.archived, reverted=excluded.reverted",
+                "INSERT INTO context_project_lifecycle"
+                " (name, promoted, archived, reverted) VALUES (%s, %s, %s, %s)"
+                " ON CONFLICT (name) DO UPDATE SET promoted=excluded.promoted,"
+                " archived=excluded.archived, reverted=excluded.reverted",
                 (
                     _key(entry.name),
                     entry.promoted if promoted is None else promoted,
@@ -737,30 +689,22 @@ class ContextDictionary:
     ) -> ContextEntry:
         with self._writing(source_ids, human=human_edited) as (db, snapshot, edits):
             entry = self._require_editable(snapshot, name)
-            origin = db.execute(
-                "SELECT source_ids, unknown_webex FROM entry_origins WHERE name=?",
-                (_key(entry.name),),
-            ).fetchone()
+            origin = _origin(db, _key(entry.name))
             if origin and _key(name) != _key(new_name):
-                previous = db.execute(
-                    "SELECT source_ids, unknown_webex FROM entry_origins WHERE name=?",
-                    (_key(new_name),),
-                ).fetchone()
-                origins = set(json.loads(origin[0])) | (
-                    set(json.loads(previous[0])) if previous else set()
+                previous = _origin(db, _key(new_name))
+                origins = set(json.loads(origin["source_ids"])) | (
+                    set(json.loads(previous["source_ids"])) if previous else set()
                 )
                 flags = [
                     v
-                    for v in (origin[1], previous[1] if previous else None)
+                    for v in (
+                        origin["unknown_webex"],
+                        previous["unknown_webex"] if previous else None,
+                    )
                     if v is not None
                 ]
-                db.execute(
-                    "INSERT OR REPLACE INTO entry_origins (name, source_ids, unknown_webex) VALUES (?, ?, ?)",
-                    (
-                        _key(new_name),
-                        json.dumps(sorted(origins)),
-                        max(flags) if flags else None,
-                    ),
+                _set_origin(
+                    db, _key(new_name), sorted(origins), max(flags) if flags else None
                 )
             target = snapshot.resolve(new_name)
             if target and target.name != entry.name:
@@ -793,10 +737,7 @@ class ContextDictionary:
             )
             result = self._save(db, snapshot, edit, (entry.name,))
             if not human_edited and entry.name != result.name:
-                db.execute(
-                    "INSERT INTO corrections VALUES (?, ?) ON CONFLICT(observed) DO UPDATE SET name=excluded.name",
-                    (entry.name, result.name),
-                )
+                _set_correction(db, entry.name, result.name)
                 return self._require(self._load(db)[0], result.name)
             return result
 
@@ -885,23 +826,16 @@ class ContextDictionary:
             source_edit, edit = self._edit_for(a, edits), self._edit_for(b, edits)
             # Lineage follows the content: the target inherits the source's
             # origins and unknown flag, as rename does.
-            rows = [
-                db.execute(
-                    "SELECT source_ids, unknown_webex FROM entry_origins WHERE name=?",
-                    (_key(entry.name),),
-                ).fetchone()
-                for entry in (a, b)
-            ]
+            rows = [_origin(db, _key(entry.name)) for entry in (a, b)]
             if any(rows):
-                merged = set().union(*(json.loads(r[0]) for r in rows if r))
-                flags = [r[1] for r in rows if r and r[1] is not None]
-                db.execute(
-                    "INSERT OR REPLACE INTO entry_origins (name, source_ids, unknown_webex) VALUES (?, ?, ?)",
-                    (
-                        _key(b.name),
-                        json.dumps(sorted(merged)),
-                        max(flags) if flags else None,
-                    ),
+                merged = set().union(*(json.loads(r["source_ids"]) for r in rows if r))
+                flags = [
+                    r["unknown_webex"]
+                    for r in rows
+                    if r and r["unknown_webex"] is not None
+                ]
+                _set_origin(
+                    db, _key(b.name), sorted(merged), max(flags) if flags else None
                 )
             edit = replace(
                 edit,
@@ -921,24 +855,21 @@ class ContextDictionary:
             return self._save(db, snapshot, edit, (a.name,))
 
     def dismissed_pairs(self) -> list[tuple[str, str]]:
-        with self._connect() as db:
-            exists = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='dismissed_tag_pairs'"
-            ).fetchone()
-            return (
-                list(db.execute("SELECT a, b FROM dismissed_tag_pairs"))
-                if exists
-                else []
-            )
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT a, b FROM context_dismissed_pair"
+                ' ORDER BY a COLLATE "C", b COLLATE "C"'
+            ).fetchall()
+        return [(str(row["a"]), str(row["b"])) for row in rows]
 
     def dismiss_pair(self, a: str, b: str) -> None:
         pair = sorted((_key(a), _key(b)))
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS dismissed_tag_pairs (a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(a,b))"
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO context_dismissed_pair (a, b) VALUES (%s, %s)"
+                " ON CONFLICT DO NOTHING",
+                pair,
             )
-            db.execute("INSERT OR IGNORE INTO dismissed_tag_pairs VALUES (?,?)", pair)
 
     def learn(
         self,
@@ -956,21 +887,21 @@ class ContextDictionary:
             resolved = snapshot.resolve(canonical)
             canonical = resolved.name if resolved else canonical
             db.execute(
-                "INSERT INTO learned VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET kind=excluded.kind",
+                "INSERT INTO context_learned_entry (name, kind) VALUES (%s, %s)"
+                " ON CONFLICT (name) DO UPDATE SET kind=excluded.kind",
                 (canonical, kind),
             )
             if observed != canonical:
-                db.execute(
-                    "INSERT INTO corrections VALUES (?, ?) ON CONFLICT(observed) DO UPDATE SET name=excluded.name",
-                    (observed, canonical),
-                )
+                _set_correction(db, observed, canonical)
 
     def sync_tree(self, sphere: str, nodes: "list[TreeNode]") -> None:
         """Replace one sphere's read-only tree nodes in a single transaction."""
         with self._writing() as (db, _, _edits):
-            db.execute("DELETE FROM tree_nodes WHERE sphere=?", (sphere,))
-            db.executemany(
-                "INSERT OR REPLACE INTO tree_nodes VALUES (?, ?, ?)",
+            db.execute("DELETE FROM context_tree_node WHERE sphere=%s", (sphere,))
+            db.cursor().executemany(
+                "INSERT INTO context_tree_node (name, kind, sphere) VALUES (%s, %s, %s)"
+                " ON CONFLICT (name) DO UPDATE SET kind=excluded.kind,"
+                " sphere=excluded.sphere",
                 [(_nfc(n.name), n.kind, sphere) for n in nodes],
             )
 
@@ -988,19 +919,63 @@ class ContextDictionary:
         with self._writing(
             page_origins={_key(p.name): p.source_ids for p in pages}
         ) as (db, _, edits):
-            db.execute("DELETE FROM wiki_alias")
-            db.execute("DELETE FROM wiki")
+            db.execute("DELETE FROM context_wiki_alias")
+            db.execute("DELETE FROM context_wiki_page")
             for page in pages:
                 db.execute(
-                    "INSERT INTO wiki VALUES (?, ?, ?)",
-                    (page.name, page.kind, page.summary),
+                    "INSERT INTO context_wiki_page (name, kind, summary)"
+                    " VALUES (%s, %s, %s)",
+                    (page.name, page.kind, storable(page.summary)),
                 )
-                db.executemany(
-                    "INSERT INTO wiki_alias VALUES (?, ?)",
+                db.cursor().executemany(
+                    "INSERT INTO context_wiki_alias (name, alias) VALUES (%s, %s)",
                     [(page.name, a) for a in set(page.aliases)],
                 )
             for key, edit in edits.items():
                 if edit.origin_wiki and not any(_key(n) in names for n in edit.bases):
-                    db.execute("DELETE FROM edited WHERE name=?", (key,))
-            # Old hidden rows are obsolete: hiding now depends on live aliases.
-            db.execute("DELETE FROM hidden")
+                    db.execute("DELETE FROM context_edit WHERE name=%s", (key,))
+
+
+def _origin(conn: Conn, key: str) -> DictRow | None:
+    return conn.execute(
+        "SELECT source_ids, unknown_webex FROM context_entry_origin WHERE name=%s",
+        (key,),
+    ).fetchone()
+
+
+def _set_origin(
+    conn: Conn, key: str, source_ids: list[str], unknown_webex: bool | None
+) -> None:
+    conn.execute(
+        "INSERT INTO context_entry_origin (name, source_ids, unknown_webex)"
+        " VALUES (%s, %s, %s) ON CONFLICT (name) DO UPDATE SET"
+        " source_ids=excluded.source_ids, unknown_webex=excluded.unknown_webex",
+        (key, json.dumps(source_ids), unknown_webex),
+    )
+
+
+def _set_correction(conn: Conn, observed: str, name: str) -> None:
+    conn.execute(
+        "INSERT INTO context_correction (observed, name) VALUES (%s, %s)"
+        " ON CONFLICT (observed) DO UPDATE SET name=excluded.name",
+        (observed, name),
+    )
+
+
+def _record_origin(
+    conn: Conn, name: str, source_ids: tuple[str, ...], *, webex: bool
+) -> None:
+    """Merge a write's lineage into the entry's origins.
+
+    ``webex`` is whether a Webex Source might exist, asked before the write
+    transaction: an unknown write is flagged unless it is proven non-Webex.
+    """
+    from weaver.llm.policy import UNKNOWN_LINEAGE
+
+    row = _origin(conn, _key(name))
+    origins = set(json.loads(row["source_ids"])) if row else set()
+    origins.update(set(source_ids) - UNKNOWN_LINEAGE)
+    unknown: bool | None = row["unknown_webex"] if row else None
+    if not source_ids or UNKNOWN_LINEAGE.intersection(source_ids):
+        unknown = bool(unknown) or webex
+    _set_origin(conn, _key(name), sorted(origins), unknown)

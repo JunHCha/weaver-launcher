@@ -152,7 +152,7 @@ def create_app(
     store = store or MobileStore(database)
     archive = archive or ArchiveStore.from_config(database, config)
     summary = summary or SummaryState(
-        config.state_root, spinner=SpinnerResults(database)
+        database, config.state_root, spinner=SpinnerResults(database)
     )
     alerts = AlertDelivery(config, database).history
     pipeline = PipelineReadModel(database)
@@ -166,10 +166,10 @@ def create_app(
     )
     read = ReadModel(config, archive, clock, database=database)
     results = ResultModel(read)
-    request_edits = RequestEditService(config, store)
-    edits = EditService(config, store, archive)
+    request_edits = RequestEditService(database, store)
+    edits = EditService(database, store, archive)
     feedback_store = FeedbackStore(database)
-    feedback = FeedbackService(config, store, feedback_store, results)
+    feedback = FeedbackService(database, store, feedback_store, results)
     feed = FeedProducer(
         store,
         reviews,

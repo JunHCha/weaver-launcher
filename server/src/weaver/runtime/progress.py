@@ -9,7 +9,6 @@ import hashlib
 import json
 import logging
 import re
-import sqlite3
 from collections.abc import Callable, Collection, Sequence
 from datetime import datetime
 from functools import wraps
@@ -409,29 +408,26 @@ class PipelinePublisher:
                 source = Source.model_validate_json(raw)
                 self.receive(source)
                 self._reconcile(source)
-            except (ValueError, LookupError, OSError, sqlite3.Error, psycopg.Error):
+            except (ValueError, LookupError, OSError, psycopg.Error):
                 logger.warning("pipeline observation unavailable: %s", sid)
         self.journal.publish()
 
     def _reconcile(self, source: Source) -> None:
-        with self.state.connect() as db:
-            rows = db.execute(
-                "SELECT package FROM packages ORDER BY revision DESC"
-            ).fetchall()
-            packages = [ReviewPackage.model_validate_json(row[0]) for row in rows]
-            package = next(
-                (p for p in packages if p.source_id == source.source_id), None
-            )
-            if package is None:
-                if source.source_id in self.state.superseded_sources():
-                    self.journal.update(
-                        source.source_id, location="fabric", status="rejected"
-                    )
-                return
-            review = db.execute(
-                "SELECT stage, verdict, prepared FROM reviews WHERE id=? AND revision=?",
-                (package.package_id, package.revision),
-            ).fetchone()
+        package = next(
+            (
+                p
+                for p in self.state.packages_newest_first()
+                if p.source_id == source.source_id
+            ),
+            None,
+        )
+        if package is None:
+            if source.source_id in self.state.superseded_sources():
+                self.journal.update(
+                    source.source_id, location="fabric", status="rejected"
+                )
+            return
+        review = self.state.review(package.package_id, package.revision)
         current = self.journal.get(source.source_id)
         superseded = self.state.superseded_sources()
         values: dict[str, Any] = {
@@ -448,12 +444,12 @@ class PipelinePublisher:
             "related_tags": [],
             "stage_times": current.stage_times | package.stage_times,
         }
-        if review is not None and review[0] == "APPLIED":
-            raw_verdict = json.loads(review[1])
+        if review is not None and review.stage == "APPLIED":
+            raw_verdict = json.loads(review.verdict)
             if raw_verdict.get("action") == "feedback":
                 return  # new revision was journaled atomically by SummaryReview
             verdict = Verdict.model_validate(raw_verdict)
-            prepared = Prepared.model_validate_json(review[2])
+            prepared = Prepared.model_validate_json(review.prepared)
             if prepared.applied_at is not None:
                 values["stage_times"]["반영"] = prepared.applied_at
             threads = [
@@ -499,12 +495,12 @@ class PipelinePublisher:
             and current.package_revision == package.revision
         ):
             pass  # restarting is not evidence of recovery; only a successful apply clears it
-        elif review is not None and review[0] == "PREPARED":
+        elif review is not None and review.stage == "PREPARED":
             values.update(location="loom", status="applying")
         else:
             values.update(location="user", status="review")
         self.journal.update(source.source_id, **values)
-        if review is not None and review[0] == "APPLIED":
+        if review is not None and review.stage == "APPLIED":
             self._pages(source.source_id)
 
     def _pages(self, source_id: str) -> None:

@@ -118,9 +118,9 @@ def setup(database, tmp_path):
     store = WikiStore(
         database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     fabric.append([draft("one", "네트워크"), draft("two", "도구")])
-    context = ContextDictionary(tmp_path / "context", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.add_entry("업무 운영", "area")
     context.add_entry("네트워크", "topic")
     model = Model()
@@ -357,10 +357,10 @@ def test_private_metadata_and_publication_keep_pipeline_page_contract(
     assert page.path == PATH and page.sha256 == digest
 
 
-def test_sql_counterpart_and_fts_are_supplementary_selectors(tmp_path):
+def test_sql_counterpart_and_fts_are_supplementary_selectors(tmp_path, database):
     one = draft("one", "네트워크", counterpart="합성 사람")
     two = draft("two", "도구").model_copy(update={"content": "unique_search_word"})
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     threads = fabric.append([one, two])
     index = EvidenceIndex(threads)
     assert index.related([], ["합성 사람"]) == {"one"}
@@ -442,10 +442,12 @@ def test_memo_subheadings_and_fenced_headings_never_enter_the_prompt(
     assert [s.key for s in parsed] == ["__intro__", "## 실제"]
 
 
-def test_sql_selector_does_not_miss_new_evidence_after_64_old_matches(tmp_path):
+def test_sql_selector_does_not_miss_new_evidence_after_64_old_matches(
+    tmp_path, database
+):
     from weaver.wiki.selection import affected
 
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     threads = fabric.append(
         [draft(f"old-{i}", "동일 업무") for i in range(100)]
         + [draft("zzz-new", "동일 업무")]
@@ -497,13 +499,13 @@ def test_initial_compilation_uses_a_bounded_sequence_window(database, tmp_path):
     store = WikiStore(
         database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     fabric.append([draft(f"thread-{i}", "합성 업무") for i in range(100)])
     model = InitialModel()
     compiler = BatchCompiler(
         store,
         fabric,
-        ContextDictionary(tmp_path / "context", archive=None),
+        ContextDictionary(database, archive=None),
         model,
         database,
         lambda _: Summary("합성 통화", "합성 요약"),

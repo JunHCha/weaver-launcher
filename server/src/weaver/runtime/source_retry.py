@@ -1,22 +1,17 @@
 """Select recovery targets separately from their reset step.
 
 Call reset only while holding the resident server's InstanceLock. Selection
-only reads: runtime progress and the archive index from PostgreSQL, review
-packages from ``summary.sqlite3`` through read-only connections (a closed WAL
-database is read without creating its -wal/-shm files).
+only reads PostgreSQL: runtime progress, review packages and the archive index.
 """
 
 import json
-import sqlite3
 from collections.abc import Collection
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
-from typing import Any
 
 from weaver.archive import ArchiveIndex
 from weaver.db.database import Database
+from weaver.loom.summary_state import SummaryJournal
 
 from .ledger import RuntimeLedger
 
@@ -28,44 +23,8 @@ class RetryTarget:
     captured_at: datetime
 
 
-def _closed_wal_state(path: Path) -> tuple[int, int] | None:
-    """Identify a WAL database that no connection has open, else None."""
-    with path.open("rb") as file:
-        header = file.read(20)
-    if header[18:20] != b"\x02\x02" or Path(f"{path}-wal").exists():
-        return None
-    stat = path.stat()
-    return stat.st_mtime_ns, stat.st_size
-
-
-def _fetch(path: Path, options: str, sql: str) -> list[tuple[Any, ...]]:
-    with closing(sqlite3.connect(f"{path.as_uri()}?{options}", uri=True)) as db:
-        return db.execute(sql).fetchall()
-
-
-def query_readonly(path: Path, sql: str) -> list[tuple[Any, ...]]:
-    """Read without writing; mode=ro alone creates -wal/-shm on a closed WAL DB.
-
-    immutable=1 ignores locks and the WAL, so its result is used only if no
-    writer appeared meanwhile. Otherwise, and for open or non-WAL databases,
-    read with mode=ro.
-    """
-    path = path.resolve()
-    before = _closed_wal_state(path)
-    if before is not None:
-        try:
-            rows = _fetch(path, "mode=ro&immutable=1", sql)
-        except sqlite3.DatabaseError:
-            pass
-        else:
-            if _closed_wal_state(path) == before:
-                return rows
-    return _fetch(path, "mode=ro", sql)
-
-
 def select_targets(
     database: Database,
-    state_root: Path,
     *,
     status: str = "failed",
     error_class: str | None = None,
@@ -112,11 +71,8 @@ def select_targets(
         if sid in eligible:
             del eligible[sid]
             reasons[sid] = "has a Fabric Thread"
-    summary = state_root / "summary.sqlite3"
-    if eligible and summary.exists():
-        for rowid, raw in query_readonly(
-            summary, "SELECT rowid, package FROM packages"
-        ):
+    if eligible:
+        for rowid, raw in SummaryJournal(database).package_rows():
             try:
                 sid = json.loads(raw)["source_id"]
                 if not isinstance(sid, str):

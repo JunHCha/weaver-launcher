@@ -73,7 +73,7 @@ def package(source_id: str) -> ReviewPackage:
 class World:
     def __init__(self, root: Path, database: Database) -> None:
         self.root = root
-        self.state = SummaryState(root / "state", spinner=None)
+        self.state = SummaryState(database, root / "state", spinner=None)
         self.webex = WebexProvenanceStore(database)
         self.store = MobileStore(database)
         self.reviews = ReviewService(self.state, self.store)
@@ -103,11 +103,7 @@ class World:
         return {p.source_id for p in self.reviews.open_packages()}
 
     def verdict_received(self, source_id: str) -> None:
-        with self.state.connect() as db:
-            db.execute(
-                "INSERT INTO reviews VALUES (?,?,?,?,?)",
-                ("pkg_" + source_id, 1, "{}", "{}", "PREPARED"),
-            )
+        self.state.prepare_review("pkg_" + source_id, 1, "{}", "{}")
 
 
 @pytest.fixture

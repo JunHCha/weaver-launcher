@@ -200,8 +200,6 @@ def wiki_measure(
     from weaver.wiki.store import WikiStore
 
     settings = _load(config)
-    context = ContextDictionary.open_readonly(settings.state_root / "context.sqlite3")
-    fabric = FabricStore.open_readonly(settings.state_root / "fabric.sqlite3")
     summaries: dict[str, EventSummary] = {}
     for path in sorted((settings.archive_root / "summaries").glob("*/*.json")):
         summary = EventSummary.model_validate_json(path.read_bytes())
@@ -217,8 +215,8 @@ def wiki_measure(
         )
         result = measure(
             store,
-            fabric.entries(ThreadQuery()),
-            context.snapshot(),
+            FabricStore(database).entries(ThreadQuery()),
+            ContextDictionary(database, archive=None).snapshot(),
             after_seq=after_seq if after_seq is not None else bookmark(database),
             sources={key: value.body for key, value in summaries.items()},
         )
@@ -336,18 +334,8 @@ def _wiki_migrate(
         wiki_root=settings.wiki.folder,
         settle_seconds=settings.wiki.settle_seconds,
     )
-    fabric_path = settings.state_root / "fabric.sqlite3"
-    threads = (
-        FabricStore.open_readonly(fabric_path).entries(ThreadQuery())
-        if fabric_path.exists()
-        else []
-    )
-    context_path = settings.state_root / "context.sqlite3"
-    dictionary = (
-        ContextDictionary.open_readonly(context_path).snapshot()
-        if context_path.exists()
-        else None
-    )
+    threads = FabricStore(database).entries(ThreadQuery())
+    dictionary = ContextDictionary(database, archive=None).snapshot()
     migration = WikiMigration(store, threads, dictionary)
     if preview is not None:
         if preview.resolve().is_relative_to(store.vault.resolve()):
@@ -536,7 +524,6 @@ def reextract(
     files retain their normal behavior. Apply requires --plan PATH.
     """
     import json
-    import sqlite3
     from contextlib import ExitStack, nullcontext
 
     import psycopg
@@ -588,19 +575,19 @@ def reextract(
             else nullcontext(),
             ExitStack() as stack,
         ):
+            if discard and (apply or plan or plan_out):
+                raise ValueError(
+                    "--discard-plan은 --apply/--plan/--plan-out과 함께 사용할 수 없습니다"
+                )
+            database = stack.enter_context(open_database(settings))
             if discard:
-                if apply or plan or plan_out:
-                    raise ValueError(
-                        "--discard-plan은 --apply/--plan/--plan-out과 함께 사용할 수 없습니다"
-                    )
-                count = discard_plan(settings.state_root, source)
+                count = discard_plan(database, source)
                 typer.echo(
                     json.dumps({"discarded": count})
                     if json_output
                     else f"대기 계획 {count}개 정리; 반영된 Thread는 유지됩니다. 다시 계획하십시오."
                 )
                 return
-            database = stack.enter_context(open_database(settings))
             outbox = ActionOutbox(database)
             spinner = SpinnerResults(database)
             if apply:
@@ -611,6 +598,7 @@ def reextract(
                 report = apply_report(
                     settings.state_root,
                     load_plan(plan),
+                    database=database,
                     outbox=outbox,
                     spinner=spinner,
                     archive=ArchiveIndex(database),
@@ -627,7 +615,7 @@ def reextract(
                         state_root=settings.state_root,
                         database=database,
                         dry_run=True,
-                        policy=configured_policy(settings, database, snapshot=True),
+                        policy=configured_policy(settings, database),
                     ),
                     outbox=outbox,
                     spinner=spinner,
@@ -647,7 +635,7 @@ def reextract(
             err=True,
         )
         raise typer.Exit(3) from None
-    except (ValueError, OSError, sqlite3.Error, psycopg.Error) as error:
+    except (ValueError, OSError, psycopg.Error) as error:
         message = str(error) if isinstance(error, ValueError) else type(error).__name__
         typer.echo(
             json.dumps({"error": message}, ensure_ascii=False)

@@ -217,7 +217,7 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(database, tmp_path, ca
     # An Action result is recorded in Fabric but never listed as a produced fact.
     from weaver.fabric import FabricStore
 
-    fabric = FabricStore.from_config(config)
+    fabric = FabricStore(database)
     fact = observed.threads[0].thread_id
     fabric.append(
         [
@@ -338,9 +338,9 @@ def test_capture_card_legacy_title_and_thread_content_reach_phone_file(
     else:
         raw["title"] = title
     progress = runtime.publisher.progress
-    with progress.state.connect() as db:
-        db.execute(
-            "UPDATE packages SET package=? WHERE id=? AND revision=?",
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE summary_package SET package=%s WHERE id=%s AND revision=%s",
             (json.dumps(raw), raw["package_id"], raw["revision"]),
         )
     package = ReviewPackage.model_validate(raw)
@@ -531,7 +531,7 @@ def test_card_metadata_uses_approved_summary_explicit_contact_and_recovers_legac
     from weaver.runtime.progress import card_tags
 
     runtime, config, llm = runtime_capture(database, tmp_path, counterpart="민수")
-    context = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    context = ContextDictionary(database, archive=ArchiveIndex(database))
     context.add_entry("민수", "person")
     context.add_entry("검색", "area", aliases=("검색서비스",))
     llm.summary_body = "# 승인 전 초안"
@@ -579,15 +579,11 @@ def test_card_metadata_uses_approved_summary_explicit_contact_and_recovers_legac
         ("민수", "person"),
     ]
     # Pre-summary APPLIED records recover a summary from their committed Thread.
-    with progress.state.connect() as db:
-        prepared = json.loads(
-            db.execute(
-                "SELECT prepared FROM reviews WHERE id=?", (package.package_id,)
-            ).fetchone()[0]
-        )
-        prepared.pop("summary", None)
-        db.execute(
-            "UPDATE reviews SET prepared=? WHERE id=?",
+    prepared = json.loads(progress.state.review(package.package_id, 1).prepared)
+    prepared.pop("summary", None)
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE summary_review SET prepared=%s WHERE id=%s",
             (json.dumps(prepared), package.package_id),
         )
     progress.publish()

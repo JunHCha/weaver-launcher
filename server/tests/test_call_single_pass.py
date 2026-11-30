@@ -102,8 +102,9 @@ def run(
     )
     drafts = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         tmp_path / "proposals",
+        database=database,
         state_root=tmp_path / "state",
         revision_threshold=threshold,
     )
@@ -162,8 +163,9 @@ def test_batch_preflight_excludes_policy_denial_and_long_script(database, tmp_pa
     )
     drafts = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         tmp_path / "proposals",
+        database=database,
         state_root=tmp_path / "state",
         revision_threshold=10,
     )
@@ -219,8 +221,9 @@ def test_batch_preflight_policy_excludes_only_closed_source(database, tmp_path):
     )
     drafts = SummaryDrafts(
         llm,
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         tmp_path / "proposals",
+        database=database,
         state_root=tmp_path / "state",
     )
     processor = SummaryProcessor(

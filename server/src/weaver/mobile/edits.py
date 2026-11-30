@@ -14,8 +14,9 @@ from typing import Annotated, Any
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from weaver.config import ServerConfig
 from weaver.context import EntryAlreadyExists, WebexPresence
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import StoreBusy
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.web.editing import (
     AliasEdit,
@@ -56,11 +57,11 @@ class MobileMergeEdit(MergeEdit):
 class EditService:
     def __init__(
         self,
-        config: ServerConfig,
+        database: Database | UnitOfWork,
         store: MobileStore,
         archive: WebexPresence | None = None,
     ) -> None:
-        self.config = config
+        self.database = database
         self.store = store
         self.archive = archive
 
@@ -97,6 +98,10 @@ class EditService:
             )
         try:
             result = run()
+        except StoreBusy:
+            # Another writer holds the store: retryable, the operation stays
+            # unfinished so the same client_id can be sent again.
+            raise ApiError(503, "dictionary_busy", retryable=True) from None
         except EditRejected as error:
             self.store.update_operation(
                 operation.operation_id,
@@ -107,10 +112,7 @@ class EditService:
             )
             raise ApiError(error.status_code, error.code) from None
         except HTTPException as error:
-            code = "dictionary_busy" if error.status_code == 503 else "edit_failed"
-            raise ApiError(
-                error.status_code, code, retryable=error.status_code == 503
-            ) from None
+            raise ApiError(error.status_code, "edit_failed") from None
         except (ValueError, EntryAlreadyExists):
             self.store.update_operation(
                 operation.operation_id,
@@ -147,7 +149,7 @@ class EditService:
             def run() -> dict[str, object]:
                 plain = BatchTagEdit(**edit.model_dump(exclude={"client_id"}))
                 result = apply_tags(
-                    self.config,
+                    self.database,
                     plain.thread_ids,
                     plain,
                     archive=self.archive,
@@ -158,7 +160,7 @@ class EditService:
                 # written; report them by their deterministic IDs, not as skipped.
                 existing = {
                     t.thread_id
-                    for t in FabricStore.from_config(self.config).entries(
+                    for t in FabricStore(self.database).entries(
                         ThreadQuery(include_executions=True)
                     )
                 }
@@ -188,18 +190,22 @@ class EditService:
             def run() -> dict[str, object]:
                 if name in ("rename", "kind"):
                     return dict(
-                        edit_entry(self.config, EntryEdit(**raw), archive=self.archive)
+                        edit_entry(
+                            self.database, EntryEdit(**raw), archive=self.archive
+                        )
                     )
                 if name == "alias-add":
                     return dict(
-                        add_alias(self.config, AliasEdit(**raw), archive=self.archive)
+                        add_alias(self.database, AliasEdit(**raw), archive=self.archive)
                     )
                 if name == "alias-remove":
                     return dict(
                         remove_alias(
-                            self.config, AliasEdit(**raw), archive=self.archive
+                            self.database, AliasEdit(**raw), archive=self.archive
                         )
                     )
-                return dict(merge(self.config, MergeEdit(**raw), archive=self.archive))
+                return dict(
+                    merge(self.database, MergeEdit(**raw), archive=self.archive)
+                )
 
             return self._finish(operation, run)

@@ -23,14 +23,23 @@ def package():
     )
 
 
+def pending(database) -> int:
+    with database.connection() as conn:
+        row = conn.execute(
+            "SELECT count(*) AS n FROM summary_pending_projection"
+        ).fetchone()
+    return int(row["n"])
+
+
 def test_completed_marker_survives_failure_and_successful_retry_is_consumed(
-    tmp_path, monkeypatch, caplog
+    tmp_path, monkeypatch, caplog, database
 ):
-    state = SummaryState(tmp_path / "state", spinner=None)
+    state = SummaryState(database, tmp_path / "state", spinner=None)
     item = package()
-    with state.connect() as db:
-        db.execute(
-            "INSERT INTO pending_projections VALUES (?, ?, ?)",
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO summary_pending_projection (id, revision, package)"
+            " VALUES (%s, %s, %s)",
             ("pkg", 1, item.model_dump_json()),
         )
     projection = ReviewProjection(tmp_path / "proposals")
@@ -42,11 +51,9 @@ def test_completed_marker_survives_failure_and_successful_retry_is_consumed(
         patch.setattr("weaver.loom.projection.write_json_atomic", fail)
         assert projection.recover(state) == []
     assert "review projection unavailable" in caplog.text
-    with state.connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM pending_projections").fetchone()[0] == 1
+    assert pending(database) == 1
     assert projection.recover(state) == ["pkg.r1.json"]
-    with state.connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM pending_projections").fetchone()[0] == 0
+    assert pending(database) == 0
     path = projection.directory / "pkg.r1.json"
     assert ReviewPackage.model_validate_json(path.read_bytes()) == item
     path.unlink()  # file Courier consumed the completed package
@@ -55,22 +62,23 @@ def test_completed_marker_survives_failure_and_successful_retry_is_consumed(
 
 
 def test_recover_shared_io_runs_outside_lock_and_ignores_unrelated_prepared(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, database
 ):
     import weaver.loom.projection as module
 
-    state = SummaryState(tmp_path / "state", spinner=None)
+    state = SummaryState(database, tmp_path / "state", spinner=None)
     item = package().model_copy(update={"stage": "검토"})
     state.save_package(item, "synthetic")
-    with state.connect() as db:
+    with database.connection() as conn:
         # This is deliberately not JSON: an unrelated historical result is never decoded.
-        db.execute(
-            "INSERT INTO reviews VALUES ('other', 1, '{}', 'unrelated-invalid-json', 'APPLIED')"
+        conn.execute(
+            "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+            " VALUES ('other', 1, '{}', 'unrelated-invalid-json', 'APPLIED')"
         )
     write = module.write_json_atomic
 
     def unlocked(path, value):
-        fd = os.open(state.path.with_suffix(".lock"), os.O_RDWR)
+        fd = os.open(state.root / "summary.lock", os.O_RDWR)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:

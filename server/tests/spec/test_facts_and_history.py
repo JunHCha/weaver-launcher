@@ -3,7 +3,7 @@
 Thread는 순번대로 한 번만 추가되며 같은 ID의 같은 내용은 재전달이어도 같은 행이고
 다른 내용은 충돌이다. 묶음 안에 잘못된 참조가 하나라도 있으면 아무것도 남지 않는다.
 정정·철회·해결·갱신은 새 Thread로 쓰고, 최신값과 미결 요청은 사실이 일어난 순서로
-계산한다. 지연 도착한 사실도 순번으로 찾을 수 있고, 구버전 DB는 열리지 않는다.
+계산한다. 지연 도착한 사실도 순번으로 찾을 수 있다.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -36,8 +36,10 @@ def draft(key: str, **changes: object) -> ThreadDraft:
     return ThreadDraft.model_validate(data)
 
 
-def test_redelivery_is_idempotent_and_a_conflicting_batch_leaves_nothing(tmp_path):
-    store = FabricStore(tmp_path / "fabric.sqlite3")
+def test_redelivery_is_idempotent_and_a_conflicting_batch_leaves_nothing(
+    tmp_path, database
+):
+    store = FabricStore(database)
     a = draft("a")
     assert store.append([a])[0].seq == 1
     assert store.append([a])[0].seq == 1
@@ -47,27 +49,28 @@ def test_redelivery_is_idempotent_and_a_conflicting_batch_leaves_nothing(tmp_pat
     assert store.append([draft("b")])[0].seq == 2
 
 
-def test_one_batch_cannot_carry_two_contents_for_the_same_id(tmp_path):
-    store = FabricStore(tmp_path / "fabric.sqlite3")
+def test_one_batch_cannot_carry_two_contents_for_the_same_id(tmp_path, database):
+    store = FabricStore(database)
     with pytest.raises(ThreadConflict):
         store.append([draft("a"), draft("a", content="다름")])
     assert store.entries(ThreadQuery()) == []
 
 
-def test_concurrent_appends_assign_unique_monotonic_sequences(tmp_path):
-    path = tmp_path / "fabric.sqlite3"
-    FabricStore(path)
+def test_concurrent_appends_assign_unique_monotonic_sequences(database):
     with ThreadPoolExecutor(max_workers=8) as pool:
         seqs = list(
             pool.map(
-                lambda n: FabricStore(path).append([draft(str(n))])[0].seq, range(30)
+                lambda n: FabricStore(database).append([draft(str(n))])[0].seq,
+                range(30),
             )
         )
     assert sorted(seqs) == list(range(1, 31))
 
 
-def test_late_arrival_is_ordered_by_occurrence_but_found_by_sequence(tmp_path):
-    store = FabricStore(tmp_path / "fabric.sqlite3")
+def test_late_arrival_is_ordered_by_occurrence_but_found_by_sequence(
+    tmp_path, database
+):
+    store = FabricStore(database)
     now = datetime(2025, 1, 2, tzinfo=UTC)
     store.append([draft("new", occurred_at=now)])
     store.append([draft("old", occurred_at=now - timedelta(days=1))])
@@ -75,10 +78,10 @@ def test_late_arrival_is_ordered_by_occurrence_but_found_by_sequence(tmp_path):
     assert [t.thread_id for t in store.entries(ThreadQuery(after_seq=1))] == ["old"]
 
 
-def test_invalid_references_roll_back_the_whole_batch(tmp_path):
+def test_invalid_references_roll_back_the_whole_batch(tmp_path, database):
     from weaver.fabric import InvalidReference
 
-    store = FabricStore(tmp_path / "db")
+    store = FabricStore(database)
     with pytest.raises(InvalidReference):
         store.append([draft("a"), draft("b", retracts="missing")])
     assert store.entries(ThreadQuery()) == []
@@ -104,8 +107,8 @@ def test_invalid_references_roll_back_the_whole_batch(tmp_path):
         store.append([draft("rr", retracts="r")])
 
 
-def test_state_fields_assignees_and_open_requests(tmp_path):
-    store = FabricStore(tmp_path / "db")
+def test_state_fields_assignees_and_open_requests(tmp_path, database):
+    store = FabricStore(database)
     store.append(
         [
             draft("q1", kind="요청", direction="받음"),
@@ -126,8 +129,8 @@ def test_state_fields_assignees_and_open_requests(tmp_path):
     assert [t.thread_id for t in store.state("홍길동").open_requests] == ["q1", "q2"]
 
 
-def test_contact_statistics_count_and_latest_occurrence(tmp_path):
-    store = FabricStore(tmp_path / "new")
+def test_contact_statistics_count_and_latest_occurrence(tmp_path, database):
+    store = FabricStore(database)
     store.append([draft("a"), draft("b", occurred_at=datetime(2025, 1, 3, tzinfo=UTC))])
     assert (
         store.contact_statistics("홍길동", since=datetime(2025, 1, 2, tzinfo=UTC)).count
@@ -136,21 +139,29 @@ def test_contact_statistics_count_and_latest_occurrence(tmp_path):
     assert store.contact_statistics("홍길동").latest == datetime(2025, 1, 3, tzinfo=UTC)
 
 
-def test_stored_rows_cannot_be_updated_or_deleted(tmp_path):
-    import sqlite3
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE fabric_thread SET payload='{}'",
+        "DELETE FROM fabric_thread",
+        "TRUNCATE fabric_thread",
+    ],
+)
+def test_stored_rows_cannot_be_updated_or_deleted(database, sql):
+    import psycopg
 
-    path = tmp_path / "db"
-    store = FabricStore(path)
+    store = FabricStore(database)
     store.append([draft("a")])
-    with sqlite3.connect(path) as db:
-        for sql in ("UPDATE threads SET payload='{}'", "DELETE FROM threads"):
-            with pytest.raises(sqlite3.IntegrityError):
-                db.execute(sql)
+    with database.connection() as conn, pytest.raises(psycopg.errors.RaiseException):
+        conn.execute(sql)
+    assert [t.thread_id for t in store.entries(ThreadQuery())] == ["a"]
 
 
 @pytest.mark.parametrize("field", ["deadline", "schedule", "status"])
-def test_fields_follow_occurrence_order_and_ignore_retractions(tmp_path, field):
-    store = FabricStore(tmp_path / "db")
+def test_fields_follow_occurrence_order_and_ignore_retractions(
+    tmp_path, field, database
+):
+    store = FabricStore(database)
     earlier = (
         {"start": "2025-01-01T00:00:00Z", "end": None, "timezone": "UTC"}
         if field == "schedule"
@@ -177,8 +188,8 @@ def test_fields_follow_occurrence_order_and_ignore_retractions(tmp_path, field):
     assert store.state("홍길동").fields[field].value == earlier
 
 
-def test_tag_corrections_decide_effective_tags_until_retracted(tmp_path):
-    store = FabricStore(tmp_path / "db")
+def test_tag_corrections_decide_effective_tags_until_retracted(tmp_path, database):
+    store = FabricStore(database)
     store.append(
         [
             draft("a", tags=["A"]),
@@ -216,17 +227,29 @@ def test_tag_corrections_decide_effective_tags_until_retracted(tmp_path):
     assert store.entries(ThreadQuery(tag="C")) == []
 
 
-def test_config_selects_the_state_database(tmp_path):
-    from types import SimpleNamespace
+def test_the_log_generation_is_fixed_by_its_first_thread(database):
+    store = FabricStore(database)
+    assert store.epoch() == "empty"
+    store.append([draft("a")])
+    epoch = store.epoch()
+    assert epoch.startswith("fab_")
+    store.append([draft("b")])
+    assert FabricStore(database).epoch() == epoch
+    assert store.read_snapshot()[1] == epoch
 
-    config = SimpleNamespace(state_root=tmp_path)
-    assert FabricStore.from_config(config).path.name == "fabric.sqlite3"
+
+def test_a_new_database_is_a_new_generation(databases, tmp_path):
+    first = FabricStore(databases(tmp_path / "one"))
+    second = FabricStore(databases(tmp_path / "two"))
+    first.append([draft("a")])
+    second.append([draft("a")])
+    assert first.epoch() != second.epoch()
 
 
-def test_schedule_block_reference_must_name_request(tmp_path):
+def test_schedule_block_reference_must_name_request(tmp_path, database):
     from weaver.fabric import InvalidReference
 
-    store = FabricStore(tmp_path / "db")
+    store = FabricStore(database)
     schedule = draft("s", kind="일정", blocked_by="q")
     with pytest.raises(InvalidReference):
         store.append([schedule])
@@ -239,23 +262,6 @@ def test_schedule_block_reference_must_name_request(tmp_path):
             draft("ok", kind="일정", blocked_by="request"),
         ]
     )
-
-
-def test_old_or_unversioned_database_is_rejected(tmp_path):
-    import sqlite3
-
-    from weaver.fabric import SchemaVersionError
-
-    path = tmp_path / "fabric.sqlite3"
-    with sqlite3.connect(path) as db:
-        db.execute("CREATE TABLE old_rows (id TEXT)")
-        db.execute("PRAGMA user_version=1")
-    with pytest.raises(SchemaVersionError):
-        FabricStore(path)
-    with sqlite3.connect(tmp_path / "unversioned.sqlite3") as db:
-        db.execute("CREATE TABLE old_rows (id TEXT)")
-    with pytest.raises(SchemaVersionError):
-        FabricStore(tmp_path / "unversioned.sqlite3")
 
 
 def execution(key, executes, at):
@@ -285,10 +291,12 @@ def execution(key, executes, at):
     )
 
 
-def test_executions_are_hidden_unless_asked_and_must_point_at_a_fact(tmp_path):
+def test_executions_are_hidden_unless_asked_and_must_point_at_a_fact(
+    tmp_path, database
+):
     from weaver.fabric import InvalidReference
 
-    store = FabricStore(tmp_path / "fabric.sqlite3")
+    store = FabricStore(database)
     store.append([draft("fact")])
     done = execution("exe_1", "fact", datetime(2025, 1, 3, tzinfo=UTC))
     assert store.append([done])[0].seq == 2
@@ -308,10 +316,12 @@ def test_executions_are_hidden_unless_asked_and_must_point_at_a_fact(tmp_path):
         store.append([done.model_copy(update={"content": "calendar.register failed"})])
 
 
-def test_updates_must_point_at_a_schedule_and_only_schedules_may_carry_it(tmp_path):
+def test_updates_must_point_at_a_schedule_and_only_schedules_may_carry_it(
+    tmp_path, database
+):
     from weaver.fabric import InvalidReference
 
-    store = FabricStore(tmp_path / "fabric.sqlite3")
+    store = FabricStore(database)
     value = {
         "start": "2026-12-01T10:00:00+09:00",
         "end": None,
@@ -332,13 +342,13 @@ def test_updates_must_point_at_a_schedule_and_only_schedules_may_carry_it(tmp_pa
         draft("x", kind="일정", updates="s1")
 
 
-def test_nfc_before_append_and_correction_targets(tmp_path):
+def test_nfc_before_append_and_correction_targets(tmp_path, database):
     import unicodedata
 
     from weaver.schema import TagCorrection
 
     nfd = unicodedata.normalize("NFD", "한글")
-    store = FabricStore(tmp_path / "fabric.sqlite3")
+    store = FabricStore(database)
     stored = store.append([draft("nfc", content=nfd, tags=[nfd, "한글"])])[0]
     assert stored.content == "한글"
     assert stored.tags == ["한글"]
@@ -347,17 +357,20 @@ def test_nfc_before_append_and_correction_targets(tmp_path):
     assert store.append([draft("nfc", content="한글", tags=["한글"])])[0] == stored
 
 
-def test_legacy_payload_without_counterpart_and_tag_correction_preserve_party(tmp_path):
+def test_legacy_payload_without_counterpart_and_tag_correction_preserve_party(
+    tmp_path, database
+):
     import json
 
     from weaver.schema import TagCorrection
 
-    store = FabricStore(tmp_path / "fabric.sqlite3")
+    store = FabricStore(database)
     old = draft("legacy")
     payload = old.model_dump(mode="json", exclude={"counterpart"})
-    with store._connect() as db:
-        db.execute(
-            "INSERT INTO threads(thread_id, payload) VALUES (?, ?)",
+    # A row written before payloads carried a counterpart (as imported).
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO fabric_thread (seq, thread_id, payload) VALUES (1, %s, %s)",
             ("legacy", json.dumps(payload)),
         )
     assert store.entries(ThreadQuery())[0].counterpart is None
@@ -380,3 +393,18 @@ def test_legacy_payload_without_counterpart_and_tag_correction_preserve_party(tm
         ).counterpart
         == "김철수"
     )
+
+
+def test_an_appended_log_always_has_a_generation(database):
+    import json
+
+    # Threads imported without their generation row.
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO fabric_thread (seq, thread_id, payload) VALUES (1, 'a', %s)",
+            (json.dumps(draft("a").model_dump(mode="json")),),
+        )
+    store = FabricStore(database)
+    assert store.epoch() == "empty"
+    store.append([draft("b")])
+    assert store.epoch().startswith("fab_")

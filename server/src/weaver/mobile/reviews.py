@@ -1,4 +1,4 @@
-"""Review packages and Verdicts over HTTP (journal: ``reviews`` + operations)."""
+"""Review packages and Verdicts over HTTP (journal: ``summary_review`` + operations)."""
 
 import hashlib
 import json
@@ -44,26 +44,14 @@ class ReviewService:
 
     def open_packages(self) -> list[ReviewPackage]:
         """Latest revision of each package whose review is not yet applied."""
-        with self.state.connect() as db:
-            rows = db.execute(
-                "SELECT p.package FROM packages p"
-                " JOIN (SELECT id, MAX(revision) AS r FROM packages GROUP BY id) m"
-                "   ON p.id = m.id AND p.revision = m.r"
-                " LEFT JOIN reviews v ON v.id = p.id AND v.revision = p.revision"
-                " WHERE v.stage IS NULL OR v.stage != 'APPLIED' ORDER BY p.id"
-            ).fetchall()
+        packages = self.state.open_packages()
         superseded = self.state.superseded_sources()
-        packages = [ReviewPackage.model_validate_json(row[0]) for row in rows]
         # A superseded review leaves the waiting list; the feed turns it into a
         # tombstone exactly like a closed review.
         return [p for p in packages if p.source_id not in superseded]
 
     def latest_rev(self, package_id: str) -> int | None:
-        with self.state.connect() as db:
-            row = db.execute(
-                "SELECT MAX(revision) FROM packages WHERE id=?", (package_id,)
-            ).fetchone()
-        return None if row is None or row[0] is None else int(row[0])
+        return self.state.latest_revision(package_id)
 
     def package(self, package_id: str, revision: int) -> ReviewPackage:
         try:
@@ -72,12 +60,12 @@ class ReviewService:
             raise ApiError(404, "package_not_found") from None
 
     def recorded_verdict(self, package_id: str, revision: int) -> Verdict | None:
-        with self.state.connect() as db:
-            row = db.execute(
-                "SELECT verdict FROM reviews WHERE id=? AND revision=?",
-                (package_id, revision),
-            ).fetchone()
-        return None if row is None else Verdict.model_validate(json.loads(row[0]))
+        record = self.state.review(package_id, revision)
+        return (
+            None
+            if record is None
+            else Verdict.model_validate(json.loads(record.verdict))
+        )
 
     def submit(
         self,

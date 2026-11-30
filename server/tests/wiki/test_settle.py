@@ -76,9 +76,9 @@ def consumer(database, tmp_path):
         clock=lambda: clock[0],
         settle_seconds=1800,
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     llm = Llm()
-    context = ContextDictionary(tmp_path / "context", archive=None)
+    context = ContextDictionary(database, archive=None)
 
     def make():
         return Compiler(
@@ -182,8 +182,8 @@ def test_deferred_logging_is_private_and_only_on_state_change(
     store = WikiStore(database, vault, tmp_path / "wiki", clock=lambda: 1000)
     job = WikiJob(
         store,
-        FabricStore(tmp_path / "fabric.db"),
-        ContextDictionary(tmp_path / "context", archive=None),
+        FabricStore(database),
+        ContextDictionary(database, archive=None),
         Llm(),
         database,
         ZoneInfo("UTC"),
@@ -258,8 +258,8 @@ def test_decomposed_summary_links_and_page_names_across_consumers(database, tmp_
         tmp_path / "wiki",
         clock=lambda: clock[0],
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context", archive=None)
+    fabric = FabricStore(database)
+    context = ContextDictionary(database, archive=None)
     title = "한글 요약"
     nfd_title = unicodedata.normalize("NFD", title)
 

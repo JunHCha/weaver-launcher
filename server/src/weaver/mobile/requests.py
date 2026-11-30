@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from weaver.fabric import FabricStore
 from weaver.schema import Thread, ThreadDraft
-from weaver.web.editing import EditRejected, canonical_threads
+from weaver.web.editing import EditRejected, canonicalize, dictionary_snapshot
 
 from .edits import _LOCK, ClientId, EditService
 from .read import decorate
@@ -74,6 +74,15 @@ class RequestEditService(EditService):
                 }
 
             current_rows: list[Thread] = []
+            # Read other stores before Fabric's write transaction: ``build``
+            # runs under its lock and must not call them.
+            dictionary = dictionary_snapshot(self.database)
+            undone = edit.edit_thread_id if isinstance(edit, UndoEdit) else ""
+            owner = (
+                self.store.operation(undone.removeprefix("phone-request:"))
+                if undone.startswith("phone-request:")
+                else None
+            )
 
             def build(raw: list[Thread]) -> list[ThreadDraft]:
                 nonlocal result, current_rows
@@ -90,13 +99,6 @@ class RequestEditService(EditService):
                     )
                     if original is None:
                         raise EditRejected(404, "thread_not_found", "thread_not_found")
-                    owner = (
-                        self.store.operation(
-                            original.thread_id.removeprefix("phone-request:")
-                        )
-                        if original.thread_id.startswith("phone-request:")
-                        else None
-                    )
                     # A tick made in Obsidian is recorded by the server, not a
                     # device; any paired device may undo it (spec 7.5).
                     obsidian = (
@@ -119,7 +121,7 @@ class RequestEditService(EditService):
                     target_id = original.resolves or original.amends
                 else:
                     target_id = edit.thread_id
-                rows = decorate(canonical_threads(self.config, raw))
+                rows = decorate(canonicalize(dictionary, raw))
                 target = next((t for t in rows if t.thread_id == target_id), None)
                 if target is None:
                     raise EditRejected(404, "thread_not_found", "thread_not_found")
@@ -190,7 +192,7 @@ class RequestEditService(EditService):
                 return [draft]
 
             def run() -> dict[str, object]:
-                made = FabricStore.from_config(self.config).edit(build)
+                made = FabricStore(self.database).edit(build)
                 return result_for(made[0]) if made else result
 
             return self._finish(operation, run)

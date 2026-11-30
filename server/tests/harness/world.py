@@ -77,9 +77,9 @@ class World:
         self.runtime.clock = lambda: self.now
         self.runtime._wait = lambda delay: True
         self.archive = self.runtime.feed
-        self.fabric = FabricStore.from_config(self.config)
+        self.fabric = FabricStore(self.database)
         self.mobile = MobileStore(self.database)
-        self.summary = SummaryState(self.config.state_root, spinner=None)
+        self.summary = SummaryState(self.database, self.config.state_root, spinner=None)
         self.http = TestClient(
             create_app(
                 self.config,

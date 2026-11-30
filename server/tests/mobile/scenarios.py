@@ -31,7 +31,7 @@ def auth(headers: dict[str, str], **extra: str) -> dict[str, str]:
 
 def with_tree(h: Harness) -> Harness:
     """A vault tree turns on the results and feedback features."""
-    ContextDictionary(h.config.state_root, archive=None).sync_tree(
+    ContextDictionary(h.database, archive=None).sync_tree(
         "회사", [TreeNode(n, node_kind(n)) for n in ("회사", "회사/infra")]
     )
     return h
@@ -554,7 +554,7 @@ def read(databases, tmp: Path) -> Recorder:
         params={"subject": "네트워크", "history": "true"},
     )
     r.call("dictionary", "GET", f"{BASE}/read/dictionary", headers=headers)
-    proposals = LocationProposals(h.config.state_root)
+    proposals = LocationProposals(h.database)
     proposals.propose(
         kind="location",
         reason="unknown_path",
@@ -633,7 +633,7 @@ def results(databases, tmp: Path) -> Recorder:
 
     network, storage = "회사/infra/network", "회사/infra/storage"
     h = Harness(databases, tmp, clock=lambda: NOW)
-    ContextDictionary(h.config.state_root, archive=None).sync_tree(
+    ContextDictionary(h.database, archive=None).sync_tree(
         "회사",
         [
             TreeNode(n, node_kind(n))
@@ -913,7 +913,7 @@ def read_shapes(databases, tmp: Path) -> Recorder:
     h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read")
     area = unicodedata.normalize("NFD", "테스트 영역")
-    dictionary = ContextDictionary(h.config.state_root, archive=None)
+    dictionary = ContextDictionary(h.database, archive=None)
     dictionary.add_entry(area, "area")
     dictionary.add_entry("보관 프로젝트", "project")
     dictionary.set_project_lifecycle("보관 프로젝트", archived=True)

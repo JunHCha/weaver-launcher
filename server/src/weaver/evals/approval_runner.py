@@ -1,11 +1,12 @@
 """Synthetic approval rule evaluation, with replay or an explicitly supplied client."""
 
+import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from weaver.context import ContextDictionary, ContextEntry
+from weaver.context import ContextEntry, DictionarySnapshot
 from weaver.llm.types import LlmClient
 from weaver.loom.reextract import Bootstrap, MemoryDictionary, _bootstrap
 from weaver.loom.summary_review import ApprovalExtractor
@@ -19,78 +20,100 @@ NOW = datetime(2032, 1, 1, tzinfo=UTC)
 SOURCE = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
 
+class _Dictionary:
+    def __init__(self, entries: list[ContextEntry]) -> None:
+        self._snapshot = DictionarySnapshot(sorted(entries, key=lambda e: e.name))
+
+    def snapshot(self) -> DictionarySnapshot:
+        return self._snapshot
+
+
 def evaluate_approval(case: dict[str, Any], client: LlmClient) -> dict[str, Any]:
     traced = TracedClient(client)
-    with TemporaryDirectory(prefix="weaver-approval-eval-") as directory:
-        # No archive index offline: unknown lineage counts as Webex (fail-closed).
-        context = ContextDictionary(Path(directory), archive=None)
-        for entry in case["dictionary"]:
-            context.add_entry(
-                entry["name"], entry["kind"], tuple(entry.get("aliases", []))
+    # The entries a human would have added (``ContextDictionary.add_entry``),
+    # held in memory: extraction only reads the dictionary.
+    context = _Dictionary(
+        [
+            ContextEntry(
+                unicodedata.normalize("NFC", entry["name"]),
+                entry["kind"],
+                tuple(
+                    sorted(
+                        {
+                            unicodedata.normalize("NFC", alias)
+                            for alias in entry.get("aliases", [])
+                        }
+                    )
+                ),
+                source="learn",
+                human_edited=True,
             )
-        question = case.get("question")
-        package = ReviewPackage(
-            schema_version=2,
-            package_id="eval",
-            source_id=SOURCE,
-            revision=1,
-            draft_body=case["body"],
-            stage="검토",
-            stage_times={"검토": NOW},
-            questions=[
-                Question(
-                    question=question,
-                    rationale="합성 검토",
-                    choices=["김철수", "김영희", "모름"],
-                    source_excerpt=case["script"],
-                )
-            ]
-            if question
-            else [],
-        )
-        verdict = Verdict(
-            schema_version=2,
-            package_id="eval",
-            revision=1,
-            action="approve",
-            answers=case["answers"],
-            edited_body=None,
-            feedback=None,
-        )
-        prepared = ApprovalExtractor(
-            traced,
-            context,
-            _Sink(),
-            contact_name=case.get("contact_name"),
-            source_occurred_at=datetime.fromisoformat(case["source_occurred_at"])
-            if case.get("source_occurred_at")
-            else NOW,
-        ).prepare(package, case["script"], verdict, now=NOW)
-        expected = case["expected"]
-        tags = {tag for thread in prepared.threads for tag in thread.tags}
-        aliases = {alias for entry in prepared.new_entries for alias in entry.aliases}
-        return {
-            "case_id": case["case_id"],
-            "metrics": {
-                "facts.count": len(prepared.threads) == expected["count"],
-                "parties.tags": tags == set(expected["tags"]),
-                "review_meta.absent": not any(
-                    word in (thread.content or "")
-                    for word in expected["forbidden_content"]
-                    for thread in prepared.threads
-                ),
-                "misrecognition_alias.absent": not aliases.intersection(
-                    expected["forbidden_aliases"]
-                ),
-                "corrections.exact": [c.model_dump() for c in prepared.corrections]
-                == expected["corrections"],
-                "titles.absent": not any(
-                    word in tag for word in ("팀장", "수석", "지원팀") for tag in tags
-                ),
-            },
-            "prediction": prepared.model_dump(mode="json"),
-            "calls": traced.calls,
-        }
+            for entry in case["dictionary"]
+        ]
+    )
+    question = case.get("question")
+    package = ReviewPackage(
+        schema_version=2,
+        package_id="eval",
+        source_id=SOURCE,
+        revision=1,
+        draft_body=case["body"],
+        stage="검토",
+        stage_times={"검토": NOW},
+        questions=[
+            Question(
+                question=question,
+                rationale="합성 검토",
+                choices=["김철수", "김영희", "모름"],
+                source_excerpt=case["script"],
+            )
+        ]
+        if question
+        else [],
+    )
+    verdict = Verdict(
+        schema_version=2,
+        package_id="eval",
+        revision=1,
+        action="approve",
+        answers=case["answers"],
+        edited_body=None,
+        feedback=None,
+    )
+    prepared = ApprovalExtractor(
+        traced,
+        context,
+        _Sink(),
+        contact_name=case.get("contact_name"),
+        source_occurred_at=datetime.fromisoformat(case["source_occurred_at"])
+        if case.get("source_occurred_at")
+        else NOW,
+    ).prepare(package, case["script"], verdict, now=NOW)
+    expected = case["expected"]
+    tags = {tag for thread in prepared.threads for tag in thread.tags}
+    aliases = {alias for entry in prepared.new_entries for alias in entry.aliases}
+    return {
+        "case_id": case["case_id"],
+        "metrics": {
+            "facts.count": len(prepared.threads) == expected["count"],
+            "parties.tags": tags == set(expected["tags"]),
+            "review_meta.absent": not any(
+                word in (thread.content or "")
+                for word in expected["forbidden_content"]
+                for thread in prepared.threads
+            ),
+            "misrecognition_alias.absent": not aliases.intersection(
+                expected["forbidden_aliases"]
+            ),
+            "corrections.exact": [c.model_dump() for c in prepared.corrections]
+            == expected["corrections"],
+            "titles.absent": not any(
+                word in tag for word in ("팀장", "수석", "지원팀") for tag in tags
+            ),
+        },
+        "prediction": prepared.model_dump(mode="json"),
+        "calls": traced.calls,
+    }
 
 
 def evaluate_bootstrap(case: dict[str, Any], client: LlmClient) -> dict[str, Any]:

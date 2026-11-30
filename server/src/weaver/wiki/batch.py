@@ -156,7 +156,7 @@ class WikiValidationError(ValueError):
 
 
 class BatchState(CompilerState):
-    """The section compiler's state (was wiki-compiler.sqlite3)."""
+    """The section compiler's state (``wiki_compiler_*`` tables)."""
 
     def __init__(self, source: Database | UnitOfWork) -> None:
         super().__init__(source, "wiki-compiler")

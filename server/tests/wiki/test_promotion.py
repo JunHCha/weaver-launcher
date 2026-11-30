@@ -2,7 +2,6 @@
 
 import json
 import os
-import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -89,9 +88,9 @@ class FakeWiki:
 
 
 def setup(database, tmp_path):
-    context = ContextDictionary(tmp_path / "context", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.add_entry(AREA, "area")
-    fabric = FabricStore(tmp_path / "fabric.sqlite3")
+    fabric = FabricStore(database)
     fabric.append([fact("one", day=5), fact("two")])
     store = FixedClockWikiStore(
         database,
@@ -118,8 +117,7 @@ def corrections(fabric):
 
 def test_compile_promotes_idempotently_and_preserves_original_rows(database, tmp_path):
     context, fabric, _, llm, compiler = setup(database, tmp_path)
-    with sqlite3.connect(fabric.path) as db:
-        before = db.execute("SELECT seq, payload FROM threads").fetchall()
+    before = fabric.payloads()
     lifecycle = ProjectLifecycle(database, context, fabric)
     candidates = [
         {
@@ -144,11 +142,7 @@ def test_compile_promotes_idempotently_and_preserves_original_rows(database, tmp
         for t in fabric.entries(ThreadQuery())
         if t.thread_id in ("one", "two")
     )
-    with sqlite3.connect(fabric.path) as db:
-        assert (
-            db.execute("SELECT seq, payload FROM threads WHERE seq<=2").fetchall()
-            == before
-        )
+    assert fabric.payloads()[:2] == before
     assert tag_snapshot(context.snapshot()).resolve(NAME)
     lifecycle.apply(candidates, fabric.entries(ThreadQuery()), now, proposals=None)
     assert len(corrections(fabric)) == 2
@@ -219,13 +213,13 @@ def test_human_override_survives_recompile_restart_and_changed_candidate_name(
 @pytest.mark.parametrize(
     "problem", ["short", "one_source_day", "mixed_area", "unknown_id", "collision"]
 )
-def test_ineligible_cluster_is_only_a_wiki_page(database, tmp_path, problem):
+def test_ineligible_cluster_is_only_a_wiki_page(database, tmp_path, problem, databases):
     context, fabric, _, llm, compiler = setup(database, tmp_path)
     if problem == "short":
         llm.short_task = True
     elif problem == "one_source_day":
         # A fresh log with two facts from one day/source is insufficient.
-        compiler.fabric = FabricStore(tmp_path / "same-day.sqlite3")
+        compiler.fabric = FabricStore(databases(tmp_path / "same-day.sqlite3"))
         compiler.fabric.append([fact("one"), fact("two")])
     elif problem == "mixed_area":
         context.add_entry("시설 운영", "area")
@@ -251,9 +245,11 @@ def test_ineligible_cluster_is_only_a_wiki_page(database, tmp_path, problem):
     assert not context.resolve(NAME).promoted
 
 
-def test_multi_source_same_day_can_promote_a_substantial_goal(database, tmp_path):
+def test_multi_source_same_day_can_promote_a_substantial_goal(
+    database, tmp_path, databases
+):
     context, _, _, _, compiler = setup(database, tmp_path)
-    compiler.fabric = FabricStore(tmp_path / "multi-source.sqlite3")
+    compiler.fabric = FabricStore(databases(tmp_path / "multi-source.sqlite3"))
     compiler.fabric.append(
         [fact("one"), fact("two", source_id="src_01ARZ3NDEKTSV4RRFFQ69G5FAW")]
     )
@@ -369,12 +365,12 @@ def test_invalid_promotion_items_do_not_discard_pages_or_digests(
     ],
 )
 def test_project_days_use_configured_seoul_dates_without_extra_span_rule(
-    database, tmp_path, times, expected
+    database, tmp_path, times, expected, databases
 ):
     from zoneinfo import ZoneInfo
 
     context, _, _, _, compiler = setup(database, tmp_path)
-    fabric = FabricStore(tmp_path / "boundary.db")
+    fabric = FabricStore(databases(tmp_path / "boundary.db"))
     fabric.append(
         [
             fact(
@@ -401,10 +397,10 @@ def test_project_days_use_configured_seoul_dates_without_extra_span_rule(
     ],
 )
 def test_promotion_activity_uses_source_time_even_right_after_reextract(
-    database, tmp_path, age, expected
+    database, tmp_path, age, expected, databases
 ):
     context, _, _, _, compiler = setup(database, tmp_path)
-    fabric = FabricStore(tmp_path / "source-time.db")
+    fabric = FabricStore(databases(tmp_path / "source-time.db"))
     fabric.append(
         [
             fact("one", occurred_at=NOW - age - timedelta(days=1), recorded_at=NOW),
@@ -416,9 +412,9 @@ def test_promotion_activity_uses_source_time_even_right_after_reextract(
     assert bool(corrections(fabric)) == expected
 
 
-def test_future_source_time_is_capped_at_recording_time(database, tmp_path):
+def test_future_source_time_is_capped_at_recording_time(database, tmp_path, databases):
     context, _, _, _, compiler = setup(database, tmp_path)
-    fabric = FabricStore(tmp_path / "future.db")
+    fabric = FabricStore(databases(tmp_path / "future.db"))
     fabric.append(
         [
             fact(
@@ -455,11 +451,11 @@ def test_promoted_archive_boundary_ignores_reextraction_recording_time(
 
 
 def test_human_projects_only_archive_on_completion_and_new_record_unarchives(
-    database, tmp_path
+    database, tmp_path, databases
 ):
     context, _, _, _, compiler = setup(database, tmp_path)
     context.add_entry("직접 만든 프로젝트", "project")
-    fabric = FabricStore(tmp_path / "manual.db")
+    fabric = FabricStore(databases(tmp_path / "manual.db"))
     fabric.append([fact("old", tags=[AREA, "직접 만든 프로젝트"], day=90)])
     lifecycle = ProjectLifecycle(database, context, fabric)
     lifecycle.refresh(NOW)
@@ -608,10 +604,12 @@ def test_evidence_with_an_active_project_attaches_to_it_instead_of_competing(
 
 
 @pytest.mark.parametrize("areas", [[], [AREA, "시설 운영"]])
-def test_evidence_requires_exactly_one_area_tag_per_thread(database, tmp_path, areas):
+def test_evidence_requires_exactly_one_area_tag_per_thread(
+    database, tmp_path, areas, databases
+):
     context, _, _, _, compiler = setup(database, tmp_path)
     context.add_entry("시설 운영", "area")
-    fabric = FabricStore(tmp_path / "area-count.db")
+    fabric = FabricStore(databases(tmp_path / "area-count.db"))
     fabric.append([fact("one", day=1, tags=areas), fact("two")])
     lifecycle = ProjectLifecycle(database, context, fabric)
     lifecycle.apply(
@@ -681,11 +679,11 @@ def test_expired_pending_append_does_not_create_a_stale_active_project(
     assert tag_snapshot(context.snapshot()).resolve(NAME) is None
 
 
-def test_batch_promotion_is_proposal_only(database, tmp_path):
+def test_batch_promotion_is_proposal_only(database, tmp_path, databases):
     from weaver.context.proposals import LocationProposals
 
     context, fabric, _, llm, compiler = setup(database, tmp_path)
-    store = LocationProposals(tmp_path / "proposals-state")
+    store = LocationProposals(databases(tmp_path / "proposals-state"))
     compiler.location_proposals = store
     compiler.run()
     assert not [
@@ -713,9 +711,9 @@ def test_promotion_path_uses_tree_root_and_slug(database, tmp_path):
     from weaver.context.tree import expand
     from weaver.wiki.promotion import ProjectPromotion
 
-    context = ContextDictionary(tmp_path / "context", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree("집", expand("집", ["집/생활/집수리"]))
-    fabric = FabricStore(tmp_path / "fabric.sqlite3")
+    fabric = FabricStore(database)
     fabric.append(
         [
             fact("one", day=5, tags=["집/생활"]),
@@ -723,7 +721,7 @@ def test_promotion_path_uses_tree_root_and_slug(database, tmp_path):
         ]
     )
     lifecycle = ProjectLifecycle(database, context, fabric)
-    store = LocationProposals(tmp_path / "state")
+    store = LocationProposals(database)
     candidate = ProjectPromotion(
         name="욕실 #리모델링/공사",
         area="집/생활",

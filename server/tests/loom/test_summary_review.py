@@ -85,11 +85,16 @@ def package() -> ReviewPackage:
     )
 
 
-def test_approve_archives_extracts_and_learns(tmp_path: Path) -> None:
+def test_approve_archives_extracts_and_learns(tmp_path: Path, database) -> None:
     sink = FakeSink()
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     review = SummaryReview(
-        FakeLlm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        FakeLlm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     verdict = Verdict(
         schema_version=2,
@@ -110,9 +115,11 @@ def test_approve_archives_extracts_and_learns(tmp_path: Path) -> None:
     ).is_file()
 
 
-def test_approve_restarts_without_duplicate_or_new_llm_call(tmp_path: Path) -> None:
+def test_approve_restarts_without_duplicate_or_new_llm_call(
+    tmp_path: Path, database
+) -> None:
     sink = FakeSink()
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     verdict = Verdict(
         schema_version=2,
         package_id="pkg",
@@ -123,18 +130,28 @@ def test_approve_restarts_without_duplicate_or_new_llm_call(tmp_path: Path) -> N
         feedback=None,
     )
     review = SummaryReview(
-        FakeLlm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        FakeLlm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     first = review.approve(package(), "홍길돈 원문", verdict, now=NOW)
     second = SummaryReview(
-        FakeLlm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        FakeLlm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     assert second.approve(package(), "홍길돈 원문", verdict, now=NOW) == first
     assert len(sink.drafts) == 1
     assert second.state.load_package("pkg", 1) == (package(), "홍길돈 원문")
 
 
-def test_sink_failure_replays_prepared_threads(tmp_path: Path) -> None:
+def test_sink_failure_replays_prepared_threads(tmp_path: Path, database) -> None:
     class RetrySink(FakeSink):
         def __init__(self) -> None:
             super().__init__()
@@ -154,7 +171,7 @@ def test_sink_failure_replays_prepared_threads(tmp_path: Path) -> None:
     import pytest
 
     sink = RetrySink()
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     verdict = Verdict(
         schema_version=2,
         package_id="pkg",
@@ -165,24 +182,39 @@ def test_sink_failure_replays_prepared_threads(tmp_path: Path) -> None:
         feedback=None,
     )
     review = SummaryReview(
-        FakeLlm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        FakeLlm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     with pytest.raises(RuntimeError):
         review.approve(package(), "홍길돈 원문", verdict, now=NOW)
     review = SummaryReview(
-        FakeLlm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        FakeLlm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     review.approve(package(), "홍길돈 원문", verdict, now=NOW)
     assert len(sink.drafts) == 1
 
 
-def test_conflicting_verdict_and_package_are_rejected(tmp_path: Path) -> None:
+def test_conflicting_verdict_and_package_are_rejected(tmp_path: Path, database) -> None:
     import pytest
 
     sink = FakeSink()
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     review = SummaryReview(
-        FakeLlm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        FakeLlm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     verdict = Verdict(
         schema_version=2,
@@ -211,7 +243,7 @@ def test_conflicting_verdict_and_package_are_rejected(tmp_path: Path) -> None:
     assert len(sink.drafts) == 1
 
 
-def test_edit_reject_and_replay(tmp_path: Path) -> None:
+def test_edit_reject_and_replay(tmp_path: Path, database) -> None:
     class Llm(FakeLlm):
         def generate_json[T: BaseModel](
             self, task: str, system: str, user: str, schema: type[T]
@@ -223,9 +255,10 @@ def test_edit_reject_and_replay(tmp_path: Path) -> None:
     def make() -> SummaryReview:
         return SummaryReview(
             Llm(),
-            ContextDictionary(tmp_path / "state", archive=None),
+            ContextDictionary(database, archive=None),
             sink,
             tmp_path / "archive",
+            database=database,
             state_root=tmp_path / "state",
             proposals=tmp_path / "proposals",
         )
@@ -258,12 +291,12 @@ def test_edit_reject_and_replay(tmp_path: Path) -> None:
     assert len(sink.drafts) == 2 and sink.drafts[-1].kind == "거절"
 
 
-def test_fabric_lost_response_replays_same_batch(tmp_path: Path) -> None:
+def test_fabric_lost_response_replays_same_batch(tmp_path: Path, database) -> None:
     import pytest
 
     from weaver.fabric import FabricStore, ThreadQuery
 
-    store = FabricStore(tmp_path / "fabric.sqlite3")
+    store = FabricStore(database)
 
     class Lost:
         def append(self, drafts: list[ThreadDraft]) -> list[Thread]:
@@ -279,14 +312,24 @@ def test_fabric_lost_response_replays_same_batch(tmp_path: Path) -> None:
         edited_body=None,
         feedback=None,
     )
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     review = SummaryReview(
-        FakeLlm(), context, Lost(), tmp_path / "archive", state_root=tmp_path / "state"
+        FakeLlm(),
+        context,
+        Lost(),
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     with pytest.raises(RuntimeError):
         review.approve(package(), "홍길돈 원문", verdict, now=NOW)
     review = SummaryReview(
-        FakeLlm(), context, store, tmp_path / "archive", state_root=tmp_path / "state"
+        FakeLlm(),
+        context,
+        store,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     summary = review.approve(package(), "홍길돈 원문", verdict, now=NOW)
     rows = store.entries(ThreadQuery())
@@ -300,6 +343,7 @@ def test_fabric_lost_response_replays_same_batch(tmp_path: Path) -> None:
 
 def test_schedule_extraction_links_only_explicit_request_and_uses_timezone(
     tmp_path: Path,
+    database,
 ) -> None:
     import json
 
@@ -367,9 +411,10 @@ def test_schedule_extraction_links_only_explicit_request_and_uses_timezone(
     sink = FakeSink()
     review = SummaryReview(
         Llm(),
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         sink,
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
         timezone="America/New_York",
     )
@@ -394,6 +439,7 @@ def test_schedule_extraction_links_only_explicit_request_and_uses_timezone(
 
 def test_schedule_extraction_rejects_invalid_times_and_references(
     tmp_path: Path,
+    database,
 ) -> None:
     import pytest
 
@@ -430,9 +476,10 @@ def test_schedule_extraction_rejects_invalid_times_and_references(
     sink = FakeSink()
     review = SummaryReview(
         llm,
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         sink,
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
     )
     verdict = Verdict(
@@ -460,7 +507,9 @@ def test_schedule_extraction_rejects_invalid_times_and_references(
     assert sink.drafts == []
 
 
-def test_freeform_answers_and_feedback_use_one_approval_request(tmp_path: Path) -> None:
+def test_freeform_answers_and_feedback_use_one_approval_request(
+    tmp_path: Path, database
+) -> None:
     import json
 
     class RecordingLlm(FakeLlm):
@@ -477,9 +526,10 @@ def test_freeform_answers_and_feedback_use_one_approval_request(tmp_path: Path) 
     llm = RecordingLlm()
     review = SummaryReview(
         llm,
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         FakeSink(),
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
     )
     verdict = Verdict(
@@ -502,7 +552,9 @@ def test_freeform_answers_and_feedback_use_one_approval_request(tmp_path: Path) 
     assert len(payload["questions"]) == 3
 
 
-def test_edit_preserves_human_body_with_collected_answers(tmp_path: Path) -> None:
+def test_edit_preserves_human_body_with_collected_answers(
+    tmp_path: Path, database
+) -> None:
     class ExtractionLlm(FakeLlm):
         def generate_json[T: BaseModel](
             self, task: str, system: str, user: str, schema: type[T]
@@ -513,9 +565,10 @@ def test_edit_preserves_human_body_with_collected_answers(tmp_path: Path) -> Non
 
     review = SummaryReview(
         ExtractionLlm(),
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         FakeSink(),
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
     )
     verdict = Verdict(
@@ -532,7 +585,7 @@ def test_edit_preserves_human_body_with_collected_answers(tmp_path: Path) -> Non
     assert result.body == verdict.edited_body
 
 
-def test_unverified_corrections_are_dropped_not_fatal(tmp_path: Path) -> None:
+def test_unverified_corrections_are_dropped_not_fatal(tmp_path: Path, database) -> None:
     class Llm(FakeLlm):
         def generate_json[T: BaseModel](
             self, task: str, system: str, user: str, schema: type[T]
@@ -546,9 +599,14 @@ def test_unverified_corrections_are_dropped_not_fatal(tmp_path: Path) -> None:
             return fixture_response(schema, data)
 
     sink = FakeSink()
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     review = SummaryReview(
-        Llm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        Llm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     verdict = Verdict(
         schema_version=2,
@@ -581,9 +639,10 @@ def test_prepared_legacy_feedback_is_recovered_without_llm(
 
     review = SummaryReview(
         NoLlm(),
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         FakeSink(),
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
         publish_files=projection != "disabled",
     )
@@ -604,11 +663,7 @@ def test_prepared_legacy_feedback_is_recovered_without_llm(
         "diff": "diff",
         "applied_at": NOW.isoformat(),
     }
-    with review.state.connect() as db:
-        db.execute(
-            "INSERT INTO reviews VALUES (?, ?, ?, ?, 'PREPARED')",
-            ("pkg", 1, json.dumps(verdict), json.dumps(prepared)),
-        )
+    review.state.prepare_review("pkg", 1, json.dumps(verdict), json.dumps(prepared))
     if projection == "io_error":
 
         def fail(*args):
@@ -637,11 +692,12 @@ def test_prepared_legacy_feedback_is_recovered_without_llm(
         )
         == revised
     )
-    with review.state.connect() as db:
-        assert db.execute("SELECT stage FROM reviews").fetchone()[0] == "APPLIED"
+    assert review.state.review("pkg", 1).stage == "APPLIED"
 
 
-def test_schedule_change_links_only_a_real_existing_schedule(tmp_path: Path) -> None:
+def test_schedule_change_links_only_a_real_existing_schedule(
+    tmp_path: Path, database
+) -> None:
     import json
 
     from weaver.fabric import FabricStore, ThreadQuery
@@ -652,7 +708,7 @@ def test_schedule_change_links_only_a_real_existing_schedule(tmp_path: Path) -> 
         "end": None,
         "timezone": "Asia/Seoul",
     }
-    fabric = FabricStore(tmp_path / "fabric.sqlite3")
+    fabric = FabricStore(database)
     seeded = [
         ThreadDraft(
             thread_id=key,
@@ -720,9 +776,10 @@ def test_schedule_change_links_only_a_real_existing_schedule(tmp_path: Path) -> 
     llm = Llm()
     review = SummaryReview(
         llm,
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         fabric,
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
     )
     verdict = Verdict(
@@ -754,7 +811,9 @@ def test_schedule_change_links_only_a_real_existing_schedule(tmp_path: Path) -> 
     assert [s["id"] for s in llm.seen["existing_schedules"]][:1] == ["old"]
 
 
-def test_dictionary_tags_prompt_validation_and_retry(tmp_path: Path, caplog) -> None:
+def test_dictionary_tags_prompt_validation_and_retry(
+    tmp_path: Path, caplog, database
+) -> None:
     import json
     import unicodedata
 
@@ -762,9 +821,9 @@ def test_dictionary_tags_prompt_validation_and_retry(tmp_path: Path, caplog) -> 
 
     from weaver.fabric import FabricStore, ThreadQuery
 
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.add_entry("표준", "project", ("Alias",))
-    fabric = FabricStore(tmp_path / "fabric.sqlite3")
+    fabric = FabricStore(database)
     fabric.append(
         [
             ThreadDraft(
@@ -842,13 +901,23 @@ def test_dictionary_tags_prompt_validation_and_retry(tmp_path: Path, caplog) -> 
         feedback=None,
     )
     review = SummaryReview(
-        llm, context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        llm,
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     with pytest.raises(RuntimeError):
         review.approve(package(), "홍길돈 원문", verdict, now=NOW)
     context.set_kind("새사람", "organization")
     review = SummaryReview(
-        llm, context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        llm,
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     review.approve(package(), "홍길돈 원문", verdict, now=NOW)
     review.approve(package(), "홍길돈 원문", verdict, now=NOW)
@@ -862,17 +931,18 @@ def test_dictionary_tags_prompt_validation_and_retry(tmp_path: Path, caplog) -> 
 
 
 def test_apply_racing_alias_collision_never_wedges_append(
-    tmp_path: Path, monkeypatch, caplog
+    tmp_path: Path, monkeypatch, caplog, database
 ) -> None:
-    import sqlite3
+    from weaver.loom.summary_state import SummaryJournal
 
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     add = context.add_entry
     calls = []
 
     def racing_add(name, kind, aliases=(), **kwargs):
-        with sqlite3.connect(tmp_path / "state" / "summary.sqlite3") as db:
-            assert db.execute("SELECT stage FROM reviews").fetchone() == ("PREPARED",)
+        assert [r.stage for r in SummaryJournal(database).reviews("PREPARED")] == [
+            "PREPARED"
+        ]
         if not calls:
             add("개인항목", "person", ("경쟁별칭",))
         calls.append(name)
@@ -898,7 +968,12 @@ def test_apply_racing_alias_collision_never_wedges_append(
     monkeypatch.setattr(context, "add_entry", racing_add)
     sink, llm = FakeSink(), Llm()
     review = SummaryReview(
-        llm, context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        llm,
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     verdict = Verdict(
         schema_version=2,
@@ -920,9 +995,9 @@ def test_apply_racing_alias_collision_never_wedges_append(
 
 
 def test_prepare_keeps_safe_aliases_and_only_used_proposals(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, database
 ) -> None:
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.add_entry("기존", "person", ("충돌",))
     snapshot = context.snapshot
     reads = []
@@ -945,7 +1020,12 @@ def test_prepare_keeps_safe_aliases_and_only_used_proposals(
     monkeypatch.setattr(context, "snapshot", counted_snapshot)
     sink = FakeSink()
     review = SummaryReview(
-        Llm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        Llm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     verdict = Verdict(
         schema_version=2,
@@ -965,6 +1045,7 @@ def test_prepare_keeps_safe_aliases_and_only_used_proposals(
 
 def test_large_dictionary_and_tags_obey_token_budget_and_priority(
     tmp_path: Path,
+    database,
 ) -> None:
     import json
 
@@ -974,7 +1055,7 @@ def test_large_dictionary_and_tags_obey_token_budget_and_priority(
     # Both sets only need to exceed the prompt budget, so the sizes stay small.
     dictionary_size, tag_count = 120, 150
     last_entry = f"A{dictionary_size - 1:03d}"
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.sync_from_pages(
         [
             *(
@@ -1047,7 +1128,12 @@ def test_large_dictionary_and_tags_obey_token_budget_and_priority(
 
     sink = Sink()
     review = SummaryReview(
-        Llm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        Llm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     verdict = Verdict(
         schema_version=2,
@@ -1063,10 +1149,12 @@ def test_large_dictionary_and_tags_obey_token_budget_and_priority(
     assert sink.drafts[0].tags == [last_entry, "업무 운영"]
 
 
-def test_approval_rules_contact_alias_filter_and_count_warning(tmp_path, caplog):
+def test_approval_rules_contact_alias_filter_and_count_warning(
+    tmp_path, caplog, database
+):
     from weaver.loom.summary_review import ApprovalExtractor
 
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.add_entry("김철수", "person")
     context.add_entry("가상연구소", "organization")
 
@@ -1115,14 +1203,16 @@ def test_approval_rules_contact_alias_filter_and_count_warning(tmp_path, caplog)
     assert "김철수" not in caplog.text and "가상연구소" not in caplog.text
 
 
-def test_open_requests_are_active_budgeted_ranked_and_validated(tmp_path, caplog):
+def test_open_requests_are_active_budgeted_ranked_and_validated(
+    tmp_path, caplog, database
+):
     from weaver.fabric import FabricStore, ThreadQuery
     from weaver.loom.reextract import ExtractionView
     from weaver.loom.summary_review import ApprovalExtractor
 
-    context = ContextDictionary(tmp_path / "context", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.add_entry("자료", "topic")
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     base = ThreadDraft(
         thread_id="request",
         kind="요청",
@@ -1215,27 +1305,30 @@ def test_contact_metadata_survives_restart_and_legacy_spinner_fallback(
     from weaver.loom.summary_state import SummaryState, read_contact_name
     from weaver.spinner.pipeline import SpinnerResults
 
-    state = SummaryState(tmp_path, spinner=None)
+    state = SummaryState(database, tmp_path, spinner=None)
     state.save_package(package(), "합성 원문", "김철수")
     state.save_package(package(), "합성 원문")
-    assert SummaryState(tmp_path, spinner=None).contact_name("pkg", SOURCE) == "김철수"
-    with state.connect() as db:
-        db.execute("DROP TABLE contacts")
+    assert (
+        SummaryState(database, tmp_path, spinner=None).contact_name("pkg", SOURCE)
+        == "김철수"
+    )
     with database.connection() as conn:
+        # A package journaled before contacts were recorded.
+        conn.execute("DELETE FROM summary_contact")
         conn.execute(
             "INSERT INTO spinner_result (source_id, version, source)"
             " VALUES (%s, '1', %s)",
             (SOURCE, json.dumps({"hints": {"counterpart": "김영희"}})),
         )
     spinner = SpinnerResults(database)
-    assert read_contact_name(tmp_path, "pkg", SOURCE, spinner=spinner) == "김영희"
-    assert SummaryState(tmp_path, spinner=spinner).contact_name("pkg", SOURCE) == (
-        "김영희"
-    )
+    assert read_contact_name(database, "pkg", SOURCE, spinner=spinner) == "김영희"
+    assert SummaryState(database, tmp_path, spinner=spinner).contact_name(
+        "pkg", SOURCE
+    ) == ("김영희")
 
 
 @pytest.mark.parametrize("action", ["approve", "edit"])
-def test_prompt_corrections_are_approval_only(tmp_path, action):
+def test_prompt_corrections_are_approval_only(tmp_path, action, database):
     class PromptLlm(FakeLlm):
         system = ""
 
@@ -1246,9 +1339,10 @@ def test_prompt_corrections_are_approval_only(tmp_path, action):
     llm = PromptLlm()
     review = SummaryReview(
         llm,
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         FakeSink(),
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
     )
     verdict = Verdict(
@@ -1271,7 +1365,11 @@ def test_prompt_corrections_are_approval_only(tmp_path, action):
     assert "counterpart가 있으면 그 표준 이름도 반드시 tags에 포함한다" in llm.system
 
 
-def _schedule_review(tmp_path: Path, value: dict[str, object], seen: list[str]):
+def _schedule_review(
+    databases, tmp_path: Path, value: dict[str, object], seen: list[str]
+):
+    database = databases(tmp_path)
+
     class Llm(FakeLlm):
         def generate_json[T: BaseModel](
             self, task: str, system: str, user: str, schema: type[T]
@@ -1302,9 +1400,10 @@ def _schedule_review(tmp_path: Path, value: dict[str, object], seen: list[str]):
     sink = FakeSink()
     review = SummaryReview(
         Llm(),
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         sink,
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
         timezone="Asia/Seoul",
     )
@@ -1322,11 +1421,12 @@ def _schedule_review(tmp_path: Path, value: dict[str, object], seen: list[str]):
 
 
 def test_schedule_title_and_description_extracted(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, databases
 ) -> None:
     base = {"start": "2026-01-03T09:00:00", "end": None, "timezone": None}
     description = "- 담당 홍길동\n- 2층 전산실"
     sink = _schedule_review(
+        databases,
         tmp_path / "a",
         base | {"title": "서버 정기점검 방문", "description": description},
         [],
@@ -1336,6 +1436,7 @@ def test_schedule_title_and_description_extracted(
     assert sink.drafts[0].value["description"] == description
     with caplog.at_level("WARNING"):
         sink = _schedule_review(
+            databases,
             tmp_path / "b",
             base | {"title": "12월 3일 방문", "description": "  "},
             [],
@@ -1344,17 +1445,20 @@ def test_schedule_title_and_description_extracted(
     assert "title" not in sink.drafts[0].value
     assert "description" not in sink.drafts[0].value
     assert "dropped invalid schedule title" in caplog.text
-    sink = _schedule_review(tmp_path / "c", base | {"description": "가" * 1500}, [])
+    sink = _schedule_review(
+        databases, tmp_path / "c", base | {"description": "가" * 1500}, []
+    )
     assert sink.drafts[0].value is not None
     assert len(sink.drafts[0].value["description"]) == 1000
 
 
 def test_existing_non_schedule_event_thread_does_not_break_the_hint(
     tmp_path: Path,
+    database,
 ) -> None:
     from weaver.fabric import FabricStore
 
-    fabric = FabricStore(tmp_path / "fabric.sqlite3")
+    fabric = FabricStore(database)
     fabric.append(
         [
             ThreadDraft(
@@ -1409,9 +1513,10 @@ def test_existing_non_schedule_event_thread_does_not_break_the_hint(
 
     review = SummaryReview(
         Llm(),
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         fabric,
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
         timezone="Asia/Seoul",
     )
@@ -1441,7 +1546,7 @@ def _approve_verdict() -> Verdict:
     )
 
 
-def test_tree_prompt_and_fixture_validates(tmp_path: Path) -> None:
+def test_tree_prompt_and_fixture_validates(tmp_path: Path, database) -> None:
     from weaver.context.tree import expand
 
     seen: dict[str, str] = {}
@@ -1473,10 +1578,15 @@ def test_tree_prompt_and_fixture_validates(tmp_path: Path) -> None:
             )
 
     sink = FakeSink()
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     review = SummaryReview(
-        TreeLlm(), context, sink, tmp_path / "archive", state_root=tmp_path / "state"
+        TreeLlm(),
+        context,
+        sink,
+        tmp_path / "archive",
+        database=database,
+        state_root=tmp_path / "state",
     )
     verdict = Verdict(
         schema_version=2,
@@ -1494,7 +1604,9 @@ def test_tree_prompt_and_fixture_validates(tmp_path: Path) -> None:
     assert sink.drafts[0].tags == ["회사/infra/network/router"]
 
 
-def test_unknown_path_falls_back_and_proposes_once_after_apply(tmp_path: Path) -> None:
+def test_unknown_path_falls_back_and_proposes_once_after_apply(
+    tmp_path: Path, database
+) -> None:
     from weaver.context.proposals import LocationProposals
     from weaver.context.tree import expand
 
@@ -1535,14 +1647,15 @@ def test_unknown_path_falls_back_and_proposes_once_after_apply(tmp_path: Path) -
             return super().append(threads)
 
     sink = FailingOnce()
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
-    store = LocationProposals(tmp_path / "state")
+    store = LocationProposals(database)
     review = SummaryReview(
         UnknownPathLlm(),
         context,
         sink,
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
         location_proposals=store,
     )
@@ -1568,6 +1681,7 @@ def test_unknown_path_falls_back_and_proposes_once_after_apply(tmp_path: Path) -
         context,
         sink,
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
         location_proposals=store,
     )
@@ -1577,6 +1691,7 @@ def test_unknown_path_falls_back_and_proposes_once_after_apply(tmp_path: Path) -
 
 def test_failing_location_proposal_does_not_skip_dictionary_learning(
     tmp_path: Path,
+    database,
 ) -> None:
     from weaver.context.proposals import LocationProposals
     from weaver.context.tree import expand
@@ -1594,15 +1709,16 @@ def test_failing_location_proposal_does_not_skip_dictionary_learning(
             raise OSError("proposals unavailable")
 
     sink = FakeSink()
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     review = SummaryReview(
         UnknownPathLlm(),
         context,
         sink,
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
-        location_proposals=BrokenProposals(tmp_path / "state"),
+        location_proposals=BrokenProposals(database),
     )
     verdict = _approve_verdict()
     review.approve(package(), "홍길돈 원문", verdict, now=NOW)
@@ -1610,7 +1726,9 @@ def test_failing_location_proposal_does_not_skip_dictionary_learning(
     assert [c.name for c in context.candidates("홍길돈")] == ["홍길동"]
 
 
-def test_five_threads_from_one_source_yield_five_drafts(tmp_path: Path) -> None:
+def test_five_threads_from_one_source_yield_five_drafts(
+    tmp_path: Path, database
+) -> None:
     kinds = ["요청", "요청", "기록", "기록", "결정"]
 
     class Llm(FakeLlm):
@@ -1643,9 +1761,10 @@ def test_five_threads_from_one_source_yield_five_drafts(tmp_path: Path) -> None:
     sink = FakeSink()
     review = SummaryReview(
         Llm(),
-        ContextDictionary(tmp_path / "state", archive=None),
+        ContextDictionary(database, archive=None),
         sink,
         tmp_path / "archive",
+        database=database,
         state_root=tmp_path / "state",
     )
     review.approve(package(), "원문", _approve_verdict(), now=NOW)

@@ -67,13 +67,13 @@ def setup(tmp_path, database):
         "# 운영\n\n원문",
         None,
     )
-    fabric = FabricStore(tmp_path / "fabric.sqlite3")
+    fabric = FabricStore(database)
     client = Client()
 
     def no_summary(_):
         raise LookupError("no source summary for a direct edit")
 
-    context = ContextDictionary(tmp_path / "state", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.add_entry("점검", "topic")
     compiler = BatchCompiler(
         store,
@@ -269,7 +269,7 @@ def test_document_compiler_keeps_wiki_edit_progress_working(database, tmp_path):
     from weaver.wiki.documents import DocumentCompiler
 
     clock, store, fabric, client, _, journal, _ = setup(tmp_path, database)
-    context = ContextDictionary(tmp_path / "doc-context", archive=None)
+    context = ContextDictionary(database, archive=None)
     names = ["회사", "회사/infra", "회사/infra/network", "회사/infra/network/router"]
     context.sync_tree("회사", [TreeNode(n, node_kind(n)) for n in names])
     at = datetime(2026, 11, 20, 3, tzinfo=UTC)

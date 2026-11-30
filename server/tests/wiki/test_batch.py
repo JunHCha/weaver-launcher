@@ -94,13 +94,13 @@ def setup(database, tmp_path):
     store = WikiStore(
         database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     fabric.append([draft("one", ["네트워크", "TODO"]), draft("two", ["도구", "확인"])])
     llm = Llm()
     compiler = BatchCompiler(
         store,
         fabric,
-        ContextDictionary(tmp_path / "context", archive=None),
+        ContextDictionary(database, archive=None),
         llm,
         database,
         lambda _: Summary("승인된 통화", "요약 전문과 제약 조건"),
@@ -257,14 +257,14 @@ def test_validation_reason_is_specific_and_redacted(database, tmp_path, caplog):
     assert "private secret" not in reason + caplog.text
 
 
-def test_job_compiles_and_updates_digest_in_one_call(database, tmp_path):
+def test_job_compiles_and_updates_digest_in_one_call(database, tmp_path, databases):
     from zoneinfo import ZoneInfo
 
     from weaver.runtime.wiki import WikiJob
 
     store, fabric, llm, _ = setup(database, tmp_path)
     # Use a fresh Fabric with exactly one Thread for the call-count regression.
-    fabric = FabricStore(tmp_path / "one-thread.db")
+    fabric = FabricStore(databases(tmp_path / "one-thread.db"))
     fabric.append([draft("one", ["네트워크"])])
 
     def one_page(result):
@@ -276,7 +276,7 @@ def test_job_compiles_and_updates_digest_in_one_call(database, tmp_path):
     job = WikiJob(
         store,
         fabric,
-        ContextDictionary(tmp_path / "job-context", archive=None),
+        ContextDictionary(databases(tmp_path / "job-context"), archive=None),
         llm,
         database,
         ZoneInfo("UTC"),
@@ -287,7 +287,7 @@ def test_job_compiles_and_updates_digest_in_one_call(database, tmp_path):
     assert store.read("Digest/2026/11/2026-11-01.md")
 
 
-def make_job(database, tmp_path, store, fabric, llm):
+def make_job(database, databases, tmp_path, store, fabric, llm):
     from zoneinfo import ZoneInfo
 
     from weaver.runtime.wiki import WikiJob
@@ -295,7 +295,7 @@ def make_job(database, tmp_path, store, fabric, llm):
     return WikiJob(
         store,
         fabric,
-        ContextDictionary(tmp_path / "job-context", archive=None),
+        ContextDictionary(databases(tmp_path / "job-context"), archive=None),
         llm,
         database,
         ZoneInfo("UTC"),
@@ -303,7 +303,9 @@ def make_job(database, tmp_path, store, fabric, llm):
     )
 
 
-def test_invalid_digest_sentence_does_not_discard_pages(database, tmp_path, caplog):
+def test_invalid_digest_sentence_does_not_discard_pages(
+    database, tmp_path, caplog, databases
+):
     store, fabric, llm, _ = setup(database, tmp_path)
 
     def invalid(result):
@@ -313,7 +315,7 @@ def test_invalid_digest_sentence_does_not_discard_pages(database, tmp_path, capl
         return result
 
     llm.transform = invalid
-    make_job(database, tmp_path, store, fabric, llm).run()
+    make_job(database, databases, tmp_path, store, fabric, llm).run()
     assert store.read("pages/네트워크 운영.md")
     body = store.read("Digest/2026/11/2026-11-01.md")[1]
     assert "요약" in body and "secret" not in body
@@ -321,14 +323,14 @@ def test_invalid_digest_sentence_does_not_discard_pages(database, tmp_path, capl
     assert "digest sentence rejected" in caplog.text
 
 
-def test_missing_digest_reappears_with_next_batch(database, tmp_path):
+def test_missing_digest_reappears_with_next_batch(database, tmp_path, databases):
     store, fabric, llm, _ = setup(database, tmp_path)
     path = "Digest/2026/11/2026-11-01.md"
     llm.transform = lambda result: (
         result
         | {"digests": [entry for entry in result["digests"] if entry["path"] != path]}
     )
-    job = make_job(database, tmp_path, store, fabric, llm)
+    job = make_job(database, databases, tmp_path, store, fabric, llm)
     job.run()
     assert not (store.root / path).exists()
     job.run()
@@ -346,12 +348,14 @@ def test_missing_digest_reappears_with_next_batch(database, tmp_path):
     assert len(llm.calls) == 2
 
 
-def test_readonly_digest_edit_is_restored_without_blocking_pages(database, tmp_path):
+def test_readonly_digest_edit_is_restored_without_blocking_pages(
+    database, tmp_path, databases
+):
     import os
     import time
 
     store, fabric, llm, _ = setup(database, tmp_path)
-    job = make_job(database, tmp_path, store, fabric, llm)
+    job = make_job(database, databases, tmp_path, store, fabric, llm)
     job.run()
     path = "Digest/2026/11/2026-11-01.md"
     for target in store.root.rglob("*.md"):
@@ -374,10 +378,10 @@ def test_readonly_digest_edit_is_restored_without_blocking_pages(database, tmp_p
 
 
 def test_batch_cache_reused_with_digest_after_interrupted_page_write(
-    database, tmp_path, monkeypatch
+    database, tmp_path, monkeypatch, databases
 ):
     store, fabric, llm, _ = setup(database, tmp_path)
-    job = make_job(database, tmp_path, store, fabric, llm)
+    job = make_job(database, databases, tmp_path, store, fabric, llm)
     original = store.write
 
     def blocked(path, *args, **kwargs):
@@ -395,10 +399,10 @@ def test_batch_cache_reused_with_digest_after_interrupted_page_write(
 
 
 def test_batch_cache_survives_failure_after_digest_writes(
-    database, tmp_path, monkeypatch
+    database, tmp_path, monkeypatch, databases
 ):
     store, fabric, llm, _ = setup(database, tmp_path)
-    job = make_job(database, tmp_path, store, fabric, llm)
+    job = make_job(database, databases, tmp_path, store, fabric, llm)
     original = job.compiler._sync_pages
 
     def blocked():
@@ -500,9 +504,9 @@ def test_area_derived_from_tree_path(database, tmp_path):
     store = WikiStore(
         database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     fabric.append([draft("one", ["회사/infra/network/router"])])
-    context = ContextDictionary(tmp_path / "context", archive=None)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     llm = Llm()
     llm.transform = lambda data: (
@@ -532,8 +536,8 @@ def test_tree_subject_topic_is_a_promotion_grouping_key(database, tmp_path):
     store = WikiStore(
         database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context", archive=None)
+    fabric = FabricStore(database)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     tag = ["회사/infra/network/router"]
     fabric.append([draft("a", tag), draft("b", tag)])

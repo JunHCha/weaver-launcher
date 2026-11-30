@@ -1,5 +1,7 @@
 """Tag and dictionary edits: web rules, client-ID idempotency, lost responses."""
 
+import pytest
+
 from weaver.context import ContextDictionary
 from weaver.fabric import ThreadQuery
 from weaver.mobile.edits import EditService, MobileTagEdit
@@ -11,7 +13,7 @@ DICT = "/mobile/v1/edits/dictionary"
 
 
 def seed(h):
-    dictionary = ContextDictionary(h.config.state_root, archive=None)
+    dictionary = ContextDictionary(h.database, archive=None)
     dictionary.add_entry("Alpha", "project", ("A",))
     dictionary.add_entry("Beta", "person")
     dictionary.add_entry("Gamma", "person")
@@ -97,11 +99,7 @@ def test_new_tags_need_a_kind_and_are_registered_as_human_entries(databases, tmp
     assert (missing.status_code, missing.json()["code"]) == (422, "kind_required")
     ok = edit(h, headers, "client-edit-0002", add=["Delta"], kinds={"Delta": "topic"})
     assert ok.status_code == 200
-    entry = (
-        ContextDictionary.open_readonly(h.config.state_root / "context.sqlite3")
-        .snapshot()
-        .resolve("Delta")
-    )
+    entry = ContextDictionary(h.database, archive=None).snapshot().resolve("Delta")
     assert entry.kind == "topic" and entry.human_edited
 
 
@@ -207,9 +205,7 @@ def test_tag_edit_endpoint_validation(databases, tmp_path):
 
 
 def snapshot(h):
-    return ContextDictionary.open_readonly(
-        h.config.state_root / "context.sqlite3"
-    ).snapshot()
+    return ContextDictionary(h.database, archive=None).snapshot()
 
 
 def test_dictionary_rename_alias_kind_and_merge(databases, tmp_path):
@@ -281,7 +277,7 @@ def test_edit_service_is_serialized_for_concurrent_duplicate_requests(
 
     h = Harness(databases, tmp_path)
     seed(h)
-    service = EditService(h.config, h.store)
+    service = EditService(h.database, h.store)
     results = []
 
     def run():
@@ -297,3 +293,26 @@ def test_edit_service_is_serialized_for_concurrent_duplicate_requests(
     for t in threads:
         t.join()
     assert len(set(results)) == 1 and len(corrections(h)) == 1
+
+
+def test_a_busy_store_answers_503_and_the_same_edit_succeeds_later(databases, tmp_path):
+    from weaver.db.database import Database
+    from weaver.db.store import lock
+    from weaver.mobile.errors import ApiError
+
+    h = Harness(databases, tmp_path)
+    seed(h)
+    h.pair("edit")
+    edit_request = MobileTagEdit(
+        client_id="client-busy-0001", thread_ids=["record"], add=["Beta"]
+    )
+    with Database(h.database.url, lock_timeout=0.2) as impatient:
+        service = EditService(impatient, h.store)
+        with h.database.uow() as other_writer:
+            lock(other_writer.conn, "fabric")
+            with pytest.raises(ApiError) as busy:
+                service.tags(h.device.device_id, edit_request)
+        assert busy.value.status == 503
+        assert busy.value.body() == {"code": "dictionary_busy", "retryable": True}
+        operation, _ = service.tags(h.device.device_id, edit_request)
+    assert operation.status == "applied" and len(corrections(h)) == 1

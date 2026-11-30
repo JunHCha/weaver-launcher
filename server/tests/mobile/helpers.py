@@ -55,34 +55,34 @@ class FakeWhois:
 class Decisions:
     """The decision journal behind Courier, backed by the real review table."""
 
-    def __init__(self, summary: SummaryState) -> None:
-        self.summary = summary
+    def __init__(self, summary: SummaryState, database: Any) -> None:
+        self.summary, self.database = summary, database
         self.applied: list[Verdict] = []
         self.fail: Exception | None = None
 
     def is_applied(self, package_id: str, rev: int) -> bool:
-        with self.summary.connect() as db:
-            row = db.execute(
-                "SELECT stage FROM reviews WHERE id=? AND revision=?",
-                (package_id, rev),
-            ).fetchone()
-        return row is not None and row[0] == "APPLIED"
+        record = self.summary.review(package_id, rev)
+        return record is not None and record.stage == "APPLIED"
 
     def apply(self, verdict: Verdict) -> None:
         if self.fail is not None:
             raise self.fail
         self.applied.append(verdict)
-        with self.summary.connect() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,?)",
-                (
-                    verdict.package_id,
-                    verdict.revision,
-                    verdict.model_dump_json(),
-                    "{}",
-                    "APPLIED",
-                ),
-            )
+        record_review(self.database, verdict.package_id, verdict.revision, verdict)
+
+
+def record_review(
+    database: Any, package_id: str, revision: int, verdict: Any, stage="APPLIED"
+) -> None:
+    """A decision as the review journal records it (whatever delivered it)."""
+    raw = verdict if isinstance(verdict, str) else verdict.model_dump_json()
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+            " VALUES (%s, %s, %s, '{}', %s) ON CONFLICT (id, revision)"
+            " DO UPDATE SET verdict=excluded.verdict, stage=excluded.stage",
+            (package_id, revision, raw, stage),
+        )
 
 
 def write_config(root: Path, mobile: str = "") -> ServerConfig:
@@ -113,8 +113,8 @@ class Harness:
         self.whois = FakeWhois()
         self.store = MobileStore(self.database)
         self.archive = ArchiveStore.from_config(self.database, self.config)
-        self.summary = SummaryState(self.config.state_root, spinner=None)
-        self.fabric = FabricStore.from_config(self.config)
+        self.summary = SummaryState(self.database, self.config.state_root, spinner=None)
+        self.fabric = FabricStore(self.database)
         self.outbox = ActionOutbox(self.database)
         self.actions = ActionCourier(
             self.config.sync_root,
@@ -124,7 +124,7 @@ class Harness:
         )
         self.reviews = ReviewService(self.summary, self.store)
         self.alerts = AlertDelivery(self.config, self.database)
-        self.decisions = Decisions(self.summary)
+        self.decisions = Decisions(self.summary, self.database)
         self.clock = [1000.0]
         self.ingest = VerdictIngest(
             self.reviews,

@@ -19,16 +19,13 @@ from weaver.context.proposals import (
 )
 from weaver.context.tree import UNCLASSIFIED, root_of
 from weaver.courier.atomic import write_json_atomic
+from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import ThreadQuery
 from weaver.llm.policy import ScopedClient
 from weaver.llm.types import LlmClient
 from weaver.loom.projection import ReviewProjection
 from weaver.loom.schedules import schedule_title, valid_title
-from weaver.loom.summary_state import (
-    SpinnerSources,
-    SummaryState,
-    read_source_reference,
-)
+from weaver.loom.summary_state import SpinnerSources, SummaryState
 from weaver.loom.tagging import (
     FACT_RULES,
     MAX_NEW_ENTRIES,
@@ -696,6 +693,7 @@ class SummaryReview(ApprovalExtractor):
         sink: ThreadSink,
         archive: Path,
         *,
+        database: Database | UnitOfWork,
         state_root: Path,
         proposals: Path | None = None,
         publish_files: bool = True,
@@ -711,7 +709,7 @@ class SummaryReview(ApprovalExtractor):
         self.location_proposals = location_proposals
         self.context: ContextDictionary = context
         self.archive = archive
-        self.state = SummaryState(state_root, spinner=spinner)
+        self.state = SummaryState(database, state_root, spinner=spinner)
         self.proposals = proposals or state_root / "proposals"
         self.projection = ReviewProjection(self.proposals, enabled=publish_files)
 
@@ -756,18 +754,17 @@ class SummaryReview(ApprovalExtractor):
             )
         if len(verdict.answers) > len(package.questions):
             raise ValueError("too many answers")
+        # Each step below commits on its own and is idempotent: a crash at any
+        # point leaves a PREPARED review that a later apply replays to the same
+        # result (recorded Thread IDs, existing-entry no-ops, upserts).
         with self.state.lock():
             self.state.save_package(package, script)
-            with self.state.connect() as db:
-                row = db.execute(
-                    "SELECT verdict, prepared, stage FROM reviews WHERE id=? AND revision=?",
-                    (package.package_id, package.revision),
-                ).fetchone()
-            if row is not None:
-                if json.loads(row[0]) != verdict.model_dump(mode="json"):
+            record = self.state.review(package.package_id, package.revision)
+            if record is not None:
+                if json.loads(record.verdict) != verdict.model_dump(mode="json"):
                     raise ValueError("conflicting verdict")
-                prepared = Prepared.model_validate_json(row[1])
-                if row[2] == "APPLIED":
+                prepared = Prepared.model_validate_json(record.prepared)
+                if record.stage == "APPLIED":
                     return prepared.summary or prepared.package
             else:
                 timestamp = now or datetime.now(UTC)
@@ -775,16 +772,12 @@ class SummaryReview(ApprovalExtractor):
                     package, script, verdict, timestamp, replaces
                 )
                 prepared.applied_at = timestamp
-                with self.state.connect() as db:
-                    db.execute(
-                        "INSERT INTO reviews VALUES (?, ?, ?, ?, 'PREPARED')",
-                        (
-                            package.package_id,
-                            package.revision,
-                            verdict.model_dump_json(),
-                            prepared.model_dump_json(),
-                        ),
-                    )
+                self.state.prepare_review(
+                    package.package_id,
+                    package.revision,
+                    verdict.model_dump_json(),
+                    prepared.model_dump_json(),
+                )
             if prepared.summary is not None:
                 target = (
                     self.archive
@@ -831,27 +824,18 @@ class SummaryReview(ApprovalExtractor):
                     logger.exception("location proposal write failed; continuing")
             if prepared.package is not None:
                 self.state.save_package(prepared.package, script)
-            with self.state.connect() as db:
-                db.execute(
-                    "UPDATE reviews SET stage='APPLIED' WHERE id=? AND revision=?",
-                    (package.package_id, package.revision),
+            finished = (
+                package.model_copy(
+                    update={
+                        "stage": "반영",
+                        "stage_times": package.stage_times
+                        | {"반영": prepared.applied_at or datetime.now(UTC)},
+                    }
                 )
-                if self.projection.enabled:
-                    finished = package.model_copy(
-                        update={
-                            "stage": "반영",
-                            "stage_times": package.stage_times
-                            | {"반영": prepared.applied_at or datetime.now(UTC)},
-                        }
-                    )
-                    db.execute(
-                        "INSERT OR REPLACE INTO pending_projections VALUES (?, ?, ?)",
-                        (
-                            package.package_id,
-                            package.revision,
-                            finished.model_dump_json(),
-                        ),
-                    )
+                if self.projection.enabled
+                else None
+            )
+            self.state.finish_review(package.package_id, package.revision, finished)
         # Recover takes the journal lock itself; shared I/O must follow its release.
         self.projection.recover(self.state)
         return prepared.summary or prepared.package
@@ -896,9 +880,7 @@ class SummaryReview(ApprovalExtractor):
         self.contact_name = self.state.contact_name(
             package.package_id, package.source_id
         )
-        reference = read_source_reference(
-            self.state.path.parent, package, spinner=self.state.spinner
-        )
+        reference = self.state.source_reference(package)
         self.source_occurred_at = reference.occurred_at
         self.source_time_is_fallback = reference.is_fallback
         return self._prepare(package, script, verdict, timestamp, replaces)

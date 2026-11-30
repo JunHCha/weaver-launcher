@@ -1,5 +1,7 @@
 """Backlog scope, lineage rules and wiring of the central LLM policy (ADR-046)."""
 
+import json
+
 import pytest
 
 from weaver.archive import ArchiveIndex
@@ -333,10 +335,10 @@ def test_reextract_survives_broken_wiki_metadata(database, tmp_path, monkeypatch
     from .loom.test_reextract import SOURCE, FakeLlm, seed
 
     state = tmp_path / "state"
-    ContextDictionary(state, archive=None)
+    ContextDictionary(database, archive=None)
     wiki = tmp_path / "wiki"
     wiki.mkdir()
-    seed(state)
+    seed(database, state)
 
     def explode(*args, **kwargs):
         raise OSError("broken wiki")
@@ -378,7 +380,7 @@ def make_vault(database, tmp_path, *, webex):
     source = ArchiveStore.from_config(database, config).put(
         m, outbox_file(config.courier.outbox, m, body)
     )
-    ContextDictionary(config.state_root, archive=ArchiveIndex(database)).add_entry(
+    ContextDictionary(database, archive=ArchiveIndex(database)).add_entry(
         "합성 프로젝트", "project"
     )
     if webex:
@@ -386,8 +388,8 @@ def make_vault(database, tmp_path, *, webex):
     return config, source.source_id, configured_policy(config, database)
 
 
-@pytest.fixture(params=[False, True], ids=["live", "snapshot"])
-def fabric_policy(database, tmp_path, request):
+@pytest.fixture
+def fabric_policy(database, tmp_path):
     from weaver.fabric import FabricStore
     from weaver.llm.policy_archive import configured_policy
 
@@ -395,7 +397,7 @@ def fabric_policy(database, tmp_path, request):
 
     config, source_id, _ = make_vault(database, tmp_path, webex=True)
     other = archive_webex(database, config, 2, "SPACE_OPEN")
-    fabric = FabricStore.from_config(config)
+    fabric = FabricStore(database)
     fabric.append(
         [
             draft("one", source_id=source_id),
@@ -408,7 +410,7 @@ def fabric_policy(database, tmp_path, request):
         fabric,
         source_id,
         other,
-        configured_policy(config, database, snapshot=request.param),
+        configured_policy(config, database),
     )
 
 
@@ -458,7 +460,7 @@ def test_webex_in_archive_blocks_unknown_lineage_but_not_known_open_input(
     config, source_id, policy = make_vault(database, tmp_path, webex=True)
     from weaver.context import ContextDictionary
 
-    ContextDictionary(config.state_root, archive=ArchiveIndex(database)).add_entry(
+    ContextDictionary(database, archive=ArchiveIndex(database)).add_entry(
         "After Webex", "topic"
     )
     with provenance_scope([source_id], shared=True, requester=source_id):
@@ -475,7 +477,7 @@ def test_dictionary_created_before_first_webex_does_not_block_first_summary(
     from weaver.llm.policy_archive import configured_policy
 
     config = load_config(write_config(tmp_path), environ={})
-    ContextDictionary(config.state_root, archive=ArchiveIndex(database)).add_entry(
+    ContextDictionary(database, archive=ArchiveIndex(database)).add_entry(
         "Earlier", "topic"
     )
     source = archive_webex(database, config, 0, "OPEN")
@@ -483,9 +485,8 @@ def test_dictionary_created_before_first_webex_does_not_block_first_summary(
         assert configured_policy(config, database).prepare("s", "u").user == "u"
 
 
-@pytest.mark.parametrize("snapshot", [False, True])
 def test_dictionary_sources_are_checked_even_with_existing_approved_context(
-    database, tmp_path, snapshot
+    database, tmp_path
 ):
     from weaver.context import ContextDictionary
     from weaver.fabric import FabricStore
@@ -496,12 +497,10 @@ def test_dictionary_sources_are_checked_even_with_existing_approved_context(
     config = load_config(write_config(tmp_path), environ={})
     open_id = archive_webex(database, config, 0, "OPEN")
     closed_id = archive_webex(database, config, 1, "PRIVATE")
-    FabricStore(config.state_root / "fabric.sqlite3").append(
-        [draft("open", source_id=open_id)]
-    )
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    FabricStore(database).append([draft("open", source_id=open_id)])
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     dictionary.add_entry("Private-derived", "topic", source_ids=(closed_id,))
-    policy = configured_policy(config, database, snapshot=snapshot)
+    policy = configured_policy(config, database)
     policy.excluded_space_ids = frozenset({"PRIVATE"})
     assert closed_id in policy.shared_sources()
     with provenance_scope([open_id], shared=True), pytest.raises(PolicyBlocked):
@@ -517,7 +516,7 @@ def test_dictionary_known_open_source_allows_first_summary_and_unknown_stays_clo
 
     config = load_config(write_config(tmp_path), environ={})
     source = archive_webex(database, config, 0, "OPEN")
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     dictionary.add_entry("Known", "topic", source_ids=(source,))
     with provenance_scope([source], shared=True):
         assert configured_policy(config, database).prepare("s", "u").user == "u"
@@ -535,7 +534,7 @@ def test_dictionary_write_time_flag_survives_clock_rollback_and_receipt_removal(
     from weaver.llm.policy_archive import configured_policy
 
     config = load_config(write_config(tmp_path), environ={})
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     dictionary.add_entry("Earlier", "topic")
     dictionary.add_entry(
         "Earlier unknown wiki", "topic", source_ids=(UNKNOWN_WIKI_SOURCE,)
@@ -558,19 +557,15 @@ def test_dictionary_write_time_flag_survives_clock_rollback_and_receipt_removal(
         configured_policy(config, database).prepare("s", "u")
 
 
-def test_dictionary_legacy_migration_uses_archive_presence(database, tmp_path):
-    import sqlite3
-
+def test_dictionary_entry_without_recorded_origins_is_unknown(database):
     from weaver.context import ContextDictionary
 
-    config = load_config(write_config(tmp_path), environ={})
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
-    dictionary.add_entry("Legacy", "topic")
-    with sqlite3.connect(config.state_root / "context.sqlite3") as db:
-        db.execute("DROP TABLE entry_origins")
-    archive_webex(database, config, 0, "OPEN")
-    migrated = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
-    assert migrated.policy_origins()[1]
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
+    dictionary.add_entry("Imported", "topic", source_ids=(HUMAN_DICTIONARY_SOURCE,))
+    assert not dictionary.policy_origins()[1]
+    with database.connection() as conn:
+        conn.execute("DELETE FROM context_entry_origin")
+    assert dictionary.policy_origins()[1]
 
 
 def test_web_human_edits_after_webex_do_not_close_first_webex_summary(
@@ -589,34 +584,34 @@ def test_web_human_edits_after_webex_do_not_close_first_webex_summary(
 
     config, _, _ = make_vault(database, tmp_path, webex=True)
     add_alias(
-        config,
+        database,
         AliasEdit(entry="합성 프로젝트", alias="human alias"),
         archive=ArchiveIndex(database),
     )
     remove_alias(
-        config,
+        database,
         AliasEdit(entry="합성 프로젝트", alias="human alias"),
         archive=ArchiveIndex(database),
     )
     edit_entry(
-        config,
+        database,
         EntryEdit(entry="합성 프로젝트", name="사람 이름"),
         archive=ArchiveIndex(database),
     )
     edit_entry(
-        config,
+        database,
         EntryEdit(entry="사람 이름", kind="topic"),
         archive=ArchiveIndex(database),
     )
-    ContextDictionary(config.state_root, archive=ArchiveIndex(database)).add_entry(
+    ContextDictionary(database, archive=ArchiveIndex(database)).add_entry(
         "병합 대상", "topic", source_ids=(HUMAN_DICTIONARY_SOURCE,)
     )
     merge(
-        config,
+        database,
         MergeEdit(entry="사람 이름", target="병합 대상"),
         archive=ArchiveIndex(database),
     )
-    dictionary = ContextDictionary(config.state_root, archive=None)
+    dictionary = ContextDictionary(database, archive=None)
     ids, unknown = dictionary.policy_origins()
     assert HUMAN_DICTIONARY_SOURCE in ids and not unknown
     fresh = archive_webex(database, config, 5, "SPACE_OPEN")
@@ -632,18 +627,18 @@ def test_automatic_unknown_write_after_webex_stays_closed_with_human_edit(
 
     config, _, _ = make_vault(database, tmp_path, webex=True)
     add_alias(
-        config,
+        database,
         AliasEdit(entry="합성 프로젝트", alias="human alias"),
         archive=ArchiveIndex(database),
     )
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     dictionary.add_entry("Auto unknown", "topic", human_edited=False)
     assert dictionary.policy_origins()[1]
     with provenance_scope([], shared=True), pytest.raises(PolicyBlocked):
         configured_policy(config, database).prepare("s", "u")
     # A later human edit cannot launder an already unknown entry.
     add_alias(
-        config,
+        database,
         AliasEdit(entry="Auto unknown", alias="typed alias"),
         archive=ArchiveIndex(database),
     )
@@ -658,10 +653,10 @@ def test_human_edit_mixed_with_excluded_webex_space_stays_closed(database, tmp_p
     extra = '[shepherds.webex]\nexclude_space_ids = ["SPACE_PRIVATE"]\n'
     config = load_config(write_config(tmp_path, extra), environ={})
     private = archive_webex(database, config, 0, "SPACE_PRIVATE")
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     dictionary.add_entry("Private derived", "topic", source_ids=(private,))
     add_alias(
-        config,
+        database,
         AliasEdit(entry="Private derived", alias="typed alias"),
         archive=ArchiveIndex(database),
     )
@@ -680,20 +675,20 @@ def test_non_webex_promotion_and_reextract_alias_do_not_poison_first_webex_summa
     from weaver.context import ContextDictionary
     from weaver.fabric import FabricStore, ThreadQuery
     from weaver.llm.policy_archive import configured_policy
-    from weaver.loom.reextract import NameChange, SourcePlan, _apply
+    from weaver.loom.reextract import NameChange, ReextractJournal, SourcePlan, _apply
     from weaver.loom.tagging import NewEntry
     from weaver.wiki.promotion import ProjectLifecycle
 
     from .wiki.test_promotion import AREA, NAME, NOW, fact, proposal
 
     config, origin, _ = make_vault(database, tmp_path, webex=False)
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     dictionary.add_entry(AREA, "area", source_ids=(origin,))
     dictionary.add_entry(
         "Before rename", "topic", human_edited=False, source_ids=(origin,)
     )
     archive_webex(database, config, 1, "OPEN")
-    fabric = FabricStore.from_config(config)
+    fabric = FabricStore(database)
     fabric.append([fact("one", day=5, source_id=origin), fact("two", source_id=origin)])
     lifecycle = ProjectLifecycle(database, dictionary, fabric)
     lifecycle.apply(
@@ -701,7 +696,8 @@ def test_non_webex_promotion_and_reextract_alias_do_not_poison_first_webex_summa
     )
     assert dictionary.resolve(NAME).promoted
     _apply(
-        config.state_root,
+        database,
+        ReextractJournal(database),
         fabric,
         SourcePlan(
             source_id=origin,
@@ -726,7 +722,7 @@ def test_compiler_dictionary_pages_include_page_and_section_sources(database, tm
     from .wiki.test_compiler import FakeLLM
 
     config, origin, _ = make_vault(database, tmp_path, webex=True)
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     store = WikiStore(database, config.vault_root, config.state_root / "wiki")
     store.write("pages/Known.md", {"kind": "topic"}, "# Known", None)
     store.write_metadata(
@@ -735,7 +731,7 @@ def test_compiler_dictionary_pages_include_page_and_section_sources(database, tm
     )
     compiler = Compiler(
         store,
-        FabricStore.from_config(config),
+        FabricStore(database),
         dictionary,
         FakeLLM(),
         database,
@@ -751,7 +747,7 @@ def _private_vault(database, tmp_path):
     extra = '[shepherds.webex]\nexclude_space_ids = ["SPACE_PRIVATE"]\n'
     config = load_config(write_config(tmp_path, extra), environ={})
     private = archive_webex(database, config, 0, "SPACE_PRIVATE")
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     return config, private, dictionary
 
 
@@ -776,7 +772,9 @@ def test_merge_keeps_excluded_webex_origin_from_either_side(
         if dirty_is_source
         else ("Clean human", "Private derived")
     )
-    merge(config, MergeEdit(entry=entry, target=target), archive=ArchiveIndex(database))
+    merge(
+        database, MergeEdit(entry=entry, target=target), archive=ArchiveIndex(database)
+    )
     ids, _ = dictionary.policy_origins()
     assert {private, HUMAN_DICTIONARY_SOURCE} <= ids
     _assert_blocked(database, config)
@@ -789,7 +787,7 @@ def test_merge_keeps_unknown_flag_from_either_side(
     from weaver.web.editing import MergeEdit, merge
 
     config, _, _ = make_vault(database, tmp_path, webex=True)
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     dictionary.add_entry("Auto unknown", "topic", human_edited=False)
     dictionary.add_entry("Clean human", "topic", source_ids=(HUMAN_DICTIONARY_SOURCE,))
     entry, target = (
@@ -797,7 +795,9 @@ def test_merge_keeps_unknown_flag_from_either_side(
         if unknown_is_source
         else ("Clean human", "Auto unknown")
     )
-    merge(config, MergeEdit(entry=entry, target=target), archive=ArchiveIndex(database))
+    merge(
+        database, MergeEdit(entry=entry, target=target), archive=ArchiveIndex(database)
+    )
     assert dictionary.policy_origins()[1]
     _assert_blocked(database, config)
 
@@ -808,7 +808,7 @@ def test_rename_keeps_excluded_webex_origin(database, tmp_path):
     config, private, dictionary = _private_vault(database, tmp_path)
     dictionary.add_entry("Private derived", "topic", source_ids=(private,))
     edit_entry(
-        config,
+        database,
         EntryEdit(entry="Private derived", name="Renamed"),
         archive=ArchiveIndex(database),
     )
@@ -818,7 +818,7 @@ def test_rename_keeps_excluded_webex_origin(database, tmp_path):
 
 def test_automatic_paths_cannot_claim_the_human_source(database, tmp_path):
     config, _, _ = make_vault(database, tmp_path, webex=False)
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     human = (HUMAN_DICTIONARY_SOURCE,)
     with pytest.raises(ValueError):
         dictionary.add_entry("X", "topic", human_edited=False, source_ids=human)
@@ -832,9 +832,43 @@ def test_automatic_paths_cannot_claim_the_human_source(database, tmp_path):
 
 def test_existing_entry_source_attach_does_not_add_human(database, tmp_path):
     config, _, _ = make_vault(database, tmp_path, webex=False)
-    dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
+    dictionary = ContextDictionary(database, archive=ArchiveIndex(database))
     dictionary.add_entry(
         "합성 프로젝트", "project", source_ids=(HUMAN_DICTIONARY_SOURCE, "src-1")
     )
     ids, _ = dictionary.policy_origins()
     assert "src-1" in ids and HUMAN_DICTIONARY_SOURCE not in ids
+
+
+def stored_review(database, package_json, action):
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO summary_package (id, revision, package, script)"
+            " VALUES ('pkg_old', 1, %s, '')",
+            (package_json,),
+        )
+        conn.execute(
+            "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+            " VALUES ('pkg_old', 1, %s, '{}', 'APPLIED')",
+            (json.dumps({"action": action}),),
+        )
+
+
+def test_a_damaged_rejected_package_does_not_block_the_policy(database, tmp_path):
+    from weaver.llm.policy_archive import configured_policy
+
+    config, source_id, _ = make_vault(database, tmp_path, webex=False)
+    stored_review(database, '{"schema_version": 0}', "reject")
+    policy = configured_policy(config, database)
+    policy.shared_sources()
+    with provenance_scope([source_id], shared=True):
+        assert policy.prepare("s", "u").user == "u"
+
+
+def test_a_damaged_approved_package_fails_closed(database, tmp_path):
+    from weaver.llm.policy_archive import configured_policy
+
+    config, source_id, _ = make_vault(database, tmp_path, webex=False)
+    stored_review(database, '{"schema_version": 0}', "approve")
+    with provenance_scope([source_id], shared=True), pytest.raises(PolicyBlocked):
+        configured_policy(config, database).prepare("s", "u")

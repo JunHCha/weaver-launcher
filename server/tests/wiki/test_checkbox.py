@@ -19,7 +19,7 @@ ZONE = ZoneInfo("Asia/Seoul")
 
 
 def build(database, tmp_path, settle=0.0):
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     wiki = WikiStore(
         database,
         tmp_path / "vault",

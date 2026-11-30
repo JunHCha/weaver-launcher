@@ -126,17 +126,18 @@ def build_runtime(
         gate = LlmGate(lambda: llm_status(config.llm, env))
     client = GatedLlm(real, gate)
     archive = ArchiveStore.from_config(database, config)
-    context = ContextDictionary(config.state_root, archive=archive)
-    fabric = FabricStore.from_config(config)
+    context = ContextDictionary(database, archive=archive)
+    fabric = FabricStore(database)
     webex = WebexProvenanceStore(database)
     spinner_results = SpinnerResults(database)
     summaries = SummaryLookup(config.archive_root / "summaries", archive, webex)
-    location_proposals = LocationProposals(config.state_root)
+    location_proposals = LocationProposals(database)
     review = SummaryReview(
         client,
         context,
         fabric,
         summaries.archive,
+        database=database,
         state_root=config.state_root,
         proposals=config.courier.proposals,
         publish_files=config.mobile.transport_for("review") == "files",
@@ -172,6 +173,7 @@ def build_runtime(
         client,
         context,
         config.courier.proposals,
+        database=database,
         state_root=config.state_root,
         publish_files=config.mobile.transport_for("review") == "files",
     )

@@ -1,8 +1,5 @@
 """Human-generated lineage over temporary stores, without user data or models."""
 
-import sqlite3
-from contextlib import closing
-
 import psycopg
 import pytest
 
@@ -40,7 +37,7 @@ def wiki_observation(database, config, fabric):
     compiler = Compiler(
         store,
         fabric,
-        ContextDictionary(config.state_root, archive=ArchiveIndex(database)),
+        ContextDictionary(database, archive=ArchiveIndex(database)),
         Fake(),
         database,
         lambda _: Summary("합성 요약", "합성 본문"),
@@ -59,7 +56,7 @@ def mobile_request(database, config, fabric, source_id):
     )[0]
     store = MobileStore(database)
     device, _ = store.create_device("synthetic", "node", frozenset({"edit"}))
-    RequestEditService(config, store).apply(
+    RequestEditService(database, store).apply(
         device.device_id,
         "complete",
         RequestEdit(
@@ -79,7 +76,7 @@ def mobile_request(database, config, fabric, source_id):
 @pytest.fixture(params=["wiki", "mobile"])
 def human_source(database, tmp_path, request):
     config, source_id, _ = make_vault(database, tmp_path, webex=False)
-    fabric = FabricStore.from_config(config)
+    fabric = FabricStore(database)
     row = (
         wiki_observation(database, config, fabric)
         if request.param == "wiki"
@@ -89,15 +86,12 @@ def human_source(database, tmp_path, request):
     return config, fabric, row.source_id
 
 
-@pytest.mark.parametrize("snapshot", [False, True])
 @pytest.mark.parametrize("webex", [False, True])
-def test_human_synthetic_lineage_uses_unknown_wiki_rule(
-    database, human_source, snapshot, webex
-):
+def test_human_synthetic_lineage_uses_unknown_wiki_rule(database, human_source, webex):
     config, _, source_id = human_source
     if webex:
         archive_webex(database, config, 1, "SPACE_OPEN")
-    policy = configured_policy(config, database, snapshot=snapshot)
+    policy = configured_policy(config, database)
     ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     assert source_id in policy.shared_sources()
@@ -171,24 +165,20 @@ def test_blocked_human_lineage_records_only_archived_requester(database, human_s
     assert [sid for sid, _ in ledger.policy_backlog()] == [requester]
 
 
-@pytest.mark.parametrize("snapshot", [False, True])
-def test_normalization_reads_each_id_set_once(
-    database, tmp_path, monkeypatch, snapshot
-):
+def test_normalization_reads_each_id_set_once(database, tmp_path, monkeypatch):
     config, _, _ = make_vault(database, tmp_path, webex=False)
     ids = frozenset(f"src_{i:026d}" for i in range(40))
-    FabricStore.from_config(config).append(
+    FabricStore(database).append(
         [draft(f"wiki:{i}", source_id=sid) for i, sid in enumerate(sorted(ids))]
     )
-    statements = []
-    connect = sqlite3.connect
+    fabric_reads = []
+    payloads = FabricStore.payloads
 
-    def traced(*args, **kwargs):
-        db = connect(*args, **kwargs)
-        db.set_trace_callback(statements.append)
-        return db
+    def read_fabric(store):
+        fabric_reads.append(1)
+        return payloads(store)
 
-    monkeypatch.setattr(sqlite3, "connect", traced)
+    monkeypatch.setattr(FabricStore, "payloads", read_fabric)
     archive_reads = []
     source_ids = ArchiveIndex.source_ids
 
@@ -197,22 +187,20 @@ def test_normalization_reads_each_id_set_once(
         return source_ids(index)
 
     monkeypatch.setattr(ArchiveIndex, "source_ids", counted)
-    policy = configured_policy(config, database, snapshot=snapshot)
+    policy = configured_policy(config, database)
     for _ in range(2):
-        statements.clear()
+        fabric_reads.clear()
         archive_reads.clear()
         policy.check(Provenance(ids, requester=min(ids)))
-        assert sum("FROM threads" in sql for sql in statements) == 1
+        assert len(fabric_reads) == 1
         assert len(archive_reads) == 1
 
 
-@pytest.mark.parametrize("snapshot", [False, True])
 @pytest.mark.parametrize("fault", ["archive_open", "archive_read", "fabric_open"])
 def test_normalization_database_fault_is_transient(
-    database, human_source, monkeypatch, snapshot, fault
+    database, human_source, monkeypatch, fault
 ):
     config, fabric, source_id = human_source
-    connect = sqlite3.connect
     if fault == "archive_read":
         with database.connection() as conn:
             conn.execute("ALTER TABLE archive_source RENAME TO unavailable_sources")
@@ -224,13 +212,11 @@ def test_normalization_database_fault_is_transient(
         monkeypatch.setattr(ArchiveIndex, "_read", unavailable)
     else:
 
-        def fail_open(path, *args, **kwargs):
-            if str(path).startswith(fabric.path.resolve().as_uri()):
-                raise sqlite3.OperationalError("synthetic private DB error")
-            return connect(path, *args, **kwargs)
+        def fail_open(*args, **kwargs):
+            raise psycopg.OperationalError("synthetic private DB error")
 
-        monkeypatch.setattr(sqlite3, "connect", fail_open)
-    policy = configured_policy(config, database, snapshot=snapshot)
+        monkeypatch.setattr(FabricStore, "payloads", fail_open)
+    policy = configured_policy(config, database)
     ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     with pytest.raises(PolicyBlocked, match="^policy_blocked$"):
@@ -257,41 +243,22 @@ def test_normalization_database_fault_is_transient(
     policy.check(Provenance(frozenset({source_id}), requester=source_id))
 
 
-@pytest.mark.parametrize("snapshot", [False, True])
 @pytest.mark.parametrize(
     "payload", ["not json", '{"source_id":"other","actor":"human"}']
 )
-def test_unrelated_corrupt_fabric_payload_fails_closed(
-    database, human_source, snapshot, payload
-):
+def test_unrelated_corrupt_fabric_payload_fails_closed(database, human_source, payload):
     config, fabric, source_id = human_source
     # FabricStore creates the real format; inject corruption only in this
     # temporary DB to exercise the reader's failure path.
-    with closing(sqlite3.connect(fabric.path)) as db:
-        db.execute(
-            "INSERT INTO threads(thread_id, payload) VALUES (?, ?)",
-            ("corrupt", payload),
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO fabric_thread (seq, thread_id, payload)"
+            " SELECT max(seq) + 1, 'corrupt', %s FROM fabric_thread",
+            (payload,),
         )
-        db.commit()
-    policy = configured_policy(config, database, snapshot=snapshot)
+    policy = configured_policy(config, database)
     ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     with pytest.raises(PolicyBlocked, match="^policy_blocked$"):
         policy.check(Provenance(frozenset({source_id}), requester=source_id))
     assert ledger.policy_backlog() == []
-
-
-def test_snapshot_normalization_rejects_active_fabric_wal(human_source, database):
-    config, fabric, source_id = human_source
-    path = fabric.path
-    policy = configured_policy(config, database, snapshot=True)
-    ledger = Ledger(database)
-    policy.backlog = LedgerBacklog(ledger)
-    with closing(sqlite3.connect(path)) as writer:
-        writer.execute("PRAGMA journal_mode=WAL")
-        writer.execute("CREATE TABLE snapshot_guard (value TEXT)")
-        writer.commit()
-        with pytest.raises(PolicyBlocked, match="^policy_blocked$"):
-            policy.check(Provenance(frozenset({source_id}), requester=source_id))
-        assert ledger.policy_backlog() == []
-    policy.check(Provenance(frozenset({source_id}), requester=source_id))

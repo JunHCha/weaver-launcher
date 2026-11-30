@@ -1,10 +1,8 @@
 """Authenticated loopback edits using the existing transactional stores."""
 
 import secrets
-import sqlite3
 import unicodedata
-from collections.abc import Callable, Coroutine, Iterator
-from contextlib import closing, contextmanager, nullcontext
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -15,16 +13,15 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
-from weaver.config import ServerConfig
 from weaver.context import (
     ContextDictionary,
     DictionarySnapshot,
     EntryAlreadyExists,
     WebexPresence,
 )
+from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.llm.policy import HUMAN_DICTIONARY_SOURCE
-from weaver.runtime.loop import AlreadyRunning, InstanceLock
 from weaver.schema import TagCorrection, Thread, ThreadDraft
 
 from .presentation import presentation
@@ -120,46 +117,18 @@ class MergeEdit(Input):
     kind: TagKind | None = None
 
 
-@contextmanager
-def writable_dictionary(
-    config: ServerConfig, archive: WebexPresence | None
-) -> Iterator[ContextDictionary]:
-    path = config.state_root / "context.sqlite3"
-    version = None
-    if path.is_file():
-        with closing(
-            sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.1)
-        ) as db:
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-    # Hold the instance lock across a v1 upgrade, so a v1 daemon cannot start
-    # between the version check and migration. v2 edits use SQLite transactions.
-    lock = (
-        InstanceLock(config.state_root / "weaver.lock")
-        if version == 1
-        else nullcontext()
-    )
-    try:
-        with lock:
-            yield ContextDictionary(config.state_root, archive=archive)
-    except AlreadyRunning:
-        raise HTTPException(
-            503,
-            "이전 사전을 사용하는 데몬이 실행 중입니다. 데몬을 종료한 뒤 다시 시도하세요.",
-            headers={"Retry-After": "1"},
-        ) from None
+def dictionary_snapshot(database: Database | UnitOfWork) -> DictionarySnapshot:
+    return ContextDictionary(database, archive=None).snapshot()
 
 
-def dictionary_snapshot(config: ServerConfig) -> DictionarySnapshot:
-    path = config.state_root / "context.sqlite3"
-    return (
-        ContextDictionary.open_readonly(path).snapshot()
-        if path.is_file()
-        else DictionarySnapshot([])
-    )
+def canonical_threads(
+    database: Database | UnitOfWork, rows: list[Thread]
+) -> list[Thread]:
+    return canonicalize(dictionary_snapshot(database), rows)
 
 
-def canonical_threads(config: ServerConfig, rows: list[Thread]) -> list[Thread]:
-    dictionary = dictionary_snapshot(config)
+def canonicalize(dictionary: DictionarySnapshot, rows: list[Thread]) -> list[Thread]:
+    """Rows with tags and counterparts resolved to canonical dictionary names."""
     return [
         t.model_copy(
             update={
@@ -181,7 +150,7 @@ def canonical_threads(config: ServerConfig, rows: list[Thread]) -> list[Thread]:
 
 
 def apply_tags(
-    config: ServerConfig,
+    database: Database | UnitOfWork,
     ids: list[str],
     edit: TagEdit,
     *,
@@ -197,8 +166,9 @@ def apply_tags(
     skipped: list[dict[str, str]] = []
     if any(not name.strip() for name in edit.add + edit.remove):
         raise EditRejected(422, "empty_tag", "태그 이름은 비어 있을 수 없습니다.")
+    fabric = FabricStore(database)
 
-    def build(rows: list[Thread], marked: set[str]) -> list[ThreadDraft]:
+    def targets_in(rows: list[Thread]) -> list[Thread]:
         by_id = {row.thread_id: row for row in rows}
         targets = []
         for id_ in dict.fromkeys(ids):
@@ -214,52 +184,59 @@ def apply_tags(
                     f"이력 Thread의 태그는 편집할 수 없습니다: {id_}",
                 )
             targets.append(target)
-        snapshot = dictionary_snapshot(config)
+        return targets
 
-        def resolve(name: str) -> str:
-            entry = snapshot.resolve(name)
-            return entry.name if entry else unicodedata.normalize("NFC", name)
+    # Validate and create missing dictionary entries before Fabric's write
+    # transaction: ``build`` runs under its lock and calls no other store.
+    targets = targets_in(fabric.entries(ThreadQuery(include_executions=True)))
+    snapshot = dictionary_snapshot(database)
 
-        if set(map(resolve, edit.add)) & set(map(resolve, edit.remove)):
+    def resolve(name: str) -> str:
+        entry = snapshot.resolve(name)
+        return entry.name if entry else unicodedata.normalize("NFC", name)
+
+    if set(map(resolve, edit.add)) & set(map(resolve, edit.remove)):
+        raise EditRejected(
+            422,
+            "tag_add_remove_conflict",
+            "같은 태그를 동시에 추가하고 삭제할 수 없습니다.",
+        )
+    needed = {
+        name
+        for name in edit.add
+        if any(
+            resolve(name) not in {resolve(tag) for tag in target.tags}
+            for target in targets
+        )
+    }
+    for name in edit.add:
+        existing = snapshot.resolve(name)
+        if name in edit.kinds and existing:
             raise EditRejected(
                 422,
-                "tag_add_remove_conflict",
-                "같은 태그를 동시에 추가하고 삭제할 수 없습니다.",
+                "entry_exists",
+                f"이미 등록된 항목: {existing.name} ({existing.kind}) — 사전을 새로 불러오세요.",
             )
-        needed = {
-            name
-            for name in edit.add
-            if any(
-                resolve(name) not in {resolve(tag) for tag in target.tags}
-                for target in targets
+        if name in needed and existing is None and name not in edit.kinds:
+            raise EditRejected(
+                422, "kind_required", f"새 태그에는 종류가 필요합니다: {name}"
             )
-        }
-        for name in edit.add:
-            existing = snapshot.resolve(name)
-            if name in edit.kinds and existing:
-                raise EditRejected(
-                    422,
-                    "entry_exists",
-                    f"이미 등록된 항목: {existing.name} ({existing.kind}) — 사전을 새로 불러오세요.",
-                )
-            if name in needed and existing is None and name not in edit.kinds:
-                raise EditRejected(
-                    422, "kind_required", f"새 태그에는 종류가 필요합니다: {name}"
-                )
-        missing = [name for name in needed if snapshot.resolve(name) is None]
-        if missing:
-            with writable_dictionary(config, archive) as dictionary:
-                for name in missing:
-                    dictionary.add_entry(
-                        name,
-                        edit.kinds[name],
-                        human_edited=True,
-                        require_new=True,
-                        source_ids=HUMAN_EDIT,
-                    )
-        snapshot = dictionary_snapshot(config)
+    missing = [name for name in needed if snapshot.resolve(name) is None]
+    if missing:
+        dictionary = ContextDictionary(database, archive=archive)
+        for name in missing:
+            dictionary.add_entry(
+                name,
+                edit.kinds[name],
+                human_edited=True,
+                require_new=True,
+                source_ids=HUMAN_EDIT,
+            )
+    snapshot = dictionary_snapshot(database)
+
+    def build(rows: list[Thread], marked: set[str]) -> list[ThreadDraft]:
         drafts = []
-        for target in targets:
+        for target in targets_in(rows):
             effective = {resolve(tag) for tag in target.tags}
             additions = list(
                 dict.fromkeys(
@@ -301,7 +278,7 @@ def apply_tags(
             )
         return drafts
 
-    corrections = FabricStore.from_config(config).web_edit(build)
+    corrections = fabric.web_edit(build)
     return {
         "corrections": corrections,
         "changed": len(corrections),
@@ -311,9 +288,12 @@ def apply_tags(
 
 
 def edit_entry(
-    config: ServerConfig, edit: EntryEdit, *, archive: WebexPresence | None
+    database: Database | UnitOfWork,
+    edit: EntryEdit,
+    *,
+    archive: WebexPresence | None,
 ) -> dict[str, str]:
-    entry = dictionary_snapshot(config).resolve(edit.entry)
+    entry = dictionary_snapshot(database).resolve(edit.entry)
     if entry is None:
         raise EditRejected(404, "entry_not_found", "사전 항목을 찾을 수 없습니다.")
     # Keep each request to one public, atomic dictionary transaction.
@@ -321,64 +301,66 @@ def edit_entry(
         raise EditRejected(
             422, "one_change_required", "이름 또는 종류 중 하나만 변경하세요."
         )
-    with writable_dictionary(config, archive) as dictionary:
-        if edit.name is not None:
-            entry = dictionary.rename(edit.entry, edit.name, source_ids=HUMAN_EDIT)
-        elif edit.kind is not None:
-            entry = dictionary.set_kind(edit.entry, edit.kind, source_ids=HUMAN_EDIT)
+    dictionary = ContextDictionary(database, archive=archive)
+    if edit.name is not None:
+        entry = dictionary.rename(edit.entry, edit.name, source_ids=HUMAN_EDIT)
+    elif edit.kind is not None:
+        entry = dictionary.set_kind(edit.entry, edit.kind, source_ids=HUMAN_EDIT)
     return {"name": entry.name}
 
 
 def add_alias(
-    config: ServerConfig, edit: AliasEdit, *, archive: WebexPresence | None
+    database: Database | UnitOfWork,
+    edit: AliasEdit,
+    *,
+    archive: WebexPresence | None,
 ) -> dict[str, str]:
-    with writable_dictionary(config, archive) as dictionary:
-        return {
-            "name": dictionary.add_alias(
-                edit.entry, edit.alias, source_ids=HUMAN_EDIT
-            ).name
-        }
+    dictionary = ContextDictionary(database, archive=archive)
+    return {
+        "name": dictionary.add_alias(edit.entry, edit.alias, source_ids=HUMAN_EDIT).name
+    }
 
 
 def remove_alias(
-    config: ServerConfig, edit: AliasEdit, *, archive: WebexPresence | None
+    database: Database | UnitOfWork,
+    edit: AliasEdit,
+    *,
+    archive: WebexPresence | None,
 ) -> dict[str, str]:
-    with writable_dictionary(config, archive) as dictionary:
-        return {
-            "name": dictionary.remove_alias(
-                edit.entry, edit.alias, source_ids=HUMAN_EDIT
-            ).name
-        }
+    dictionary = ContextDictionary(database, archive=archive)
+    return {
+        "name": dictionary.remove_alias(
+            edit.entry, edit.alias, source_ids=HUMAN_EDIT
+        ).name
+    }
 
 
 def merge(
-    config: ServerConfig, edit: MergeEdit, *, archive: WebexPresence | None
+    database: Database | UnitOfWork,
+    edit: MergeEdit,
+    *,
+    archive: WebexPresence | None,
 ) -> dict[str, str]:
-    with writable_dictionary(config, archive) as dictionary:
-        snapshot = dictionary.snapshot()
-        source, target = snapshot.resolve(edit.entry), snapshot.resolve(edit.target)
-        if source and target and source.kind != target.kind and edit.kind is None:
-            raise EditRejected(
-                422,
-                "kind_choice_required",
-                "종류가 다른 항목은 합친 뒤의 종류를 직접 선택하세요.",
-            )
-        return {
-            "name": dictionary.merge(
-                edit.entry, edit.target, kind=edit.kind, source_ids=HUMAN_EDIT
-            ).name
-        }
+    dictionary = ContextDictionary(database, archive=archive)
+    snapshot = dictionary.snapshot()
+    source, target = snapshot.resolve(edit.entry), snapshot.resolve(edit.target)
+    if source and target and source.kind != target.kind and edit.kind is None:
+        raise EditRejected(
+            422,
+            "kind_choice_required",
+            "종류가 다른 항목은 합친 뒤의 종류를 직접 선택하세요.",
+        )
+    return {
+        "name": dictionary.merge(
+            edit.entry, edit.target, kind=edit.kind, source_ids=HUMAN_EDIT
+        ).name
+    }
 
 
-def dictionary_entries(config: ServerConfig) -> list[dict[str, object]]:
+def dictionary_entries(database: Database | UnitOfWork) -> list[dict[str, object]]:
     """Dictionary entries with usage counts, shared by the web and phone APIs."""
-    dictionary = dictionary_snapshot(config)
-    path = config.state_root / "fabric.sqlite3"
-    rows = (
-        FabricStore.open_readonly(path).entries(ThreadQuery(include_executions=True))
-        if path.is_file()
-        else []
-    )
+    dictionary = dictionary_snapshot(database)
+    rows = FabricStore(database).entries(ThreadQuery(include_executions=True))
     retracted = {t.retracts for t in rows if t.retracts}
     counts: dict[str, int] = {}
     latest: dict[str, datetime] = {}
@@ -410,7 +392,7 @@ def dictionary_entries(config: ServerConfig) -> list[dict[str, object]]:
     ]
 
 
-def editing_router(config: ServerConfig, archive: WebexPresence) -> APIRouter:
+def editing_router(database: Database, archive: WebexPresence) -> APIRouter:
     router = APIRouter(route_class=EditRoute)
     token = secrets.token_urlsafe(32)
 
@@ -471,26 +453,24 @@ def editing_router(config: ServerConfig, archive: WebexPresence) -> APIRouter:
 
     @router.get("/api/dictionary")
     def entries() -> list[dict[str, object]]:
-        return dictionary_entries(config)
+        return dictionary_entries(database)
 
     @router.post("/api/threads/tags/batch", dependencies=writes)
     def batch_tags(edit: BatchTagEdit) -> dict[str, object]:
-        return apply_tags(config, edit.thread_ids, edit, archive=archive)
+        return apply_tags(database, edit.thread_ids, edit, archive=archive)
 
     @router.post("/api/threads/{thread_id}/tags", dependencies=writes)
     def edit_tags(thread_id: str, edit: TagEdit) -> Thread:
-        result = apply_tags(config, [thread_id], edit, archive=archive)
+        result = apply_tags(database, [thread_id], edit, archive=archive)
         corrections = result["corrections"]
         assert isinstance(corrections, list)
         if corrections:
             correction = corrections[0]
             assert isinstance(correction, Thread)
             return correction
-        rows = FabricStore.from_config(config).entries(
-            ThreadQuery(include_executions=True)
-        )
+        rows = FabricStore(database).entries(ThreadQuery(include_executions=True))
         return canonical_threads(
-            config, [next(t for t in rows if t.thread_id == thread_id)]
+            database, [next(t for t in rows if t.thread_id == thread_id)]
         )[0]
 
     @router.post("/api/corrections/{thread_id}/undo", dependencies=writes)
@@ -529,40 +509,34 @@ def editing_router(config: ServerConfig, archive: WebexPresence) -> APIRouter:
                 )
             ]
 
-        result = FabricStore.from_config(config).web_edit(build)
+        result = FabricStore(database).web_edit(build)
         if previous:
             return previous
         return result[0]
 
     @router.get("/api/dictionary/dismissed")
     def dismissed() -> list[tuple[str, str]]:
-        path = config.state_root / "context.sqlite3"
-        return (
-            ContextDictionary.open_readonly(path).dismissed_pairs()
-            if path.is_file()
-            else []
-        )
+        return ContextDictionary(database, archive=None).dismissed_pairs()
 
     @router.post("/api/dictionary/dismissed", dependencies=writes)
     def dismiss(edit: DismissPair) -> dict[str, bool]:
-        with writable_dictionary(config, archive) as dictionary:
-            dictionary.dismiss_pair(edit.a, edit.b)
+        ContextDictionary(database, archive=archive).dismiss_pair(edit.a, edit.b)
         return {"dismissed": True}
 
     @router.patch("/api/dictionary", dependencies=writes)
     def patch_entry(edit: EntryEdit) -> dict[str, str]:
-        return edit_entry(config, edit, archive=archive)
+        return edit_entry(database, edit, archive=archive)
 
     @router.post("/api/dictionary/aliases", dependencies=writes)
     def post_alias(edit: AliasEdit) -> dict[str, str]:
-        return add_alias(config, edit, archive=archive)
+        return add_alias(database, edit, archive=archive)
 
     @router.delete("/api/dictionary/aliases", dependencies=writes)
     def delete_alias(edit: AliasEdit) -> dict[str, str]:
-        return remove_alias(config, edit, archive=archive)
+        return remove_alias(database, edit, archive=archive)
 
     @router.post("/api/dictionary/merge", dependencies=writes)
     def post_merge(edit: MergeEdit) -> dict[str, str]:
-        return merge(config, edit, archive=archive)
+        return merge(database, edit, archive=archive)
 
     return router

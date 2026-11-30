@@ -6,8 +6,6 @@ archive index lives in ``archive_root``). When that file still exists but
 starting would create a fresh server identity, empty LLM caps and alert
 history, or an archive whose bodies no index names. The import command records
 the row with ``mark_imported`` in the same transaction that copies the area.
-
-Later bundles add their areas to ``LEGACY_FILES``.
 """
 
 from collections.abc import Mapping
@@ -17,9 +15,10 @@ from pathlib import Path
 from weaver.db.conn import Conn
 
 # Rebuilt rather than imported (ADR-054), so their old files never block a
-# start: runtime.sqlite3 (runtime ledger), pipeline.sqlite3 (progress) and
+# start: runtime.sqlite3 (runtime ledger), pipeline.sqlite3 (progress),
 # wiki-queries.sqlite3 (the query pages' bookmark; the pages are regenerated
-# from Fabric on the next run).
+# from Fabric on the next run) and reextract.sqlite3 (re-extraction plans are
+# made again from the current state).
 LEGACY_FILES: Mapping[str, str] = {
     "llm": "llm.sqlite3",
     "alert": "alerts.sqlite3",
@@ -34,6 +33,10 @@ LEGACY_FILES: Mapping[str, str] = {
     "wiki_feedback": "wiki-feedback.sqlite3",
     "wiki_checkbox": "wiki-checkbox.sqlite3",
     "reference": "reference.sqlite3",
+    "fabric": "fabric.sqlite3",
+    "context": "context.sqlite3",
+    "proposals": "proposals.sqlite3",
+    "summary": "summary.sqlite3",
 }
 # Areas whose old file is under ``archive_root`` instead.
 ARCHIVE_LEGACY_FILES: Mapping[str, str] = {

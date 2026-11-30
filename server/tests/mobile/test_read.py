@@ -23,7 +23,7 @@ def at(day: str, hour: int = 9) -> datetime:
 
 
 def seed(h: Harness, deadline: str = "2026-11-10") -> None:
-    dictionary = ContextDictionary(h.config.state_root, archive=None)
+    dictionary = ContextDictionary(h.database, archive=None)
     dictionary.add_entry("이서준", "person", ("서준",))
     dictionary.add_entry("한지우", "person")
     dictionary.add_entry("협력사 A", "organization")
@@ -167,7 +167,10 @@ def test_fact_history_split_matches_the_web(databases, tmp_path):
 def test_open_requests_follow_resolve_and_retraction_rules(databases, tmp_path):
     h = Harness(databases, tmp_path)
     seed(h)
-    rows = {t.thread_id: t for t in ReadModel(h.config).threads(None, 100).items}
+    rows = {
+        t.thread_id: t
+        for t in ReadModel(h.config, database=h.database).threads(None, 100).items
+    }
     assert rows["t1"].open is True and rows["t2"].open is False  # d1 resolves t2
     h.fabric.append(
         [
@@ -181,7 +184,10 @@ def test_open_requests_follow_resolve_and_retraction_rules(databases, tmp_path):
             )
         ]
     )
-    rows = {t.thread_id: t for t in ReadModel(h.config).threads(None, 100).items}
+    rows = {
+        t.thread_id: t
+        for t in ReadModel(h.config, database=h.database).threads(None, 100).items
+    }
     assert rows["t2"].open is True  # the retracted resolve no longer closes it
     assert rows["t3"].open is False  # not a request
 
@@ -242,7 +248,7 @@ def test_threads_are_paged_by_seq_with_a_resumable_cursor(databases, tmp_path):
 def test_now_view_overdue_today_and_recent_in_the_configured_zone(databases, tmp_path):
     h = Harness(databases, tmp_path)
     seed(h)
-    view = ReadModel(h.config).now(at("12", 8))
+    view = ReadModel(h.config, database=h.database).now(at("12", 8))
     assert view.today == "2026-11-12"
     assert [e.thread.thread_id for e in view.overdue] == ["t1"]  # due 11-10, still open
     today = [(e.thread.thread_id, e.due_kind) for e in view.due_today]
@@ -251,14 +257,18 @@ def test_now_view_overdue_today_and_recent_in_the_configured_zone(databases, tmp
     assert "t3" in recent and "t4" not in recent and "t1" not in recent
     assert all(e.thread.presentation == "fact" for e in view.recent)
     assert "t5" not in recent  # retracted facts never show up
-    later = ReadModel(h.config).now(at("13"))
+    later = ReadModel(h.config, database=h.database).now(at("13"))
     assert [e.thread.thread_id for e in later.overdue] == ["t1"]
     assert later.due_today == []
     # Just before midnight Seoul is still the 12th even though UTC is the 12th too.
-    edge = ReadModel(h.config).now(datetime(2026, 11, 12, 14, 59, tzinfo=UTC))
+    edge = ReadModel(h.config, database=h.database).now(
+        datetime(2026, 11, 12, 14, 59, tzinfo=UTC)
+    )
     assert edge.today == "2026-11-12"
     assert (
-        ReadModel(h.config).now(datetime(2026, 11, 12, 15, 1, tzinfo=UTC)).today
+        ReadModel(h.config, database=h.database)
+        .now(datetime(2026, 11, 12, 15, 1, tzinfo=UTC))
+        .today
         == "2026-11-13"
     )
 
@@ -276,7 +286,7 @@ def test_now_recent_sorts_by_occurrence_then_seq_without_changing_filters(
             thread("unseen-old", occurred_at=at("05"), recorded_at=at("18")),
         ]
     )
-    model = ReadModel(h.config)
+    model = ReadModel(h.config, database=h.database)
     initial = model.now(at("20"))
     assert [e.thread.thread_id for e in initial.recent] == ["tie", "newer", "late"]
     unseen = model.now(at("20"), after_seq=1, fabric_epoch=initial.fabric_epoch)
@@ -303,7 +313,7 @@ def test_now_recent_orders_and_filters_across_the_seoul_date_boundary(
             thread("edge-out", occurred_at=utc(1, 0), recorded_at=utc(18, 14, 59)),
         ]
     )
-    view = ReadModel(h.config).now(utc(20, 10))
+    view = ReadModel(h.config, database=h.database).now(utc(20, 10))
     assert view.today == "2026-11-20"
     assert [e.thread.thread_id for e in view.recent] == [
         "after-midnight",
@@ -452,7 +462,7 @@ def test_read_proposals_lists_pending(databases, tmp_path):
     headers = h.pair("read")
     empty = h.client.get(f"{READ}/proposals", headers=headers)
     assert empty.status_code == 200 and empty.json()["items"] == []
-    store = LocationProposals(h.config.state_root)
+    store = LocationProposals(h.database)
     store.propose(
         kind="location",
         reason="unknown_path",

@@ -319,7 +319,7 @@ def _page(row: Mapping[str, Any]) -> PageRow:
 
 
 class WikiPages(Store):
-    """Page baselines, identities and human edit delivery (was wiki.sqlite3).
+    """Page baselines, identities and human edit delivery (``wiki_page*``, ``wiki_*_edit``).
 
     Git commits and vault writes happen outside these transactions; callers
     commit to git first and record the result here, as they did before.

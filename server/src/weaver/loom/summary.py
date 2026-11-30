@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from weaver.context import ContextDictionary
+from weaver.db.database import Database, UnitOfWork
 from weaver.llm.policy import ScopedClient
 from weaver.llm.types import LlmClient
 from weaver.loom.projection import ReviewProjection
@@ -73,6 +74,7 @@ class SummaryDrafts:
         context: ContextDictionary,
         proposals: Path,
         *,
+        database: Database | UnitOfWork,
         state_root: Path,
         revision_threshold: int = REVISION_THRESHOLD,
         publish_files: bool = True,
@@ -85,7 +87,7 @@ class SummaryDrafts:
         self.proposals = proposals
         self.projection = ReviewProjection(proposals, enabled=publish_files)
         # Drafts never read the legacy contact/source-time fallback.
-        self.state = SummaryState(state_root, spinner=None)
+        self.state = SummaryState(database, state_root, spinner=None)
 
     def create(
         self,

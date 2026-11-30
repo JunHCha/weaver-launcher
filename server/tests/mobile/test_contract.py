@@ -3,10 +3,10 @@ snapshot reuse, owner takeover and idempotent retries after 5xx."""
 
 import re
 
-from fastapi import HTTPException
 from typer.testing import CliRunner
 
 from weaver.app import cli
+from weaver.db.store import StoreBusy
 from weaver.fabric import ThreadQuery
 from weaver.mobile import edits as edits_module
 from weaver.mobile import read as read_module
@@ -205,10 +205,10 @@ def test_thread_pages_reuse_one_snapshot_until_the_data_changes(
     seed_read(h)
     headers = h.pair("read")
     calls = []
-    real = read_module.canonical_threads
+    real = read_module.canonicalize
     monkeypatch.setattr(
         read_module,
-        "canonical_threads",
+        "canonicalize",
         lambda *a, **k: calls.append(1) or real(*a, **k),
     )
     cursor, pages = None, 0
@@ -238,13 +238,13 @@ def test_now_reads_the_snapshot_once(databases, tmp_path, monkeypatch):
     h = Harness(databases, tmp_path)
     seed_read(h)
     calls = []
-    real = read_module.canonical_threads
+    real = read_module.canonicalize
     monkeypatch.setattr(
         read_module,
-        "canonical_threads",
+        "canonicalize",
         lambda *a, **k: calls.append(1) or real(*a, **k),
     )
-    read_module.ReadModel(h.config).now(at("12", 8))
+    read_module.ReadModel(h.config, database=h.database).now(at("12", 8))
     assert len(calls) == 1
 
 
@@ -417,7 +417,7 @@ def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
         done = real(*args, **kwargs)  # Fabric rows are written...
         if not attempts:
             attempts.append(1)
-            raise HTTPException(503, "busy")  # ...but the answer is lost
+            raise StoreBusy("busy")  # ...but the answer is lost
         return done
 
     monkeypatch.setattr(edits_module, "apply_tags", commit_then_fail)
@@ -488,7 +488,7 @@ def test_dictionary_edit_retry_after_a_busy_503_applies_once(
     def busy_once(config, edit, *, archive):
         if not calls:
             calls.append(1)
-            raise HTTPException(503, "daemon holds the lock")
+            raise StoreBusy("another writer holds the store lock")
         return real(config, edit, archive=archive)
 
     monkeypatch.setattr(edits_module, "add_alias", busy_once)

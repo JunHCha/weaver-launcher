@@ -5,7 +5,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from weaver.config import ServerConfig
+from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import FabricStore
 from weaver.schema.models import FeedbackChip
 from weaver.web.editing import EditRejected
@@ -42,12 +42,12 @@ class FeedbackUndo(BaseModel):
 class FeedbackService(EditService):
     def __init__(
         self,
-        config: ServerConfig,
+        database: Database | UnitOfWork,
         store: MobileStore,
         feedback: FeedbackStore,
         results: ResultModel,
     ) -> None:
-        super().__init__(config, store)
+        super().__init__(database, store)
         self.feedback, self.results = feedback, results
 
     def submit(self, device_id: str, edit: FeedbackEdit) -> tuple[Operation, bool]:
@@ -82,7 +82,7 @@ class FeedbackService(EditService):
                 try:
                     item = undo_feedback(
                         self.feedback,
-                        FabricStore.from_config(self.config),
+                        FabricStore(self.database),
                         edit.feedback_id,
                         datetime.fromisoformat(operation.created_at),
                         operation.operation_id,

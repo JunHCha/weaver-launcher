@@ -4,14 +4,11 @@ Preview writes nothing. Apply needs a stopped server and confirmation, never
 resets a done Source or one with a review package, resets every selected
 Source in one transaction, and the loop then works through the backlog in
 archive arrival order under the daily LLM cap. Runtime progress and the
-archive index are synthetic PostgreSQL rows; review packages are a synthetic
-``summary.sqlite3`` under tmp_path.
+archive index and review packages are synthetic PostgreSQL rows.
 """
 
 import json
-import sqlite3
 import threading
-from contextlib import closing
 from types import SimpleNamespace
 
 import psycopg
@@ -81,17 +78,18 @@ def data(tmp_path, database, monkeypatch):
                 next_attempt_at=99999999999,
                 error_class="RateLimited",
             )
-    with closing(sqlite3.connect(settings.state_root / "summary.sqlite3")) as db, db:
-        db.execute("CREATE TABLE packages (package TEXT)")
-        db.execute(
-            "INSERT INTO packages VALUES (?)", (json.dumps({"source_id": "src_037"}),)
-        )
+    package_row(database, json.dumps({"source_id": "src_037"}))
     return config, settings, archive, runtime
 
 
-def dump(path):
-    with closing(sqlite3.connect(path)) as db:
-        return list(db.iterdump())
+def package_row(database, package):
+    """A review package row exactly as stored (possibly damaged)."""
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO summary_package (id, revision, package, script)"
+            " SELECT 'pkg_' || (count(*) + 1), 1, %s, '' FROM summary_package",
+            (package,),
+        )
 
 
 def tables(database):
@@ -101,7 +99,7 @@ def tables(database):
                 f'SELECT * FROM {table} ORDER BY source_id COLLATE "C"'
             ).fetchall()
             for table in ("runtime_source", "archive_source")
-        ]
+        ] + [conn.execute("SELECT * FROM summary_package ORDER BY row_id").fetchall()]
 
 
 def invoke(data, *args, input=None):
@@ -112,14 +110,13 @@ def invoke(data, *args, input=None):
 
 def test_preview_filters_limit_and_no_writes(data, database):
     _, settings, _, ledger = data
-    summary = settings.state_root / "summary.sqlite3"
-    before = (dump(summary), tables(database))
+    before = tables(database)
     result = invoke(data, "--limit", "10", "--error-class", "RateLimited")
     assert result.exit_code == 0, result.output
     assert "Eligible Sources: 10 (limit: 10)" in result.output
     assert "RateLimited: 10" in result.output
     assert "src_009" in result.output and "src_010" not in result.output
-    assert before == (dump(summary), tables(database))
+    assert before == tables(database)
     assert ledger.counts() == {"done": 1, "failed": 38}
     result = invoke(
         data, "--since", "2026-11-25T00:00:00Z", "--until", "2026-11-26T00:00:00Z"
@@ -193,22 +190,18 @@ def test_preview_of_stopped_server_creates_no_files(data):
     assert files() == before
 
 
-@pytest.mark.parametrize(
-    "raw", ["not json", "{}", "[]", '{"source_id": []}', None, b"\xff"]
-)
-def test_damaged_package_row_is_counted_and_skipped(data, raw):
-    with sqlite3.connect(data[1].state_root / "summary.sqlite3") as db:
-        db.execute("INSERT INTO packages VALUES (?)", (raw,))
+@pytest.mark.parametrize("raw", ["not json", "{}", "[]", '{"source_id": []}'])
+def test_damaged_package_row_is_counted_and_skipped(data, raw, database):
+    package_row(database, raw)
     result = invoke(data)
     assert result.exit_code == 0, result.output
     assert "Unreadable package rows: 1 skipped (rowid 2)" in result.output
     assert "Eligible Sources: 37" in result.output
 
 
-def test_apply_refuses_unreadable_package_rows_unless_allowed(data):
+def test_apply_refuses_unreadable_package_rows_unless_allowed(data, database):
     _, settings, _, ledger = data
-    with closing(sqlite3.connect(settings.state_root / "summary.sqlite3")) as db, db:
-        db.execute("INSERT INTO packages VALUES ('not json')")
+    package_row(database, "not json")
     result = invoke(data, "--apply", input="y\n")
     assert result.exit_code == 1, result.output
     assert "Unreadable package rows: 1 skipped" in result.output
@@ -274,7 +267,7 @@ def test_limit_follows_arrival_order_not_captured_at(data, database):
     set_source_json(
         database, "src_000", json.dumps({"captured_at": "2026-12-31T00:00:00Z"})
     )
-    targets = select_targets(database, settings.state_root, limit=2)
+    targets = select_targets(database, limit=2)
     assert [t.source_id for t in targets] == ["src_000", "src_001"]
 
 
@@ -293,7 +286,7 @@ def test_damaged_archive_row_does_not_block_other_targets(data, database, raw):
 
 def test_reset_transaction_rolls_back_all_targets(data, database):
     _, settings, _, ledger = data
-    targets = select_targets(database, settings.state_root)
+    targets = select_targets(database)
     with database.connection() as conn:
         conn.execute(
             "CREATE FUNCTION reject_reset() RETURNS trigger LANGUAGE plpgsql AS"
@@ -328,7 +321,7 @@ def test_backlog_arrival_order_daily_cap_and_new_source(
     database, data, calls_per_source
 ):
     _, settings, archive, ledger = data
-    targets = select_targets(database, settings.state_root)
+    targets = select_targets(database)
     with InstanceLock(settings.state_root / "weaver.lock"):
         assert reset_targets(database, targets) == 37
     accounting = Ledger(database)

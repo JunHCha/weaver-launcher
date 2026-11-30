@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from .helpers import Harness, verdict
+from .helpers import Harness, record_review, verdict
 
 BASE = "/mobile/v1/reviews/pkg_a/revisions"
 
@@ -108,11 +108,10 @@ def test_decision_already_recorded_over_files_conflicts_or_dedups(databases, tmp
     h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
-    with h.summary.connect() as db:  # a different verdict arrived via files
-        db.execute(
-            "INSERT INTO reviews VALUES (?,?,?,?,?)",
-            ("pkg_a", 1, json.dumps(verdict(action="reject")), "{}", "PREPARED"),
-        )
+    # A different verdict arrived via files.
+    record_review(
+        h.database, "pkg_a", 1, json.dumps(verdict(action="reject")), "PREPARED"
+    )
     conflict = submit(h, headers)
     assert (conflict.status_code, conflict.json()["code"]) == (409, "verdict_conflict")
 

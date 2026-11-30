@@ -19,9 +19,8 @@ if TYPE_CHECKING:
     from weaver.db.conn import Conn
     from weaver.db.database import Database
 
-# Wiki state a rebind sets aside: the history repository and the tables that
-# replaced wiki.sqlite3, wiki-compiler.sqlite3, wiki-documents.sqlite3,
-# wiki-digest.sqlite3 and wiki-queries.sqlite3. Feedback and checkbox state
+# Wiki state a rebind sets aside: the history repository and the page,
+# compiler, document, digest and query tables. Feedback and checkbox state
 # belong to documents, not to a location, and stay.
 STATE_FILES = ("wiki.git",)
 PAGE_TABLES = (
@@ -204,7 +203,7 @@ def rebind(
     try:
         with database.uow() as uow:
             for name in STATE_LOCKS:
-                lock(uow.conn, name)
+                lock(uow.conn, name, timeout=database.lock_timeout)
             moved = dump_tables(uow.conn, STATE_TABLES, backup / BACKUP_TABLES)
             for table in STATE_TABLES:
                 uow.conn.execute(f"DELETE FROM {table}")

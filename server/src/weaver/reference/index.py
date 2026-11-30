@@ -167,7 +167,7 @@ class _Indexed:
 
 
 class ReferenceIndex(Store):
-    """Reference chunks (was reference.sqlite3).
+    """Reference chunks (``reference_*`` tables).
 
     Vault files are read before the write transaction; the transaction then
     applies every change of one sync, comparing digests again.

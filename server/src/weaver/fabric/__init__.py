@@ -6,7 +6,6 @@ from .store import (
     FabricError,
     FabricStore,
     InvalidReference,
-    SchemaVersionError,
     ThreadConflict,
     ThreadQuery,
 )
@@ -19,5 +18,4 @@ __all__ = [
     "FabricStore",
     "InvalidReference",
     "InvalidSetOperation",
-    "SchemaVersionError",
 ]

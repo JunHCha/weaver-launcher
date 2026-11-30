@@ -67,7 +67,7 @@ def serve(config: ConfigOption = None) -> None:
         actions = ActionCourier(
             settings.sync_root,
             ActionOutbox(database),
-            FabricStore.from_config(settings),
+            FabricStore(database),
             publish_files=lambda: mobile.transport_for("action") == "files",
         )
         app = create_app(settings, whois, database=database, actions=actions)
@@ -256,11 +256,14 @@ def reconcile(config: ConfigOption = None) -> None:
         actions = ActionCourier(
             settings.sync_root,
             ActionOutbox(database),
-            FabricStore.from_config(settings),
+            FabricStore(database),
             publish_files=lambda: settings.mobile.transport_for("action") == "files",
         )
         reviews = ReviewService(
-            SummaryState(settings.state_root, spinner=SpinnerResults(database)), store
+            SummaryState(
+                database, settings.state_root, spinner=SpinnerResults(database)
+            ),
+            store,
         )
         changed = reconcile_transports(
             settings.mobile,
