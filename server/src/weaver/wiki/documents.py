@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from weaver.context import ContextDictionary, DictionarySnapshot
 from weaver.context.tree import node_kind
 from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import storable
 from weaver.fabric import ThreadQuery
 from weaver.fabric.store import Fabric
 from weaver.llm.errors import InvalidJson, MissingOutput, Refusal, SchemaMismatch
@@ -553,7 +554,7 @@ class DocumentCompiler(Compiler):
         self.state.save(
             inputs.key,
             inputs.fingerprint,
-            doc.title,
+            str(storable(doc.title)),
             json.dumps([b.model_dump() for b in doc.current], ensure_ascii=False),
             json.dumps([c.model_dump() for c in doc.cautions], ensure_ascii=False),
         )

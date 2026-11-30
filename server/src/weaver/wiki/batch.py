@@ -597,559 +597,590 @@ class BatchCompiler(Compiler):
             and not t.retracts
             and t.kind not in ("태그정정", "실행", "거절")
         ]
-        index = EvidenceIndex(active, self.context.snapshot())
-        scope: dict[str, set[str]] | None = None
-        if bookmark:
-            scope = {}
-            for page_path in sorted((self.store.root / "pages").rglob("*.md")):
-                path = _nfc(page_path.relative_to(self.store.root).as_posix())
-                meta = self.store.metadata(path)
-                self.store.bootstrap(path, self.store.read(path)[1])
-                meta = self.store.metadata(path)
-                present = {part.key for part in sections(self.store.read(path)[1])}
-                chosen = affected(meta, new, index) & present
-                mapping = meta.get("sections", {})
-                if isinstance(mapping, dict):
-                    chosen = {
-                        key
-                        for key in chosen
-                        if not isinstance(mapping.get(key), dict)
-                        or cast(dict[str, JsonValue], mapping[key]).get("status")
-                        != "검토 대기"
-                    }
-                if chosen:
-                    scope[path] = chosen
-        compile_modes: dict[str, str] = {}
-        if scope:
-            for path, chosen in scope.items():
-                body_keys = {
-                    part.key for part in sections(self.store.read(path)[1])
-                } - {MEMO, "## 근거", "__intro__"}
-                if len(chosen - {"__intro__"}) > len(body_keys) / 2:
-                    scope[path] = body_keys | {"__intro__"}
-                    compile_modes[path] = "full"
-                    logger.info("wiki page fallback: selected sections exceed half")
-        existing = self._existing_pages(scope)
-        if scope == {}:
-            self.state.queue_unclassified(
-                [
-                    (thread.thread_id, self.store.clock(), thread.model_dump_json())
-                    for thread in new
-                ]
-            )
-            if (
-                not ready
-                and len({t.thread_id for _, t in queued} | {t.thread_id for t in new})
-                < 3
-            ):
-                self.state.set_bookmark(high)
-                return
-        if scope == {} and not ready and len(queued) + len(new) >= 3:
-            new = list(
-                {t.thread_id: t for t in [*new, *(t for _, t in queued)]}.values()
-            )
-        selected_ids = {t.thread_id for t in new}
-        merge_only: dict[str, set[str]] = {}
-        for path, chosen in (scope or {}).items():
-            mapping = self.store.metadata(path).get("sections", {})
-            if isinstance(mapping, dict):
-                for key in chosen:
-                    data = mapping.get(key, {})
-                    if isinstance(data, dict):
-                        ids = data.get("thread_ids", [])
-                        if isinstance(ids, list):
-                            if (
-                                len(
-                                    {str(value) for value in ids}
-                                    | {
-                                        thread.thread_id
-                                        for thread in self._section_updates(
-                                            path, key, new, index
-                                        )
-                                    }
-                                )
-                                > MAX_RELATED_THREADS
-                            ):
-                                merge_only.setdefault(path, set()).add(key)
-                            else:
-                                selected_ids.update(str(key) for key in ids)
-        # A bounded initial window; subsequent requests carry just affected facts.
-        active = sorted(
-            (t for t in active if t.thread_id in selected_ids and t.seq <= high),
-            key=lambda t: t.seq,
-            reverse=True,
-        )
-        active.sort(key=lambda t: t.seq)
-        if not active:
-            # Retractions still need their original evidence as context.
-            targets = {
-                t.retracts or (t.correction.target if t.correction else None)
-                for t in new
-            }
-            active = [t for t in all_threads if t.thread_id in targets]
-        if not active:
-            self.state.set_bookmark(high)
-            return
-        sources = self._source_context(active)
-        stable_threads = lifecycle.stable_threads(threads)
-        digest_targets = self.digest.plan(stable_threads, high) if self.digest else []
-        bounded_digests = [target.payload() for target in digest_targets]
-        estimate = {
-            "threads": [t.model_dump(mode="json") for t in active],
-            "sources": sources,
-            "digest_targets": bounded_digests,
-            "pages": {
-                path: _strip_managed_evidence(without_memo(body))
-                for path, (_, body, _) in existing.items()
-            },
-        }
-        if (
-            scope
-            and len(BATCH_PROMPT.encode())
-            + len(json.dumps(estimate, ensure_ascii=False).encode())
-            > 240000
-        ):
-            for path in scope:
-                scope[path] = {part.key for part in sections(existing[path][1])} - {
-                    MEMO,
-                    "## 근거",
-                }
-                compile_modes[path] = "full"
+        with EvidenceIndex(active, self.context.snapshot()) as index:
+            scope: dict[str, set[str]] | None = None
+            if bookmark:
+                scope = {}
+                for page_path in sorted((self.store.root / "pages").rglob("*.md")):
+                    path = _nfc(page_path.relative_to(self.store.root).as_posix())
+                    meta = self.store.metadata(path)
+                    self.store.bootstrap(path, self.store.read(path)[1])
+                    meta = self.store.metadata(path)
+                    present = {part.key for part in sections(self.store.read(path)[1])}
+                    chosen = affected(meta, new, index) & present
+                    mapping = meta.get("sections", {})
+                    if isinstance(mapping, dict):
+                        chosen = {
+                            key
+                            for key in chosen
+                            if not isinstance(mapping.get(key), dict)
+                            or cast(dict[str, JsonValue], mapping[key]).get("status")
+                            != "검토 대기"
+                        }
+                    if chosen:
+                        scope[path] = chosen
+            compile_modes: dict[str, str] = {}
+            if scope:
+                for path, chosen in scope.items():
+                    body_keys = {
+                        part.key for part in sections(self.store.read(path)[1])
+                    } - {MEMO, "## 근거", "__intro__"}
+                    if len(chosen - {"__intro__"}) > len(body_keys) / 2:
+                        scope[path] = body_keys | {"__intro__"}
+                        compile_modes[path] = "full"
+                        logger.info("wiki page fallback: selected sections exceed half")
+            existing = self._existing_pages(scope)
+            if scope == {}:
+                self.state.queue_unclassified(
+                    [
+                        (thread.thread_id, self.store.clock(), thread.model_dump_json())
+                        for thread in new
+                    ]
+                )
+                if (
+                    not ready
+                    and len(
+                        {t.thread_id for _, t in queued} | {t.thread_id for t in new}
+                    )
+                    < 3
+                ):
+                    self.state.set_bookmark(high)
+                    return
+            if scope == {} and not ready and len(queued) + len(new) >= 3:
+                new = list(
+                    {t.thread_id: t for t in [*new, *(t for _, t in queued)]}.values()
+                )
+            selected_ids = {t.thread_id for t in new}
+            merge_only: dict[str, set[str]] = {}
+            for path, chosen in (scope or {}).items():
                 mapping = self.store.metadata(path).get("sections", {})
                 if isinstance(mapping, dict):
-                    for key in scope[path]:
-                        data = mapping.get(key)
-                        ids = (
-                            data.get("thread_ids", []) if isinstance(data, dict) else []
-                        )
-                        if isinstance(ids, list):
-                            if (
-                                len(
-                                    {str(value) for value in ids}
-                                    | {
-                                        thread.thread_id
-                                        for thread in self._section_updates(
-                                            path, key, new, index
-                                        )
-                                    }
-                                )
-                                > MAX_RELATED_THREADS
-                            ):
-                                merge_only.setdefault(path, set()).add(key)
-                            else:
-                                selected_ids.update(str(value) for value in ids)
-            active = [
-                t
-                for t in all_threads
-                if t.thread_id in selected_ids
-                and not t.retracts
-                and t.thread_id not in retracted
-                and t.kind not in ("태그정정", "거절", "실행")
-            ]
-            sources = self._source_context(active)
-            logger.info("wiki page fallback: estimated input exceeds 60000 tokens")
-        corpus = {
-            "rules_version": RULES_VERSION,
-            "changes": [t.model_dump(mode="json") for t in new],
-            "withdrawn_ids": sorted(
-                key for key in retracted if key and key in selected_ids
-            ),
-            "dictionary": [
-                {
-                    "name": e.name,
-                    "kind": e.kind,
-                    "archived": e.archived,
-                    "promoted": e.promoted,
+                    for key in chosen:
+                        data = mapping.get(key, {})
+                        if isinstance(data, dict):
+                            ids = data.get("thread_ids", [])
+                            if isinstance(ids, list):
+                                if (
+                                    len(
+                                        {str(value) for value in ids}
+                                        | {
+                                            thread.thread_id
+                                            for thread in self._section_updates(
+                                                path, key, new, index
+                                            )
+                                        }
+                                    )
+                                    > MAX_RELATED_THREADS
+                                ):
+                                    merge_only.setdefault(path, set()).add(key)
+                                else:
+                                    selected_ids.update(str(key) for key in ids)
+            # A bounded initial window; subsequent requests carry just affected facts.
+            active = sorted(
+                (t for t in active if t.thread_id in selected_ids and t.seq <= high),
+                key=lambda t: t.seq,
+                reverse=True,
+            )
+            active.sort(key=lambda t: t.seq)
+            if not active:
+                # Retractions still need their original evidence as context.
+                targets = {
+                    t.retracts or (t.correction.target if t.correction else None)
+                    for t in new
                 }
-                for e in self.context.snapshot().entries
-                if e.name in {tag for t in active for tag in t.tags}
-                or e.name in {t.counterpart for t in active}
-            ],
-            "threads": [t.model_dump(mode="json") for t in active],
-            "sources": list(sources.values()),
-            "current_states": _current_states(threads, active),
-        }
-        active_ids = {t.thread_id for t in active}
-        stable_active = [t for t in stable_threads if t.thread_id in active_ids]
-        snapshot = fingerprint(
-            {
-                "corpus": {
-                    "rules_version": RULES_VERSION,
-                    "threads": [t.model_dump(mode="json") for t in stable_active],
-                    "sources": list(sources.values()),
-                    "current_states": _current_states(stable_threads, stable_active),
-                },
-                "high": high,
-                "scope": {path: sorted(keys) for path, keys in (scope or {}).items()},
-                "modes": compile_modes,
-                "merge_only": {path: sorted(keys) for path, keys in merge_only.items()},
-                "prompt": BATCH_PROMPT,
-            }
-        )
-        failure_key = fingerprint(
-            {
-                "snapshot": snapshot,
-                "existing": {p: v[2] for p, v in existing.items()},
-                "validator": _VALIDATOR_VERSION,
-            }
-        )
-        failed = self.state.batch_failure(failure_key)
-        row = self.state.batch(high, snapshot)
-        completed = self.state.compiled_hashes(snapshot)
-        bases = json.loads(row[1]) if row is not None else {}
-        cached_targets = bases.get("__digest_targets__", {})
-        reusable = (
-            row is not None
-            and all(
-                cached_targets.get(target.path) == target.payload()
-                for target in digest_targets
-            )
-            and all(
-                item[2] in (bases.get(path), completed.get(path))
-                for path, item in existing.items()
-            )
-        )
-        if reusable:
-            assert row is not None
-            result = WikiBatch.model_validate_json(row[0])
-        else:
-            if failed and not scope:
-                logger.warning("wiki batch validation skipped: %s", failed)
+                active = [t for t in all_threads if t.thread_id in targets]
+            if not active:
+                self.state.set_bookmark(high)
                 return
-            for path, (_, _, digest) in existing.items():
-                self.store.check_write(path, digest)
-            payload = corpus | {
+            sources = self._source_context(active)
+            stable_threads = lifecycle.stable_threads(threads)
+            digest_targets = (
+                self.digest.plan(stable_threads, high) if self.digest else []
+            )
+            bounded_digests = [target.payload() for target in digest_targets]
+            estimate = {
+                "threads": [t.model_dump(mode="json") for t in active],
+                "sources": sources,
                 "digest_targets": bounded_digests,
-                "compile_modes": compile_modes,
-                "merge_only": {path: sorted(keys) for path, keys in merge_only.items()},
-                "promotion_candidates": self._promotion_candidates(full_active, new),
-                "section_scope": {
-                    path: sorted(keys) for path, keys in (scope or {}).items()
+                "pages": {
+                    path: _strip_managed_evidence(without_memo(body))
+                    for path, (_, body, _) in existing.items()
                 },
-                "existing_pages": [
-                    # The evidence section is written by code; the model must
-                    # not see it, or it echoes it back as page content.
-                    {
-                        "path": path,
-                        "body": (
-                            "# " + path[6:-3] + "\n\n"
-                            if scope is not None and "__intro__" not in scope[path]
-                            else ""
-                        )
-                        + "".join(
-                            section.text
-                            for section in sections(
-                                _strip_managed_evidence(without_memo(body))
+            }
+            if (
+                scope
+                and len(BATCH_PROMPT.encode())
+                + len(json.dumps(estimate, ensure_ascii=False).encode())
+                > 240000
+            ):
+                for path in scope:
+                    scope[path] = {part.key for part in sections(existing[path][1])} - {
+                        MEMO,
+                        "## 근거",
+                    }
+                    compile_modes[path] = "full"
+                    mapping = self.store.metadata(path).get("sections", {})
+                    if isinstance(mapping, dict):
+                        for key in scope[path]:
+                            data = mapping.get(key)
+                            ids = (
+                                data.get("thread_ids", [])
+                                if isinstance(data, dict)
+                                else []
                             )
-                            if scope is None or section.key in scope[path]
-                        ),
-                        "properties": props,
-                        "protected_human_text": self._protected_spans(path, scope),
-                    }
-                    for path, (props, body, _) in existing.items()
-                ],
-            }
-            try:
-                result = self.llm.generate_json(
-                    "wiki.compile_batch",
-                    BATCH_PROMPT,
-                    json.dumps(payload, ensure_ascii=False),
-                    WikiBatch,
-                )
-                self._repair_wording(result, existing, new, scope, index)
-                self._validate(result, active, sources, existing, scope)
-            except (ValueError, SchemaMismatch) as error:
-                reason = (
-                    "schema_mismatch"
-                    if isinstance(error, SchemaMismatch)
-                    else "invalid_batch"
-                )
-                if (
-                    isinstance(error, WikiValidationError)
-                    and str(error) in _VALIDATION_REASONS
-                ):
-                    reason += ": " + str(error)
-                self.state.record_batch_failure(failure_key, reason)
-                logger.warning("wiki batch validation failed: %s", reason)
-                if self._fail_sections(scope, high):
-                    return
-                raise
-            completed = {}
-            self.state.save_batch(
-                high,
-                snapshot,
-                result.model_dump_json(),
-                json.dumps(
-                    {p: item[2] for p, item in existing.items()}
-                    | {
-                        "__digest_targets__": {
-                            target.path: target.payload() for target in digest_targets
-                        }
-                    }
-                ),
-            )
-        self._validate(result, active, sources, existing, scope)
-        by_id = {t.thread_id: t for t in active}
-        for page in result.pages:
-            path = self._page_path(page, existing)
-            try:
-                props, previous_body, base = self.store.read(path)
-                props = self.store.metadata(path) | props
-                if not self.store.is_tracked_version(path, base):
-                    raise HumanEditPending(path)
-            except FileNotFoundError:
-                props, previous_body, base = {}, "", None
-            if base is not None and completed.get(path) == base:
-                continue
-            selected = [by_id[key] for key in page.thread_ids]
-            old_meta = self.store.metadata(path)
-            if path in existing:
-                if (
-                    isinstance(old_meta.get("state_tag"), str)
-                    or old_meta.get("state_tag") is None
-                ):
-                    page.state_tag = cast(str | None, old_meta.get("state_tag"))
-                if old_meta.get("page_role") in (
-                    "project",
-                    "operation",
-                    "reference",
-                    "person",
-                    "organization",
-                ):
-                    page.role = cast(
-                        Literal[
-                            "project",
-                            "operation",
-                            "reference",
-                            "person",
-                            "organization",
-                        ],
-                        old_meta["page_role"],
-                    )
-                page.aliases = []
-            if scope is not None and path in existing:
-                replacements = {
-                    section.key: section.text
-                    for section in sections(page.body)
-                    if section.key in scope[path]
-                }
-                if set(replacements) != scope[path]:
-                    raise WikiValidationError(
-                        "wiki partial result must include selected sections"
-                    )
-                if set(replacements) - {part.key for part in sections(previous_body)}:
-                    raise WikiValidationError("unused wiki replacement keys")
-                for key in merge_only.get(path, set()):
-                    old_part = next(
-                        part.text for part in sections(previous_body) if part.key == key
-                    )
-                    latest = " / ".join(
-                        (t.content or "").replace("\n", " ")
-                        for t in self._section_updates(path, key, new, index)
-                    )
-                    replacements[key] = (
-                        old_part.rstrip() + "\n⚠ 최신 기록: " + latest + "\n"
-                    )
-                page.body = "".join(
-                    replacements.get(section.key, section.text)
-                    for section in sections(_strip_managed_evidence(previous_body))
-                )
-                old_ids = old_meta.get("thread_ids", [])
-                old_sections = old_meta.get("sections", {})
-                if isinstance(old_ids, list) and isinstance(old_sections, dict):
-                    for key in merge_only.get(path, set()):
-                        section_data = old_sections.get(key)
-                        if isinstance(section_data, dict) and isinstance(
-                            section_data.get("thread_ids"), list
-                        ):
-                            section_ids = section_data["thread_ids"]
-                            assert isinstance(section_ids, list)
-                            old_ids = [*old_ids, *section_ids]
-                if isinstance(old_ids, list):
-                    page.thread_ids = list(
-                        dict.fromkeys(
-                            [*(str(key) for key in old_ids), *page.thread_ids]
-                        )
-                    )
-                all_by_id = {t.thread_id: t for t in all_threads}
-                selected = [
-                    all_by_id[key] for key in page.thread_ids if key in all_by_id
+                            if isinstance(ids, list):
+                                if (
+                                    len(
+                                        {str(value) for value in ids}
+                                        | {
+                                            thread.thread_id
+                                            for thread in self._section_updates(
+                                                path, key, new, index
+                                            )
+                                        }
+                                    )
+                                    > MAX_RELATED_THREADS
+                                ):
+                                    merge_only.setdefault(path, set()).add(key)
+                                else:
+                                    selected_ids.update(str(value) for value in ids)
+                active = [
+                    t
+                    for t in all_threads
+                    if t.thread_id in selected_ids
+                    and not t.retracts
+                    and t.thread_id not in retracted
+                    and t.kind not in ("태그정정", "거절", "실행")
                 ]
-            elif (
-                scope is not None
-                and (self.store.root / path).exists()
-                and path not in existing
-            ):
-                raise WikiValidationError(
-                    "wiki partial result touches an unselected page"
-                )
-            page_areas = {
-                entry.name
-                for t in selected
-                for tag in t.tags
-                if (entry := self.context.snapshot().area_of(tag))
-            }
-            state_scope = page.state_tag or (
-                next(iter(page_areas)) if len(page_areas) == 1 else None
-            )
-            page_state = project(state_scope, threads) if state_scope else None
-            for field in ("deadline", "schedule", "status"):
-                props[field] = (
-                    page_state.fields[field].value
-                    if page_state and field in page_state.fields
-                    else None
-                )
-            props.update(
-                {
-                    "assignees": list[JsonValue](sorted(page_state.assignees))
-                    if page_state
-                    else [],
-                    "kind": {"operation": "area", "reference": "topic"}.get(
-                        page.role, page.role
-                    ),
-                    "page_role": page.role,
-                    "state_tag": page.state_tag,
-                    "summary": page.summary,
-                    "thread_ids": list[JsonValue](dict.fromkeys(page.thread_ids)),
-                }
-            )
-            areas = {
-                entry.name
-                for t in selected
-                for tag in t.tags
-                if (entry := self.context.snapshot().area_of(tag))
-            }
-            if len(areas) == 1:
-                props["area"] = next(iter(areas))
-            evidence_sources = dict(sources)
-            for source_id in sorted({t.source_id for t in selected} - sources.keys()):
-                try:
-                    summary = self.summary(source_id)
-                except (ValueError, LookupError, FileNotFoundError):
-                    continue
-                evidence_sources[source_id] = {
-                    "title": summary.title,
-                    "path": summary_path(summary.title, source_id),
-                }
-            evidence = []
-            for source_id in sorted(
-                {t.source_id for t in selected if t.source_id in evidence_sources}
-            ):
-                source_path = str(evidence_sources[source_id]["path"])
-                evidence.append(
-                    f"- [[{source_path.removesuffix('.md')}|{link_label(evidence_sources[source_id]['title'])}]]"
-                )
-            human = sorted(
-                t.seq for t in selected if t.source_id not in evidence_sources
-            )
-            if human:
-                evidence.append(
-                    "- Fabric 사람 기록: " + ", ".join(f"#{seq}" for seq in human)
-                )
-            body = with_memo(
-                without_memo(page.body).rstrip()
-                + "\n\n## 근거\n"
-                + "\n".join(evidence)
-                + "\n",
-                previous_body,
-            )
-            written = self.store.write(path, props, body, base)
-            new_mapping = section_map(
-                self.store.read(path)[1], selected, assignment_map(page.section_threads)
-            )
-            if scope is not None and path in existing:
-                old_mapping = old_meta.get("sections", {})
-                if isinstance(old_mapping, dict):
-                    new_mapping = old_mapping | {
-                        key: value
-                        for key, value in new_mapping.items()
-                        if key in scope[path]
+                sources = self._source_context(active)
+                logger.info("wiki page fallback: estimated input exceeds 60000 tokens")
+            corpus = {
+                "rules_version": RULES_VERSION,
+                "changes": [t.model_dump(mode="json") for t in new],
+                "withdrawn_ids": sorted(
+                    key for key in retracted if key and key in selected_ids
+                ),
+                "dictionary": [
+                    {
+                        "name": e.name,
+                        "kind": e.kind,
+                        "archived": e.archived,
+                        "promoted": e.promoted,
                     }
-            for key in merge_only.get(path, set()):
-                old_sections = old_meta.get("sections", {})
-                old_data = (
-                    old_sections.get(key) if isinstance(old_sections, dict) else None
-                )
-                fresh_data = new_mapping.get(key)
-                if isinstance(old_data, dict) and isinstance(fresh_data, dict):
-                    old_ids = old_data.get("thread_ids", [])
-                    identifiers = (
-                        {str(value) for value in old_ids}
-                        if isinstance(old_ids, list)
-                        else set()
-                    )
-                    identifiers.update(
-                        thread.thread_id
-                        for thread in self._section_updates(path, key, new, index)
-                    )
-                    facts = [
-                        thread
-                        for thread in all_threads
-                        if thread.thread_id in identifiers
-                    ]
-                    fresh_data["thread_ids"] = sorted(identifiers)
-                    fresh_data["source_ids"] = sorted(
-                        {thread.source_id for thread in facts}
-                    )
-                    fresh_data["tags"] = sorted(
-                        {tag for thread in facts for tag in thread.tags}
-                    )
-                    fresh_data["counterparts"] = sorted(
-                        {thread.counterpart for thread in facts if thread.counterpart}
-                    )
-            self.store.write_metadata(
-                path,
+                    for e in self.context.snapshot().entries
+                    if e.name in {tag for t in active for tag in t.tags}
+                    or e.name in {t.counterpart for t in active}
+                ],
+                "threads": [t.model_dump(mode="json") for t in active],
+                "sources": list(sources.values()),
+                "current_states": _current_states(threads, active),
+            }
+            active_ids = {t.thread_id for t in active}
+            stable_active = [t for t in stable_threads if t.thread_id in active_ids]
+            snapshot = fingerprint(
                 {
-                    "sections": json.loads(json.dumps(new_mapping)),
-                    "source_ids": list[JsonValue](
-                        sorted({t.source_id for t in selected})
+                    "corpus": {
+                        "rules_version": RULES_VERSION,
+                        "threads": [t.model_dump(mode="json") for t in stable_active],
+                        "sources": list(sources.values()),
+                        "current_states": _current_states(
+                            stable_threads, stable_active
+                        ),
+                    },
+                    "high": high,
+                    "scope": {
+                        path: sorted(keys) for path, keys in (scope or {}).items()
+                    },
+                    "modes": compile_modes,
+                    "merge_only": {
+                        path: sorted(keys) for path, keys in merge_only.items()
+                    },
+                    "prompt": BATCH_PROMPT,
+                }
+            )
+            failure_key = fingerprint(
+                {
+                    "snapshot": snapshot,
+                    "existing": {p: v[2] for p, v in existing.items()},
+                    "validator": _VALIDATOR_VERSION,
+                }
+            )
+            failed = self.state.batch_failure(failure_key)
+            row = self.state.batch(high, snapshot)
+            completed = self.state.compiled_hashes(snapshot)
+            bases = json.loads(row[1]) if row is not None else {}
+            cached_targets = bases.get("__digest_targets__", {})
+            reusable = (
+                row is not None
+                and all(
+                    cached_targets.get(target.path) == target.payload()
+                    for target in digest_targets
+                )
+                and all(
+                    item[2] in (bases.get(path), completed.get(path))
+                    for path, item in existing.items()
+                )
+            )
+            if reusable:
+                assert row is not None
+                result = WikiBatch.model_validate_json(row[0])
+            else:
+                if failed and not scope:
+                    logger.warning("wiki batch validation skipped: %s", failed)
+                    return
+                for path, (_, _, digest) in existing.items():
+                    self.store.check_write(path, digest)
+                payload = corpus | {
+                    "digest_targets": bounded_digests,
+                    "compile_modes": compile_modes,
+                    "merge_only": {
+                        path: sorted(keys) for path, keys in merge_only.items()
+                    },
+                    "promotion_candidates": self._promotion_candidates(
+                        full_active, new
                     ),
-                },
-            )
-            self.state.record_compiled(path, snapshot, written)
-        for item in result.new_sections:
-            props, old_body, base = self.store.read(item.page)
-            parts = sections(old_body)
-            body = "".join(
-                part.text
-                + (
-                    "\n" + item.body.rstrip() + "\n"
-                    if part.key == item.after_section
-                    else ""
-                )
-                for part in parts
-            )
-            self.store.write(item.page, props, body, base)
-            meta = self.store.metadata(item.page)
-            mapping = meta.get("sections", {})
-            fresh = section_map(item.body, active)
-            self.store.write_metadata(
-                item.page,
-                {
-                    "sections": json.loads(
-                        json.dumps(
-                            (mapping if isinstance(mapping, dict) else {}) | fresh
-                        )
+                    "section_scope": {
+                        path: sorted(keys) for path, keys in (scope or {}).items()
+                    },
+                    "existing_pages": [
+                        # The evidence section is written by code; the model must
+                        # not see it, or it echoes it back as page content.
+                        {
+                            "path": path,
+                            "body": (
+                                "# " + path[6:-3] + "\n\n"
+                                if scope is not None and "__intro__" not in scope[path]
+                                else ""
+                            )
+                            + "".join(
+                                section.text
+                                for section in sections(
+                                    _strip_managed_evidence(without_memo(body))
+                                )
+                                if scope is None or section.key in scope[path]
+                            ),
+                            "properties": props,
+                            "protected_human_text": self._protected_spans(path, scope),
+                        }
+                        for path, (props, body, _) in existing.items()
+                    ],
+                }
+                try:
+                    result = self.llm.generate_json(
+                        "wiki.compile_batch",
+                        BATCH_PROMPT,
+                        json.dumps(payload, ensure_ascii=False),
+                        WikiBatch,
                     )
-                },
+                    self._repair_wording(result, existing, new, scope, index)
+                    self._validate(result, active, sources, existing, scope)
+                except (ValueError, SchemaMismatch) as error:
+                    reason = (
+                        "schema_mismatch"
+                        if isinstance(error, SchemaMismatch)
+                        else "invalid_batch"
+                    )
+                    if (
+                        isinstance(error, WikiValidationError)
+                        and str(error) in _VALIDATION_REASONS
+                    ):
+                        reason += ": " + str(error)
+                    self.state.record_batch_failure(failure_key, reason)
+                    logger.warning("wiki batch validation failed: %s", reason)
+                    if self._fail_sections(scope, high):
+                        return
+                    raise
+                completed = {}
+                self.state.save_batch(
+                    high,
+                    snapshot,
+                    result.model_dump_json(),
+                    json.dumps(
+                        {p: item[2] for p, item in existing.items()}
+                        | {
+                            "__digest_targets__": {
+                                target.path: target.payload()
+                                for target in digest_targets
+                            }
+                        }
+                    ),
+                )
+            self._validate(result, active, sources, existing, scope)
+            by_id = {t.thread_id: t for t in active}
+            for page in result.pages:
+                path = self._page_path(page, existing)
+                try:
+                    props, previous_body, base = self.store.read(path)
+                    props = self.store.metadata(path) | props
+                    if not self.store.is_tracked_version(path, base):
+                        raise HumanEditPending(path)
+                except FileNotFoundError:
+                    props, previous_body, base = {}, "", None
+                if base is not None and completed.get(path) == base:
+                    continue
+                selected = [by_id[key] for key in page.thread_ids]
+                old_meta = self.store.metadata(path)
+                if path in existing:
+                    if (
+                        isinstance(old_meta.get("state_tag"), str)
+                        or old_meta.get("state_tag") is None
+                    ):
+                        page.state_tag = cast(str | None, old_meta.get("state_tag"))
+                    if old_meta.get("page_role") in (
+                        "project",
+                        "operation",
+                        "reference",
+                        "person",
+                        "organization",
+                    ):
+                        page.role = cast(
+                            Literal[
+                                "project",
+                                "operation",
+                                "reference",
+                                "person",
+                                "organization",
+                            ],
+                            old_meta["page_role"],
+                        )
+                    page.aliases = []
+                if scope is not None and path in existing:
+                    replacements = {
+                        section.key: section.text
+                        for section in sections(page.body)
+                        if section.key in scope[path]
+                    }
+                    if set(replacements) != scope[path]:
+                        raise WikiValidationError(
+                            "wiki partial result must include selected sections"
+                        )
+                    if set(replacements) - {
+                        part.key for part in sections(previous_body)
+                    }:
+                        raise WikiValidationError("unused wiki replacement keys")
+                    for key in merge_only.get(path, set()):
+                        old_part = next(
+                            part.text
+                            for part in sections(previous_body)
+                            if part.key == key
+                        )
+                        latest = " / ".join(
+                            (t.content or "").replace("\n", " ")
+                            for t in self._section_updates(path, key, new, index)
+                        )
+                        replacements[key] = (
+                            old_part.rstrip() + "\n⚠ 최신 기록: " + latest + "\n"
+                        )
+                    page.body = "".join(
+                        replacements.get(section.key, section.text)
+                        for section in sections(_strip_managed_evidence(previous_body))
+                    )
+                    old_ids = old_meta.get("thread_ids", [])
+                    old_sections = old_meta.get("sections", {})
+                    if isinstance(old_ids, list) and isinstance(old_sections, dict):
+                        for key in merge_only.get(path, set()):
+                            section_data = old_sections.get(key)
+                            if isinstance(section_data, dict) and isinstance(
+                                section_data.get("thread_ids"), list
+                            ):
+                                section_ids = section_data["thread_ids"]
+                                assert isinstance(section_ids, list)
+                                old_ids = [*old_ids, *section_ids]
+                    if isinstance(old_ids, list):
+                        page.thread_ids = list(
+                            dict.fromkeys(
+                                [*(str(key) for key in old_ids), *page.thread_ids]
+                            )
+                        )
+                    all_by_id = {t.thread_id: t for t in all_threads}
+                    selected = [
+                        all_by_id[key] for key in page.thread_ids if key in all_by_id
+                    ]
+                elif (
+                    scope is not None
+                    and (self.store.root / path).exists()
+                    and path not in existing
+                ):
+                    raise WikiValidationError(
+                        "wiki partial result touches an unselected page"
+                    )
+                page_areas = {
+                    entry.name
+                    for t in selected
+                    for tag in t.tags
+                    if (entry := self.context.snapshot().area_of(tag))
+                }
+                state_scope = page.state_tag or (
+                    next(iter(page_areas)) if len(page_areas) == 1 else None
+                )
+                page_state = project(state_scope, threads) if state_scope else None
+                for field in ("deadline", "schedule", "status"):
+                    props[field] = (
+                        page_state.fields[field].value
+                        if page_state and field in page_state.fields
+                        else None
+                    )
+                props.update(
+                    {
+                        "assignees": list[JsonValue](sorted(page_state.assignees))
+                        if page_state
+                        else [],
+                        "kind": {"operation": "area", "reference": "topic"}.get(
+                            page.role, page.role
+                        ),
+                        "page_role": page.role,
+                        "state_tag": page.state_tag,
+                        "summary": page.summary,
+                        "thread_ids": list[JsonValue](dict.fromkeys(page.thread_ids)),
+                    }
+                )
+                areas = {
+                    entry.name
+                    for t in selected
+                    for tag in t.tags
+                    if (entry := self.context.snapshot().area_of(tag))
+                }
+                if len(areas) == 1:
+                    props["area"] = next(iter(areas))
+                evidence_sources = dict(sources)
+                for source_id in sorted(
+                    {t.source_id for t in selected} - sources.keys()
+                ):
+                    try:
+                        summary = self.summary(source_id)
+                    except (ValueError, LookupError, FileNotFoundError):
+                        continue
+                    evidence_sources[source_id] = {
+                        "title": summary.title,
+                        "path": summary_path(summary.title, source_id),
+                    }
+                evidence = []
+                for source_id in sorted(
+                    {t.source_id for t in selected if t.source_id in evidence_sources}
+                ):
+                    source_path = str(evidence_sources[source_id]["path"])
+                    evidence.append(
+                        f"- [[{source_path.removesuffix('.md')}|{link_label(evidence_sources[source_id]['title'])}]]"
+                    )
+                human = sorted(
+                    t.seq for t in selected if t.source_id not in evidence_sources
+                )
+                if human:
+                    evidence.append(
+                        "- Fabric 사람 기록: " + ", ".join(f"#{seq}" for seq in human)
+                    )
+                body = with_memo(
+                    without_memo(page.body).rstrip()
+                    + "\n\n## 근거\n"
+                    + "\n".join(evidence)
+                    + "\n",
+                    previous_body,
+                )
+                written = self.store.write(path, props, body, base)
+                new_mapping = section_map(
+                    self.store.read(path)[1],
+                    selected,
+                    assignment_map(page.section_threads),
+                )
+                if scope is not None and path in existing:
+                    old_mapping = old_meta.get("sections", {})
+                    if isinstance(old_mapping, dict):
+                        new_mapping = old_mapping | {
+                            key: value
+                            for key, value in new_mapping.items()
+                            if key in scope[path]
+                        }
+                for key in merge_only.get(path, set()):
+                    old_sections = old_meta.get("sections", {})
+                    old_data = (
+                        old_sections.get(key)
+                        if isinstance(old_sections, dict)
+                        else None
+                    )
+                    fresh_data = new_mapping.get(key)
+                    if isinstance(old_data, dict) and isinstance(fresh_data, dict):
+                        old_ids = old_data.get("thread_ids", [])
+                        identifiers = (
+                            {str(value) for value in old_ids}
+                            if isinstance(old_ids, list)
+                            else set()
+                        )
+                        identifiers.update(
+                            thread.thread_id
+                            for thread in self._section_updates(path, key, new, index)
+                        )
+                        facts = [
+                            thread
+                            for thread in all_threads
+                            if thread.thread_id in identifiers
+                        ]
+                        fresh_data["thread_ids"] = sorted(identifiers)
+                        fresh_data["source_ids"] = sorted(
+                            {thread.source_id for thread in facts}
+                        )
+                        fresh_data["tags"] = sorted(
+                            {tag for thread in facts for tag in thread.tags}
+                        )
+                        fresh_data["counterparts"] = sorted(
+                            {
+                                thread.counterpart
+                                for thread in facts
+                                if thread.counterpart
+                            }
+                        )
+                self.store.write_metadata(
+                    path,
+                    {
+                        "sections": json.loads(json.dumps(new_mapping)),
+                        "source_ids": list[JsonValue](
+                            sorted({t.source_id for t in selected})
+                        ),
+                    },
+                )
+                self.state.record_compiled(path, snapshot, written)
+            for item in result.new_sections:
+                props, old_body, base = self.store.read(item.page)
+                parts = sections(old_body)
+                body = "".join(
+                    part.text
+                    + (
+                        "\n" + item.body.rstrip() + "\n"
+                        if part.key == item.after_section
+                        else ""
+                    )
+                    for part in parts
+                )
+                self.store.write(item.page, props, body, base)
+                meta = self.store.metadata(item.page)
+                mapping = meta.get("sections", {})
+                fresh = section_map(item.body, active)
+                self.store.write_metadata(
+                    item.page,
+                    {
+                        "sections": json.loads(
+                            json.dumps(
+                                (mapping if isinstance(mapping, dict) else {}) | fresh
+                            )
+                        )
+                    },
+                )
+            if self.digest is not None:
+                self.digest.apply(digest_targets, result.digests, high)
+            self._sync_pages()
+            lifecycle.apply(
+                result.promotions,
+                full_active,
+                now,
+                replay=False,
+                proposals=self.location_proposals,
             )
-        if self.digest is not None:
-            self.digest.apply(digest_targets, result.digests, high)
-        self._sync_pages()
-        lifecycle.apply(
-            result.promotions,
-            full_active,
-            now,
-            replay=False,
-            proposals=self.location_proposals,
-        )
-        self.state.finish(
-            high,
-            [t.thread_id for t in active],
-            [(path, key) for path, keys in (scope or {}).items() for key in keys],
-        )
+            self.state.finish(
+                high,
+                [t.thread_id for t in active],
+                [(path, key) for path, keys in (scope or {}).items() for key in keys],
+            )
 
-        lifecycle.refresh(now)
+            lifecycle.refresh(now)
 
     def _validate(
         self,

@@ -746,21 +746,21 @@ class Compiler:
             related: list[Thread] = []
             meta = self.store.metadata(edit.path)
             if content:
-                index = EvidenceIndex(threads, field_dictionary)
-                known_ids = meta.get("thread_ids", [])
-                ids = (
-                    set(str(key) for key in known_ids)
-                    if isinstance(known_ids, list)
-                    else set()
-                )
-                state_tag = self._scope_tag(edit)
-                ids.update(
-                    index.related(
-                        [state_tag] if isinstance(state_tag, str) else [],
-                        [],
-                        " ".join(h.after for h in content),
+                with EvidenceIndex(threads, field_dictionary) as index:
+                    known_ids = meta.get("thread_ids", [])
+                    ids = (
+                        set(str(key) for key in known_ids)
+                        if isinstance(known_ids, list)
+                        else set()
                     )
-                )
+                    state_tag = self._scope_tag(edit)
+                    ids.update(
+                        index.related(
+                            [state_tag] if isinstance(state_tag, str) else [],
+                            [],
+                            " ".join(h.after for h in content),
+                        )
+                    )
                 related = sorted(
                     (t for t in threads if t.thread_id in ids),
                     key=lambda t: t.seq,

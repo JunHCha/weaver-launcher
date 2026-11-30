@@ -310,3 +310,79 @@ def test_home_include_paths_are_relative_to_the_include_prefix(
     (root / "2. Area/가족/행사/y.md").write_text("# Y\nmore text\n")
     sync_all(config, database)
     assert tags()["2. Area/가족/행사/y.md"] == ["가족/행사"]
+
+
+COMMON = {
+    f"common/{n}.md": f"# 문서 {n}\n공통단어 {'공통단어 ' * n}기타 {n}번 내용\n"
+    for n in range(5)
+} | {"common/rare.md": "# 드문 문서\n드문단어 하나\n"}
+
+
+def test_word_in_most_chunks_ranks_with_the_idf_floor(database, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    index_vault(database, tmp_path / "vault", COMMON)
+    for query in ("공통단어", "공통단어 드문단어"):
+        expected = former_search(database, query, 20)
+        hits = find_references(database, [], query, 20)
+        assert [(h.path, h.ordinal) for h in hits] == [(p, o) for p, o, _ in expected]
+        assert [h.score for h in hits] == pytest.approx([s for _, _, s in expected])
+
+
+def test_query_with_many_words_matches_the_former_index(database, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    index_vault(database, tmp_path / "vault", CORPUS)
+    query = (
+        "라우터 펌웨어 업데이트 절차 백업 설정 일정 Router Firmware release 감마 회의록"
+    )
+    expected = former_search(database, query, 20)
+    hits = find_references(database, [], query, 20)
+    assert [(h.path, h.ordinal) for h in hits] == [(p, o) for p, o, _ in expected]
+    assert [h.score for h in hits] == pytest.approx([s for _, _, s in expected])
+
+
+def test_query_beyond_the_bounds_keeps_first_words_and_word_prefixes(
+    database, tmp_path
+) -> None:  # type: ignore[no-untyped-def]
+    from weaver.reference.index import MAX_QUERY_WORDS, MAX_WORD_CHARS
+
+    long_word = "펌웨어" + "가" * 70
+    index_vault(
+        database,
+        tmp_path / "vault",
+        CORPUS | {"notes/long-word.md": f"# 긴 단어\n{long_word[:MAX_WORD_CHARS]}끝\n"},
+    )
+    fillers = [f"없는단어{n:02d}" for n in range(MAX_QUERY_WORDS)]
+    too_many = " ".join([*fillers, "펌웨어"])  # the 17th word is dropped
+    assert find_references(database, [], too_many, 20) == []
+    assert former_search(database, " ".join(fillers), 20) == []
+    expected = former_search(database, long_word[:MAX_WORD_CHARS], 20)
+    hits = find_references(database, [], long_word, 20)
+    assert expected and [(h.path, h.ordinal) for h in hits] == [
+        (p, o) for p, o, _ in expected
+    ]
+
+
+def test_ranking_without_stored_totals_is_the_same(database, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    index_vault(database, tmp_path / "vault", CORPUS)
+    stored = find_references(database, [], "펌웨어 router", 20)
+    with database.connection() as conn:
+        conn.execute("DELETE FROM reference_stats")
+    assert find_references(database, [], "펌웨어 router", 20) == stored
+
+
+def test_stored_totals_follow_every_sync_change(database, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    def totals() -> tuple[object, object]:
+        with database.connection() as conn:
+            stored = conn.execute(
+                "SELECT chunks, tokens FROM reference_stats"
+            ).fetchone()
+            live = conn.execute(
+                "SELECT count(*) AS chunks, COALESCE(sum(token_count), 0) AS tokens"
+                " FROM reference_chunk"
+            ).fetchone()
+        return stored, live
+
+    index = index_vault(database, tmp_path / "vault", CORPUS)
+    stored, live = totals()
+    assert stored == live and live["chunks"] > 0
+    index.remove("개인", ["notes/router.md", "notes/long.md"])
+    stored, live = totals()
+    assert stored == live

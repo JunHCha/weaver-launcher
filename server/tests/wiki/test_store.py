@@ -269,3 +269,39 @@ def test_scan_records_nothing_when_the_human_commit_fails(
     monkeypatch.setattr(store, "_commit", real)
     [edit] = store.scan(now[0])
     assert "+human change" in edit.diff
+
+
+def test_human_edit_committed_before_a_failed_record_is_delivered_once(
+    database, tmp_path, monkeypatch
+):
+    import psycopg
+
+    now = [10000.0]
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", clock=lambda: now[0]
+    )
+    store.write("page.md", {}, "original", None)
+    path = store.root / "page.md"
+    path.write_text("human change")
+    os.utime(path, (now[0], now[0]))
+    assert store.scan(now[0]) == []
+    now[0] += 1801
+    real = store.pages.apply
+
+    def lost(changes):  # the connection drops after git already has the edit
+        raise psycopg.OperationalError("connection lost")
+
+    monkeypatch.setattr(store.pages, "apply", lost)
+    with pytest.raises(psycopg.OperationalError):
+        store.scan(now[0])
+    monkeypatch.setattr(store.pages, "apply", real)
+    [edit] = store.scan(now[0])
+    assert "+human change" in edit.diff
+    assert edit.new_rev == store._git("log", "-1", "--format=%H", "--", "page.md")
+    assert store.scan(now[0] + 1) == [edit]
+    store.acknowledge(edit)
+    restarted = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", clock=lambda: now[0]
+    )
+    assert restarted.scan(now[0] + 1801) == []
+    assert [s.edit for s in restarted.edit_states()] == [edit]

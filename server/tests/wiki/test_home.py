@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 import pytest
@@ -67,21 +68,109 @@ def test_binding_change_requires_rebind(database, tmp_path):
     assert not (fresh.root / "pages/x.md").exists()
 
 
-def test_rebind_backup_restores_the_previous_wiki(database, tmp_path):
-    state, backup = tmp_path / "state", tmp_path / "backup"
-    a = tmp_path / "a"
-    a.mkdir()
-    store = WikiStore(database, a, state)
-    digest = store.write("pages/x.md", {}, "본문", None)
-    rebind(database, state, backup)
+IDENTITY_COLUMNS = {
+    "wiki_pending_edit": "row_id",
+    "wiki_human_edit": "row_id",
+    "wiki_compiler_unclassified": "row_id",
+    "wiki_compiler_promotion": "row_id",
+    "wiki_compiler_project_correction": "row_id",
+}
+
+
+def restore(database, backup):
+    """The steps in the backup's README.txt."""
+    from weaver.wiki.home import STATE_TABLES
+
+    assert "setval" in (backup / "postgres" / "README.txt").read_text()
     with database.connection() as conn:
-        for table in ("wiki_page", "wiki_page_id", "wiki_binding"):
+        for table in STATE_TABLES:
+            conn.execute(f"DELETE FROM {table}")
             with (backup / "postgres" / f"{table}.copy").open("rb") as data:
                 with conn.cursor().copy(f"COPY {table} FROM STDIN") as copy:
                     copy.write(data.read())
+        for table, column in IDENTITY_COLUMNS.items():
+            conn.execute(
+                f"SELECT setval(pg_get_serial_sequence('{table}', '{column}'),"
+                f" COALESCE(max({column}), 1), max({column}) IS NOT NULL) FROM {table}"
+            )
+
+
+def human_edit(store, now):
+    page = store.root / "pages/x.md"
+    page.write_text(page.read_text() + "사람 메모\n")
+    os.utime(page, (now, now))
+    store.scan(now)
+    [edit] = store.scan(now + 1)
+    return edit
+
+
+def test_rebind_backup_restores_the_previous_wiki(database, tmp_path):
+    from weaver.wiki.batch import BatchState
+
+    state, backup = tmp_path / "state", tmp_path / "backup"
+    a = tmp_path / "a"
+    a.mkdir()
+    store = WikiStore(database, a, state, settle_seconds=0, clock=lambda: 10000.0)
+    store.write("pages/x.md", {}, "본문", None)
+    edit = human_edit(store, 10000.0)
+    queue = BatchState(database)
+    queue.queue_unclassified([("t1", 1.0, "{}"), ("t2", 2.0, "{}")])
+    rebind(database, state, backup)
+    restore(database, backup)
     (backup / "wiki.git").rename(state / "wiki.git")
-    restored = WikiStore(database, a, state)
-    assert restored.is_tracked_version("pages/x.md", digest)
+    restored = WikiStore(database, a, state, settle_seconds=0, clock=lambda: 1.0)
+    assert restored.pages.pending() == [edit]
+    assert restored.is_tracked_version("pages/x.md", restored.read("pages/x.md")[2])
+    queue.queue_unclassified([("t3", 3.0, "{}")])  # identity continues after restore
+    assert [first for first, _ in queue.unclassified()] == [1.0, 2.0, 3.0]
+
+
+def test_failed_backup_leaves_no_directory_and_can_be_retried(
+    database, tmp_path, monkeypatch
+):
+    import weaver.wiki.home as home
+
+    state, backup = tmp_path / "state", tmp_path / "backup"
+    a = tmp_path / "a"
+    a.mkdir()
+    WikiStore(database, a, state).write("pages/x.md", {}, "본문", None)
+    real = home.dump_tables
+
+    def full_disk(*args, **kwargs):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(home, "dump_tables", full_disk)
+    with pytest.raises(OSError):
+        rebind(database, state, backup)
+    assert not backup.exists()
+    assert rows(database, "SELECT count(*) FROM wiki_page") == [(1,)]
+    monkeypatch.setattr(home, "dump_tables", real)
+    assert "wiki.git" in rebind(database, state, backup)
+
+
+def test_rebind_stopped_before_moving_history_finishes_with_a_new_backup(
+    database, tmp_path, monkeypatch
+):
+    import weaver.wiki.home as home
+    from weaver.config import ConfigError
+
+    state, first, second = tmp_path / "state", tmp_path / "bk1", tmp_path / "bk2"
+    a = tmp_path / "a"
+    a.mkdir()
+    WikiStore(database, a, state).write("pages/x.md", {}, "본문", None)
+
+    def interrupted(source, target):
+        raise OSError("stopped")
+
+    monkeypatch.setattr(home.shutil, "move", interrupted)
+    with pytest.raises(ConfigError, match="new --backup"):
+        rebind(database, state, first)
+    monkeypatch.undo()
+    assert rows(database, "SELECT count(*) FROM wiki_page") == [(0,)]
+    assert (state / "wiki.git").is_dir()
+    assert rebind(database, state, second) == ["wiki.git"]
+    assert "pages/x.md" in (first / "postgres" / "wiki_page.copy").read_text()
+    assert (second / "wiki.git").is_dir() and not (state / "wiki.git").exists()
 
 
 def test_unbound_state_adopts_only_when_pages_exist(database, tmp_path):

@@ -263,6 +263,13 @@ CREATE TABLE reference_chunk (
 CREATE INDEX reference_chunk_path ON reference_chunk (sphere, path);
 CREATE INDEX reference_chunk_search ON reference_chunk
     USING gin (search gin_trgm_ops);
+-- bm25 corpus totals (chunk count, trigram total), rewritten by every sync
+-- transaction that changes reference_chunk.
+CREATE TABLE reference_stats (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    chunks bigint NOT NULL,
+    tokens bigint NOT NULL
+);
 CREATE TABLE reference_vault_state (
     sphere text PRIMARY KEY,
     last_commit text,

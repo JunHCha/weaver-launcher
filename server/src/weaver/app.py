@@ -245,7 +245,11 @@ def wiki_rebind(
     ] = Path(),
     yes: Annotated[bool, typer.Option("--yes", help="Confirm the rebind")] = False,
 ) -> None:
-    """Move Wiki state to a backup so the next compile starts at the new location."""
+    """Move Wiki state to a backup so the next compile starts at the new location.
+
+    If it stops after emptying the Wiki tables but before moving wiki.git, run
+    it again with a new --backup directory.
+    """
     from weaver.config import ConfigError
     from weaver.db.cli import open_database
     from weaver.runtime import AlreadyRunning, InstanceLock
@@ -275,6 +279,7 @@ def wiki_rebind(
     except ConfigError as error:
         raise typer.BadParameter(str(error)) from None
     typer.echo(f"Moved {len(moved)} items to {backup}: {', '.join(moved)}")
+    typer.echo(f"Restore steps: {backup / 'postgres' / 'README.txt'}")
 
 
 @cli.command("wiki-migrate")

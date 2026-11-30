@@ -86,6 +86,15 @@ class EvidenceIndex:
                 [(t.thread_id, t.content or "") for t in threads],
             )
 
+    def close(self) -> None:
+        self._db.close()
+
+    def __enter__(self) -> "EvidenceIndex":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
     def related(
         self, tags: list[str], counterparts: list[str], text: str = ""
     ) -> set[str]:

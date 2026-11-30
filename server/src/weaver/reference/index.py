@@ -28,6 +28,12 @@ from weaver.reference.chunks import EXCLUDED_DIRS, Document, indexable, parse
 from weaver.wiki.store import normalize_path
 
 MAX_LIMIT = 20
+# Query bounds. Callers pass a document title (at most 40 characters) or a
+# person's search words, far below both; a longer query keeps its first words
+# in order and each word its first characters (a prefix still matches every
+# chunk the whole word matched).
+MAX_QUERY_WORDS = 16
+MAX_WORD_CHARS = 64
 _TOKEN = re.compile(r"\w+")
 # FTS5 bm25 parameters (fts5_aux.c).
 _K1 = 1.2
@@ -118,12 +124,21 @@ def _search_columns(heading: str, text: str, tags: str, folder: str) -> tuple[st
 
 
 def _match_tokens(query: str) -> list[str]:
-    """Search words of three or more characters, folded, in query order."""
-    return [
+    """Search words of three or more characters, folded, in query order.
+
+    At most ``MAX_QUERY_WORDS`` words, each cut to ``MAX_WORD_CHARS``.
+    """
+    words = [
         _fold(t)
         for t in _TOKEN.findall(unicodedata.normalize("NFC", query))
         if len(t) >= 3
     ]
+    return [word[:MAX_WORD_CHARS] for word in words[:MAX_QUERY_WORDS]]
+
+
+def _self_overlaps(word: str) -> bool:
+    """Whether two occurrences of ``word`` can overlap (a proper border)."""
+    return any(word[:k] == word[-k:] for k in range(1, len(word)))
 
 
 def _like(token: str) -> str:
@@ -253,6 +268,7 @@ class ReferenceIndex(Store):
                 )
                 indexed += 1
             _set_commit(conn, sphere, commit, self.clock())
+            _refresh_stats(conn)
         return SyncReport(sphere, commit, full, indexed, 0, skipped)
 
     @staticmethod
@@ -288,7 +304,9 @@ class ReferenceIndex(Store):
 
     def remove(self, sphere: str, paths: Iterable[str]) -> int:
         with self._write() as conn:
-            return sum(self._delete(conn, sphere, normalize_path(p)) for p in paths)
+            removed = sum(self._delete(conn, sphere, normalize_path(p)) for p in paths)
+            _refresh_stats(conn)
+        return removed
 
     def known_paths(self, sphere: str) -> set[str]:
         return set(self._digests(sphere))
@@ -361,7 +379,8 @@ class ReferenceIndex(Store):
         if not wanted:
             return []
         rows = conn.execute(
-            f"SELECT {self._COLUMNS} FROM reference_chunk c WHERE c.tags <> '[]'::jsonb"
+            f"SELECT {self._COLUMNS} FROM reference_chunk c"
+            " WHERE c.tags <> '[]'::jsonb ORDER BY c.id"
         ).fetchall()
         ranked: list[tuple[int, str, int, RefChunk]] = []
         for row in rows:
@@ -387,51 +406,65 @@ class ReferenceIndex(Store):
         return [r[3] for r in ranked]
 
     def _by_text(self, conn: Conn, tokens: list[str], limit: int) -> list[RefChunk]:
-        """Chunks holding any token, best bm25 first (FTS5's formula and order)."""
+        """Chunks holding any token, best bm25 first (FTS5's formula and order).
+
+        One pass per word finds its chunks and occurrence counts (overlapping
+        occurrences are counted with a look-ahead only for words that can
+        overlap themselves); corpus totals come from ``reference_stats``.
+        """
         rows = conn.execute(
             f"""
             WITH q AS (
-                SELECT t.ord, t.tok, t.pat,
-                       '(?=' || t.tok || ')' AS ahead
-                FROM unnest(%(toks)s::text[], %(pats)s::text[])
-                     WITH ORDINALITY AS t(tok, pat, ord)
+                SELECT t.ord, t.tok, t.pat, t.lap
+                FROM unnest(%(toks)s::text[], %(pats)s::text[], %(laps)s::bool[])
+                     WITH ORDINALITY AS t(tok, pat, lap, ord)
+            ),
+            totals AS (
+                SELECT chunks, tokens FROM reference_stats
+                UNION ALL
+                SELECT count(*), COALESCE(sum(token_count), 0) FROM reference_chunk
+                HAVING NOT EXISTS (SELECT 1 FROM reference_stats)
             ),
             stats AS (
-                SELECT count(*)::float8 AS n,
-                       sum(token_count)::float8 / greatest(count(*), 1)::float8
-                           AS avgdl
-                FROM reference_chunk
+                SELECT chunks::float8 AS n,
+                       tokens::float8 / greatest(chunks, 1)::float8 AS avgdl
+                FROM totals
             ),
-            idf AS (
-                SELECT q.ord, q.pat, q.ahead,
+            m AS MATERIALIZED (
+                SELECT q.ord, c.id, c.token_count,
+                       CASE WHEN q.lap
+                            THEN regexp_count(c.search, '(?=' || q.tok || ')')
+                            ELSE (length(c.search)
+                                  - length(replace(c.search, q.tok, '')))
+                                 / length(q.tok)
+                       END::float8 AS f
+                FROM q JOIN reference_chunk c ON c.search LIKE q.pat
+            ),
+            idf AS MATERIALIZED (
+                SELECT h.ord,
                        CASE WHEN w.v > 0 THEN w.v ELSE 1e-6::float8 END AS w
-                FROM q CROSS JOIN stats
-                CROSS JOIN LATERAL (
-                    SELECT count(*)::float8 AS hit FROM reference_chunk h
-                    WHERE h.search LIKE q.pat
+                FROM (
+                    SELECT m.ord, count(*)::float8 AS hit FROM m GROUP BY m.ord
                 ) h
+                CROSS JOIN stats
                 CROSS JOIN LATERAL (
                     SELECT ln((stats.n - h.hit + 0.5::float8) / (h.hit + 0.5::float8))
                         AS v
                 ) w
             ),
             scored AS (
-                SELECT c.id, sum(
+                SELECT m.id, sum(
                     idf.w * (
-                        (f.f * ({_K1}::float8 + 1.0::float8))
-                        / (f.f + {_K1}::float8 * (
+                        (m.f * ({_K1}::float8 + 1.0::float8))
+                        / (m.f + {_K1}::float8 * (
                             (1::float8 - {_B}::float8)
-                            + {_B}::float8 * c.token_count::float8 / stats.avgdl
+                            + {_B}::float8 * m.token_count::float8 / stats.avgdl
                         ))
-                    ) ORDER BY idf.ord
+                    ) ORDER BY m.ord
                 ) AS score
-                FROM reference_chunk c
-                JOIN idf ON c.search LIKE idf.pat
+                FROM m JOIN idf ON idf.ord = m.ord
                 CROSS JOIN stats
-                CROSS JOIN LATERAL (
-                    SELECT regexp_count(c.search, idf.ahead)::float8 AS f
-                ) f
-                GROUP BY c.id
+                GROUP BY m.id
             )
             SELECT {self._COLUMNS}, -s.score AS rank
             FROM scored s JOIN reference_chunk c ON c.id = s.id
@@ -441,10 +474,21 @@ class ReferenceIndex(Store):
             {
                 "toks": tokens,
                 "pats": [_like(token) for token in tokens],
+                "laps": [_self_overlaps(token) for token in tokens],
                 "limit": limit,
             },
         ).fetchall()
         return [self._row(row, -float(row["rank"]), "fts") for row in rows]
+
+
+def _refresh_stats(conn: Conn) -> None:
+    """Store the bm25 corpus totals in the transaction that changed chunks."""
+    conn.execute(
+        "INSERT INTO reference_stats (chunks, tokens)"
+        " SELECT count(*), COALESCE(sum(token_count), 0) FROM reference_chunk"
+        " ON CONFLICT (singleton) DO UPDATE"
+        " SET chunks=excluded.chunks, tokens=excluded.tokens"
+    )
 
 
 def _set_commit(conn: Conn, sphere: str, commit: str | None, at: object) -> None:

@@ -376,7 +376,8 @@ class WikiPages(Store):
                 canonical = normalize_path(path)
                 if path != canonical:
                     conn.execute(
-                        "UPDATE wiki_page SET path=%s WHERE path=%s AND NOT EXISTS"
+                        f"UPDATE wiki_page SET path=%s, version={_NEXT_VERSION}"
+                        " WHERE path=%s AND NOT EXISTS"
                         " (SELECT 1 FROM wiki_page WHERE path=%s)",
                         (canonical, path, canonical),
                     )
@@ -539,6 +540,14 @@ class WikiPages(Store):
                     if json.loads(row["payload"]).get("path") == path:
                         return True
         return False
+
+    def delivered(self, rev: str) -> bool:
+        """Whether a human edit with this revision was ever recorded."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM wiki_human_edit WHERE rev=%s", (rev,)
+            ).fetchone()
+        return row is not None
 
     def acknowledge(self, rev: str) -> None:
         with self._write() as conn:
@@ -1081,8 +1090,10 @@ class WikiStore:
         """Confirm stable human edits and return all unacknowledged edits.
 
         Git commits happen while files are examined; every row change of one
-        scan is recorded in a single transaction afterwards, so a failed scan
-        records nothing (its commits are repeated by the next scan).
+        scan is recorded in a single transaction afterwards. When that record
+        fails after a human edit was committed, the next scan finds the edit
+        at HEAD and delivers it from git (once: a recorded revision is never
+        delivered again).
         """
         for file in sorted((self.root / "pages").rglob("*.md")):
             path = normalize_path(file.relative_to(self.root).as_posix())
@@ -1113,7 +1124,7 @@ class WikiStore:
                         changes.append(
                             (
                                 "INSERT INTO wiki_page (path, content, rev, readonly)"
-                                " VALUES (%s, %s, %s, false)",
+                                " VALUES (%s, %s, %s, false) ON CONFLICT DO NOTHING",
                                 (path, b"", head),
                             )
                         )
@@ -1158,6 +1169,7 @@ class WikiStore:
                         continue
                     head = self._git("rev-parse", "HEAD")
                     entry = self._git("ls-tree", "-z", head, "--", path)
+                    unrecorded: str | None = None
                     if entry:
                         blob = entry.split("\t", 1)[0].split()[2]
                         committed = subprocess.check_output(
@@ -1173,10 +1185,16 @@ class WikiStore:
                         if normalize_path(committed.decode("utf-8")) == normalize_path(
                             data.decode("utf-8")
                         ):
-                            changes.append((settle, (data, head, stat.st_mtime, path)))
-                            continue
+                            unrecorded = self._unrecorded_human_commit(path, base_rev)
+                            if unrecorded is None:
+                                changes.append(
+                                    (settle, (data, head, stat.st_mtime, path))
+                                )
+                                continue
                     before, after = _properties(baseline), _properties(data)
-                    new_rev = self._commit(path, data, "human", f"human edit: {path}")
+                    new_rev = unrecorded or self._commit(
+                        path, data, "human", f"human edit: {path}"
+                    )
                     diff = self._git("diff", base_rev, new_rev, "--", path)
                     edit = HumanEdit(
                         path,
@@ -1208,6 +1226,26 @@ class WikiStore:
                 continue
         self.pages.apply(changes)
         return self.pages.pending()
+
+    def _unrecorded_human_commit(self, path: str, base_rev: str) -> str | None:
+        """The human edit commit at HEAD for ``path`` that no row records.
+
+        A scan commits a human edit before it records the rows; if recording
+        failed, the file now equals HEAD and the edit would be absorbed as a
+        baseline. Return that commit so it is delivered instead.
+        """
+        last = self._git("log", "-1", "--format=%H%x00%an%x00%s", "HEAD", "--", path)
+        if not last:
+            return None
+        rev, author, subject = last.split("\x00", 2)
+        if (
+            author != "human"
+            or subject != f"human edit: {path}"
+            or rev == base_rev
+            or self.pages.delivered(rev)
+        ):
+            return None
+        return rev
 
     def edit_states(self) -> list[WikiEditState]:
         """Read stable edit history and current candidates without advancing delivery."""
