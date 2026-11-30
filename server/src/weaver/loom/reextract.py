@@ -96,7 +96,7 @@ def _signatures(
 ) -> dict[str, str]:
     """Fingerprints of every store a plan reads; any change invalidates it."""
     return {
-        "fabric_head": str(FabricStore(database).version()[1]),
+        "fabric_head": str(FabricStore(database).head()),
         "dictionary": _digest(
             ContextDictionary(database, archive=None).fingerprint_rows()
         ),

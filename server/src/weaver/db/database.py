@@ -31,13 +31,20 @@ from weaver.jobs.queue import JobQueue
 
 __all__ = ["Conn", "Database", "UnitOfWork"]
 
+# Like SQLite's busy timeout: a writer waits this long for a store lock, then
+# gives up (StoreBusy) instead of holding a pooled connection indefinitely.
+LOCK_TIMEOUT_SECONDS = 30.0
+
 
 class UnitOfWork:
     """Handle for the open transaction; valid only inside ``Database.uow()``."""
 
-    def __init__(self, conn: Conn, clock: Clock) -> None:
+    def __init__(
+        self, conn: Conn, clock: Clock, *, lock_timeout: float = LOCK_TIMEOUT_SECONDS
+    ) -> None:
         self.conn = conn
         self.clock = clock
+        self.lock_timeout = lock_timeout
         self.jobs = JobQueue(conn, clock)
         self._events: list[NewEvent] = []
 
@@ -67,9 +74,12 @@ class Database:
         min_size: int = 1,
         max_size: int = 4,
         timeout: float = 10.0,
+        lock_timeout: float = LOCK_TIMEOUT_SECONDS,
     ) -> None:
         self.url = url
         self.clock = clock
+        #: Seconds a store write waits for its store lock (see weaver.db.store).
+        self.lock_timeout = lock_timeout
         self.pool: ConnectionPool[Conn] = ConnectionPool(
             url,
             min_size=min_size,
@@ -112,6 +122,6 @@ class Database:
     def uow(self) -> Iterator[UnitOfWork]:
         """Commit on normal exit; roll back everything on any exception."""
         with self.pool.connection() as conn, conn.transaction():
-            work = UnitOfWork(conn, self.clock)
+            work = UnitOfWork(conn, self.clock, lock_timeout=self.lock_timeout)
             yield work
             work._flush()

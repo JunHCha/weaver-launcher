@@ -1,5 +1,7 @@
 """Tag and dictionary edits: web rules, client-ID idempotency, lost responses."""
 
+import pytest
+
 from weaver.context import ContextDictionary
 from weaver.fabric import ThreadQuery
 from weaver.mobile.edits import EditService, MobileTagEdit
@@ -291,3 +293,26 @@ def test_edit_service_is_serialized_for_concurrent_duplicate_requests(
     for t in threads:
         t.join()
     assert len(set(results)) == 1 and len(corrections(h)) == 1
+
+
+def test_a_busy_store_answers_503_and_the_same_edit_succeeds_later(databases, tmp_path):
+    from weaver.db.database import Database
+    from weaver.db.store import lock
+    from weaver.mobile.errors import ApiError
+
+    h = Harness(databases, tmp_path)
+    seed(h)
+    h.pair("edit")
+    edit_request = MobileTagEdit(
+        client_id="client-busy-0001", thread_ids=["record"], add=["Beta"]
+    )
+    with Database(h.database.url, lock_timeout=0.2) as impatient:
+        service = EditService(impatient, h.store)
+        with h.database.uow() as other_writer:
+            lock(other_writer.conn, "fabric")
+            with pytest.raises(ApiError) as busy:
+                service.tags(h.device.device_id, edit_request)
+        assert busy.value.status == 503
+        assert busy.value.body() == {"code": "dictionary_busy", "retryable": True}
+        operation, _ = service.tags(h.device.device_id, edit_request)
+    assert operation.status == "applied" and len(corrections(h)) == 1

@@ -864,3 +864,32 @@ def test_batch_rolls_back_first_insert_when_second_insert_fails(state, database)
             "SELECT count(*) AS n FROM fabric_web_tag_correction"
         ).fetchone()
     assert row["n"] == 0
+
+
+def test_a_write_gives_up_on_a_stuck_writer_with_a_retry_hint(
+    state, database, database_url
+):
+    from weaver.db.database import Database
+
+    config, _, headers = state
+    before = stored(database)
+    with Database(database_url, lock_timeout=0.2) as impatient:
+        client = TestClient(create_app(config, impatient), base_url="http://127.0.0.1")
+        headers = {
+            **headers,
+            "X-Weaver-Token": client.get("/api/session").json()["token"],
+        }
+        with writers_holding_locks(database, "fabric", "context"):
+            tag = client.post(
+                "/api/threads/record/tags", headers=headers, json={"add": ["Beta"]}
+            )
+            rename = client.patch(
+                "/api/dictionary",
+                headers=headers,
+                json={"entry": "Alpha", "name": "Renamed"},
+            )
+            assert client.get("/api/threads").status_code == 200
+    for response in (tag, rename):
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "1"
+    assert stored(database) == before

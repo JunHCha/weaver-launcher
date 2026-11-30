@@ -119,14 +119,11 @@ class FabricStore(Store):
                 conn, ThreadQuery(include_executions=True)
             ), _epoch_in(conn)
 
-    def version(self) -> tuple[int, int]:
-        """(Thread count, head seq): changes with every append (cache key)."""
+    def head(self) -> int:
+        """The highest seq (0 for an empty log). seqs have no gaps, so it
+        changes with every append (cache key)."""
         with self._read() as conn:
-            row = conn.execute(
-                "SELECT count(*) AS n, COALESCE(max(seq), 0) AS head FROM fabric_thread"
-            ).fetchone()
-        assert row is not None
-        return int(row["n"]), int(row["head"])
+            return _head(conn)
 
     def payloads(self) -> list[tuple[int, str]]:
         """Every stored (seq, payload) in seq order, without validating them.
@@ -206,12 +203,13 @@ class FabricStore(Store):
                     # Under the store lock: no other writer can take this seq,
                     # and ours becomes visible before any later one is issued.
                     head = _head(conn)
-                    if head == 0:
-                        conn.execute(
-                            "INSERT INTO fabric_meta (key, value) VALUES ('epoch', %s)"
-                            " ON CONFLICT (key) DO NOTHING",
-                            ("fab_" + uuid.uuid4().hex,),
-                        )
+                    # A log with Threads always has a generation, even if an
+                    # import left it out.
+                    conn.execute(
+                        "INSERT INTO fabric_meta (key, value) VALUES ('epoch', %s)"
+                        " ON CONFLICT (key) DO NOTHING",
+                        ("fab_" + uuid.uuid4().hex,),
+                    )
                 head += 1
                 seq = head
                 conn.execute(

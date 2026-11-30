@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from weaver.context import EntryAlreadyExists, WebexPresence
 from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import StoreBusy
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.web.editing import (
     AliasEdit,
@@ -97,6 +98,10 @@ class EditService:
             )
         try:
             result = run()
+        except StoreBusy:
+            # Another writer holds the store: retryable, the operation stays
+            # unfinished so the same client_id can be sent again.
+            raise ApiError(503, "dictionary_busy", retryable=True) from None
         except EditRejected as error:
             self.store.update_operation(
                 operation.operation_id,
@@ -107,10 +112,7 @@ class EditService:
             )
             raise ApiError(error.status_code, error.code) from None
         except HTTPException as error:
-            code = "dictionary_busy" if error.status_code == 503 else "edit_failed"
-            raise ApiError(
-                error.status_code, code, retryable=error.status_code == 503
-            ) from None
+            raise ApiError(error.status_code, "edit_failed") from None
         except (ValueError, EntryAlreadyExists):
             self.store.update_operation(
                 operation.operation_id,

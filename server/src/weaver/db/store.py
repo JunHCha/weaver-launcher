@@ -13,6 +13,9 @@ in for SQLite's ``BEGIN IMMEDIATE``: writers of one store are serialized, so
 read-then-write sequences and commit-ordered counters behave as they did on a
 single SQLite file. Inside a Unit of Work the lock is held until it ends.
 Readers never take it; ``_snapshot`` gives several reads one point in time.
+A writer waits at most the source's ``lock_timeout`` (30 s by default, like
+SQLite's busy timeout) and then raises ``StoreBusy``; the transaction rolls
+back and its pooled connection is returned.
 """
 
 import math
@@ -20,10 +23,20 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+import psycopg
+
 from weaver.db import locks
 from weaver.db.clock import Clock
 from weaver.db.conn import Conn
 from weaver.db.database import Database, UnitOfWork
+
+
+class StoreBusy(psycopg.errors.LockNotAvailable):
+    """A store lock was not granted within the lock timeout (retry later).
+
+    A ``psycopg.OperationalError``: callers that treat an unavailable
+    database as temporary (web 503, loop retries) handle it the same way.
+    """
 
 
 class Store:
@@ -49,7 +62,7 @@ class Store:
     def _write(self) -> Iterator[Conn]:
         """A transaction holding this store's write lock until it ends."""
         with self._tx() as conn:
-            lock(conn, self.lock_name)
+            lock(conn, self.lock_name, timeout=self._source.lock_timeout)
             yield conn
 
     @contextmanager
@@ -78,14 +91,32 @@ class Store:
             yield self._source.conn
 
 
-def lock(conn: Conn, name: str) -> None:
-    """Take the named store lock for the rest of the current transaction."""
+def lock(conn: Conn, name: str, *, timeout: float | None = None) -> None:
+    """Take the named store lock for the rest of the current transaction.
+
+    With ``timeout`` (seconds), wait at most that long and raise ``StoreBusy``;
+    the transaction's own ``lock_timeout`` is restored afterwards.
+    """
     if not name:
         raise ValueError("store lock name is empty")
-    conn.execute(
-        "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
-        (locks.STORE_NAMESPACE, name),
-    )
+    previous = None
+    if timeout is not None:
+        row = conn.execute(
+            "SELECT current_setting('lock_timeout') AS previous,"
+            " set_config('lock_timeout', %s, true)",
+            (f"{max(1, round(timeout * 1000))}ms",),
+        ).fetchone()
+        assert row is not None
+        previous = str(row["previous"])
+    try:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+            (locks.STORE_NAMESPACE, name),
+        )
+    except psycopg.errors.LockNotAvailable as error:
+        raise StoreBusy(f"store lock busy: {name}") from error
+    if previous is not None:
+        conn.execute("SELECT set_config('lock_timeout', %s, true)", (previous,))
 
 
 def storable(value: Any) -> Any:

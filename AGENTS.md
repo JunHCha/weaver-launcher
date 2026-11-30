@@ -50,6 +50,10 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   writes in alphabetical order of `lock_name`.
 - Inside `_write()` never call another store's methods or slow I/O (files,
   network, LLM): the production pool has 4 connections.
+- A writer waits at most `lock_timeout` (`Database(lock_timeout=30.0)`, like
+  SQLite's busy timeout) for its store lock, then raises `StoreBusy` (a
+  `psycopg.OperationalError`) and returns its connection; HTTP callers answer 503
+  (retryable), the loop retries next tick.
 - `%s` placeholders and dict rows (`row["col"]`). `INSERT OR IGNORE` -> `ON CONFLICT
   DO NOTHING`; `INSERT OR REPLACE` -> `ON CONFLICT (key) DO UPDATE SET ...`;
   `MAX(a, b)` -> `GREATEST`; integer flags -> `boolean`. Text sorts whose order is

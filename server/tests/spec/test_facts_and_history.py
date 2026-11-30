@@ -393,3 +393,18 @@ def test_legacy_payload_without_counterpart_and_tag_correction_preserve_party(
         ).counterpart
         == "김철수"
     )
+
+
+def test_an_appended_log_always_has_a_generation(database):
+    import json
+
+    # Threads imported without their generation row.
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO fabric_thread (seq, thread_id, payload) VALUES (1, 'a', %s)",
+            (json.dumps(draft("a").model_dump(mode="json")),),
+        )
+    store = FabricStore(database)
+    assert store.epoch() == "empty"
+    store.append([draft("b")])
+    assert store.epoch().startswith("fab_")

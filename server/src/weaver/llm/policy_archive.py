@@ -7,8 +7,6 @@ Everything is read from PostgreSQL; a failed read raises, so the policy treats
 it as unknown lineage and never as permission.
 """
 
-import json
-
 from weaver.archive import ArchiveIndex, SourceNotFound
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
@@ -112,8 +110,7 @@ def configured_policy(
         }
         ids.update(
             package.source_id
-            for package, verdict in SummaryJournal(database).decided_packages()
-            if json.loads(verdict).get("action") in ("approve", "edit")
+            for package in SummaryJournal(database).approved_packages()
         )
         origins, unknown = ContextDictionary(database, archive=None).policy_origins()
         ids.update(origins)

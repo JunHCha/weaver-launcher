@@ -1,5 +1,7 @@
 """Backlog scope, lineage rules and wiring of the central LLM policy (ADR-046)."""
 
+import json
+
 import pytest
 
 from weaver.archive import ArchiveIndex
@@ -836,3 +838,37 @@ def test_existing_entry_source_attach_does_not_add_human(database, tmp_path):
     )
     ids, _ = dictionary.policy_origins()
     assert "src-1" in ids and HUMAN_DICTIONARY_SOURCE not in ids
+
+
+def stored_review(database, package_json, action):
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO summary_package (id, revision, package, script)"
+            " VALUES ('pkg_old', 1, %s, '')",
+            (package_json,),
+        )
+        conn.execute(
+            "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+            " VALUES ('pkg_old', 1, %s, '{}', 'APPLIED')",
+            (json.dumps({"action": action}),),
+        )
+
+
+def test_a_damaged_rejected_package_does_not_block_the_policy(database, tmp_path):
+    from weaver.llm.policy_archive import configured_policy
+
+    config, source_id, _ = make_vault(database, tmp_path, webex=False)
+    stored_review(database, '{"schema_version": 0}', "reject")
+    policy = configured_policy(config, database)
+    policy.shared_sources()
+    with provenance_scope([source_id], shared=True):
+        assert policy.prepare("s", "u").user == "u"
+
+
+def test_a_damaged_approved_package_fails_closed(database, tmp_path):
+    from weaver.llm.policy_archive import configured_policy
+
+    config, source_id, _ = make_vault(database, tmp_path, webex=False)
+    stored_review(database, '{"schema_version": 0}', "approve")
+    with provenance_scope([source_id], shared=True), pytest.raises(PolicyBlocked):
+        configured_policy(config, database).prepare("s", "u")

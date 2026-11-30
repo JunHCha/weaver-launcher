@@ -252,11 +252,11 @@ class ReadModel:
     # ---- Fabric ----------------------------------------------------------------
 
     def _key(self) -> tuple[object, ...]:
-        """Cheap change detector: Fabric (count, head seq, epoch) and the
+        """Cheap change detector: Fabric (head seq, epoch) and the
         dictionary revision. Read before the data, so a write in between only
         causes one extra rebuild, never a stale cache."""
         return (
-            *self._fabric.version(),
+            self._fabric.head(),
             self._fabric.epoch(),
             self._dictionary.revision(),
         )

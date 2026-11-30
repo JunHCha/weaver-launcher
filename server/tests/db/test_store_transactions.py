@@ -58,3 +58,44 @@ def test_feed_sequence_becomes_visible_in_commit_order(database):
     items, _ = store.feed_page(0, 10)
     assert [entry.resource_id for entry in items] == ["pkg_a", "pkg_b"]
     assert items[0].seq < items[1].seq
+
+
+@pytest.fixture
+def impatient(database_url, db_clock):
+    """The same database with a store lock timeout of a fraction of a second."""
+    from weaver.db.database import Database
+
+    with Database(database_url, clock=db_clock, lock_timeout=0.2) as db:
+        yield db
+
+
+def test_a_writer_gives_up_on_a_held_store_lock_and_returns_its_connection(
+    database, impatient
+):
+    from weaver.db.store import StoreBusy
+
+    with database.uow() as uow:
+        ActionOutbox(uow).initialize(7)  # holds the action_outbox lock
+        for _ in range(impatient.pool.max_size + 1):
+            with pytest.raises(StoreBusy):
+                ActionOutbox(impatient).initialize(8)
+        # Every failed writer gave its connection back: readers still answer.
+        assert ActionOutbox(impatient).baseline() is None
+    ActionOutbox(impatient).initialize(8)
+    assert ActionOutbox(impatient).baseline() == 7
+
+
+def test_a_busy_lock_inside_a_unit_of_work_restores_nothing_it_did_not_set(
+    database, impatient
+):
+    from weaver.db.store import StoreBusy
+
+    with database.uow() as holder:
+        ActionOutbox(holder).initialize(7)
+        with impatient.uow() as uow:
+            with pytest.raises(StoreBusy):
+                ActionOutbox(uow).initialize(8)
+            row = uow.conn.execute("SHOW lock_timeout").fetchone()
+            assert row["lock_timeout"] == "0"
+            MobileStore(uow).create_device("fold", "n1", frozenset({"read"}))
+    assert [d.label for d in MobileStore(database).devices()] == ["fold"]

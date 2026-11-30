@@ -203,7 +203,7 @@ def rebind(
     try:
         with database.uow() as uow:
             for name in STATE_LOCKS:
-                lock(uow.conn, name)
+                lock(uow.conn, name, timeout=database.lock_timeout)
             moved = dump_tables(uow.conn, STATE_TABLES, backup / BACKUP_TABLES)
             for table in STATE_TABLES:
                 uow.conn.execute(f"DELETE FROM {table}")

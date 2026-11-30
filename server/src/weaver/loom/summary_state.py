@@ -279,8 +279,10 @@ class SummaryJournal(Store):
         with self._read() as conn:
             return _review_received(conn, source_id)
 
-    def decided_packages(self) -> list[tuple[ReviewPackage, str]]:
-        """(package, Verdict JSON) of every prepared or applied review."""
+    def approved_packages(self) -> list[ReviewPackage]:
+        """Packages of prepared or applied reviews whose Verdict approves or
+        edits them. Only those packages are parsed: a damaged rejected
+        package is ignored, a damaged approved one (or Verdict) raises."""
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT p.package, r.verdict FROM summary_package p"
@@ -288,8 +290,9 @@ class SummaryJournal(Store):
                 " WHERE r.stage IN ('PREPARED', 'APPLIED') ORDER BY r.row_id"
             ).fetchall()
         return [
-            (ReviewPackage.model_validate_json(row["package"]), str(row["verdict"]))
+            ReviewPackage.model_validate_json(row["package"])
             for row in rows
+            if json.loads(row["verdict"]).get("action") in ("approve", "edit")
         ]
 
     def applied_reviews(self) -> list[AppliedReview]:
