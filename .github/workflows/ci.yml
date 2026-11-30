@@ -2,6 +2,8 @@
 #
 # - server: Ruff, mypy strict, pytest and the schema/ freshness check on Python 3.12
 #   (the minimum supported version) with a pinned uv and the committed server/uv.lock.
+#   PostgreSQL 17 server binaries are installed so tests can start temporary
+#   clusters (ADR-054).
 # - android: lint, local unit tests (including the schema/ contract tests) and the
 #   debug APK. No release build, so no signing key is needed.
 # - server-macos: the same server checks on a macOS arm64 runner. This is an OS/arch
@@ -52,6 +54,24 @@ jobs:
           cache-dependency-glob: server/uv.lock
       - name: Install locked dependencies (dev group, includes test)
         run: uv sync --project server --locked --group dev
+      - name: Install PostgreSQL 17 server binaries (temporary test clusters)
+        # Tests start their own cluster with initdb/pg_ctl (server/tests/harness/
+        # postgres.py); no database service is started here. Ubuntu uses the
+        # PGDG apt repository, macOS uses Homebrew postgresql@17.
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q postgresql-common
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y -q postgresql-17
+            bindir=/usr/lib/postgresql/17/bin
+          else
+            brew install postgresql@17
+            bindir="$(brew --prefix postgresql@17)/bin"
+          fi
+          "$bindir/initdb" --version
+          echo "WEAVER_TEST_PG_BINDIR=$bindir" >> "$GITHUB_ENV"
       - name: Confirm Python version
         run: |
           uv run --project server --locked python -c \

@@ -49,3 +49,7 @@ web/.next/
 web/out/
 web/*.tsbuildinfo
 .playwright-mcp/
+
+# Local compose overrides (database password, reference-profile config)
+/.env
+/.weaver-config/
