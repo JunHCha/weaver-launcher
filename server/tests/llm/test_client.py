@@ -45,9 +45,9 @@ class FakeTransport:
         return reply
 
 
-def make_client(tmp_path: Path, *replies: BackendReply | Exception):
+def make_client(database, tmp_path: Path, *replies: BackendReply | Exception):
     transport = FakeTransport(*replies)
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     client = AnthropicClient(
         LlmConfig(api_key_env="TEST_KEY"),
         ledger,
@@ -57,9 +57,10 @@ def make_client(tmp_path: Path, *replies: BackendReply | Exception):
     return client, transport, ledger
 
 
-def test_contract_and_request(tmp_path: Path) -> None:
+def test_contract_and_request(database, tmp_path: Path) -> None:
     usage = TokenUsage(input_tokens=100, output_tokens=20)
     client, transport, ledger = make_client(
+        database,
         tmp_path,
         BackendReply('{"count": 3}', usage=usage),
         BackendReply("result", usage=usage),
@@ -99,8 +100,8 @@ def test_contract_and_request(tmp_path: Path) -> None:
         (LlmTimeout(), LlmTimeout),
     ],
 )
-def test_failure_contract(tmp_path: Path, reply, error) -> None:
-    client, transport, ledger = make_client(tmp_path, reply)
+def test_failure_contract(database, tmp_path: Path, reply, error) -> None:
+    client, transport, ledger = make_client(database, tmp_path, reply)
     with pytest.raises(error):
         client.generate_json("loom.extract", "system", "user", Answer)
     assert len(transport.requests) == 1
@@ -110,8 +111,8 @@ def test_failure_contract(tmp_path: Path, reply, error) -> None:
     assert row["cost_source"] == "unavailable"
 
 
-def test_missing_key_recorded_without_dispatch(tmp_path: Path) -> None:
-    client, transport, ledger = make_client(tmp_path)
+def test_missing_key_recorded_without_dispatch(database, tmp_path: Path) -> None:
+    client, transport, ledger = make_client(database, tmp_path)
     client.environ = {}
     with pytest.raises(AuthenticationError):
         client.generate_text("spinner.revise", "system", "user")
@@ -120,12 +121,16 @@ def test_missing_key_recorded_without_dispatch(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("backend", ["none", "agent_sdk", "openai_compatible"])
-def test_no_fallback(tmp_path: Path, backend) -> None:
+def test_no_fallback(database, tmp_path: Path, backend) -> None:
     with pytest.raises(UnsupportedBackend):
-        create_client(LlmConfig(backend=backend), state_root=tmp_path)
+        create_client(
+            LlmConfig(backend=backend), state_root=tmp_path, database=database
+        )
 
 
-def test_total_deadline_cancels_transport(tmp_path: Path, monkeypatch) -> None:
+def test_total_deadline_cancels_transport(
+    database, tmp_path: Path, monkeypatch
+) -> None:
     # Isolate network cancellation from real fullfsync reservation latency.
     # The separate preflight-deadline test covers elapsed preparation time.
     monkeypatch.setattr(
@@ -140,7 +145,7 @@ def test_total_deadline_cancels_transport(tmp_path: Path, monkeypatch) -> None:
             finally:
                 cancelled.append(True)
 
-    client, _, ledger = make_client(tmp_path)
+    client, _, ledger = make_client(database, tmp_path)
     client.transport = Slow()
     client.deadline_seconds = 0.01
     with pytest.raises(LlmTimeout):
@@ -149,8 +154,8 @@ def test_total_deadline_cancels_transport(tmp_path: Path, monkeypatch) -> None:
     assert ledger.records()[0]["attempts"] == 1
 
 
-def test_json_capability_fail_closed(tmp_path: Path) -> None:
-    client, transport, ledger = make_client(tmp_path)
+def test_json_capability_fail_closed(database, tmp_path: Path) -> None:
+    client, transport, ledger = make_client(database, tmp_path)
     client.structured_output = False
     with pytest.raises(LlmError):
         client.generate_json("loom.extract", "system", "user", Answer)
@@ -158,8 +163,8 @@ def test_json_capability_fail_closed(tmp_path: Path) -> None:
     assert ledger.records()[0]["attempts"] == 0
 
 
-def test_budget_blocks_before_transport(tmp_path: Path) -> None:
-    client, transport, ledger = make_client(tmp_path, BackendReply("ok"))
+def test_budget_blocks_before_transport(database, tmp_path: Path) -> None:
+    client, transport, ledger = make_client(database, tmp_path, BackendReply("ok"))
     ledger.stop_usd = 0.01
     with pytest.raises(BudgetExceeded):
         client.generate_text("spinner.revise", "system", "user")
@@ -167,9 +172,9 @@ def test_budget_blocks_before_transport(tmp_path: Path) -> None:
     assert ledger.records()[0]["status"] == "budget_exceeded"
 
 
-def test_zero_reported_usage_is_distinct_from_missing(tmp_path: Path) -> None:
+def test_zero_reported_usage_is_distinct_from_missing(database, tmp_path: Path) -> None:
     client, _, ledger = make_client(
-        tmp_path, BackendReply("ok", usage=TokenUsage(0, 0))
+        database, tmp_path, BackendReply("ok", usage=TokenUsage(0, 0))
     )
     assert client.generate_text("spinner.revise", "s", "u") == "ok"
     row = ledger.records()[0]
@@ -178,7 +183,9 @@ def test_zero_reported_usage_is_distinct_from_missing(tmp_path: Path) -> None:
     assert row["budget_held_usd"] == 0
 
 
-def test_unrepresentable_schema_is_redacted_and_recorded(tmp_path: Path) -> None:
+def test_unrepresentable_schema_is_redacted_and_recorded(
+    database, tmp_path: Path
+) -> None:
     from pydantic import ConfigDict
 
     from weaver.llm import UnsupportedStructuredOutput
@@ -190,7 +197,7 @@ def test_unrepresentable_schema_is_redacted_and_recorded(tmp_path: Path) -> None
         model_config = ConfigDict(arbitrary_types_allowed=True)
         value: Private
 
-    client, transport, ledger = make_client(tmp_path)
+    client, transport, ledger = make_client(database, tmp_path)
     with pytest.raises(UnsupportedStructuredOutput) as caught:
         client.generate_json("loom.extract", "s", "u", Unrepresentable)
     assert str(caught.value) == "unsupported_structured_output"
@@ -199,12 +206,14 @@ def test_unrepresentable_schema_is_redacted_and_recorded(tmp_path: Path) -> None
     assert ledger.records()[0]["attempts"] == 0
 
 
-def test_validation_diagnostic_survives_redacted_api_error(tmp_path, caplog):
+def test_validation_diagnostic_survives_redacted_api_error(database, tmp_path, caplog):
     class Response(BaseModel):
         direction: str
 
     client, _, _ = make_client(
-        tmp_path, BackendReply('{"direction":{"synthetic-private-source":"private"}}')
+        database,
+        tmp_path,
+        BackendReply('{"direction":{"synthetic-private-source":"private"}}'),
     )
     with pytest.raises(SchemaMismatch):
         client.generate_json("loom.approve", "system", "prompt", Response)
@@ -221,10 +230,12 @@ def test_validation_diagnostic_survives_redacted_api_error(tmp_path, caplog):
         (AuthenticationError(), AuthenticationError),
     ],
 )
-def test_api_call_summary_is_one_redacted_info_line(tmp_path, caplog, reply, error):
+def test_api_call_summary_is_one_redacted_info_line(
+    database, tmp_path, caplog, reply, error
+):
     import logging
 
-    client, _, _ = make_client(tmp_path, reply)
+    client, _, _ = make_client(database, tmp_path, reply)
     with caplog.at_level(logging.INFO):
         if error:
             with pytest.raises(error):

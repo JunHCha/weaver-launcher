@@ -44,8 +44,8 @@ def post(h, headers, name="complete", key="complete-0001", **body):
     )
 
 
-def test_complete_retry_conflict_and_undo(tmp_path):
-    h = Harness(tmp_path)
+def test_complete_retry_conflict_and_undo(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     request = seed(h)
     auth = h.pair("read", "edit")
     body = {
@@ -85,8 +85,10 @@ def test_complete_retry_conflict_and_undo(tmp_path):
     assert h.client.get(f"{ROOT}/read/threads/req", headers=auth).json()["open"]
 
 
-def test_deadline_folds_into_mobile_web_and_state_without_calendar_action(tmp_path):
-    h = Harness(tmp_path)
+def test_deadline_folds_into_mobile_web_and_state_without_calendar_action(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     request = seed(h)
     auth = h.pair("read", "edit")
     changed = post(
@@ -151,8 +153,8 @@ def test_deadline_folds_into_mobile_web_and_state_without_calendar_action(tmp_pa
     assert approved_schedules(rows(h), rows(h)) == []
 
 
-def test_concurrent_view_and_rejected_key_replay(tmp_path):
-    h = Harness(tmp_path)
+def test_concurrent_view_and_rejected_key_replay(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     auth = h.pair("edit")
     valid = {
@@ -187,8 +189,10 @@ def test_concurrent_view_and_rejected_key_replay(tmp_path):
     assert len(rows(h)) == 2
 
 
-def test_append_then_journal_failure_replays_original_row(tmp_path, monkeypatch):
-    h = Harness(tmp_path)
+def test_append_then_journal_failure_replays_original_row(
+    databases, tmp_path, monkeypatch
+):
+    h = Harness(databases, tmp_path)
     seed(h)
     auth = h.pair("read", "edit")
     original = h.store.update_operation
@@ -221,8 +225,8 @@ def test_append_then_journal_failure_replays_original_row(tmp_path, monkeypatch)
         ("deadline", {"deadline": "2026-02-30"}, "request_required"),
     ],
 )
-def test_invalid_targets_do_not_append(tmp_path, name, extra, code):
-    h = Harness(tmp_path)
+def test_invalid_targets_do_not_append(databases, tmp_path, name, extra, code):
+    h = Harness(databases, tmp_path)
     h.fabric.append([thread("record")])
     auth = h.pair("edit")
     response = post(
@@ -232,8 +236,8 @@ def test_invalid_targets_do_not_append(tmp_path, name, extra, code):
     assert len(rows(h)) == 1
 
 
-def test_scope_dates_and_already_resolved(tmp_path):
-    h = Harness(tmp_path)
+def test_scope_dates_and_already_resolved(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     readonly = h.pair("read")
     assert (
@@ -272,8 +276,8 @@ def test_scope_dates_and_already_resolved(tmp_path):
     )
 
 
-def test_seq_recent_server_zone_and_epoch(tmp_path):
-    h = Harness(tmp_path)
+def test_seq_recent_server_zone_and_epoch(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     h.fabric.append(
         [
             thread(
@@ -312,8 +316,8 @@ def test_seq_recent_server_zone_and_epoch(tmp_path):
     assert FabricStore.from_config(h.config).epoch() != prior
 
 
-def test_amends_validation_and_append_order(tmp_path):
-    h = Harness(tmp_path)
+def test_amends_validation_and_append_order(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     draft = thread(
         "change",
@@ -339,8 +343,10 @@ def test_amends_validation_and_append_order(tmp_path):
     assert ReadModel(h.config).thread("req").effective_deadline == "2026-12-10"
 
 
-def test_undo_one_resolve_preserves_another_and_new_deadline_blocks_old_undo(tmp_path):
-    h = Harness(tmp_path)
+def test_undo_one_resolve_preserves_another_and_new_deadline_blocks_old_undo(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     seed(h)
     auth = h.pair("read", "edit")
     first = post(h, auth, thread_id="req", expected_revision=1, content="완료").json()[
@@ -395,8 +401,10 @@ def test_undo_one_resolve_preserves_another_and_new_deadline_blocks_old_undo(tmp
     )
 
 
-def test_tag_correction_does_not_conflict_but_retracted_request_does(tmp_path):
-    h = Harness(tmp_path)
+def test_tag_correction_does_not_conflict_but_retracted_request_does(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     seed(h)
     auth = h.pair("read", "edit")
     h.fabric.append(
@@ -429,8 +437,8 @@ def test_tag_correction_does_not_conflict_but_retracted_request_does(tmp_path):
     )
 
 
-def test_undo_previous_deadline_after_undoing_newer_amendment(tmp_path):
-    h = Harness(tmp_path)
+def test_undo_previous_deadline_after_undoing_newer_amendment(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     auth = h.pair("read", "edit")
     first = post(
@@ -484,9 +492,9 @@ def test_undo_previous_deadline_after_undoing_newer_amendment(tmp_path):
 
 @pytest.mark.parametrize("replacement_size", [1, 3])
 def test_now_requires_matching_epoch_even_if_replacement_head_is_not_smaller(
-    tmp_path, replacement_size
+    databases, tmp_path, replacement_size
 ):
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     seed(h)
     auth = h.pair("read")
     prior = h.client.get(f"{ROOT}/read/now", headers=auth).json()
@@ -523,8 +531,8 @@ def test_now_requires_matching_epoch_even_if_replacement_head_is_not_smaller(
 
 
 @pytest.mark.parametrize("closed_by", ["resolve", "retract"])
-def test_now_seq_reports_request_closed_by_another_path(tmp_path, closed_by):
-    h = Harness(tmp_path)
+def test_now_seq_reports_request_closed_by_another_path(databases, tmp_path, closed_by):
+    h = Harness(databases, tmp_path)
     seed(h)
     auth = h.pair("read")
     prior = h.client.get(f"{ROOT}/read/now", headers=auth).json()
@@ -558,8 +566,8 @@ def test_now_seq_reports_request_closed_by_another_path(tmp_path, closed_by):
         assert all(e["thread"]["thread_id"] != "req" for e in legacy["recent"])
 
 
-def test_amendment_uses_seq_even_when_request_occurs_in_the_future(tmp_path):
-    h = Harness(tmp_path)
+def test_amendment_uses_seq_even_when_request_occurs_in_the_future(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     h.fabric.append(
         [
             thread(
@@ -589,8 +597,8 @@ def test_amendment_uses_seq_even_when_request_occurs_in_the_future(tmp_path):
     assert ReadModel(h.config).thread("req").effective_deadline == "2027-01-01"
 
 
-def test_another_device_cannot_undo_request_edit(tmp_path):
-    h = Harness(tmp_path)
+def test_another_device_cannot_undo_request_edit(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     auth = h.pair("edit")
     result = post(h, auth, thread_id="req", expected_revision=1, content="완료").json()[
@@ -611,8 +619,8 @@ def test_another_device_cannot_undo_request_edit(tmp_path):
     assert len(rows(h)) == 2
 
 
-def test_app_can_undo_an_obsidian_tick(tmp_path):
-    h = Harness(tmp_path)
+def test_app_can_undo_an_obsidian_tick(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     request = seed(h)
     auth = h.pair("read", "edit")
     tick = h.fabric.append(

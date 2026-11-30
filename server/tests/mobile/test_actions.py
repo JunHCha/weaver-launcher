@@ -11,8 +11,8 @@ from .helpers import Harness, result, schedule
 HTTP = 'transport = "http"\n'
 
 
-def rig(tmp_path, mobile=HTTP):
-    h = Harness(tmp_path, mobile)
+def rig(databases, tmp_path, mobile=HTTP):
+    h = Harness(databases, tmp_path, mobile)
     job = ActionJob(h.fabric, h.outbox, h.actions)
     h.fabric.append([schedule("s1")])
     job.run()
@@ -23,8 +23,8 @@ def executions(h):
     return h.fabric.entries(ThreadQuery(kind="실행"))
 
 
-def test_only_the_executor_phone_is_offered_actions_over_http(tmp_path):
-    h, _ = rig(tmp_path)
+def test_only_the_executor_phone_is_offered_actions_over_http(databases, tmp_path):
+    h, _ = rig(databases, tmp_path)
     reader = h.pair(
         "read", "action", label="tablet"
     )  # has the scope, is not the executor
@@ -52,8 +52,8 @@ def test_only_the_executor_phone_is_offered_actions_over_http(tmp_path):
     assert list((h.config.sync_root / "actions").glob("*.json")) == []
 
 
-def test_files_transport_does_not_dispatch_over_http(tmp_path):
-    h, job = rig(tmp_path, mobile="")  # default: files
+def test_files_transport_does_not_dispatch_over_http(databases, tmp_path):
+    h, job = rig(databases, tmp_path, mobile="")  # default: files
     fold = h.pair("read", "action", executor=True)
     blocked = h.client.get("/mobile/v1/actions", headers=fold)
     assert (blocked.status_code, blocked.json()["code"]) == (409, "transport_files")
@@ -61,8 +61,10 @@ def test_files_transport_does_not_dispatch_over_http(tmp_path):
     assert len(list((h.config.sync_root / "actions").glob("*.json"))) == 1
 
 
-def test_result_is_202_then_one_execution_thread_and_outbox_finished(tmp_path):
-    h, _ = rig(tmp_path)
+def test_result_is_202_then_one_execution_thread_and_outbox_finished(
+    databases, tmp_path
+):
+    h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
     url = f"/mobile/v1/actions/{record.action_id}/result"
@@ -84,8 +86,8 @@ def test_result_is_202_then_one_execution_thread_and_outbox_finished(tmp_path):
     }
 
 
-def test_resending_a_result_after_a_lost_response_is_idempotent(tmp_path):
-    h, _ = rig(tmp_path)
+def test_resending_a_result_after_a_lost_response_is_idempotent(databases, tmp_path):
+    h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
     url = f"/mobile/v1/actions/{record.action_id}/result"
@@ -101,8 +103,8 @@ def test_resending_a_result_after_a_lost_response_is_idempotent(tmp_path):
     assert len(executions(h)) == 1
 
 
-def test_conflicting_or_invalid_results_are_refused(tmp_path):
-    h, _ = rig(tmp_path)
+def test_conflicting_or_invalid_results_are_refused(databases, tmp_path):
+    h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
     url = f"/mobile/v1/actions/{record.action_id}/result"
@@ -122,8 +124,8 @@ def test_conflicting_or_invalid_results_are_refused(tmp_path):
     assert (unknown.status_code, unknown.json()["code"]) == (404, "unknown_action")
 
 
-def test_crash_after_the_domain_commit_replays_without_duplicates(tmp_path):
-    h, _ = rig(tmp_path)
+def test_crash_after_the_domain_commit_replays_without_duplicates(databases, tmp_path):
+    h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
     response = h.client.put(
@@ -134,9 +136,9 @@ def test_crash_after_the_domain_commit_replays_without_duplicates(tmp_path):
     h.applier.run()
     # The process died after the domain commit but before the journal update.
     h.store.update_operation(response.json()["operation_id"], "queued")
-    with h.store._connect() as db:
+    with h.database.connection() as db:
         db.execute(
-            "UPDATE operations SET payload=? WHERE operation_id=?",
+            "UPDATE mobile_operation SET payload=%s WHERE operation_id=%s",
             (json.dumps(result(record.action_id)), response.json()["operation_id"]),
         )
     h.applier.run()
@@ -144,8 +146,8 @@ def test_crash_after_the_domain_commit_replays_without_duplicates(tmp_path):
     assert len(executions(h)) == 1
 
 
-def test_file_and_http_results_for_one_action_run_once(tmp_path):
-    h, job = rig(tmp_path)
+def test_file_and_http_results_for_one_action_run_once(databases, tmp_path):
+    h, job = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
     from weaver.schema import ActionResult
@@ -172,8 +174,8 @@ def test_file_and_http_results_for_one_action_run_once(tmp_path):
     del ActionResult
 
 
-def test_actions_follow_their_lineage_order_over_http(tmp_path):
-    h = Harness(tmp_path, HTTP)
+def test_actions_follow_their_lineage_order_over_http(databases, tmp_path):
+    h = Harness(databases, tmp_path, HTTP)
     job = ActionJob(h.fabric, h.outbox, h.actions)
     h.fabric.append([schedule("s1")])
     job.run()

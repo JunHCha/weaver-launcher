@@ -30,7 +30,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 # Omit these to use Codex defaults; effort support depends on the chosen model.
 # codex_model = "your-model"
 # codex_effort = "high"  # none, minimal, low, medium, high, xhigh
-# Both CLI backends share llm.sqlite3 and the same daily call counter.
+# Both CLI backends share the PostgreSQL LLM ledger and the same daily call counter.
 # Each call runs in a fresh empty state subdirectory, with ephemeral sessions,
 # read-only sandbox, approval never, and user config/rules ignored. Shell,
 # plugins, apps, hooks and agent tools are disabled. Managed system policy and

@@ -1,10 +1,9 @@
 """The engine derives calendar Actions from Fabric; replays never duplicate them."""
 
-import sqlite3
-
+import psycopg
 import pytest
 
-from weaver.action import ActionOutbox, NewAction
+from weaver.action import NewAction
 from weaver.schema import CalendarPayload
 
 from .action_helpers import (
@@ -18,8 +17,8 @@ from .action_helpers import (
 
 
 @pytest.fixture
-def rig(tmp_path):
-    return Rig(tmp_path)
+def rig(tmp_path, database):
+    return Rig(tmp_path, database)
 
 
 def test_new_schedule_becomes_one_register_action(rig):
@@ -72,7 +71,7 @@ def test_a_crash_before_the_cursor_commit_leaves_nothing_half_done(rig):
         NewAction("calendar.register", "a", 1, "src", payload, "root", 0),
         NewAction("calendar.update", "b", 2, "src", payload, "root", 0),
     ]
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(psycopg.IntegrityError):
         rig.outbox.commit(same_slot, 9)
     assert rig.outbox.all() == [] and rig.outbox.cursor() == 0
     rig.add(schedule("s1"))
@@ -262,9 +261,9 @@ def test_lost_outbox_is_rebuilt_without_running_finished_actions_again(rig):
     rig.report(action)
     rig.job.run()
     assert rig.outbox.get(action.action_id).status == "completed"
-    (rig.tmp_path / "action-outbox.sqlite3").unlink()
-    for suffix in ("-wal", "-shm"):
-        (rig.tmp_path / f"action-outbox.sqlite3{suffix}").unlink(missing_ok=True)
+    with rig.database.connection() as db:
+        db.execute("DELETE FROM action_outbox")
+        db.execute("DELETE FROM action_meta")
     rig.open()
     rig.job.run()
     (rebuilt,) = rig.actions()
@@ -272,11 +271,6 @@ def test_lost_outbox_is_rebuilt_without_running_finished_actions_again(rig):
     assert rebuilt.status == "completed"
     assert rebuilt.external_id == "content://calendar/events/7"
     assert rig.outbox.dispatchable(0) == []
-
-
-def test_outbox_is_private(tmp_path):
-    outbox = ActionOutbox(tmp_path / "state" / "action-outbox.sqlite3")
-    assert (outbox.path.stat().st_mode & 0o777) == 0o600
 
 
 def test_payload_carries_title_and_description(rig):
@@ -308,3 +302,17 @@ def test_legacy_schedule_without_title_emits_no_update(rig):
     rig.outbox.reset_cursor()
     assert rig.engine.run() == 0
     assert len(rig.actions()) == 1
+
+
+def test_phone_error_text_with_nul_is_recorded_not_lost(rig):
+    rig.add(schedule("s1"))
+    rig.engine.run()
+    (action,) = rig.actions()
+    rig.outbox.finish(
+        action.action_id,
+        outcome="failed",
+        external_id=None,
+        error="provider\x00error",
+        attempts=1,
+    )
+    assert rig.outbox.get(action.action_id).error == "provider�error"

@@ -74,8 +74,10 @@ def wire_domain(h, llm):
 
 
 @pytest.mark.parametrize("crash_at", ["operation_update", "decision_commit"])
-def test_crash_replay_keeps_one_real_thread_and_action(tmp_path, monkeypatch, crash_at):
-    h = Harness(tmp_path, 'transport = "http"\n')
+def test_crash_replay_keeps_one_real_thread_and_action(
+    databases, tmp_path, monkeypatch, crash_at
+):
+    h = Harness(databases, tmp_path, 'transport = "http"\n')
     headers = h.pair()
     h.add_package()
     queued = submit(h, headers)
@@ -132,8 +134,8 @@ def test_crash_replay_keeps_one_real_thread_and_action(tmp_path, monkeypatch, cr
     assert llm.calls == 1
 
 
-def test_real_file_approval_then_http_replay_uses_same_journal(tmp_path):
-    h = Harness(tmp_path)
+def test_real_file_approval_then_http_replay_uses_same_journal(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     queued = submit(h, headers)
@@ -206,9 +208,9 @@ def test_file_and_http_keys_keep_separate_retry_counters():
 
 
 def test_http_approval_commits_with_failed_projection_and_replays_once(
-    tmp_path, monkeypatch
+    databases, tmp_path, monkeypatch
 ):
-    h = Harness(tmp_path, 'transport = "http"\n')
+    h = Harness(databases, tmp_path, 'transport = "http"\n')
     headers = h.pair()
     h.add_package()
     queued = submit(h, headers)

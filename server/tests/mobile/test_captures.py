@@ -21,8 +21,8 @@ def staging_files(h):
     return list((h.config.state_root / "mobile" / "staging").iterdir())
 
 
-def test_payload_then_manifest_then_receipt(tmp_path):
-    h = Harness(tmp_path)
+def test_payload_then_manifest_then_receipt(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     assert receipt_of(h, headers).status_code == 404  # not received yet
     staged = upload(h, headers)
@@ -43,8 +43,8 @@ def test_payload_then_manifest_then_receipt(tmp_path):
     assert h.store.staged(CAP) is None
 
 
-def test_retries_are_idempotent_and_return_the_original_receipt(tmp_path):
-    h = Harness(tmp_path)
+def test_retries_are_idempotent_and_return_the_original_receipt(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     assert upload(h, headers).status_code == 201
     assert upload(h, headers).status_code == 200  # same bytes again
@@ -58,8 +58,8 @@ def test_retries_are_idempotent_and_return_the_original_receipt(tmp_path):
     assert staging_files(h) == []
 
 
-def test_lost_manifest_response_is_recovered_by_receipt_get(tmp_path):
-    h = Harness(tmp_path)
+def test_lost_manifest_response_is_recovered_by_receipt_get(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     upload(h, headers)
     put_manifest(h, headers)  # committed, but the phone never saw the response
@@ -67,8 +67,8 @@ def test_lost_manifest_response_is_recovered_by_receipt_get(tmp_path):
     assert lookup.status_code == 200 and lookup.json()["capture_id"] == CAP
 
 
-def test_manifest_before_payload_is_a_retryable_conflict(tmp_path):
-    h = Harness(tmp_path)
+def test_manifest_before_payload_is_a_retryable_conflict(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     early = put_manifest(h, headers)
     assert (early.status_code, early.json()) == (
@@ -80,8 +80,8 @@ def test_manifest_before_payload_is_a_retryable_conflict(tmp_path):
     assert put_manifest(h, headers).status_code == 201
 
 
-def test_payload_validation_hash_length_size(tmp_path):
-    h = Harness(tmp_path, "max_payload_bytes = 1024\n")
+def test_payload_validation_hash_length_size(databases, tmp_path):
+    h = Harness(databases, tmp_path, "max_payload_bytes = 1024\n")
     headers = h.pair()
     url = f"{BASE}/{CAP}/payload"
     ok_hash = hashlib.sha256(BODY).hexdigest()
@@ -112,8 +112,8 @@ def test_payload_validation_hash_length_size(tmp_path):
     assert staging_files(h) == [] and h.store.staged(CAP) is None
 
 
-def test_truncated_upload_is_not_staged(tmp_path):
-    h = Harness(tmp_path)
+def test_truncated_upload_is_not_staged(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
 
     def chunks():
@@ -136,8 +136,8 @@ def test_truncated_upload_is_not_staged(tmp_path):
     assert upload(h, headers).status_code == 201  # the retry starts clean
 
 
-def test_same_capture_id_with_other_content_conflicts(tmp_path):
-    h = Harness(tmp_path)
+def test_same_capture_id_with_other_content_conflicts(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     upload(h, headers)
     other = b"other bytes"
@@ -155,8 +155,8 @@ def test_same_capture_id_with_other_content_conflicts(tmp_path):
     assert receipt_of(h, headers).status_code == 200
 
 
-def test_other_capture_with_same_hash_links_to_the_same_source(tmp_path):
-    h = Harness(tmp_path)
+def test_other_capture_with_same_hash_links_to_the_same_source(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     upload(h, headers)
     first = put_manifest(h, headers)
@@ -170,8 +170,8 @@ def test_other_capture_with_same_hash_links_to_the_same_source(tmp_path):
     assert third.status_code == 201
 
 
-def test_manifest_validation(tmp_path):
-    h = Harness(tmp_path)
+def test_manifest_validation(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     upload(h, headers)
     url = f"{BASE}/{CAP}/manifest"
@@ -186,8 +186,8 @@ def test_manifest_validation(tmp_path):
     assert h.client.put(url, content=b" " * 70000, headers=headers).status_code == 413
 
 
-def test_http_and_files_share_one_capture_journal(tmp_path):
-    h = Harness(tmp_path)
+def test_http_and_files_share_one_capture_journal(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     # The file path stores the capture first (late Syncthing arrival)...
     outbox = h.config.courier.outbox
@@ -209,8 +209,8 @@ def test_http_and_files_share_one_capture_journal(tmp_path):
     assert sorted(h.courier.scan_once().duplicates) == [CAP, CAP2]
 
 
-def test_unfinished_staging_expires_but_committed_archives_do_not(tmp_path):
-    h = Harness(tmp_path)
+def test_unfinished_staging_expires_but_committed_archives_do_not(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     upload(h, headers)  # never gets a manifest
     service = CaptureService(
@@ -231,9 +231,9 @@ def test_unfinished_staging_expires_but_committed_archives_do_not(tmp_path):
 
 @pytest.mark.parametrize("staged", [False, True])
 def test_call_without_occurrence_is_rejected_before_archive_registration(
-    tmp_path, staged
+    databases, tmp_path, staged
 ):
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     if staged:
         assert upload(h, headers).status_code == 201
@@ -256,8 +256,8 @@ def test_call_without_occurrence_is_rejected_before_archive_registration(
         ("voice_memo", None),
     ],
 )
-def test_occurrence_requirement_is_call_only(tmp_path, channel, occurred_at):
-    h = Harness(tmp_path)
+def test_occurrence_requirement_is_call_only(databases, tmp_path, channel, occurred_at):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     upload(h, headers)
     accepted = put_manifest(
@@ -268,8 +268,10 @@ def test_occurrence_requirement_is_call_only(tmp_path, channel, occurred_at):
     assert source.occurred_at == manifest(occurred_at=occurred_at).occurred_at
 
 
-def test_legacy_call_without_occurrence_replays_its_original_receipt(tmp_path):
-    h = Harness(tmp_path)
+def test_legacy_call_without_occurrence_replays_its_original_receipt(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     legacy = manifest(channel="call", occurred_at=None)
     payload = tmp_path / "legacy.txt"
@@ -284,10 +286,12 @@ def test_legacy_call_without_occurrence_replays_its_original_receipt(tmp_path):
 
 
 @pytest.mark.parametrize("failure", ["missing", "not_directory", "io_error"])
-def test_http_receipt_never_requires_file_publication(tmp_path, monkeypatch, failure):
+def test_http_receipt_never_requires_file_publication(
+    databases, tmp_path, monkeypatch, failure
+):
     import shutil
 
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     receipts = h.config.courier.receipts
     shutil.rmtree(h.config.sync_root)

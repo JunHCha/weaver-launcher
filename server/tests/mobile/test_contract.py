@@ -42,8 +42,8 @@ def datetimes(value, found=None):
     return found
 
 
-def test_operation_shape_and_states(tmp_path):
-    h = Harness(tmp_path)
+def test_operation_shape_and_states(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     etag = h.client.get(
@@ -75,8 +75,8 @@ def test_operation_shape_and_states(tmp_path):
     assert done["state"] == "applied" and "code" not in done
 
 
-def test_refused_and_stopped_operations_have_distinct_states(tmp_path):
-    h = Harness(tmp_path)
+def test_refused_and_stopped_operations_have_distinct_states(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     etag = h.client.get(
@@ -100,8 +100,8 @@ def test_refused_and_stopped_operations_have_distinct_states(tmp_path):
     assert (stopped["state"], stopped["code"]) == ("failed", "apply_stopped")
 
 
-def test_every_datetime_in_responses_is_utc_with_z(tmp_path):
-    h = Harness(tmp_path)
+def test_every_datetime_in_responses_is_utc_with_z(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed_read(h)
     h.add_package()
     headers = h.pair("read", "review", "capture")
@@ -121,8 +121,8 @@ def test_every_datetime_in_responses_is_utc_with_z(tmp_path):
     assert first["occurred_at"] == "2026-11-05T00:00:00Z"
 
 
-def test_thread_source_label_and_mentions_come_from_the_server(tmp_path):
-    h = Harness(tmp_path)
+def test_thread_source_label_and_mentions_come_from_the_server(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed_read(h)
     headers = h.pair("read")
     by_id = {
@@ -142,10 +142,10 @@ def test_thread_source_label_and_mentions_come_from_the_server(tmp_path):
     )
 
 
-def test_source_labels_follow_the_archived_channel(tmp_path):
+def test_source_labels_follow_the_archived_channel(databases, tmp_path):
     from .helpers import manifest, put_manifest, upload
 
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     headers = h.pair("read", "capture")
     upload(h, headers)
     receipt = put_manifest(
@@ -167,8 +167,8 @@ def test_source_labels_follow_the_archived_channel(tmp_path):
     assert items == {"c1": "이서준", "c2": "알 수 없음"}
 
 
-def test_dictionary_read_endpoint(tmp_path):
-    h = Harness(tmp_path)
+def test_dictionary_read_endpoint(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed_edits(h)
     headers = h.pair("read")
     page = h.client.get("/mobile/v1/read/dictionary", headers=headers).json()
@@ -185,8 +185,10 @@ def test_dictionary_read_endpoint(tmp_path):
     assert by_name["Beta"]["kind"] == "person"
 
 
-def test_capabilities_features_flag_alerts_and_pipeline_as_files_only(tmp_path):
-    h = Harness(tmp_path)
+def test_capabilities_features_flag_alerts_and_pipeline_as_files_only(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     features = h.client.get("/mobile/v1/capabilities", headers=headers).json()[
         "features"
@@ -196,8 +198,10 @@ def test_capabilities_features_flag_alerts_and_pipeline_as_files_only(tmp_path):
     assert features["read"] and features["dictionary"] and features["edits"]
 
 
-def test_thread_pages_reuse_one_snapshot_until_the_data_changes(tmp_path, monkeypatch):
-    h = Harness(tmp_path)
+def test_thread_pages_reuse_one_snapshot_until_the_data_changes(
+    databases, tmp_path, monkeypatch
+):
+    h = Harness(databases, tmp_path)
     seed_read(h)
     headers = h.pair("read")
     calls = []
@@ -230,8 +234,8 @@ def test_thread_pages_reuse_one_snapshot_until_the_data_changes(tmp_path, monkey
     assert [t["thread_id"] for t in last["items"]] == ["later"] and len(calls) == 2
 
 
-def test_now_reads_the_snapshot_once(tmp_path, monkeypatch):
-    h = Harness(tmp_path)
+def test_now_reads_the_snapshot_once(databases, tmp_path, monkeypatch):
+    h = Harness(databases, tmp_path)
     seed_read(h)
     calls = []
     real = read_module.canonical_threads
@@ -244,8 +248,8 @@ def test_now_reads_the_snapshot_once(tmp_path, monkeypatch):
     assert len(calls) == 1
 
 
-def test_resend_takes_over_the_operation_for_the_current_device(tmp_path):
-    h = Harness(tmp_path)
+def test_resend_takes_over_the_operation_for_the_current_device(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     old = h.pair(label="old phone")
     h.add_package()
     etag = h.client.get("/mobile/v1/reviews/pkg_a/revisions/1", headers=old).headers[
@@ -283,10 +287,13 @@ def test_resend_takes_over_the_operation_for_the_current_device(tmp_path):
     assert h.store.operation(edit["operation_id"]).device_id == h.device.device_id
 
 
-def test_pair_prints_a_qr_only_unless_print_json_is_given(tmp_path):
+def test_pair_prints_a_qr_only_unless_print_json_is_given(
+    database, tmp_path, monkeypatch
+):
     from .helpers import write_config
 
     write_config(tmp_path)
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config = str(tmp_path / "config.toml")
     runner = CliRunner()
     quiet = runner.invoke(
@@ -331,16 +338,16 @@ def test_pair_prints_a_qr_only_unless_print_json_is_given(tmp_path):
     assert refused.exit_code != 0
     from weaver.mobile.store import MobileStore
 
-    assert [d.label for d in MobileStore(tmp_path / "state").devices()] == [
+    assert [d.label for d in MobileStore(database).devices()] == [
         "a",
         "b",
     ]  # c issued nothing
 
 
-def test_single_action_lookup_does_not_scan_every_lineage(tmp_path):
+def test_single_action_lookup_does_not_scan_every_lineage(databases, tmp_path):
     from weaver.action import ActionJob
 
-    h = Harness(tmp_path, 'transport = "http"\n')
+    h = Harness(databases, tmp_path, 'transport = "http"\n')
     job = ActionJob(h.fabric, h.outbox, h.actions)
     h.fabric.append([schedule("s1"), schedule("s2", tags=("다른 사람",))])
     job.run()
@@ -359,10 +366,10 @@ def test_single_action_lookup_does_not_scan_every_lineage(tmp_path):
     )
 
 
-def test_a_later_action_in_a_lineage_is_not_offered_individually(tmp_path):
+def test_a_later_action_in_a_lineage_is_not_offered_individually(databases, tmp_path):
     from weaver.action import ActionJob
 
-    h = Harness(tmp_path, 'transport = "http"\n')
+    h = Harness(databases, tmp_path, 'transport = "http"\n')
     job = ActionJob(h.fabric, h.outbox, h.actions)
     h.fabric.append([schedule("s1")])
     job.run()
@@ -398,9 +405,9 @@ def test_a_later_action_in_a_lineage_is_not_offered_individually(tmp_path):
 
 
 def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
-    tmp_path, monkeypatch
+    databases, tmp_path, monkeypatch
 ):
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     seed_edits(h)
     headers = h.pair("edit")
     real = edits_module.apply_tags
@@ -437,9 +444,9 @@ def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
 
 
 def test_tag_edit_retry_after_an_unhandled_502_style_failure_never_duplicates(
-    tmp_path, monkeypatch
+    databases, tmp_path, monkeypatch
 ):
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     seed_edits(h)
     headers = h.pair("edit")
     real_update = h.store.update_operation
@@ -469,8 +476,10 @@ def test_tag_edit_retry_after_an_unhandled_502_style_failure_never_duplicates(
     assert len(corrections(h)) == 1
 
 
-def test_dictionary_edit_retry_after_a_busy_503_applies_once(tmp_path, monkeypatch):
-    h = Harness(tmp_path)
+def test_dictionary_edit_retry_after_a_busy_503_applies_once(
+    databases, tmp_path, monkeypatch
+):
+    h = Harness(databases, tmp_path)
     seed_edits(h)
     headers = h.pair("edit")
     real = edits_module.add_alias
@@ -506,10 +515,12 @@ def test_dictionary_edit_retry_after_a_busy_503_applies_once(tmp_path, monkeypat
     assert entry["aliases"].count("AA") == 1
 
 
-def test_retry_after_the_503_response_of_a_result_put_is_the_same_operation(tmp_path):
+def test_retry_after_the_503_response_of_a_result_put_is_the_same_operation(
+    databases, tmp_path
+):
     from weaver.action import ActionJob
 
-    h = Harness(tmp_path, 'transport = "http"\n')
+    h = Harness(databases, tmp_path, 'transport = "http"\n')
     job = ActionJob(h.fabric, h.outbox, h.actions)
     h.fabric.append([schedule("s1")])
     job.run()
@@ -532,8 +543,8 @@ def test_retry_after_the_503_response_of_a_result_put_is_the_same_operation(tmp_
     assert len(h.fabric.entries(ThreadQuery(kind="실행"))) == 1
 
 
-def test_results_and_feedback_flags_need_a_vault_tree(tmp_path):
-    h = Harness(tmp_path)
+def test_results_and_feedback_flags_need_a_vault_tree(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     features = h.client.get("/mobile/v1/capabilities", headers=headers).json()[
         "features"

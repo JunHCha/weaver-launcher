@@ -1,8 +1,16 @@
 """``weaver db``: apply and inspect PostgreSQL schema migrations (Typer)."""
 
-from typing import Annotated
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Annotated
 
 import typer
+
+if TYPE_CHECKING:
+    import logging
+
+    from weaver.config import ServerConfig
+    from weaver.db.database import Database
 
 db_cli = typer.Typer(
     add_completion=False,
@@ -15,9 +23,15 @@ ConfigOption = Annotated[
 
 
 def _database_url(config: str | None) -> str:
-    from weaver.app import EX_CONFIG, _load
+    from weaver.app import _load
 
-    settings = _load(config)
+    return configured_url(_load(config))
+
+
+def configured_url(settings: "ServerConfig") -> str:
+    """``[database] url``; exits 78 naming only the field when it is missing."""
+    from weaver.app import EX_CONFIG
+
     if settings.database.url is None:
         typer.echo(
             "Error: invalid configuration: database.url: not configured "
@@ -28,11 +42,78 @@ def _database_url(config: str | None) -> str:
     return settings.database.url
 
 
+CONNECT_TIMEOUT_SECONDS = 10  # matches the pool's wait in Database
+
+
 def _connection_error(error: Exception) -> typer.Exit:
     # libpq messages can echo host or user names, never the password; keep
     # output to the error class like other commands.
     typer.echo(f"Error: database unavailable ({type(error).__name__})", err=True)
     return typer.Exit(code=1)
+
+
+def _refuse(message: str, log: "logging.Logger | None") -> typer.Exit:
+    typer.echo(f"Error: {message}", err=True)
+    if log is not None:
+        log.error("%s", message)
+    return typer.Exit(code=1)
+
+
+def _with_connect_timeout(url: str) -> str:
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    params = conninfo_to_dict(url)
+    params.setdefault("connect_timeout", CONNECT_TIMEOUT_SECONDS)
+    return make_conninfo("", **params)
+
+
+@contextmanager
+def open_database(
+    settings: "ServerConfig", *, log: "logging.Logger | None" = None
+) -> Iterator["Database"]:
+    """The process's one connection pool, closed when the command ends.
+
+    Exits 1 before any store is built when the server is unreachable, the
+    schema does not match this code, or ``state_root`` still holds per-file
+    SQLite state that was never imported. Messages (also sent to ``log``)
+    carry only error classes and file paths, never the URL.
+    """
+    import psycopg
+    import psycopg_pool
+
+    from weaver.db.database import Database
+    from weaver.db.legacy import unimported
+    from weaver.db.migrate import status
+
+    url = _with_connect_timeout(configured_url(settings))
+    try:
+        states = {row.state for row in status(url)}
+        if states & {"changed", "unknown"}:
+            raise _refuse(
+                "database schema does not match this code (changed or unknown "
+                "migrations); run `weaver db status` and use the matching release",
+                log,
+            )
+        if "pending" in states:
+            raise _refuse(
+                "database schema is not current; run `weaver db migrate`", log
+            )
+        database = Database(url)
+    except (psycopg.Error, psycopg_pool.PoolTimeout) as error:
+        if log is not None:
+            log.error("database unavailable (%s)", type(error).__name__)
+        raise _connection_error(error) from None
+    with database:
+        with database.connection() as conn:
+            missing = unimported(conn, settings.state_root)
+        if missing:
+            names = ", ".join(str(path) for path in missing)
+            raise _refuse(
+                f"state not imported into PostgreSQL: {names}; run the import "
+                "command first (nothing was started or written)",
+                log,
+            )
+        yield database
 
 
 @db_cli.command("migrate")

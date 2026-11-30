@@ -15,11 +15,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from server.tests.fake_responses import fixture_response
-from server.tests.loom.test_reextract import hashes, seed
+from server.tests.loom.test_reextract import hashes, reextract, seed
 from server.tests.loom.test_summary_review import FakeSink, package
 
 from weaver.context import ContextDictionary
-from weaver.loom.reextract import reextract, render
+from weaver.loom.reextract import render
 from weaver.loom.summary import SummaryDrafts
 from weaver.loom.summary_review import SummaryReview
 from weaver.loom.summary_state import SummaryState, read_source_occurred_at
@@ -198,7 +198,9 @@ def test_draft_saves_source_time_without_changing_phone_package(tmp_path):
 
 
 @pytest.mark.parametrize("storage", ["metadata", "spinner"])
-def test_synthetic_reextract_preview_reproduces_source_reference(tmp_path, storage):
+def test_synthetic_reextract_preview_reproduces_source_reference(
+    database, tmp_path, storage
+):
     seed(tmp_path, body="오늘 내 등록")
     state = SummaryState(tmp_path)
     saved, script = state.load_package("pkg", 1)
@@ -221,7 +223,7 @@ def test_synthetic_reextract_preview_reproduces_source_reference(tmp_path, stora
                 ),
             )
     before = hashes(tmp_path)
-    report = reextract(tmp_path, tmp_path / "wiki", RelativeLlm())
+    report = reextract(database, tmp_path, tmp_path / "wiki", RelativeLlm())
     assert not report.errors and not report.sources[0].error
     (thread,) = report.sources[0].new
     assert thread.occurred_at == SOURCE_TIME
@@ -299,7 +301,7 @@ def test_malformed_temporal_value_does_not_stop_approval(
     ],
 )
 def test_fallback_keeps_imported_history_in_approval_and_preview(
-    tmp_path, caplog, storage, field, value
+    database, tmp_path, caplog, storage, field, value
 ):
     from weaver.loom.summary_state import read_source_reference
 
@@ -332,7 +334,7 @@ def test_fallback_keeps_imported_history_in_approval_and_preview(
         occurrence=datetime(2020, 2, 1, tzinfo=UTC), field=field, value=value
     )
     # Planning and ordinary approval share the same historical-value policy.
-    report = reextract(tmp_path, tmp_path / "wiki", llm)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm)
     assert not report.sources[0].error
     (thread,) = report.sources[0].new
     assert thread.occurred_at == datetime(2020, 2, 1, tzinfo=UTC)

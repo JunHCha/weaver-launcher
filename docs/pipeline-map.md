@@ -131,7 +131,7 @@ build to see the new route and detail tabs.
 
 Approved schedules reach the calendar through the Action path, not through a
 file the user taps. `Thread.kind` is a fact and lives in Fabric; `Action.kind` is
-a command and lives in the Action outbox (`state_root/action-outbox.sqlite3`,
+a command and lives in the Action outbox (PostgreSQL `action_outbox`,
 `weaver.action`). A command is never a Thread kind.
 
 1. The Action engine reads Fabric by a durable `seq` cursor. When there are new

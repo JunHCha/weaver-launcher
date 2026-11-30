@@ -22,7 +22,7 @@ uv run --project server pytest server/tests/mobile            # 이후에는 비
 | `api.py` | FastAPI 앱 팩토리, 라우트, 오류 형식, operation·시간 표기 |
 | `auth.py` | Host·Origin → whois → bearer token → node 대조 (순수 ASGI 미들웨어) |
 | `whois.py`, `tls.py` | tailscale whois(CLI/LocalAPI, 5초 캐시), 로컬 CA·서버 인증서 |
-| `store.py` | `mobile.sqlite3`(0600): devices(token 해시), operations(공통 journal), feed, checkpoint |
+| `store.py` | PostgreSQL `mobile_*` 테이블: devices(token 해시), operations(공통 journal), feed, checkpoint |
 | `captures.py`, `reviews.py`, `edits.py`, `read.py`, `feed.py` | 기능별 서비스 |
 | `applier.py`, `transport.py` | 데몬 안에서 접수 작업을 적용하는 worker, 기능별 전송 전환 |
 | `cli.py` | `weaver mobile serve/pair/devices/revoke/cert/status/reconcile` (Typer) |
@@ -143,7 +143,7 @@ scope: `read`, `capture`, `review`, `action`(+실행 폰 1대), `edit`. 표시 �
 | `PUT /alerts/{id}/ack?occurrences=N` | N번째 본문의 수신을 멱등 확인한다. 이미 갱신되었다면 409 `alert_revision_changed` |
 | `PUT /alerts/{id}/seen?occurrences=N` | Wiki 덮어쓰기 알림의 N번째 본문을 읽었음을 기록한다. 갱신된 본문에는 409 |
 
-본문·History·미완료 게시 기록은 private `state_root/alerts.sqlite3`의 같은 트랜잭션에 먼저 저장한다.
+본문·History·미완료 게시 기록은 PostgreSQL `alert_*` 테이블의 같은 트랜잭션에 먼저 저장한다.
 파일 게시 뒤 marker commit 전에 중단되면 같은 ID/본문으로 재생한다. 실제 존재하는 기존 alert 파일만 이관하며
 삭제된 파일의 History만으로 본문을 만들지 않는다. 생성자는 파일 이관을 하지 않고 reconcile에서 수행한다.
 본문 충돌·잘못된 파일은 원본을 보존하고 파일명/오류 종류를 경고한 뒤 다른 파일을 계속 이관한다.

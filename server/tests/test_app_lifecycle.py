@@ -1021,7 +1021,7 @@ def test_wiki_timeout_backoff_only_resets_on_success(tmp_path, other):
 
 
 def test_paused_wiki_skips_compile_reservations_and_warns_once_per_day(
-    tmp_path, monkeypatch, caplog, transport_policy
+    database, tmp_path, monkeypatch, caplog, transport_policy
 ):
     from dataclasses import replace
     from datetime import datetime as RealDatetime
@@ -1049,7 +1049,7 @@ def test_paused_wiki_skips_compile_reservations_and_warns_once_per_day(
         return RunResult(-9, b"", b"", timed_out=True)
 
     config = LlmConfig("claude_cli", claude_path=binary, max_cli_calls_per_day=2)
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     client = ClaudeCliClient(config, ledger, state_root=tmp_path, runner=runner)
     with pytest.raises(LlmTimeout):
         client.generate_text("loom.summary", "s", "u")
@@ -1074,7 +1074,7 @@ def test_paused_wiki_skips_compile_reservations_and_warns_once_per_day(
     assert caplog.text.count("daily timeout allowance reached") == 1
     # Warning deduplication survives a client/ledger restart, even for another CLI instance.
     restarted = ClaudeCliClient(
-        replace(config), Ledger(ledger.path), state_root=tmp_path, runner=runner
+        replace(config), Ledger(database), state_root=tmp_path, runner=runner
     )
     assert not restarted.wiki_available()
     assert caplog.text.count("daily timeout allowance reached") == 1
@@ -1087,7 +1087,7 @@ def test_paused_wiki_skips_compile_reservations_and_warns_once_per_day(
     assert len(ledger.records()) == len(before) + 1
 
 
-def test_runtime_stop_cancels_cli_without_recording_source_failure(tmp_path):
+def test_runtime_stop_cancels_cli_without_recording_source_failure(database, tmp_path):
     from weaver.config import LlmConfig
     from weaver.llm import create_client
     from weaver.llm.ledger import Ledger
@@ -1095,6 +1095,7 @@ def test_runtime_stop_cancels_cli_without_recording_source_failure(tmp_path):
     client = create_client(
         LlmConfig("codex_cli", codex_path=tmp_path / "must-not-spawn"),
         state_root=tmp_path,
+        database=database,
     )
 
     class Processor:
@@ -1109,7 +1110,7 @@ def test_runtime_stop_cancels_cli_without_recording_source_failure(tmp_path):
     runtime._tick(stop)
     assert stop.is_set()
     assert runtime.ledger.counts() == {}
-    assert Ledger(tmp_path / "llm.sqlite3").records() == []
+    assert Ledger(database).records() == []
 
 
 def test_policy_held_source_is_skipped_until_resumed(tmp_path):

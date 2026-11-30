@@ -100,5 +100,15 @@ def database(database_url, db_clock):
     """Pooled ``Database`` over ``database_url`` using ``db_clock``."""
     from weaver.db.database import Database
 
-    with Database(database_url, clock=db_clock, max_size=8) as db:
+    with Database(database_url, clock=db_clock) as db:
         yield db
+
+
+@pytest.fixture
+def databases(postgres_server, postgres_template, db_clock):
+    """``databases(state_root)``: one fresh database per simulated server."""
+    from server.tests.harness.postgres import Databases
+
+    opened = Databases(postgres_server, postgres_template, db_clock)
+    yield opened
+    opened.close()

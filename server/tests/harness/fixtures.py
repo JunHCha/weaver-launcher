@@ -10,7 +10,7 @@ from server.tests.harness import World
 
 
 @pytest.fixture
-def world_factory(tmp_path, monkeypatch):
+def world_factory(tmp_path, monkeypatch, databases):
     home = tmp_path / "home"
     home.mkdir()
     for key in list(os.environ):
@@ -57,7 +57,8 @@ def world_factory(tmp_path, monkeypatch):
     worlds = []
 
     def create(*, transport="files"):
-        world = World(tmp_path / f"world-{len(worlds)}", transport=transport)
+        root = tmp_path / f"world-{len(worlds)}"
+        world = World(root, databases(root), transport=transport)
         worlds.append(world)
         return world
 

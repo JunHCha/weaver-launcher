@@ -29,9 +29,9 @@ def reconcile_transports(
     reviews: ReviewService,
     actions: ActionCourier,
     config: ServerConfig,
+    alerts: AlertDelivery,
 ) -> list[str]:
     """Record the configured transports; republish when a feature returns to files."""
-    alerts = AlertDelivery(config)
     alerts.reconcile()
     republished: list[str] = []
     for feature in TRANSPORT_FEATURES:
@@ -73,9 +73,11 @@ class MobileRuntime:
         applier: MobileApplier,
         reviews: ReviewService,
         actions: ActionCourier,
+        alerts: AlertDelivery,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
+        self.alerts = alerts
         self.store = store
         self.applier = applier
         self.reviews = reviews
@@ -88,11 +90,16 @@ class MobileRuntime:
             self.applier.recover()
             self._recovered = True
         reconcile_transports(
-            self.config.mobile, self.store, self.reviews, self.actions, self.config
+            self.config.mobile,
+            self.store,
+            self.reviews,
+            self.actions,
+            self.config,
+            self.alerts,
         )
         self.applier.run()
         if self.config.mobile.transport_for("alert") == "http":
-            history = AlertDelivery(self.config).history
+            history = self.alerts.history
             devices = [
                 device.device_id
                 for device in self.store.devices()

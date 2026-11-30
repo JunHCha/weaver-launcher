@@ -367,6 +367,7 @@ def test_policy_runs_before_the_rule_and_a_skip_is_never_final():
 
 
 def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
+    database,
     tmp_path,
 ):
     """Poller -> close -> loopback Courier -> archive -> Spinner/Loom, one page each."""
@@ -392,12 +393,18 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     from .test_webex_poller import Clock, Tokens
 
     config = write_config(tmp_path / "cfg")
-    store = MobileStore(config.state_root)
+    store = MobileStore(database)
     token_file = tmp_path / "secrets" / "courier.token"
     Registry(store).register("mac-webex-primary", token_file)
     headers = {"Authorization": "Bearer " + token_file.read_text().strip()}
     server = TestClient(
-        create_app(config, None, store=store, local_bind=("127.0.0.1", 8788)),
+        create_app(
+            config,
+            None,
+            database=database,
+            store=store,
+            local_bind=("127.0.0.1", 8788),
+        ),
         base_url="http://127.0.0.1:8788",
         client=("127.0.0.1", 40000),
     )

@@ -140,8 +140,8 @@ def web_client(h: Harness) -> TestClient:
     return TestClient(create_app(h.config), base_url="http://127.0.0.1")
 
 
-def test_fact_history_split_matches_the_web(tmp_path):
-    h = Harness(tmp_path)
+def test_fact_history_split_matches_the_web(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("read")
     web = {t["thread_id"]: t for t in web_client(h).get("/api/threads").json()}
@@ -164,8 +164,8 @@ def test_fact_history_split_matches_the_web(tmp_path):
     )  # alias resolved
 
 
-def test_open_requests_follow_resolve_and_retraction_rules(tmp_path):
-    h = Harness(tmp_path)
+def test_open_requests_follow_resolve_and_retraction_rules(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     rows = {t.thread_id: t for t in ReadModel(h.config).threads(None, 100).items}
     assert rows["t1"].open is True and rows["t2"].open is False  # d1 resolves t2
@@ -186,8 +186,8 @@ def test_open_requests_follow_resolve_and_retraction_rules(tmp_path):
     assert rows["t3"].open is False  # not a request
 
 
-def test_tag_states_and_dictionary_match_the_web(tmp_path):
-    h = Harness(tmp_path)
+def test_tag_states_and_dictionary_match_the_web(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("read")
     web = web_client(h)
@@ -205,8 +205,8 @@ def test_tag_states_and_dictionary_match_the_web(tmp_path):
     assert one["네트워크"]["status"] == "진행 중"
 
 
-def test_threads_are_paged_by_seq_with_a_resumable_cursor(tmp_path):
-    h = Harness(tmp_path)
+def test_threads_are_paged_by_seq_with_a_resumable_cursor(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("read")
     seen, cursor = [], None
@@ -239,8 +239,8 @@ def test_threads_are_paged_by_seq_with_a_resumable_cursor(tmp_path):
     )
 
 
-def test_now_view_overdue_today_and_recent_in_the_configured_zone(tmp_path):
-    h = Harness(tmp_path)
+def test_now_view_overdue_today_and_recent_in_the_configured_zone(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     view = ReadModel(h.config).now(at("12", 8))
     assert view.today == "2026-11-12"
@@ -263,8 +263,10 @@ def test_now_view_overdue_today_and_recent_in_the_configured_zone(tmp_path):
     )
 
 
-def test_now_recent_sorts_by_occurrence_then_seq_without_changing_filters(tmp_path):
-    h = Harness(tmp_path)
+def test_now_recent_sorts_by_occurrence_then_seq_without_changing_filters(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     h.fabric.append(
         [
             thread("acknowledged", occurred_at=at("20"), recorded_at=at("18")),
@@ -286,8 +288,10 @@ def test_now_recent_sorts_by_occurrence_then_seq_without_changing_filters(tmp_pa
     ]
 
 
-def test_now_recent_orders_and_filters_across_the_seoul_date_boundary(tmp_path):
-    h = Harness(tmp_path)
+def test_now_recent_orders_and_filters_across_the_seoul_date_boundary(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     utc = lambda day, hour, minute=0: datetime(2026, 11, day, hour, minute, tzinfo=UTC)  # noqa: E731
     h.fabric.append(
         [
@@ -316,8 +320,8 @@ def test_now_recent_orders_and_filters_across_the_seoul_date_boundary(tmp_path):
     assert seoul == [("2026-11-20", "2026-11-20"), ("2026-11-19", "2026-11-19")]
 
 
-def test_now_endpoint_returns_the_same_shape(tmp_path):
-    h = Harness(tmp_path)
+def test_now_endpoint_returns_the_same_shape(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("read")
     body = h.client.get(f"{READ}/now", headers=headers).json()
@@ -334,8 +338,8 @@ def test_now_endpoint_returns_the_same_shape(tmp_path):
     assert [e["thread"]["thread_id"] for e in body["overdue"]] == ["t1"]
 
 
-def test_timeline_membership_counterpart_mention_and_area(tmp_path):
-    h = Harness(tmp_path)
+def test_timeline_membership_counterpart_mention_and_area(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("read")
 
@@ -371,8 +375,8 @@ def test_timeline_membership_counterpart_mention_and_area(tmp_path):
     assert retracted["retracted"] is True and retracted["presentation"] == "fact"
 
 
-def test_wiki_pages_list_detail_and_conditional_get(tmp_path):
-    h = Harness(tmp_path)
+def test_wiki_pages_list_detail_and_conditional_get(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     assert h.client.get(f"{READ}/wiki/pages", headers=headers).json()["items"] == []
     store = WikiStore(
@@ -417,8 +421,8 @@ def test_wiki_pages_list_detail_and_conditional_get(tmp_path):
     )
 
 
-def test_wiki_pending_human_edit_is_not_published_to_the_phone(tmp_path):
-    h = Harness(tmp_path)
+def test_wiki_pending_human_edit_is_not_published_to_the_phone(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     store = WikiStore(
         h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
@@ -432,13 +436,13 @@ def test_wiki_pending_human_edit_is_not_published_to_the_phone(tmp_path):
     assert "원문" in after["body"] and "중간" not in after["body"]
 
 
-def test_read_proposals_lists_pending(tmp_path):
+def test_read_proposals_lists_pending(databases, tmp_path):
     from jsonschema import Draft202012Validator, FormatChecker
 
     from weaver.context.proposals import LocationProposals
     from weaver.schema import LocationProposal
 
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     empty = h.client.get(f"{READ}/proposals", headers=headers)
     assert empty.status_code == 200 and empty.json()["items"] == []

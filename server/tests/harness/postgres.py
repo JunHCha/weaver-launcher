@@ -275,3 +275,34 @@ class ManualClock:
     def advance(self, **delta: float) -> datetime:
         self.now += timedelta(**delta)
         return self.now
+
+
+class Databases:
+    """Fresh migrated databases keyed by a server's state location.
+
+    The same key reopens the same database (a restart); a new key is another
+    server with its own empty database.
+    """
+
+    def __init__(self, server: PostgresServer, template: str, clock) -> None:
+        self.server, self.template, self.clock = server, template, clock
+        self.opened: dict[str, object] = {}
+
+    def __call__(self, key: object = "default"):
+        from weaver.db.database import Database
+
+        name = str(Path(key).resolve()) if isinstance(key, Path) else str(key)
+        if name not in self.opened:
+            database = unique_name("weaver_test")
+            url = self.server.create_database(database, template=self.template)
+            self.opened[name] = (
+                database,
+                Database(url, clock=self.clock),
+            )
+        return self.opened[name][1]
+
+    def close(self) -> None:
+        for database, handle in self.opened.values():
+            handle.close()
+            self.server.drop_database(database)
+        self.opened.clear()

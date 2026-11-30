@@ -71,10 +71,15 @@ def fake_claude(tmp_path: Path) -> Path:
 
 
 def make(
-    tmp_path: Path, fake_claude: Path, *results: RunResult, cap: int = 30, env=None
+    database,
+    tmp_path: Path,
+    fake_claude: Path,
+    *results: RunResult,
+    cap: int = 30,
+    env=None,
 ):  # type: ignore[no-untyped-def]
     runner = FakeRunner(*results)
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     config = LlmConfig("claude_cli", claude_path=fake_claude, max_cli_calls_per_day=cap)
     client = ClaudeCliClient(
         config,
@@ -104,10 +109,12 @@ def ok(**fields: object) -> RunResult:
     return RunResult(0, envelope(**fields), b"")
 
 
-def test_text_success_isolation_and_ledger(tmp_path: Path, fake_claude: Path) -> None:
+def test_text_success_isolation_and_ledger(
+    database, tmp_path: Path, fake_claude: Path
+) -> None:
     usage = {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 1}
     client, runner, ledger = make(
-        tmp_path, fake_claude, ok(result="hello", usage=usage)
+        database, tmp_path, fake_claude, ok(result="hello", usage=usage)
     )
     assert client.generate_text("loom.test", "SYSTEM", SECRET_PROMPT) == "hello"
     call = runner.calls[0]
@@ -140,8 +147,10 @@ def test_text_success_isolation_and_ledger(tmp_path: Path, fake_claude: Path) ->
     assert "hello" not in json.dumps(rec) and "SECRET" not in json.dumps(rec)
 
 
-def test_child_env_is_allowlist_only(tmp_path: Path, fake_claude: Path) -> None:
-    client, runner, _ = make(tmp_path, fake_claude, ok())
+def test_child_env_is_allowlist_only(
+    database, tmp_path: Path, fake_claude: Path
+) -> None:
+    client, runner, _ = make(database, tmp_path, fake_claude, ok())
     client.generate_text("t.x", "s", "u")
     env = runner.calls[0]["env"]
     assert env == {
@@ -157,12 +166,13 @@ def test_child_env_is_allowlist_only(tmp_path: Path, fake_claude: Path) -> None:
 
 
 def test_streamed_claude_result_preserves_schema_usage_and_error(
-    tmp_path: Path, fake_claude: Path
+    database, tmp_path: Path, fake_claude: Path
 ) -> None:
     from weaver.llm.cli import _runtime_deadline
 
     prefix = b'{"type":"stream_event","text":"private-progress"}\n'
     client, _, ledger = make(
+        database,
         tmp_path,
         fake_claude,
         RunResult(0, prefix + envelope(structured_output={"count": 3}), b""),
@@ -212,18 +222,19 @@ def test_stream_overhead_may_exceed_the_result_limit(tmp_path: Path) -> None:
     ],
 )
 def test_claude_stream_without_complete_result_is_rejected(
-    tmp_path: Path, fake_claude: Path, stdout: bytes
+    database, tmp_path: Path, fake_claude: Path, stdout: bytes
 ) -> None:
-    client, _, _ = make(tmp_path, fake_claude, RunResult(0, stdout, b""))
+    client, _, _ = make(database, tmp_path, fake_claude, RunResult(0, stdout, b""))
     with pytest.raises(LlmError) as error:
         client.generate_text("t.x", "s", "u")
     assert type(error.value) is LlmError  # not accepted as an envelope
 
 
 def test_json_uses_transformed_schema_and_revalidates(
-    tmp_path: Path, fake_claude: Path
+    database, tmp_path: Path, fake_claude: Path
 ) -> None:
     client, runner, _ = make(
+        database,
         tmp_path,
         fake_claude,
         ok(structured_output={"count": 3}),
@@ -247,8 +258,10 @@ def test_json_uses_transformed_schema_and_revalidates(
         (RunResult(0, b"garbage", b""), LlmError),
     ],
 )
-def test_json_failures(tmp_path: Path, fake_claude: Path, result, error) -> None:  # type: ignore[no-untyped-def]
-    client, _, ledger = make(tmp_path, fake_claude, result)
+def test_json_failures(
+    database, tmp_path: Path, fake_claude: Path, result, error
+) -> None:  # type: ignore[no-untyped-def]
+    client, _, ledger = make(database, tmp_path, fake_claude, result)
     with pytest.raises(error) as info:
         client.generate_json("t.x", "s", "u", Answer)
     assert type(info.value) is error
@@ -272,9 +285,9 @@ def test_json_failures(tmp_path: Path, fake_claude: Path, result, error) -> None
     ],
 )
 def test_error_mapping_without_leaking(
-    tmp_path: Path, fake_claude: Path, result, error
+    database, tmp_path: Path, fake_claude: Path, result, error
 ) -> None:  # type: ignore[no-untyped-def]
-    client, _, ledger = make(tmp_path, fake_claude, result)
+    client, _, ledger = make(database, tmp_path, fake_claude, result)
     with pytest.raises(error) as info:
         client.generate_text("t.x", "s", "u")
     assert type(info.value) is error
@@ -283,13 +296,15 @@ def test_error_mapping_without_leaking(
 
 
 @pytest.mark.parametrize("stderr", [False, True])
-def test_subscription_limit_messages(tmp_path, fake_claude, cli_usage_message, stderr):
+def test_subscription_limit_messages(
+    database, tmp_path, fake_claude, cli_usage_message, stderr
+):
     result = (
         RunResult(1, b"", cli_usage_message.encode())
         if stderr
         else ok(is_error=True, result=cli_usage_message, api_error_status=429)
     )
-    client, _, ledger = make(tmp_path, fake_claude, result)
+    client, _, ledger = make(database, tmp_path, fake_claude, result)
     with pytest.raises(UsageLimited):
         client.generate_text("t.x", "s", "u")
     assert ledger.records()[-1]["status"] == UsageLimited.code
@@ -328,9 +343,9 @@ def test_limit_classification_preserves_rate_and_auth_errors(message, status, er
     assert type(_classify(message, status)) is error
 
 
-def test_timeout(tmp_path: Path, fake_claude: Path) -> None:
+def test_timeout(database, tmp_path: Path, fake_claude: Path) -> None:
     client, _, ledger = make(
-        tmp_path, fake_claude, RunResult(-9, b"", b"", timed_out=True)
+        database, tmp_path, fake_claude, RunResult(-9, b"", b"", timed_out=True)
     )
     with pytest.raises(LlmTimeout):
         client.generate_text("t.x", "s", "u")
@@ -338,9 +353,9 @@ def test_timeout(tmp_path: Path, fake_claude: Path) -> None:
 
 
 def test_daily_cap_refuses_without_calling(
-    tmp_path: Path, fake_claude: Path, caplog: pytest.LogCaptureFixture
+    database, tmp_path: Path, fake_claude: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    client, runner, ledger = make(tmp_path, fake_claude, ok(), ok(), cap=2)
+    client, runner, ledger = make(database, tmp_path, fake_claude, ok(), ok(), cap=2)
     client.generate_text("t.x", "s", "u")
     client.generate_text("t.x", "s", "u")
     with caplog.at_level("WARNING"):
@@ -352,7 +367,7 @@ def test_daily_cap_refuses_without_calling(
 
 
 def test_batch_summary_consumes_one_daily_call(
-    tmp_path: Path, fake_claude: Path
+    database, tmp_path: Path, fake_claude: Path
 ) -> None:
     from weaver.context import ContextDictionary
     from weaver.loom.summary_batch import BatchSource, generate_batch
@@ -369,7 +384,7 @@ def test_batch_summary_consumes_one_daily_call(
         for i in range(5)
     ]
     client, runner, ledger = make(
-        tmp_path, fake_claude, ok(structured_output={"items": items}), cap=1
+        database, tmp_path, fake_claude, ok(structured_output={"items": items}), cap=1
     )
     result = generate_batch(
         client,
@@ -381,15 +396,17 @@ def test_batch_summary_consumes_one_daily_call(
     )
     assert len(result.accepted) == 5
     assert len(runner.calls) == 1
-    with ledger._connect() as db:
-        assert db.execute("SELECT calls FROM cli_daily").fetchone()[0] == 1
+    with database.connection() as db:
+        assert db.execute("SELECT calls FROM llm_ledger_cli_daily").fetchall() == [
+            {"calls": 1}
+        ]
 
 
 def test_timeouts_still_retryable_until_cap_then_usage_limited(
-    tmp_path: Path, fake_claude: Path
+    database, tmp_path: Path, fake_claude: Path
 ) -> None:
     timeout = RunResult(-9, b"", b"", timed_out=True)
-    client, runner, _ = make(tmp_path, fake_claude, timeout, timeout, cap=2)
+    client, runner, _ = make(database, tmp_path, fake_claude, timeout, timeout, cap=2)
     for _ in range(2):
         with pytest.raises(LlmTimeout):
             client.generate_text("t.x", "s", "u")
@@ -398,14 +415,14 @@ def test_timeouts_still_retryable_until_cap_then_usage_limited(
     assert len(runner.calls) == 2  # the capped attempt never spawns a process
 
 
-def test_daily_cap_is_atomic_across_clients(tmp_path: Path) -> None:
+def test_daily_cap_is_atomic_across_clients(database, tmp_path: Path) -> None:
     import threading
 
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     wins: list[bool] = []
 
     def take() -> None:
-        wins.append(Ledger(tmp_path / "llm.sqlite3").take_daily_call("d", 5))
+        wins.append(Ledger(database).take_daily_call("d", 5))
 
     threads = [threading.Thread(target=take) for _ in range(12)]
     for t in threads:
@@ -415,19 +432,21 @@ def test_daily_cap_is_atomic_across_clients(tmp_path: Path) -> None:
     assert sum(wins) == 5 and not ledger.take_daily_call("d", 5)
 
 
-def test_missing_binary_is_authentication_error(tmp_path: Path) -> None:
+def test_missing_binary_is_authentication_error(database, tmp_path: Path) -> None:
     runner = FakeRunner()
     config = LlmConfig("claude_cli", claude_path=tmp_path / "nope")
     client = ClaudeCliClient(
-        config, Ledger(tmp_path / "l.sqlite3"), state_root=tmp_path, runner=runner
+        config, Ledger(database), state_root=tmp_path, runner=runner
     )
     with pytest.raises(AuthenticationError):
         client.generate_text("t.x", "s", "u")
     assert not runner.calls
 
 
-def test_create_client_dispatch(tmp_path: Path) -> None:
-    client = create_client(LlmConfig("claude_cli"), state_root=tmp_path)
+def test_create_client_dispatch(database, tmp_path: Path) -> None:
+    client = create_client(
+        LlmConfig("claude_cli"), state_root=tmp_path, database=database
+    )
     assert isinstance(client, ClaudeCliClient)
 
 
@@ -536,12 +555,13 @@ def test_status_missing_binary(tmp_path: Path) -> None:
 
 
 def test_validation_diagnostic_survives_redacted_cli_error(
-    tmp_path, fake_claude, caplog
+    database, tmp_path, fake_claude, caplog
 ):
     class Response(BaseModel):
         direction: str
 
     client, _, _ = make(
+        database,
         tmp_path,
         fake_claude,
         ok(structured_output={"direction": {"synthetic-private-source": "private"}}),
@@ -555,11 +575,11 @@ def test_validation_diagnostic_survives_redacted_cli_error(
 
 
 def test_claude_call_summary_has_shared_count_and_no_body(
-    tmp_path, fake_claude, caplog
+    database, tmp_path, fake_claude, caplog
 ):
     import logging
 
-    client, _, _ = make(tmp_path, fake_claude, ok(result="private-reply"))
+    client, _, _ = make(database, tmp_path, fake_claude, ok(result="private-reply"))
     with caplog.at_level(logging.INFO):
         assert (
             client.generate_text("test.call", "private-system", SECRET_PROMPT)
@@ -579,8 +599,10 @@ def test_claude_call_summary_has_shared_count_and_no_body(
         (ok(is_error=True, result="x", api_error_status=429), RateLimited),
     ],
 )
-def test_provider_limit_refunds_daily_call(tmp_path, fake_claude, rejection, error):
-    client, runner, _ = make(tmp_path, fake_claude, rejection, ok(), cap=1)
+def test_provider_limit_refunds_daily_call(
+    database, tmp_path, fake_claude, rejection, error
+):
+    client, runner, _ = make(database, tmp_path, fake_claude, rejection, ok(), cap=1)
     with pytest.raises(error):
         client.generate_text("t.x", "s", "u")
     assert client.generate_text("t.x", "s", "u") == "ok"

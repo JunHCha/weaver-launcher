@@ -69,7 +69,7 @@ def test_run_help_exposes_console_override():
 @pytest.mark.parametrize(
     "option,expected", [(None, None), ("--console", True), ("--no-console", False)]
 )
-def test_run_passes_console_override(tmp_path, monkeypatch, option, expected):
+def test_run_passes_console_override(database, tmp_path, monkeypatch, option, expected):
     from types import SimpleNamespace
 
     from typer.testing import CliRunner
@@ -78,7 +78,11 @@ def test_run_passes_console_override(tmp_path, monkeypatch, option, expected):
     import weaver.runtime.assemble
     import weaver.runtime.logs
 
-    settings = SimpleNamespace(log_root=tmp_path, state_root=tmp_path)
+    settings = SimpleNamespace(
+        log_root=tmp_path,
+        state_root=tmp_path,
+        database=SimpleNamespace(url=database.url),
+    )
     monkeypatch.setattr(weaver.app, "_load", lambda *args, **kwargs: settings)
     calls = []
 

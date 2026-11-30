@@ -2,178 +2,122 @@
 
 Integers are nano-USD so reservations never lose cents to float rounding.
 A crash leaves its reservation intact. Unknown billed usage is never zeroed.
+Tables: ``llm_ledger_*`` and ``llm_policy_backlog`` (migration 0002).
 """
 
-import json
 import logging
-import os
-import sqlite3
+import weakref
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from datetime import UTC, datetime
-from pathlib import Path
 from threading import RLock
 from typing import Any
 from uuid import uuid4
 
-from weaver.readonly import connect_snapshot
+import psycopg
+from psycopg import sql
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from weaver.db.conn import Conn
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store, storable
 
 from .errors import BudgetExceeded, WikiTimeoutBudgetExceeded
 
 logger = logging.getLogger(__name__)
 NANO_USD = 1_000_000_000
+_TABLES = (
+    "llm_ledger_call",
+    "llm_ledger_cli_daily",
+    "llm_ledger_cli_timeout",
+    "llm_ledger_wiki_pause",
+    "llm_policy_backlog",
+)
 
 
-class Ledger:
+def _jsonb(record: dict[str, Any]) -> Jsonb:
+    return Jsonb(storable(record))
+
+
+class Ledger(Store):
+    lock_name = "llm_ledger"
+
     def __init__(
-        self, path: Path, *, warn_usd: float = 15, stop_usd: float = 20
+        self,
+        source: Database | UnitOfWork,
+        *,
+        warn_usd: float = 15,
+        stop_usd: float = 20,
     ) -> None:
         if not 0 <= warn_usd <= stop_usd:
             raise ValueError("invalid budget limits")
-        self.path = path
+        super().__init__(source)
         self.warn_usd = warn_usd
         self.stop_usd = stop_usd
-        # Parent is the explicit state_root; never create user vault paths.
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("""CREATE TABLE IF NOT EXISTS llm_calls (
-                id TEXT PRIMARY KEY, month TEXT NOT NULL,
-                charged_nano INTEGER NOT NULL, record TEXT NOT NULL
-            )""")
-            db.execute("CREATE INDEX IF NOT EXISTS llm_month ON llm_calls(month)")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS cli_daily "
-                "(day TEXT PRIMARY KEY, calls INTEGER NOT NULL)"
-            )
-
-            has_timeouts = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cli_timeouts'"
-            ).fetchone()
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS cli_timeouts "
-                "(day TEXT PRIMARY KEY, calls INTEGER NOT NULL)"
-            )
-
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS cli_wiki_pauses (day TEXT PRIMARY KEY)"
-            )
-            if not has_timeouts:
-                # Preserve pre-upgrade CLI timeouts, attributed to the local
-                # start day just like the subscription call cap.
-                db.execute(
-                    "INSERT INTO cli_timeouts "
-                    "SELECT date(json_extract(record, '$.started_at'), 'localtime'), COUNT(*) "
-                    "FROM llm_calls "
-                    "WHERE json_extract(record, '$.status')='timeout' "
-                    "AND json_extract(record, '$.backend') IN ('claude_cli', 'codex_cli') "
-                    "AND json_extract(record, '$.attempts') > 0 "
-                    "AND date(json_extract(record, '$.started_at'), 'localtime') IS NOT NULL "
-                    "GROUP BY date(json_extract(record, '$.started_at'), 'localtime')"
-                )
 
     def policy_block(self, source_ids: frozenset[str]) -> None:
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            self._policy_table(db)
-            db.executemany(
-                "INSERT OR IGNORE INTO llm_policy_backlog VALUES (?, ?)",
-                ((sid, datetime.now(UTC).isoformat()) for sid in sorted(source_ids)),
+        blocked_at = self.clock().astimezone(UTC)
+        with self._write() as conn, conn.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO llm_policy_backlog (source_id, blocked_at)"
+                " VALUES (%s, %s) ON CONFLICT (source_id) DO NOTHING",
+                [(sid, blocked_at) for sid in sorted(source_ids)],
             )
 
-    @staticmethod
-    def _policy_table(db: sqlite3.Connection) -> None:
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS llm_policy_backlog "
-            "(source_id TEXT PRIMARY KEY, blocked_at TEXT NOT NULL)"
-        )
-
     def policy_backlog(self) -> list[tuple[str, str]]:
-        with self._connect() as db:
-            self._policy_table(db)
-            return [
-                (str(sid), str(at))
-                for sid, at in db.execute(
-                    "SELECT source_id, blocked_at FROM llm_policy_backlog ORDER BY source_id"
-                )
-            ]
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT source_id, blocked_at FROM llm_policy_backlog"
+                ' ORDER BY source_id COLLATE "C"'
+            ).fetchall()
+        return [
+            (str(row["source_id"]), row["blocked_at"].astimezone(UTC).isoformat())
+            for row in rows
+        ]
 
     def policy_resume(self, reviewed: list[tuple[str, str]]) -> None:
         """Resume only the exact reviewed rows; later denied work stays queued."""
         if not reviewed:
             raise ValueError("empty policy backlog selection")
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            self._policy_table(db)
+        with self._write() as conn:
             for sid, at in reviewed:
-                row = db.execute(
-                    "SELECT blocked_at FROM llm_policy_backlog WHERE source_id=?",
+                row = conn.execute(
+                    "SELECT blocked_at FROM llm_policy_backlog WHERE source_id=%s",
                     (sid,),
                 ).fetchone()
-                if row is None or row[0] != at:
+                if row is None or row["blocked_at"] != datetime.fromisoformat(at):
                     raise ValueError("policy backlog changed; review again")
-            db.executemany(
-                "DELETE FROM llm_policy_backlog WHERE source_id=? AND blocked_at=?",
-                reviewed,
-            )
+            with conn.cursor() as cursor:
+                cursor.executemany(
+                    "DELETE FROM llm_policy_backlog WHERE source_id=%s",
+                    [(sid,) for sid, _ in reviewed],
+                )
 
-    def _secure_files(self) -> None:
-        # Create private BEFORE SQLite opens it, regardless of process umask;
-        # fchmod also repairs an existing database before new sidecars inherit
-        # its mode. Never truncate an existing reservation ledger.
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        for suffix in ("-wal", "-shm", "-journal"):
-            with suppress(FileNotFoundError):
-                os.chmod(f"{self.path}{suffix}", 0o600)
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        self._secure_files()
-        db = sqlite3.connect(self.path, timeout=5)
-        try:
-            db.execute("PRAGMA synchronous=FULL")
-            # Match archive/fabric durability: macOS flushes the drive cache
-            # on commit and WAL checkpoint, not just SQLite's userspace cache.
-            db.execute("PRAGMA fullfsync=ON")
-            db.execute("PRAGMA checkpoint_fullfsync=ON")
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
-
-    def _reservation_total(self, db: sqlite3.Connection, month: str) -> int:
-        return int(
-            db.execute(
-                "SELECT COALESCE(SUM(charged_nano), 0) FROM llm_calls WHERE month=?",
-                (month,),
-            ).fetchone()[0]
-        )
+    @staticmethod
+    def _reservation_total(conn: Conn, month: str) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(charged_nano), 0) AS total FROM llm_ledger_call"
+            " WHERE month=%s",
+            (month,),
+        ).fetchone()
+        assert row is not None
+        return int(row["total"])
 
     def reserve(self, record: dict[str, Any], amount: int) -> str:
         call_id = uuid4().hex
-        month = datetime.now(UTC).strftime("%Y-%m")
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            total = self._reservation_total(db, month)
+        month = self.clock().astimezone(UTC).strftime("%Y-%m")
+        with self._write() as conn:
+            total = self._reservation_total(conn, month)
             blocked = total + amount > round(self.stop_usd * NANO_USD)
             if blocked:
                 record["status"] = BudgetExceeded.code
             held = 0 if blocked else amount
             record["budget_held_usd"] = held / NANO_USD
-            db.execute(
-                "INSERT INTO llm_calls VALUES (?, ?, ?, ?)",
-                (
-                    call_id,
-                    month,
-                    held,
-                    json.dumps(record),
-                ),
+            conn.execute(
+                "INSERT INTO llm_ledger_call (id, month, charged_nano, record)"
+                " VALUES (%s, %s, %s, %s)",
+                (call_id, month, held, _jsonb(record)),
             )
         if record["status"] != "pending":
             self._log_call(record)
@@ -186,16 +130,17 @@ class Ledger:
 
     def wiki_available(self, day: str, limit: int) -> bool:
         """Check before reservations; persist warning deduplication across restarts."""
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT calls FROM cli_timeouts WHERE day=?", (day,)
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT calls FROM llm_ledger_cli_timeout WHERE day=%s", (day,)
             ).fetchone()
-            if not row or int(row[0]) * 2 < limit:
+            if not row or int(row["calls"]) * 2 < limit:
                 return True
             first = (
-                db.execute(
-                    "INSERT OR IGNORE INTO cli_wiki_pauses VALUES (?)", (day,)
+                conn.execute(
+                    "INSERT INTO llm_ledger_wiki_pause (day) VALUES (%s)"
+                    " ON CONFLICT (day) DO NOTHING",
+                    (day,),
                 ).rowcount
                 == 1
             )
@@ -205,57 +150,58 @@ class Ledger:
 
     def take_daily_call(self, day: str, limit: int, *, wiki: bool = False) -> bool:
         """Atomically count one subscription CLI call; False once at the cap."""
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._write() as conn:
             if wiki:
-                timeouts = db.execute(
-                    "SELECT calls FROM cli_timeouts WHERE day=?", (day,)
+                timeouts = conn.execute(
+                    "SELECT calls FROM llm_ledger_cli_timeout WHERE day=%s", (day,)
                 ).fetchone()
-                if timeouts and int(timeouts[0]) * 2 >= limit:
+                if timeouts and int(timeouts["calls"]) * 2 >= limit:
                     raise WikiTimeoutBudgetExceeded()
-            row = db.execute(
-                "SELECT calls FROM cli_daily WHERE day=?", (day,)
+            row = conn.execute(
+                "SELECT calls FROM llm_ledger_cli_daily WHERE day=%s", (day,)
             ).fetchone()
-            calls = int(row[0]) if row else 0
+            calls = int(row["calls"]) if row else 0
             if calls >= limit:
                 return False
-            db.execute(
-                "INSERT INTO cli_daily VALUES (?, 1) "
-                "ON CONFLICT(day) DO UPDATE SET calls=calls+1",
+            conn.execute(
+                "INSERT INTO llm_ledger_cli_daily (day, calls) VALUES (%s, 1)"
+                " ON CONFLICT (day) DO UPDATE"
+                " SET calls = llm_ledger_cli_daily.calls + 1",
                 (day,),
             )
         return True
 
     def refund_daily_call(self, day: str) -> None:
         """Return one rejected subscription call to its original day."""
-        with self._connect() as db:
-            db.execute("UPDATE cli_daily SET calls=MAX(calls-1, 0) WHERE day=?", (day,))
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE llm_ledger_cli_daily SET calls = GREATEST(calls - 1, 0)"
+                " WHERE day=%s",
+                (day,),
+            )
 
     def finish(self, call_id: str, record: dict[str, Any], charge: int) -> None:
         record["budget_held_usd"] = charge / NANO_USD
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            previous = db.execute(
-                "SELECT record FROM llm_calls WHERE id=?", (call_id,)
+        with self._write() as conn:
+            previous = conn.execute(
+                "SELECT record->>'status' AS status FROM llm_ledger_call WHERE id=%s",
+                (call_id,),
             ).fetchone()
             if (
                 record.get("status") == "timeout"
                 and record.get("cli_day")
                 and previous
-                and json.loads(previous[0]).get("status") == "pending"
+                and previous["status"] == "pending"
             ):
-                db.execute(
-                    "INSERT INTO cli_timeouts VALUES (?, 1) "
-                    "ON CONFLICT(day) DO UPDATE SET calls=calls+1",
+                conn.execute(
+                    "INSERT INTO llm_ledger_cli_timeout (day, calls) VALUES (%s, 1)"
+                    " ON CONFLICT (day) DO UPDATE"
+                    " SET calls = llm_ledger_cli_timeout.calls + 1",
                     (record["cli_day"],),
                 )
-            db.execute(
-                "UPDATE llm_calls SET charged_nano=?, record=? WHERE id=?",
-                (
-                    charge,
-                    json.dumps(record),
-                    call_id,
-                ),
+            conn.execute(
+                "UPDATE llm_ledger_call SET charged_nano=%s, record=%s WHERE id=%s",
+                (charge, _jsonb(record), call_id),
             )
 
         self._log_call(record)
@@ -265,12 +211,22 @@ class Ledger:
             return
         if not {"task", "backend", "status", "elapsed_seconds"} <= record.keys():
             return
-        day = datetime.now().astimezone().date().isoformat()
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT calls FROM cli_daily WHERE day=?", (day,)
+        # The call's own local day, as the clients counted it (not the store clock).
+        day = (
+            record.get("cli_day")
+            or (
+                datetime.fromisoformat(record["started_at"]).astimezone()
+                if "started_at" in record
+                else self.clock().astimezone()
+            )
+            .date()
+            .isoformat()
+        )
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT calls FROM llm_ledger_cli_daily WHERE day=%s", (day,)
             ).fetchone()
-        today = int(row[0]) if row else 0
+        today = int(row["calls"]) if row else 0
         if record["backend"] == "anthropic":
             # API calls retain their monetary budget; the CLI cap does not apply.
             today = sum(
@@ -305,32 +261,75 @@ class Ledger:
         )
 
     def records(self) -> list[dict[str, Any]]:
-        with self._connect() as db:
-            return [
-                json.loads(row[0])
-                for row in db.execute("SELECT record FROM llm_calls ORDER BY rowid")
-            ]
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT record FROM llm_ledger_call ORDER BY row_id"
+            ).fetchall()
+        return [dict(row["record"]) for row in rows]
 
 
 class MemoryLedger(Ledger):
     """Dry-run accounting with existing budget/cap reservations copied read-only.
 
     New calls still obey the configured caps during this invocation, but never
-    update the persistent ledger. No SQLite temporary files are used.
+    update the persistent ledger: a dedicated session copies the ledger tables
+    into temporary tables, which shadow the real ones for that session only and
+    disappear with it.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, database: Database) -> None:
         self._memory_lock = RLock()
-        self._memory = sqlite3.connect(":memory:", check_same_thread=False)
-        if path.is_file():
-            source = connect_snapshot(path)
-            try:
-                source.backup(self._memory)
-            finally:
-                source.close()
-        super().__init__(path)
+        conn = psycopg.connect(database.url, autocommit=True, row_factory=dict_row)
+        try:
+            _shadow_tables(conn)
+        except BaseException:
+            conn.close()
+            raise
+        # Same SQL as Ledger, on a session that sees only the shadow copies.
+        super().__init__(UnitOfWork(conn, database.clock))
+        self._closer = weakref.finalize(self, conn.close)
+
+    def close(self) -> None:
+        self._closer()
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        with self._memory_lock, self._memory:
-            yield self._memory
+    def _tx(self) -> Iterator[Conn]:
+        with self._memory_lock, super()._tx() as conn:
+            yield conn
+
+    @contextmanager
+    def _read(self) -> Iterator[Conn]:
+        with self._memory_lock, super()._read() as conn:
+            yield conn
+
+    @contextmanager
+    def _snapshot(self) -> Iterator[Conn]:
+        with self._memory_lock, super()._snapshot() as conn:
+            yield conn
+
+
+def _shadow_tables(conn: Conn) -> None:
+    """Session-private copies; unqualified names then resolve to ``pg_temp``."""
+    row = conn.execute("SELECT current_schema() AS name").fetchone()
+    assert row is not None
+    schema = sql.Identifier(row["name"])
+    conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    with conn.transaction():
+        for name in _TABLES:
+            table = sql.Identifier(name)
+            conn.execute(
+                sql.SQL("CREATE TEMP TABLE {} (LIKE {}.{} INCLUDING ALL)").format(
+                    table, schema, table
+                )
+            )
+            conn.execute(
+                sql.SQL(
+                    "INSERT INTO pg_temp.{} OVERRIDING SYSTEM VALUE SELECT * FROM {}.{}"
+                ).format(table, schema, table)
+            )
+        conn.execute(
+            "SELECT setval(pg_get_serial_sequence('pg_temp.llm_ledger_call', 'row_id'),"
+            " COALESCE((SELECT max(row_id) FROM pg_temp.llm_ledger_call), 0) + 1,"
+            " false)"
+        )
+    conn.isolation_level = None

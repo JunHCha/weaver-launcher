@@ -31,8 +31,8 @@ def operation(h, headers, response):
     ).json()
 
 
-def test_list_and_get_open_packages_with_etag(tmp_path):
-    h = Harness(tmp_path)
+def test_list_and_get_open_packages_with_etag(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     assert h.client.get("/mobile/v1/reviews", headers=headers).json() == {
         "items": [],
@@ -55,8 +55,10 @@ def test_list_and_get_open_packages_with_etag(tmp_path):
     )
 
 
-def test_verdict_is_202_then_applied_only_after_domain_confirmation(tmp_path):
-    h = Harness(tmp_path)
+def test_verdict_is_202_then_applied_only_after_domain_confirmation(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     response = submit(h, headers)
@@ -76,8 +78,8 @@ def test_verdict_is_202_then_applied_only_after_domain_confirmation(tmp_path):
     assert h.store.operation(response.json()["operation_id"]).payload is None
 
 
-def test_retry_after_lost_response_returns_the_same_operation(tmp_path):
-    h = Harness(tmp_path)
+def test_retry_after_lost_response_returns_the_same_operation(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     first = submit(h, headers)
@@ -91,8 +93,8 @@ def test_retry_after_lost_response_returns_the_same_operation(tmp_path):
     assert len(h.decisions.applied) == 1
 
 
-def test_other_decision_for_the_same_revision_is_a_conflict(tmp_path):
-    h = Harness(tmp_path)
+def test_other_decision_for_the_same_revision_is_a_conflict(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     submit(h, headers)
@@ -102,8 +104,8 @@ def test_other_decision_for_the_same_revision_is_a_conflict(tmp_path):
     assert [v.action for v in h.decisions.applied] == ["approve"]
 
 
-def test_decision_already_recorded_over_files_conflicts_or_dedups(tmp_path):
-    h = Harness(tmp_path)
+def test_decision_already_recorded_over_files_conflicts_or_dedups(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     with h.summary.connect() as db:  # a different verdict arrived via files
@@ -115,8 +117,8 @@ def test_decision_already_recorded_over_files_conflicts_or_dedups(tmp_path):
     assert (conflict.status_code, conflict.json()["code"]) == (409, "verdict_conflict")
 
 
-def test_if_match_is_required_and_stale_revisions_are_refused(tmp_path):
-    h = Harness(tmp_path)
+def test_if_match_is_required_and_stale_revisions_are_refused(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     assert submit(h, headers, match=False).json()["code"] == "if_match_required"
@@ -136,8 +138,8 @@ def test_if_match_is_required_and_stale_revisions_are_refused(tmp_path):
     assert ghost.status_code == 404
 
 
-def test_verdict_validation(tmp_path):
-    h = Harness(tmp_path)
+def test_verdict_validation(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     tag = {**headers, "If-Match": etag(h, headers)}
@@ -149,8 +151,8 @@ def test_verdict_validation(tmp_path):
     assert edit.json()["code"] == "invalid_verdict"  # edit needs edited_body
 
 
-def test_operations_are_private_to_their_device(tmp_path):
-    h = Harness(tmp_path)
+def test_operations_are_private_to_their_device(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     response = submit(h, headers)
@@ -165,8 +167,8 @@ def test_operations_are_private_to_their_device(tmp_path):
     )
 
 
-def test_applier_retries_transient_failures_then_stops_visibly(tmp_path):
-    h = Harness(tmp_path)
+def test_applier_retries_transient_failures_then_stops_visibly(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     first = submit(h, headers)
@@ -190,8 +192,8 @@ def test_applier_retries_transient_failures_then_stops_visibly(tmp_path):
     assert len(h.decisions.applied) == 1
 
 
-def test_applier_waits_while_the_llm_gate_is_closed(tmp_path):
-    h = Harness(tmp_path)
+def test_applier_waits_while_the_llm_gate_is_closed(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     first = submit(h, headers)
@@ -203,8 +205,8 @@ def test_applier_waits_while_the_llm_gate_is_closed(tmp_path):
     assert operation(h, headers, first)["state"] == "applied"
 
 
-def test_verdict_applied_over_files_is_not_applied_twice(tmp_path):
-    h = Harness(tmp_path)
+def test_verdict_applied_over_files_is_not_applied_twice(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     first = submit(h, headers)
@@ -216,18 +218,19 @@ def test_verdict_applied_over_files_is_not_applied_twice(tmp_path):
     assert len(h.decisions.applied) == 1
 
 
-def test_crash_after_apply_before_journal_update_does_not_apply_again(tmp_path):
-    h = Harness(tmp_path)
+def test_crash_after_apply_before_journal_update_does_not_apply_again(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     first = submit(h, headers)
     h.applier.run()
     # Simulate a crash that lost the journal update (domain already applied).
     h.store.update_operation(first.json()["operation_id"], "queued")
-    h.store._connect  # noqa: B018
-    with h.store._connect() as db:
+    with h.database.connection() as db:
         db.execute(
-            "UPDATE operations SET payload=? WHERE operation_id=?",
+            "UPDATE mobile_operation SET payload=%s WHERE operation_id=%s",
             (json.dumps(verdict()).replace(" ", ""), first.json()["operation_id"]),
         )
     h.applier.run()
@@ -235,8 +238,8 @@ def test_crash_after_apply_before_journal_update_does_not_apply_again(tmp_path):
     assert len(h.decisions.applied) == 1
 
 
-def test_stale_decision_after_new_revision_is_reported_stale(tmp_path):
-    h = Harness(tmp_path)
+def test_stale_decision_after_new_revision_is_reported_stale(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     first = submit(h, headers)
@@ -246,8 +249,8 @@ def test_stale_decision_after_new_revision_is_reported_stale(tmp_path):
     assert h.decisions.applied == []
 
 
-def test_republish_writes_unfinished_packages_back_to_the_folder(tmp_path):
-    h = Harness(tmp_path)
+def test_republish_writes_unfinished_packages_back_to_the_folder(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     h.add_package("pkg_a")
     h.add_package("pkg_b")
     proposals = Path(h.config.courier.proposals)

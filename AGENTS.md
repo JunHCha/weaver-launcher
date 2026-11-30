@@ -32,6 +32,56 @@ schema changes with `uv run --project server python -m weaver.app db migrate`
 (`db status` lists them). Migrations are `server/src/weaver/db/migrations/NNNN_name.sql`;
 add a new file, never edit an applied one.
 
+Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
+
+- A store subclasses `weaver.db.store.Store` and takes `Database | UnitOfWork`,
+  never a path or a bare connection; its clock is the source's clock. With a
+  `Database` each public method is its own transaction; with a `UnitOfWork` it
+  joins that transaction as a savepoint. Writes go in `with self._write() as conn:`
+  (or `self._tx()` for lock-free upserts), single-statement reads in `self._read()`,
+  and reads that must see one point in time in `self._snapshot()` (read-only
+  REPEATABLE READ). Module-level helpers take `conn`.
+- Constructors do not write. The only exception is `MobileStore`, which creates
+  `server_id`/`feed_epoch` on first start.
+- `_write()` holds `pg_advisory_xact_lock(STORE_NAMESPACE, hashtext(lock_name))`,
+  one name per former SQLite file. It replaces `BEGIN IMMEDIATE` and keeps commit
+  order for counters (e.g. the phone feed `seq`). Inside a Unit of Work the lock
+  is held until the UoW ends, so a UoW that writes several stores starts their
+  writes in alphabetical order of `lock_name`.
+- Inside `_write()` never call another store's methods or slow I/O (files,
+  network, LLM): the production pool has 4 connections.
+- `%s` placeholders and dict rows (`row["col"]`). `INSERT OR IGNORE` -> `ON CONFLICT
+  DO NOTHING`; `INSERT OR REPLACE` -> `ON CONFLICT (key) DO UPDATE SET ...`;
+  `MAX(a, b)` -> `GREATEST`; integer flags -> `boolean`. Text sorts whose order is
+  visible or hashed use `COLLATE "C"` (SQLite byte order).
+- `rowid` order -> `row_id bigint GENERATED ALWAYS AS IDENTITY` and `ORDER BY row_id`;
+  `AUTOINCREMENT`/`lastrowid` -> an identity column read with `RETURNING`.
+- Instants the store writes are `timestamptz` from the store's clock (never SQL
+  `now()`), converted back to the strings callers saw (`astimezone(UTC)`). Domain
+  values keep their form: local day/month keys stay `text`, epoch seconds stay
+  `double precision`.
+- Queried JSON is `jsonb` (`Jsonb(value)`); a serialized document compared or
+  served byte for byte stays `text`. `text`/`jsonb` reject NUL (`\u0000`) and
+  `jsonb` rejects NaN/Infinity: clean columns fed by external input (LLM output,
+  provider or phone error text) before storing, with `weaver.db.store.storable`.
+- Catch `psycopg.Error` (or a precise subclass such as `psycopg.IntegrityError`)
+  where `sqlite3.Error` was caught. Delete file chmod, WAL, `synchronous` and
+  `fullfsync` code; there is no dual SQLite support.
+- Tables are `<area>_<singular noun>` (`mobile_device`, `alert_ack`,
+  `llm_ledger_call`); per-file `meta` tables become `<area>_meta`. Migration
+  numbers: bundle A 0002-0003, B 0004, C 0005, D 0006.
+- Each ported area adds its old file to `weaver.db.legacy.LEGACY_FILES`; servers
+  refuse to start while that file exists without a `legacy_import` row, which the
+  import command writes with `mark_imported(conn, area, at=...)`.
+- Data import: insert identity columns with `OVERRIDING SYSTEM VALUE` and `setval`
+  from SQLite's `sqlite_sequence` (above all `mobile_feed.seq`, the phone cursor);
+  upsert `mobile_meta` over the values `MobileStore` created; check old rows
+  against new CHECK constraints first.
+- Each process opens one pool: CLIs use `weaver.db.cli.open_database(settings)`
+  (refuses missing config, unreachable servers, mismatched schemas and unimported
+  SQLite state without printing the URL) and pass the `Database` down. Tests use
+  `database`, or `databases(state_root)` when one test simulates several servers.
+
 Tests that use the `database`/`database_url` fixtures start a temporary cluster
 once per session with `initdb` (`WEAVER_TEST_PG_BINDIR`, Homebrew
 `postgresql@17`, then `PATH`) and give each test a fresh migrated database;

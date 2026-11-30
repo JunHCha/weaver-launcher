@@ -151,13 +151,14 @@ def hashes(root):
     }
 
 
-def reextract(root, wiki, llm, *, apply=False, **kwargs):
+def reextract(database, root, wiki, llm, *, apply=False, **kwargs):
     # Integration helper explicitly separates planning from model-free apply.
-    report = plan_reextract(root, wiki, llm, **kwargs)
-    return apply_report(root, report) if apply else report
+    outbox = ActionOutbox(database)
+    report = plan_reextract(root, wiki, llm, outbox=outbox, **kwargs)
+    return apply_report(root, report, outbox=outbox) if apply else report
 
 
-def test_preview_is_readonly_and_shows_full_diff(tmp_path):
+def test_preview_is_readonly_and_shows_full_diff(database, tmp_path):
     seed(tmp_path)
     ContextDictionary(tmp_path)
     wiki = tmp_path / "wiki"
@@ -167,7 +168,7 @@ def test_preview_is_readonly_and_shows_full_diff(tmp_path):
     )
     before = hashes(tmp_path)
     llm = FakeLlm()
-    report = reextract(tmp_path, wiki, llm)
+    report = reextract(database, tmp_path, wiki, llm)
     assert hashes(tmp_path) == before
     assert llm.calls == ["loom.reextract_bootstrap", "loom.approve"]
     assert report.sources[0].old[0].tags == ["위버 작업", "TODO"]
@@ -177,7 +178,7 @@ def test_preview_is_readonly_and_shows_full_diff(tmp_path):
     assert "None=null" in output
 
 
-def test_apply_is_idempotent_and_rejects_are_untouched(tmp_path):
+def test_apply_is_idempotent_and_rejects_are_untouched(database, tmp_path):
     seed(tmp_path)
     rejected = seed(
         tmp_path,
@@ -187,7 +188,7 @@ def test_apply_is_idempotent_and_rejects_are_untouched(tmp_path):
         old=draft("reject", OTHER, kind="거절", content=None, tags=[], actor="human"),
     )
     llm = FakeLlm()
-    report = reextract(tmp_path, tmp_path / "wiki", llm, apply=True)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm, apply=True)
     assert all(s.done for s in report.sources)
     fabric = FabricStore(tmp_path / "fabric.sqlite3")
     first = fabric.entries(ThreadQuery())
@@ -197,18 +198,18 @@ def test_apply_is_idempotent_and_rejects_are_untouched(tmp_path):
     assert retract.actor == "system" and "재추출" in retract.content
     assert "비공개" not in retract.content
     calls = llm.calls.copy()
-    reextract(tmp_path, tmp_path / "wiki", llm, apply=True)
+    reextract(database, tmp_path, tmp_path / "wiki", llm, apply=True)
     assert llm.calls == calls
     assert fabric.entries(ThreadQuery()) == first
     assert ContextDictionary(tmp_path).resolve("위버 작업").name == "Weaver"
     assert not ContextDictionary(tmp_path).resolve("Weaver").human_edited
 
 
-def test_human_tags_corrected_and_edit_extraction_replaced(tmp_path):
+def test_human_tags_corrected_and_edit_extraction_replaced(database, tmp_path):
     seed(tmp_path, action="edit")
     fabric = FabricStore(tmp_path / "fabric.sqlite3")
     fabric.append([draft("human", actor="human")])
-    report = reextract(tmp_path, tmp_path / "wiki", FakeLlm(), apply=True)
+    report = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm(), apply=True)
     (plan,) = report.sources
     assert [t.thread_id for t in plan.old] == ["pkg_old"]
     assert plan.human_changes[0].old_tags == ["위버 작업", "TODO"]
@@ -219,22 +220,22 @@ def test_human_tags_corrected_and_edit_extraction_replaced(tmp_path):
     assert any(t.kind == "태그정정" for t in threads)
 
 
-def test_partial_llm_failure_keeps_each_source_consistent(tmp_path):
+def test_partial_llm_failure_keeps_each_source_consistent(database, tmp_path):
     seed(tmp_path, body="성공")
     seed(tmp_path, source=OTHER, name="other", body="실패")
     report = reextract(
-        tmp_path, tmp_path / "wiki", FakeLlm(fail_body="실패"), apply=True
+        database, tmp_path, tmp_path / "wiki", FakeLlm(fail_body="실패"), apply=True
     )
     by_source = {s.source_id: s for s in report.sources}
     assert by_source[SOURCE].done and by_source[OTHER].error == "RuntimeError"
     threads = FabricStore(tmp_path / "fabric.sqlite3").entries(ThreadQuery())
     assert len([t for t in threads if t.source_id == SOURCE]) == 3
     assert len([t for t in threads if t.source_id == OTHER]) == 1
-    retry = reextract(tmp_path, tmp_path / "wiki", FakeLlm(), apply=True)
+    retry = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm(), apply=True)
     assert all(p.done for p in retry.sources)
 
 
-def test_atomic_append_failure_replays_prepared_batch(tmp_path, monkeypatch):
+def test_atomic_append_failure_replays_prepared_batch(database, tmp_path, monkeypatch):
     seed(tmp_path)
     original = FabricStore.append
 
@@ -243,7 +244,7 @@ def test_atomic_append_failure_replays_prepared_batch(tmp_path, monkeypatch):
 
     monkeypatch.setattr(FabricStore, "append", fail)
     llm = FakeLlm()
-    report = reextract(tmp_path, tmp_path / "wiki", llm, apply=True)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm, apply=True)
     assert report.sources[0].error == "OSError"
     assert (
         len(
@@ -256,16 +257,16 @@ def test_atomic_append_failure_replays_prepared_batch(tmp_path, monkeypatch):
     assert ContextDictionary(tmp_path).resolve("Weaver")  # additions precede Fabric
     monkeypatch.setattr(FabricStore, "append", original)
     calls = llm.calls.copy()
-    retry = reextract(tmp_path, tmp_path / "wiki", llm, apply=True)
+    retry = reextract(database, tmp_path, tmp_path / "wiki", llm, apply=True)
     assert retry.sources[0].done and retry.sources[0].error is None
     assert llm.calls == calls
 
 
-def test_schedule_lineage_avoids_remove_and_register_churn(tmp_path):
+def test_schedule_lineage_avoids_remove_and_register_churn(database, tmp_path):
     old = draft("old_schedule", kind="일정", field="schedule", value=SLOT)
     seed(tmp_path, old=old)
     fabric = FabricStore(tmp_path / "fabric.sqlite3")
-    outbox = ActionOutbox(tmp_path / "outbox.sqlite3")
+    outbox = ActionOutbox(database)
     engine = ActionEngine(fabric, outbox)
     assert engine.run() == 1
     first = outbox.all()[0]
@@ -276,7 +277,9 @@ def test_schedule_lineage_avoids_remove_and_register_churn(tmp_path):
         error=None,
         attempts=1,
     )
-    report = reextract(tmp_path, tmp_path / "wiki", FakeLlm(schedule=True), apply=True)
+    report = reextract(
+        database, tmp_path, tmp_path / "wiki", FakeLlm(schedule=True), apply=True
+    )
     assert report.sources[0].new[0].updates == old.thread_id
     engine.run()
     kinds = [a.kind for a in outbox.all()]
@@ -285,12 +288,14 @@ def test_schedule_lineage_avoids_remove_and_register_churn(tmp_path):
     assert engine.run() == 0
 
 
-def test_source_filter_and_human_only_source(tmp_path):
+def test_source_filter_and_human_only_source(database, tmp_path):
     seed(tmp_path)
     fabric = FabricStore(tmp_path / "fabric.sqlite3")
     fabric.append([draft("wiki_human", OTHER, actor="human")])
     before = fabric.entries(ThreadQuery())
-    report = reextract(tmp_path, tmp_path / "wiki", FakeLlm(), apply=True, source=OTHER)
+    report = reextract(
+        database, tmp_path, tmp_path / "wiki", FakeLlm(), apply=True, source=OTHER
+    )
     assert len(report.sources) == 1 and not report.sources[0].new
     after = fabric.entries(ThreadQuery())
     assert [t for t in after if t.source_id == SOURCE] == [
@@ -299,20 +304,19 @@ def test_source_filter_and_human_only_source(tmp_path):
     assert next(t for t in after if t.thread_id == "wiki_human").tags == ["Weaver"]
 
 
-def test_memory_ledger_preserves_existing_budget_without_writes(tmp_path):
-    path = tmp_path / "llm.sqlite3"
-    disk = Ledger(path)
+def test_memory_ledger_preserves_existing_budget_without_writes(database):
+    disk = Ledger(database)
     disk.reserve({"status": "pending"}, 1)
-    before = hashes(tmp_path)
-    memory = MemoryLedger(path)
+    memory = MemoryLedger(database)
     key = memory.reserve({"status": "pending"}, 2)
     memory.finish(key, {"status": "succeeded"}, 2)
     assert len(memory.records()) == 2
     assert len(disk.records()) == 1
-    assert hashes(tmp_path) == before
 
 
-def test_cli_noninteractive_apply_requires_yes_and_daemon_lock(tmp_path, monkeypatch):
+def test_cli_noninteractive_apply_requires_yes_and_daemon_lock(
+    database, tmp_path, monkeypatch
+):
     from types import SimpleNamespace
 
     import weaver.app as app
@@ -328,6 +332,7 @@ def test_cli_noninteractive_apply_requires_yes_and_daemon_lock(tmp_path, monkeyp
         wiki=SimpleNamespace(vault_root=None, folder="Managed"),
         time=SimpleNamespace(timezone="Asia/Seoul"),
         reference=SimpleNamespace(default_sphere="회사"),
+        database=SimpleNamespace(url=database.url),
     )
     monkeypatch.setattr(app, "_load", lambda *args, **kwargs: settings)
     runner = CliRunner()
@@ -342,7 +347,7 @@ def test_cli_noninteractive_apply_requires_yes_and_daemon_lock(tmp_path, monkeyp
     assert result.exit_code == 3 and "daemon holds" in result.output
 
 
-def test_cli_json_preview_uses_fake_client(tmp_path, monkeypatch):
+def test_cli_json_preview_uses_fake_client(database, tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     import weaver.app as app
@@ -359,6 +364,7 @@ def test_cli_json_preview_uses_fake_client(tmp_path, monkeypatch):
         wiki=SimpleNamespace(vault_root=None, folder="Managed"),
         time=SimpleNamespace(timezone="Asia/Seoul"),
         reference=SimpleNamespace(default_sphere="회사"),
+        database=SimpleNamespace(url=database.url),
     )
     monkeypatch.setattr(app, "_load", lambda *args, **kwargs: settings)
     monkeypatch.setattr(llm, "create_client", lambda *args, **kwargs: FakeLlm())
@@ -373,7 +379,9 @@ def test_cli_json_preview_uses_fake_client(tmp_path, monkeypatch):
     assert hashes(tmp_path) == before
 
 
-def test_lost_append_reply_replays_without_duplicate_threads(tmp_path, monkeypatch):
+def test_lost_append_reply_replays_without_duplicate_threads(
+    database, tmp_path, monkeypatch
+):
     seed(tmp_path)
     append = FabricStore.append
 
@@ -383,14 +391,14 @@ def test_lost_append_reply_replays_without_duplicate_threads(tmp_path, monkeypat
 
     monkeypatch.setattr(FabricStore, "append", lost_reply)
     llm = FakeLlm()
-    report = reextract(tmp_path, tmp_path / "wiki", llm, apply=True)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm, apply=True)
     assert report.sources[0].error == "OSError"
     first = FabricStore.open_readonly(tmp_path / "fabric.sqlite3").entries(
         ThreadQuery()
     )
     monkeypatch.setattr(FabricStore, "append", append)
     calls = llm.calls.copy()
-    retry = reextract(tmp_path, tmp_path / "wiki", llm, apply=True)
+    retry = reextract(database, tmp_path, tmp_path / "wiki", llm, apply=True)
     assert retry.sources[0].done and retry.sources[0].error is None
     assert llm.calls == calls
     assert (
@@ -400,7 +408,9 @@ def test_lost_append_reply_replays_without_duplicate_threads(tmp_path, monkeypat
     assert ContextDictionary(tmp_path).resolve("Weaver")
 
 
-def test_old_edit_revisions_are_retracted_and_new_links_are_remapped(tmp_path):
+def test_old_edit_revisions_are_retracted_and_new_links_are_remapped(
+    database, tmp_path
+):
     seed(tmp_path, action="edit")
     state = SummaryState(tmp_path)
     package, script = state.load_package("pkg", 1)
@@ -422,11 +432,11 @@ def test_old_edit_revisions_are_retracted_and_new_links_are_remapped(tmp_path):
             "INSERT INTO reviews VALUES ('pkg', 2, ?, ?, 'APPLIED')",
             (verdict.model_dump_json(), Prepared(threads=[extra]).model_dump_json()),
         )
-    report = reextract(tmp_path, tmp_path / "wiki", FakeLlm(), apply=True)
+    report = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm(), apply=True)
     assert {t.thread_id for t in report.sources[0].old} == {"pkg_old", "newer_old"}
 
 
-def test_dictionary_bootstrap_preserves_wiki_title_and_short_alias(tmp_path):
+def test_dictionary_bootstrap_preserves_wiki_title_and_short_alias(database, tmp_path):
     seed(tmp_path)
     from weaver.context import Page
 
@@ -463,13 +473,15 @@ def test_dictionary_bootstrap_preserves_wiki_title_and_short_alias(tmp_path):
         [draft("wiki_name_use", actor="human", tags=["프로젝트"])]
     )
     llm = WikiLlm()
-    report = reextract(tmp_path, wiki, llm, apply=True)
+    report = reextract(database, tmp_path, wiki, llm, apply=True)
     assert llm.calls.count("loom.reextract_bootstrap") == 1
     assert report.bootstrap[0].name == "프로젝트 긴 제목"
     assert ContextDictionary(tmp_path).resolve("프로젝트").name == "프로젝트 긴 제목"
 
 
-def test_json_apply_reports_partial_failure_with_nonzero_exit(tmp_path, monkeypatch):
+def test_json_apply_reports_partial_failure_with_nonzero_exit(
+    database, tmp_path, monkeypatch
+):
     from types import SimpleNamespace
 
     import weaver.app as app
@@ -486,6 +498,7 @@ def test_json_apply_reports_partial_failure_with_nonzero_exit(tmp_path, monkeypa
         wiki=SimpleNamespace(vault_root=None, folder="Managed"),
         time=SimpleNamespace(timezone="Asia/Seoul"),
         reference=SimpleNamespace(default_sphere="회사"),
+        database=SimpleNamespace(url=database.url),
     )
     monkeypatch.setattr(app, "_load", lambda *args, **kwargs: settings)
     monkeypatch.setattr(
@@ -497,7 +510,7 @@ def test_json_apply_reports_partial_failure_with_nonzero_exit(tmp_path, monkeypa
 
 
 def test_failed_source_does_not_leak_uncommitted_dictionary_to_next(
-    tmp_path, monkeypatch
+    database, tmp_path, monkeypatch
 ):
     seed(tmp_path)
     seed(tmp_path, source=OTHER, name="other")
@@ -542,14 +555,16 @@ def test_failed_source_does_not_leak_uncommitted_dictionary_to_next(
             )
 
     monkeypatch.setattr(FabricStore, "append", fail_first)
-    report = reextract(tmp_path, tmp_path / "wiki", EntryLlm(), apply=True)
+    report = reextract(database, tmp_path, tmp_path / "wiki", EntryLlm(), apply=True)
     by_source = {p.source_id: p for p in report.sources}
     assert by_source[SOURCE].error == "OSError" and by_source[OTHER].done
     assert ContextDictionary(tmp_path).resolve("홍길동")
     assert any(e.name == "홍길동" for e in by_source[OTHER].additions)
 
 
-def test_bootstrap_clean_rename_transcript_only_and_plan_tag_mapping(tmp_path):
+def test_bootstrap_clean_rename_transcript_only_and_plan_tag_mapping(
+    database, tmp_path
+):
     root = tmp_path / "state"
     seed(root)
     context = ContextDictionary(root)
@@ -604,7 +619,9 @@ def test_bootstrap_clean_rename_transcript_only_and_plan_tag_mapping(tmp_path):
                 {"body": "김철수가 자료를 전달했다.", "corrections": [], "threads": []},
             )
 
-    report = plan_reextract(root, tmp_path / "wiki", Llm())
+    report = plan_reextract(
+        root, tmp_path / "wiki", Llm(), outbox=ActionOutbox(database)
+    )
     assert not report.errors and not report.sources[0].error
     plan = report.sources[0]
     assert [(c.observed, c.canonical) for c in plan.renames] == [
@@ -613,7 +630,7 @@ def test_bootstrap_clean_rename_transcript_only_and_plan_tag_mapping(tmp_path):
     assert plan.human_changes[0].new_tags == ["김철수"]
     assert report.notices
     assert not any(e.aliases for e in plan.additions)
-    applied = apply_report(root, report)
+    applied = apply_report(root, report, outbox=ActionOutbox(database))
     assert applied.sources[0].done
     entry = context.resolve("김철수")
     assert not entry.human_edited and not entry.aliases
@@ -623,7 +640,9 @@ def test_bootstrap_clean_rename_transcript_only_and_plan_tag_mapping(tmp_path):
     assert context.resolve("김 철수").name == "김철수"
 
 
-def test_reextract_carries_area_and_counterpart_in_plan_preview_and_apply(tmp_path):
+def test_reextract_carries_area_and_counterpart_in_plan_preview_and_apply(
+    database, tmp_path
+):
     seed(tmp_path)
     context = ContextDictionary(tmp_path)
     context.add_entry("김철수", "person")
@@ -637,12 +656,12 @@ def test_reextract_carries_area_and_counterpart_in_plan_preview_and_apply(tmp_pa
                 return fixture_response(schema, data)
             return result
 
-    report = reextract(tmp_path, tmp_path / "wiki", PartyLlm())
+    report = reextract(database, tmp_path, tmp_path / "wiki", PartyLlm())
     planned = report.sources[0].new[0]
     assert "업무 운영" in planned.tags
     assert planned.counterpart == "김철수"
     assert "counterpart=김철수" in render(report)
-    apply_report(tmp_path, report)
+    apply_report(tmp_path, report, outbox=ActionOutbox(database))
     assert (
         next(
             t
@@ -653,7 +672,7 @@ def test_reextract_carries_area_and_counterpart_in_plan_preview_and_apply(tmp_pa
     )
 
 
-def test_area_contract_error_is_reported_per_source(tmp_path):
+def test_area_contract_error_is_reported_per_source(database, tmp_path):
     seed(tmp_path, body="bad")
     seed(tmp_path, source=OTHER, name="good", body="good")
 
@@ -664,7 +683,7 @@ def test_area_contract_error_is_reported_per_source(tmp_path):
                 result.threads[0].tags = []
             return result
 
-    report = reextract(tmp_path, tmp_path / "wiki", BadArea())
+    report = reextract(database, tmp_path, tmp_path / "wiki", BadArea())
     plans = {plan.source_id: plan for plan in report.sources}
     assert plans[SOURCE].error == "SchemaMismatch"
     assert not plans[SOURCE].batch
@@ -683,15 +702,15 @@ def approvals(llm):
     return llm.calls.count("loom.approve")
 
 
-def test_resume_reuses_planned_sources_without_llm(tmp_path):
+def test_resume_reuses_planned_sources_without_llm(database, tmp_path):
     seed_three(tmp_path)
     wiki = tmp_path / "wiki"
     first_llm = FakeLlm()
-    first = reextract(tmp_path, wiki, first_llm, limit=2)
+    first = reextract(database, tmp_path, wiki, first_llm, limit=2)
     assert approvals(first_llm) == 2
     assert len(first.pending_sources) == 1 and len(first.sources) == 2
     second_llm = FakeLlm()
-    second = reextract(tmp_path, wiki, second_llm, resume=first)
+    second = reextract(database, tmp_path, wiki, second_llm, resume=first)
     assert approvals(second_llm) == 1
     assert second.pending_sources == [] and len(second.sources) == 3
     by_key = {p.key: p for p in second.sources}
@@ -701,59 +720,65 @@ def test_resume_reuses_planned_sources_without_llm(tmp_path):
     assert sum(second.llm_calls_by_day.values()) == 5  # 3 approvals + 2 bootstraps
 
 
-def test_resume_rejects_changed_state(tmp_path):
+def test_resume_rejects_changed_state(database, tmp_path):
     seed_three(tmp_path)
-    first = reextract(tmp_path, tmp_path / "wiki", FakeLlm(), limit=1)
+    first = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm(), limit=1)
     ContextDictionary(tmp_path).sync_tree("회사", expand("회사", ["회사/infra"]))
     with pytest.raises(ValueError, match="상태가 바뀌었습니다"):
-        reextract(tmp_path, tmp_path / "wiki", FakeLlm(), resume=first)
+        reextract(database, tmp_path, tmp_path / "wiki", FakeLlm(), resume=first)
 
 
-def test_incomplete_plan_cannot_apply(tmp_path):
+def test_incomplete_plan_cannot_apply(database, tmp_path):
     seed_three(tmp_path)
-    report = reextract(tmp_path, tmp_path / "wiki", FakeLlm(), limit=1)
+    report = reextract(database, tmp_path, tmp_path / "wiki", FakeLlm(), limit=1)
     fabric = FabricStore(tmp_path / "fabric.sqlite3")
     before = fabric.entries(ThreadQuery(include_executions=True))
     with pytest.raises(ValueError, match="계획이 끝나지 않았습니다"):
-        apply_report(tmp_path, report)
+        apply_report(tmp_path, report, outbox=ActionOutbox(database))
     assert fabric.entries(ThreadQuery(include_executions=True)) == before
 
 
-def test_unmatched_goes_to_unclassified_and_one_summary_proposal(tmp_path):
+def test_unmatched_goes_to_unclassified_and_one_summary_proposal(database, tmp_path):
     seed(tmp_path, source=SOURCE, name="a")
     seed(tmp_path, source=OTHER, name="b")
     ContextDictionary(tmp_path).sync_tree("회사", expand("회사", ["회사/infra"]))
     before = hashes(tmp_path)
     report = plan_reextract(
-        tmp_path, tmp_path / "wiki", FakeLlm(tags=["자유단어"]), limit=5
+        tmp_path,
+        tmp_path / "wiki",
+        FakeLlm(tags=["자유단어"]),
+        outbox=ActionOutbox(database),
+        limit=5,
     )
     assert hashes(tmp_path) == before
     assert [t.tags for p in report.sources for t in p.new] == [["회사/미분류"]] * 2
     assert report.unclassified == 2
     assert not (tmp_path / "proposals.sqlite3").exists()
     assert "미분류 2건 · 남은 원본 0개 · 오늘 LLM 3회" in render(report)
-    apply_report(tmp_path, report)
+    apply_report(tmp_path, report, outbox=ActionOutbox(database))
     found = [
         p for p in LocationProposals(tmp_path).pending() if p.kind == "unclassified"
     ]
     assert len(found) == 1 and found[0].count == 2
-    apply_report(tmp_path, report)
+    apply_report(tmp_path, report, outbox=ActionOutbox(database))
     assert len(LocationProposals(tmp_path).pending()) == 1
 
 
-def test_same_day_call_budget_carries_over(tmp_path):
+def test_same_day_call_budget_carries_over(database, tmp_path):
     seed_three(tmp_path)
-    first = reextract(tmp_path, tmp_path / "wiki", FakeLlm(), limit=2, daily_cap=3)
+    first = reextract(
+        database, tmp_path, tmp_path / "wiki", FakeLlm(), limit=2, daily_cap=3
+    )
     llm = FakeLlm()
     second = reextract(
-        tmp_path, tmp_path / "wiki", llm, resume=first, limit=2, daily_cap=3
+        database, tmp_path, tmp_path / "wiki", llm, resume=first, limit=2, daily_cap=3
     )
     assert approvals(llm) == 0 and llm.calls == []
     assert second.pending_sources == first.pending_sources
     assert second.llm_calls_by_day == first.llm_calls_by_day
 
 
-def test_schedule_title_change_is_an_update_effect(tmp_path):
+def test_schedule_title_change_is_an_update_effect(database, tmp_path):
     old = draft(
         "old_schedule",
         kind="일정",
@@ -762,7 +787,7 @@ def test_schedule_title_change_is_an_update_effect(tmp_path):
         value=SLOT,
     )
     seed(tmp_path, old=old)
-    outbox = ActionOutbox(tmp_path / "action-outbox.sqlite3")
+    outbox = ActionOutbox(database)
     assert ActionEngine(FabricStore(tmp_path / "fabric.sqlite3"), outbox).run() == 1
     outbox.finish(
         outbox.all()[0].action_id,
@@ -781,31 +806,35 @@ def test_schedule_title_change_is_an_update_effect(tmp_path):
         return result
 
     llm.generate_json = titled
-    report = reextract(tmp_path, tmp_path / "wiki", llm)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm)
     effect = report.sources[0].calendar_effects[0]
     assert effect.effect == "update" and effect.detail == "제목·설명 갱신"
 
 
-def test_limit_is_per_run_and_daily_cap_bounds_progress(tmp_path):
+def test_limit_is_per_run_and_daily_cap_bounds_progress(database, tmp_path):
     seed_three(tmp_path)
     wiki = tmp_path / "wiki"
-    first = reextract(tmp_path, wiki, FakeLlm(), limit=1, daily_cap=30)
+    first = reextract(database, tmp_path, wiki, FakeLlm(), limit=1, daily_cap=30)
     llm = FakeLlm()
-    second = reextract(tmp_path, wiki, llm, resume=first, limit=1, daily_cap=30)
+    second = reextract(
+        database, tmp_path, wiki, llm, resume=first, limit=1, daily_cap=30
+    )
     assert approvals(llm) == 1 and len(second.sources) == 2
     assert len(second.pending_sources) == 1
 
 
-def test_bootstrap_call_counts_toward_daily_cap(tmp_path):
+def test_bootstrap_call_counts_toward_daily_cap(database, tmp_path):
     seed_three(tmp_path)
     llm = FakeLlm()
-    report = reextract(tmp_path, tmp_path / "wiki", llm, limit=30, daily_cap=3)
+    report = reextract(
+        database, tmp_path, tmp_path / "wiki", llm, limit=30, daily_cap=3
+    )
     assert llm.calls.count("loom.reextract_bootstrap") == 1
     assert approvals(llm) == 2 and len(report.pending_sources) == 1
     assert sum(report.llm_calls_by_day.values()) == 3
 
 
-def test_failed_bootstrap_counts_only_real_calls(tmp_path):
+def test_failed_bootstrap_counts_only_real_calls(database, tmp_path):
     seed_three(tmp_path)
     llm = FakeLlm()
     original = llm.generate_json
@@ -817,13 +846,13 @@ def test_failed_bootstrap_counts_only_real_calls(tmp_path):
         return original(task, system, user, schema)
 
     llm.generate_json = failing
-    report = reextract(tmp_path, tmp_path / "wiki", llm, limit=30)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm, limit=30)
     assert sum(report.llm_calls_by_day.values()) == 1
     assert report.sources
     assert all(p.error.startswith("bootstrap: ") for p in report.sources)
 
 
-def test_source_failure_counts_calls_made(tmp_path):
+def test_source_failure_counts_calls_made(database, tmp_path):
     seed_three(tmp_path)
     llm = FakeLlm()
     original = llm.generate_json
@@ -839,17 +868,19 @@ def test_source_failure_counts_calls_made(tmp_path):
         return original(task, system, user, schema)
 
     llm.generate_json = failing
-    report = reextract(tmp_path, tmp_path / "wiki", llm)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm)
     assert sum(1 for p in report.sources if p.error) >= 1
     assert report.llm_calls_by_day[report.today] == len(llm.calls)
 
 
-def test_human_only_sources_do_not_consume_limit(tmp_path):
+def test_human_only_sources_do_not_consume_limit(database, tmp_path):
     seed_three(tmp_path)
     fabric = FabricStore(tmp_path / "fabric.sqlite3")
     fabric.append([draft("h1", source="src_01ARZ3NDEKTSV4RRFFQ69G5FB1", actor="human")])
     llm = FakeLlm()
-    report = reextract(tmp_path, tmp_path / "wiki", llm, limit=1, daily_cap=30)
+    report = reextract(
+        database, tmp_path, tmp_path / "wiki", llm, limit=1, daily_cap=30
+    )
     assert approvals(llm) == 1
     assert "src_01ARZ3NDEKTSV4RRFFQ69G5FB1" in {p.source_id for p in report.sources}
 
@@ -870,3 +901,15 @@ def test_render_footer_shows_calendar_update_count(tmp_path):
         ]
     )
     assert "캘린더 update 1건" in render(report)
+
+
+def test_cli_discard_plan_needs_no_database(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import weaver.app as app
+
+    settings = SimpleNamespace(state_root=tmp_path, database=SimpleNamespace(url=None))
+    monkeypatch.setattr(app, "_load", lambda *args, **kwargs: settings)
+    result = CliRunner().invoke(cli, ["reextract", "--discard-plan", "--yes", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout.splitlines()[-1]) == {"discarded": 0}

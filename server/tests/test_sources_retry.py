@@ -329,12 +329,14 @@ def test_invalid_filters(data, args):
 
 
 @pytest.mark.parametrize("calls_per_source", [1, 3])
-def test_backlog_arrival_order_daily_cap_and_new_source(data, calls_per_source):
+def test_backlog_arrival_order_daily_cap_and_new_source(
+    database, data, calls_per_source
+):
     _, settings, archive, ledger = data
     targets = select_targets(settings.state_root, settings.archive_root)
     with InstanceLock(settings.state_root / "weaver.lock"):
         assert reset_targets(settings.state_root, targets) == 37
-    accounting = Ledger(settings.state_root / "llm.sqlite3")
+    accounting = Ledger(database)
     day = ["2026-11-28"]
     processed = []
 

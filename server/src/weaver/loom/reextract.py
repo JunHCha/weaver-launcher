@@ -12,10 +12,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import psycopg
 from pydantic import BaseModel, Field
 
 from weaver.action.calendar import baseline_schedule_ids, derive_calendar_actions
-from weaver.action.outbox import ActionRecord, _record
+from weaver.action.outbox import ActionOutbox, ActionRecord
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary, ContextEntry, DictionarySnapshot, _key
 from weaver.context.proposals import LocationProposals, ProposalDraft
@@ -117,7 +118,7 @@ class _CountingClient:
         return self.inner.generate_text(task, system, user)
 
 
-def _signatures(root: Path) -> dict[str, str]:
+def _signatures(root: Path, outbox: ActionOutbox) -> dict[str, str]:
     threads = SnapshotFabric.open_readonly(root / "fabric.sqlite3").entries(
         ThreadQuery(include_executions=True)
     )
@@ -126,7 +127,7 @@ def _signatures(root: Path) -> dict[str, str]:
         "dictionary": _db_fingerprint(root / "context.sqlite3"),
         "summary": _db_fingerprint(root / "summary.sqlite3"),
         "spinner": _db_fingerprint(root / "spinner.sqlite3"),
-        "outbox": _db_fingerprint(root / "action-outbox.sqlite3"),
+        "outbox": _digest(outbox.fingerprint_rows()),
     }
 
 
@@ -644,15 +645,11 @@ def _replace(
 
 
 def _calendar_summary(
-    root: Path, threads: list[Thread], report: Report, baseline: int
+    outbox: ActionOutbox, threads: list[Thread], report: Report, baseline: int
 ) -> None:
     history: dict[str, list[ActionRecord]] = {}
-    path = root / "action-outbox.sqlite3"
-    if path.exists():
-        with closing(_read(path)) as db:
-            for row in db.execute("SELECT * FROM actions ORDER BY lineage, position"):
-                record = _record(row)
-                history.setdefault(record.lineage, []).append(record)
+    for record in sorted(outbox.all(), key=lambda r: (r.lineage, r.position)):
+        history.setdefault(record.lineage, []).append(record)
     projected = threads.copy()
     high = max((t.seq for t in threads), default=0)
     for plan in report.sources:
@@ -785,6 +782,7 @@ def reextract(
     wiki: Path,
     llm: LlmClient,
     *,
+    outbox: ActionOutbox,
     apply: bool = False,
     source: str | None = None,
     timezone: str = "Asia/Seoul",
@@ -805,7 +803,7 @@ def reextract(
         )
     report = Report(state_root=str(root.resolve()))
     try:
-        report.fingerprints = _signatures(root)
+        report.fingerprints = _signatures(root, outbox)
         if resume is not None and (
             resume.fingerprints != report.fingerprints or resume.run_key != RUN_KEY
         ):
@@ -823,7 +821,7 @@ def reextract(
             else []
         )
         blocked = _removed_aliases(root)
-    except (OSError, ValueError, sqlite3.Error) as error:
+    except (OSError, ValueError, sqlite3.Error, psycopg.Error) as error:
         if isinstance(error, ValueError) and str(error).startswith(
             "상태가 바뀌었습니다"
         ):
@@ -962,19 +960,12 @@ def reextract(
                 for plan in pending:
                     plan.error = f"bootstrap: {type(error).__name__}"
                 return _seal(report)
-            baseline = 0
-            outbox_path = root / "action-outbox.sqlite3"
-            if outbox_path.exists():
-                try:
-                    with closing(_read(outbox_path)) as db:
-                        row = db.execute(
-                            "SELECT value FROM meta WHERE key='baseline'"
-                        ).fetchone()
-                        baseline = int(row[0]) if row else 0
-                except (ValueError, OSError, sqlite3.Error) as error:
-                    report.errors.append(f"Action baseline: {type(error).__name__}")
-                    report.valid = False
-                    return _seal(report)
+            try:
+                baseline = outbox.baseline() or 0
+            except (ValueError, psycopg.Error) as error:
+                report.errors.append(f"Action baseline: {type(error).__name__}")
+                report.valid = False
+                return _seal(report)
             for plan in pending:
                 try:
                     now = datetime.now(UTC)
@@ -1146,8 +1137,8 @@ def reextract(
                 if e.name in used_names
             ]
             try:
-                _calendar_summary(root, threads, report, baseline)
-            except (ValueError, OSError, sqlite3.Error) as error:
+                _calendar_summary(outbox, threads, report, baseline)
+            except (ValueError, OSError, sqlite3.Error, psycopg.Error) as error:
                 report.errors.append(f"Action preview: {type(error).__name__}")
                 report.valid = False
         finally:
@@ -1156,10 +1147,10 @@ def reextract(
             _seal(report)  # early returns sealed before this count was written
     report.unclassified = len(_unclassified_ids(report))
     try:
-        if _signatures(root) != report.fingerprints:
+        if _signatures(root, outbox) != report.fingerprints:
             report.errors.append("계획 중 상태 변경: 다시 계획 필요")
             report.valid = False
-    except (ValueError, OSError, sqlite3.Error) as error:
+    except (ValueError, OSError, sqlite3.Error, psycopg.Error) as error:
         report.errors.append(
             f"계획 중 상태 변경: {type(error).__name__}; 다시 계획 필요"
         )
@@ -1277,6 +1268,7 @@ def apply_report(
     root: Path,
     supplied: Report,
     *,
+    outbox: ActionOutbox,
     archive_root: Path | None = None,
     default_sphere: str = "회사",
 ) -> Report:
@@ -1289,7 +1281,7 @@ def apply_report(
         raise ValueError("유효한 계획이 없습니다: 다시 계획 필요")
     if supplied.pending_sources:
         raise ValueError("계획이 끝나지 않았습니다: --resume으로 이어서 계획")
-    current = _signatures(root)
+    current = _signatures(root, outbox)
     expected = supplied.fingerprints
     path = root / "reextract.sqlite3"
     if path.exists():
@@ -1333,7 +1325,7 @@ def apply_report(
         with closing(_journal_db(root)) as db, db:
             db.execute(
                 "UPDATE runs SET checkpoint=? WHERE id=?",
-                (json.dumps(_signatures(root)), report.plan_id),
+                (json.dumps(_signatures(root, outbox)), report.plan_id),
             )
     _propose(root, report, default_sphere)
     return report

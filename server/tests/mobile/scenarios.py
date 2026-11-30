@@ -37,9 +37,11 @@ def with_tree(h: Harness) -> Harness:
     return h
 
 
-def capabilities(tmp: Path) -> Recorder:
+def capabilities(databases, tmp: Path) -> Recorder:
     h = with_tree(
-        Harness(tmp, '[mobile.features]\ncapture = "http"\n', clock=lambda: NOW)
+        Harness(
+            databases, tmp, '[mobile.features]\ncapture = "http"\n', clock=lambda: NOW
+        )
     )
     headers = h.pair("read", "capture", "review", "edit")
     r = Recorder(
@@ -58,8 +60,8 @@ def capabilities(tmp: Path) -> Recorder:
     return r
 
 
-def errors(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def errors(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     plain = h.pair("read", label="reader")
     r = Recorder(
         h,
@@ -132,8 +134,8 @@ def errors(tmp: Path) -> Recorder:
     return r
 
 
-def captures(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def captures(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("capture")
     r = Recorder(
         h,
@@ -229,8 +231,8 @@ def captures(tmp: Path) -> Recorder:
     return r
 
 
-def reviews(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def reviews(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("review")
     h.add_package("pkg_a")
     r = Recorder(
@@ -309,8 +311,8 @@ def reviews(tmp: Path) -> Recorder:
     return r
 
 
-def actions(tmp: Path) -> Recorder:
-    h = Harness(tmp, HTTP, clock=lambda: NOW)
+def actions(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, HTTP, clock=lambda: NOW)
     job = ActionJob(h.fabric, h.outbox, h.actions)
     from .helpers import schedule
 
@@ -361,8 +363,8 @@ def actions(tmp: Path) -> Recorder:
     return r
 
 
-def actions_files(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def actions_files(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     fold = h.pair("read", "action", executor=True)
     r = Recorder(
         h,
@@ -379,8 +381,10 @@ def actions_files(tmp: Path) -> Recorder:
     return r
 
 
-def changes(tmp: Path) -> Recorder:
-    h = Harness(tmp, '[mobile.features]\nreview = "http"\n', clock=lambda: NOW)
+def changes(databases, tmp: Path) -> Recorder:
+    h = Harness(
+        databases, tmp, '[mobile.features]\nreview = "http"\n', clock=lambda: NOW
+    )
     headers = h.pair("read", "review")
     r = Recorder(
         h, "changes", "Change feed (epoch.seq cursor, compacted) and device checkpoint."
@@ -451,8 +455,8 @@ def changes(tmp: Path) -> Recorder:
     return r
 
 
-def read(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def read(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     seed_read(h, deadline="2026-11-10T12:00:00+09:00")
     headers = h.pair("read", "capture")
     # Two archived sources, so Thread.source shows a call partner and "메모".
@@ -580,8 +584,8 @@ def read(tmp: Path) -> Recorder:
     return r
 
 
-def wiki(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def wiki(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read")
     store = WikiStore(
         h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
@@ -617,7 +621,7 @@ def wiki(tmp: Path) -> Recorder:
     return r
 
 
-def results(tmp: Path) -> Recorder:
+def results(databases, tmp: Path) -> Recorder:
     """Result read models over an invented tree, one compiled document and one Digest."""
     from weaver.context import ContextDictionary
     from weaver.context.tree import TreeNode, node_kind
@@ -625,7 +629,7 @@ def results(tmp: Path) -> Recorder:
     from .helpers import put_manifest, thread, upload
 
     network, storage = "회사/infra/network", "회사/infra/storage"
-    h = Harness(tmp, clock=lambda: NOW)
+    h = Harness(databases, tmp, clock=lambda: NOW)
     ContextDictionary(h.config.state_root).sync_tree(
         "회사",
         [
@@ -892,7 +896,7 @@ def results(tmp: Path) -> Recorder:
     return r
 
 
-def read_shapes(tmp: Path) -> Recorder:
+def read_shapes(databases, tmp: Path) -> Recorder:
     """Synthetic complex values and Unicode; never copied from a user vault."""
     import unicodedata
 
@@ -900,7 +904,7 @@ def read_shapes(tmp: Path) -> Recorder:
 
     from .helpers import thread
 
-    h = Harness(tmp, clock=lambda: NOW)
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read")
     area = unicodedata.normalize("NFD", "테스트 영역")
     dictionary = ContextDictionary(h.config.state_root)
@@ -984,8 +988,8 @@ def read_shapes(tmp: Path) -> Recorder:
     return r
 
 
-def edits(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def edits(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     seed_edits(h)
     headers = h.pair("edit")
     r = Recorder(
@@ -1115,10 +1119,10 @@ def edits(tmp: Path) -> Recorder:
     return r
 
 
-def crashes(tmp: Path) -> Recorder:
+def crashes(databases, tmp: Path) -> Recorder:
     from .test_crashes import PATH, REPORT
 
-    h = Harness(tmp)
+    h = Harness(databases, tmp)
     headers = h.pair("read")
     r = Recorder(
         h,
@@ -1146,10 +1150,10 @@ def crashes(tmp: Path) -> Recorder:
     return r
 
 
-def request_handling(tmp: Path) -> Recorder:
+def request_handling(databases, tmp: Path) -> Recorder:
     from .helpers import thread
 
-    h = Harness(tmp, clock=lambda: NOW)
+    h = Harness(databases, tmp, clock=lambda: NOW)
     h.fabric.append(
         [
             thread(
@@ -1225,12 +1229,14 @@ def request_handling(tmp: Path) -> Recorder:
     return r
 
 
-def alerts(tmp: Path) -> Recorder:
+def alerts(databases, tmp: Path) -> Recorder:
     from weaver.alert import AlertHistory
     from weaver.schema import Alert
 
     h = with_tree(
-        Harness(tmp, '[mobile.features]\nalert = "http"\n', clock=lambda: NOW)
+        Harness(
+            databases, tmp, '[mobile.features]\nalert = "http"\n', clock=lambda: NOW
+        )
     )
     headers = h.pair("review")
     other = h.pair("review", label="second phone")
@@ -1242,7 +1248,7 @@ def alerts(tmp: Path) -> Recorder:
         message="합성 일정 알림",
         created_at=NOW,
     )
-    history = AlertHistory(h.config.state_root / "alerts.sqlite3")
+    history = AlertHistory(h.database)
     history.stage(body, "thr_1")
     history.projected(body.alert_id)
     r = Recorder(
@@ -1275,13 +1281,14 @@ def alerts(tmp: Path) -> Recorder:
     return r
 
 
-def changes_kinds(tmp: Path) -> Recorder:
+def changes_kinds(databases, tmp: Path) -> Recorder:
     from weaver.alert import AlertHistory
     from weaver.schema import Alert
 
     from .helpers import receive_pipeline
 
     h = Harness(
+        databases,
         tmp,
         '[mobile.features]\nreview = "http"\nalert = "http"\npipeline = "http"\n',
         clock=lambda: NOW,
@@ -1295,7 +1302,7 @@ def changes_kinds(tmp: Path) -> Recorder:
         message="합성 일정 알림",
         created_at=NOW,
     )
-    history = AlertHistory(h.config.state_root / "alerts.sqlite3")
+    history = AlertHistory(h.database)
     history.stage(body, "thr_1")
     history.projected(body.alert_id)
     receive_pipeline(h, at=NOW)
@@ -1358,7 +1365,7 @@ def changes_kinds(tmp: Path) -> Recorder:
         note="Expiry of a retained body tombstones the alert hint. Leaving a route back to "
         "files never writes a tombstone: the kind just disappears from the feed.",
     )
-    files = with_tree(Harness(tmp / "files", clock=lambda: NOW))
+    files = with_tree(Harness(databases, tmp / "files", clock=lambda: NOW))
     other = files.pair("read", "review")
     r.h = files
     r.call(
@@ -1374,15 +1381,17 @@ def changes_kinds(tmp: Path) -> Recorder:
     return r
 
 
-def pipeline(tmp: Path) -> Recorder:
+def pipeline(databases, tmp: Path) -> Recorder:
     from .helpers import receive_pipeline
 
     h = with_tree(
-        Harness(tmp, '[mobile.features]\npipeline = "http"\n', clock=lambda: NOW)
+        Harness(
+            databases, tmp, '[mobile.features]\npipeline = "http"\n', clock=lambda: NOW
+        )
     )
     headers = h.pair("read")
     receive_pipeline(h, at=NOW)
-    files = with_tree(Harness(tmp / "files", clock=lambda: NOW))
+    files = with_tree(Harness(databases, tmp / "files", clock=lambda: NOW))
     r = Recorder(
         h,
         "pipeline",
@@ -1457,7 +1466,7 @@ GROUPS = [
 ]
 
 
-def pairing(tmp: Path) -> Recorder:
+def pairing(databases: Any, tmp: Path) -> Recorder:
     """The QR payload printed by ``mobile pair --print-json`` (not an HTTP call)."""
     from typer.testing import CliRunner
 
@@ -1465,7 +1474,7 @@ def pairing(tmp: Path) -> Recorder:
 
     from .helpers import write_config
 
-    write_config(tmp)
+    write_config(tmp, f'[database]\nurl = "{databases(tmp).url}"\n')
     out = CliRunner().invoke(
         cli,
         [
@@ -1493,11 +1502,11 @@ def pairing(tmp: Path) -> Recorder:
     return recorder
 
 
-def all_groups(root: Path) -> dict[str, dict[str, Any]]:
+def all_groups(databases: Any, root: Path) -> dict[str, dict[str, Any]]:
     documents = {}
     for index, build in enumerate([*GROUPS, pairing]):
         directory = root / f"{index:02d}"
         directory.mkdir()
-        recorder = build(directory)
+        recorder = build(databases, directory)
         documents[recorder.group] = recorder.document()
     return documents

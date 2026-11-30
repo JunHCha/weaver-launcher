@@ -10,6 +10,7 @@ from pathlib import Path
 
 from weaver.config import ServerConfig
 from weaver.courier.atomic import fsync_directory, write_json_atomic
+from weaver.db.database import Database
 from weaver.schema import Alert
 
 from .history import AlertHistory
@@ -24,9 +25,9 @@ class ReplayResult:
 
 
 class AlertDelivery:
-    def __init__(self, config: ServerConfig) -> None:
+    def __init__(self, config: ServerConfig, database: Database) -> None:
         self.config = config
-        self.history = AlertHistory(config.state_root / "alerts.sqlite3")
+        self.history = AlertHistory(database)
 
     def reconcile(self) -> int:
         return self.import_files(

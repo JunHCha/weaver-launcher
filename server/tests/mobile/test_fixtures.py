@@ -19,8 +19,12 @@ from .scenarios import all_groups
 
 
 @pytest.fixture(scope="module")
-def generated(tmp_path_factory):
-    return all_groups(tmp_path_factory.mktemp("fixtures"))
+def generated(tmp_path_factory, postgres_server, postgres_template):
+    from server.tests.harness.postgres import Databases, ManualClock
+
+    databases = Databases(postgres_server, postgres_template, ManualClock())
+    yield all_groups(databases, tmp_path_factory.mktemp("fixtures"))
+    databases.close()
 
 
 def test_fixtures_match_what_the_server_produces(generated):
@@ -43,8 +47,8 @@ def test_deadline_timestamp_is_preserved_in_read_contract(generated):
     assert thread["value"] == thread["effective_deadline"] == "2026-11-10T03:00:00Z"
 
 
-def test_every_endpoint_and_error_class_is_covered(generated, tmp_path):
-    app = Harness(tmp_path).app
+def test_every_endpoint_and_error_class_is_covered(databases, generated, tmp_path):
+    app = Harness(databases, tmp_path).app
     routes = [
         r for r in app.routes if isinstance(r, APIRoute) and r.path.startswith(PREFIX)
     ]
