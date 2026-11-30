@@ -299,7 +299,7 @@
       "response": {
         "status": 200,
         "headers": {
-          "etag": "\"2e5ad0df7906feab6431aaf2c02c604a59b020ac84cf3dda79bcc6447c43f0d6\""
+          "etag": "\"cf2ce4995e33b2480d78eaaacf66254fdd431dbd07f0e373ef6c931109198961\""
         },
         "body": {
           "schema_version": 2,
