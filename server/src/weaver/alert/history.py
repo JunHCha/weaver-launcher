@@ -199,7 +199,7 @@ class AlertHistory(Store):
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT alert_id, body IS NULL AS expired FROM alert_delivery"
-                " ORDER BY alert_id"
+                ' ORDER BY alert_id COLLATE "C"'
             ).fetchall()
         return (
             [str(row["alert_id"]) for row in rows if not row["expired"]],
@@ -242,7 +242,7 @@ class AlertHistory(Store):
                     if device_id
                     else ""
                 )
-                + " ORDER BY d.alert_id",
+                + ' ORDER BY d.alert_id COLLATE "C"',
                 (device_id,) if device_id else (),
             ).fetchall()
         return [Alert.model_validate_json(row["body"]) for row in rows]

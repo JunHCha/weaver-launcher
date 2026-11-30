@@ -100,7 +100,7 @@ def database(database_url, db_clock):
     """Pooled ``Database`` over ``database_url`` using ``db_clock``."""
     from weaver.db.database import Database
 
-    with Database(database_url, clock=db_clock, max_size=8) as db:
+    with Database(database_url, clock=db_clock) as db:
         yield db
 
 

@@ -1,7 +1,7 @@
 """Ported stores run alone or inside a Unit of Work, and keep SQLite's write order.
 
-A store built from a ``Database`` commits each call on its own. Built from
-``uow.conn`` it commits or rolls back with that Unit of Work. Writers of one store
+A store built from a ``Database`` commits each call on its own. Built from a
+``UnitOfWork`` it commits or rolls back with it and uses its clock. Writers of one store
 are serialized until commit, so the phone feed never exposes a newer sequence
 number while an older one is still uncommitted.
 """
@@ -20,13 +20,21 @@ def item(resource_id):
 
 def test_store_writes_inside_a_unit_of_work_roll_back_with_it(database):
     with pytest.raises(RuntimeError), database.uow() as uow:
-        ActionOutbox(uow.conn, clock=uow.clock).initialize(7)
+        ActionOutbox(uow).initialize(7)
         raise RuntimeError("later step failed")
     assert ActionOutbox(database).baseline() is None
 
     with database.uow() as uow:
-        ActionOutbox(uow.conn, clock=uow.clock).initialize(7)
+        ActionOutbox(uow).initialize(7)
     assert ActionOutbox(database).baseline() == 7
+
+
+def test_store_inside_a_unit_of_work_writes_the_unit_of_work_time(database, db_clock):
+    with database.uow() as uow:
+        MobileStore(uow).create_device("fold", "n1", frozenset({"read"}))
+    (device,) = MobileStore(database).devices()
+    assert device.created_at == "2026-11-30T00:00:00.000000+00:00"
+    assert db_clock() == database.clock()
 
 
 def test_feed_sequence_becomes_visible_in_commit_order(database):
@@ -39,7 +47,7 @@ def test_feed_sequence_becomes_visible_in_commit_order(database):
         done.set()
 
     with database.uow() as uow:
-        MobileStore(uow.conn).feed_record([item("pkg_a")])
+        MobileStore(uow).feed_record([item("pkg_a")])
         thread = threading.Thread(target=second_writer)
         thread.start()
         started.wait(5)

@@ -14,7 +14,7 @@ from typing import Any, Literal
 from pydantic import TypeAdapter
 
 from weaver.db.conn import Conn
-from weaver.db.store import Store
+from weaver.db.store import Store, storable
 from weaver.schema import CalendarPayload
 from weaver.schema.models import ActionKind
 
@@ -219,13 +219,13 @@ class ActionOutbox(Store):
         return [_record(row) for row in rows]
 
     def fingerprint_rows(self) -> list[tuple[object, ...]]:
-        """Every Action and cursor/baseline value, for change detection."""
-        with self._read() as conn:
+        """Every Action and cursor/baseline value at one point in time."""
+        with self._snapshot() as conn:
             actions = conn.execute(
-                f"SELECT {_COLUMNS} FROM action_outbox ORDER BY action_id"
+                f'SELECT {_COLUMNS} FROM action_outbox ORDER BY action_id COLLATE "C"'
             ).fetchall()
             meta = conn.execute(
-                "SELECT key, value FROM action_meta ORDER BY key"
+                'SELECT key, value FROM action_meta ORDER BY key COLLATE "C"'
             ).fetchall()
         return [tuple(row.values()) for row in actions] + [
             tuple(row.values()) for row in meta
@@ -280,7 +280,8 @@ class ActionOutbox(Store):
                 "UPDATE action_outbox SET status=%s, external_id=%s, error=%s,"
                 " attempts=%s, next_attempt_at=NULL"
                 " WHERE action_id=%s AND status='pending'",
-                (outcome, external_id, error, attempts, action_id),
+                # Phone-supplied text: NUL cannot be stored in PostgreSQL text.
+                (outcome, storable(external_id), storable(error), attempts, action_id),
             )
             row = conn.execute(
                 "SELECT lineage FROM action_outbox WHERE action_id=%s", (action_id,)

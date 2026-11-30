@@ -16,9 +16,8 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from weaver.db.clock import Clock
 from weaver.db.conn import Conn
-from weaver.db.database import Database
+from weaver.db.database import Database, UnitOfWork
 from weaver.db.store import Store
 
 SCOPES = ("read", "capture", "review", "action", "edit")
@@ -154,9 +153,10 @@ def _feed_item(row: Mapping[str, Any]) -> FeedItem:
 class MobileStore(Store):
     lock_name = "mobile"
 
-    def __init__(self, source: Database | Conn, *, clock: Clock | None = None) -> None:
-        super().__init__(source, clock=clock)
-        # Insert-if-missing needs no store lock: a racing first start keeps one row.
+    def __init__(self, source: Database | UnitOfWork) -> None:
+        super().__init__(source)
+        # The one constructor that writes (see AGENTS.md): server identity is
+        # created on first start. Insert-if-missing needs no store lock.
         with self._tx() as conn, conn.cursor() as cursor:
             cursor.executemany(
                 "INSERT INTO mobile_meta (key, value) VALUES (%s, %s)"
@@ -467,7 +467,7 @@ class MobileStore(Store):
     # ---- change feed ---------------------------------------------------------
 
     def feed_head(self) -> int:
-        with self._read() as conn:
+        with self._snapshot() as conn:
             row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS seq FROM mobile_feed"
             ).fetchone()
@@ -586,7 +586,7 @@ class MobileStore(Store):
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT capture_id FROM mobile_staged WHERE created_at < %s"
-                " ORDER BY capture_id",
+                ' ORDER BY capture_id COLLATE "C"',
                 (datetime.fromisoformat(older_than),),
             ).fetchall()
         return [str(row["capture_id"]) for row in rows]

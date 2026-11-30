@@ -89,3 +89,15 @@ def test_policy_resume_accepts_only_the_reviewed_hold(database, db_clock):
     assert ledger.policy_backlog() == []
     with pytest.raises(ValueError, match="changed"):
         ledger.policy_resume(reviewed)
+
+
+def test_provider_text_with_nul_or_nan_is_still_recorded(database):
+    ledger = Ledger(database)
+    call = ledger.reserve({"status": "pending"}, 0)
+    ledger.finish(
+        call, {"status": "failed", "detail": "bad\x00byte", "elapsed": float("nan")}, 0
+    )
+
+    (record,) = ledger.records()
+    assert record["detail"] == "bad�byte"
+    assert record["elapsed"] == "nan"

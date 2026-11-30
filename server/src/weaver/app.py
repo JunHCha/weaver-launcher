@@ -435,7 +435,7 @@ def run(
         # Lock before opening any store so a duplicate never touches state.
         with (
             InstanceLock(settings.state_root / "weaver.lock"),
-            open_database(settings) as database,
+            open_database(settings, log=logger) as database,
         ):
             from weaver.runtime.assemble import build_runtime
 
@@ -511,7 +511,7 @@ def reextract(
     """
     import json
     import sqlite3
-    from contextlib import nullcontext
+    from contextlib import ExitStack, nullcontext
 
     import psycopg
 
@@ -558,9 +558,8 @@ def reextract(
             InstanceLock(settings.state_root / "weaver.lock")
             if mutation
             else nullcontext(),
-            open_database(settings) as database,
+            ExitStack() as stack,
         ):
-            outbox = ActionOutbox(database)
             if discard:
                 if apply or plan or plan_out:
                     raise ValueError(
@@ -573,6 +572,8 @@ def reextract(
                     else f"대기 계획 {count}개 정리; 반영된 Thread는 유지됩니다. 다시 계획하십시오."
                 )
                 return
+            database = stack.enter_context(open_database(settings))
+            outbox = ActionOutbox(database)
             if apply:
                 if plan is None or plan_out is not None or source is not None:
                     raise ValueError(

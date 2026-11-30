@@ -297,7 +297,7 @@ class Databases:
             url = self.server.create_database(database, template=self.template)
             self.opened[name] = (
                 database,
-                Database(url, clock=self.clock, max_size=8),
+                Database(url, clock=self.clock),
             )
         return self.opened[name][1]
 

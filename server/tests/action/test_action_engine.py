@@ -302,3 +302,17 @@ def test_legacy_schedule_without_title_emits_no_update(rig):
     rig.outbox.reset_cursor()
     assert rig.engine.run() == 0
     assert len(rig.actions()) == 1
+
+
+def test_phone_error_text_with_nul_is_recorded_not_lost(rig):
+    rig.add(schedule("s1"))
+    rig.engine.run()
+    (action,) = rig.actions()
+    rig.outbox.finish(
+        action.action_id,
+        outcome="failed",
+        external_id=None,
+        error="provider\x00error",
+        attempts=1,
+    )
+    assert rig.outbox.get(action.action_id).error == "provider�error"

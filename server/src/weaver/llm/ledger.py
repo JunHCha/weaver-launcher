@@ -19,10 +19,9 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from weaver.db.clock import Clock
 from weaver.db.conn import Conn
-from weaver.db.database import Database
-from weaver.db.store import Store
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store, storable
 
 from .errors import BudgetExceeded, WikiTimeoutBudgetExceeded
 
@@ -37,20 +36,23 @@ _TABLES = (
 )
 
 
+def _jsonb(record: dict[str, Any]) -> Jsonb:
+    return Jsonb(storable(record))
+
+
 class Ledger(Store):
     lock_name = "llm_ledger"
 
     def __init__(
         self,
-        source: Database | Conn,
+        source: Database | UnitOfWork,
         *,
         warn_usd: float = 15,
         stop_usd: float = 20,
-        clock: Clock | None = None,
     ) -> None:
         if not 0 <= warn_usd <= stop_usd:
             raise ValueError("invalid budget limits")
-        super().__init__(source, clock=clock)
+        super().__init__(source)
         self.warn_usd = warn_usd
         self.stop_usd = stop_usd
 
@@ -67,7 +69,7 @@ class Ledger(Store):
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT source_id, blocked_at FROM llm_policy_backlog"
-                " ORDER BY source_id"
+                ' ORDER BY source_id COLLATE "C"'
             ).fetchall()
         return [
             (str(row["source_id"]), row["blocked_at"].astimezone(UTC).isoformat())
@@ -115,7 +117,7 @@ class Ledger(Store):
             conn.execute(
                 "INSERT INTO llm_ledger_call (id, month, charged_nano, record)"
                 " VALUES (%s, %s, %s, %s)",
-                (call_id, month, held, Jsonb(record)),
+                (call_id, month, held, _jsonb(record)),
             )
         if record["status"] != "pending":
             self._log_call(record)
@@ -199,7 +201,7 @@ class Ledger(Store):
                 )
             conn.execute(
                 "UPDATE llm_ledger_call SET charged_nano=%s, record=%s WHERE id=%s",
-                (charge, Jsonb(record), call_id),
+                (charge, _jsonb(record), call_id),
             )
 
         self._log_call(record)
@@ -209,7 +211,17 @@ class Ledger(Store):
             return
         if not {"task", "backend", "status", "elapsed_seconds"} <= record.keys():
             return
-        day = self.clock().astimezone().date().isoformat()
+        # The call's own local day, as the clients counted it (not the store clock).
+        day = (
+            record.get("cli_day")
+            or (
+                datetime.fromisoformat(record["started_at"]).astimezone()
+                if "started_at" in record
+                else self.clock().astimezone()
+            )
+            .date()
+            .isoformat()
+        )
         with self._read() as conn:
             row = conn.execute(
                 "SELECT calls FROM llm_ledger_cli_daily WHERE day=%s", (day,)
@@ -273,7 +285,8 @@ class MemoryLedger(Ledger):
         except BaseException:
             conn.close()
             raise
-        super().__init__(conn, clock=database.clock)
+        # Same SQL as Ledger, on a session that sees only the shadow copies.
+        super().__init__(UnitOfWork(conn, database.clock))
         self._closer = weakref.finalize(self, conn.close)
 
     def close(self) -> None:
@@ -287,6 +300,11 @@ class MemoryLedger(Ledger):
     @contextmanager
     def _read(self) -> Iterator[Conn]:
         with self._memory_lock, super()._read() as conn:
+            yield conn
+
+    @contextmanager
+    def _snapshot(self) -> Iterator[Conn]:
+        with self._memory_lock, super()._snapshot() as conn:
             yield conn
 
 

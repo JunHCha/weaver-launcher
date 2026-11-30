@@ -1,51 +1,114 @@
 """Every command that needs state opens one pool and refuses unusable databases.
 
 A missing ``[database] url`` exits 78 naming only the field. An unreachable
-server or a schema with pending migrations exits 1 without printing the URL or
-its password, and nothing is opened.
+server, a schema that does not match this code, or per-file SQLite state that
+was never imported exits 1 before any store is built, without printing the URL
+or its password. A new install (no old files) or an imported area starts.
 """
 
+import logging
 from types import SimpleNamespace
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
+from weaver.app import cli
 from weaver.db.cli import open_database
+from weaver.db.legacy import LEGACY_FILES, mark_imported
 
-SECRET_URL = "postgresql://weaver:secret-pw@127.0.0.1:9/weaver?connect_timeout=2"
+from ..mobile.helpers import write_config
+
+SECRET_URL = "postgresql://weaver:secret-pw@127.0.0.1:9/weaver"
 
 
-def settings(url):
-    return SimpleNamespace(database=SimpleNamespace(url=url))
+def settings(url, state_root):
+    return SimpleNamespace(database=SimpleNamespace(url=url), state_root=state_root)
 
 
-def refused(url, capsys):
-    with pytest.raises(typer.Exit) as exit_info, open_database(settings(url)):
+def refused(url, state_root, capsys, log=None):
+    with (
+        pytest.raises(typer.Exit) as exit_info,
+        open_database(settings(url, state_root), log=log),
+    ):
         pytest.fail("a refused database must not be opened")
     return exit_info.value.exit_code, capsys.readouterr().err
 
 
-def test_missing_url_names_only_the_field(capsys):
-    code, err = refused(None, capsys)
+def test_missing_url_names_only_the_field(tmp_path, capsys):
+    code, err = refused(None, tmp_path, capsys)
     assert code == 78
     assert "database.url: not configured" in err
 
 
-def test_unreachable_server_never_prints_the_url(capsys):
-    code, err = refused(SECRET_URL, capsys)
+def test_unreachable_server_never_prints_the_url(tmp_path, capsys, caplog):
+    log = logging.getLogger("weaver.runtime")
+    with caplog.at_level(logging.ERROR, logger="weaver.runtime"):
+        code, err = refused(SECRET_URL, tmp_path, capsys, log)
     assert code == 1
-    assert "database unavailable" in err
-    assert "secret-pw" not in err and "127.0.0.1" not in err
+    assert "database unavailable" in err and "database unavailable" in caplog.text
+    for text in (err, caplog.text):
+        assert "secret-pw" not in text and "127.0.0.1" not in text
 
 
-def test_pending_migrations_are_refused(empty_database_url, capsys):
-    code, err = refused(empty_database_url, capsys)
+def test_pending_migrations_are_refused(empty_database_url, tmp_path, capsys):
+    code, err = refused(empty_database_url, tmp_path, capsys)
     assert code == 1
     assert "weaver db migrate" in err
 
 
-def test_migrated_database_is_opened_and_closed(database_url):
-    with open_database(settings(database_url)) as database:
+def test_unknown_migration_asks_for_the_matching_release(
+    database, database_url, tmp_path, capsys
+):
+    with database.connection() as db:
+        db.execute(
+            "INSERT INTO schema_migration (version, name, checksum, applied_at)"
+            " VALUES (9999, 'future', 'x', now())"
+        )
+    code, err = refused(database_url, tmp_path, capsys)
+    assert code == 1
+    assert "does not match this code" in err and "weaver db migrate" not in err
+
+
+def test_migrated_database_without_old_files_is_opened_and_closed(
+    database_url, tmp_path
+):
+    with open_database(settings(database_url, tmp_path)) as database:
         with database.connection() as conn:
             assert conn.execute("SELECT 1 AS one").fetchone() == {"one": 1}
     assert database.pool.closed
+
+
+@pytest.mark.parametrize("area", sorted(LEGACY_FILES))
+def test_unimported_sqlite_state_is_refused_naming_the_file(
+    database_url, tmp_path, capsys, area
+):
+    (tmp_path / LEGACY_FILES[area]).write_bytes(b"old state")
+    code, err = refused(database_url, tmp_path, capsys)
+    assert code == 1
+    assert LEGACY_FILES[area] in err and "import" in err
+
+
+def test_refused_server_writes_nothing(database, tmp_path, monkeypatch):
+    write_config(tmp_path)
+    state_root = tmp_path / "state"
+    (state_root / "mobile.sqlite3").write_bytes(b"old phone pairing")
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
+    config = str(tmp_path / "config.toml")
+
+    result = CliRunner().invoke(cli, ["mobile", "status", "--config", config])
+
+    assert result.exit_code == 1 and "mobile.sqlite3" in result.output
+    with database.connection() as db:
+        assert db.execute("SELECT count(*) AS n FROM mobile_meta").fetchone() == {
+            "n": 0
+        }
+
+
+def test_imported_area_starts_even_with_its_old_file(database, tmp_path, db_clock):
+    (tmp_path / "mobile.sqlite3").write_bytes(b"kept as a backup")
+    with database.uow() as uow:
+        mark_imported(uow.conn, "mobile", at=db_clock())
+
+    with open_database(settings(database.url, tmp_path)) as opened:
+        assert not opened.pool.closed

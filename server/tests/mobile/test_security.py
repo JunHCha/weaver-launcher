@@ -149,13 +149,28 @@ def test_revocation_closes_access_and_keeps_queued_work(databases, tmp_path):
 
 def test_tokens_are_256_bit_random_and_stored_only_as_hashes(databases, tmp_path):
     h = Harness(databases, tmp_path)
-    _, first = h.store.create_device("a", "n1", frozenset({"read"}))
+    _, first = h.store.create_device("a", NODE, frozenset({"read"}), login_name=LOGIN)
     _, second = h.store.create_device("b", "n2", frozenset({"read"}))
     assert first != second and len(base64.urlsafe_b64decode(first[4:] + "==")) == 32
+    headers = {"Authorization": f"Bearer {first}"}
+    assert h.client.get(CAPS, headers=headers).status_code == 200
     with h.database.connection() as db:
-        stored = repr(db.execute("SELECT * FROM mobile_device").fetchall())
-    assert first not in stored and second not in stored
-    assert hashlib.sha256(first.encode()).hexdigest() in stored
+        tables = [
+            row["table_name"]
+            for row in db.execute(
+                "SELECT table_name FROM information_schema.tables"
+                " WHERE table_schema = current_schema()"
+                " AND table_name LIKE 'mobile\\_%'"
+            ).fetchall()
+        ]
+        stored = {
+            table: repr(db.execute(f'SELECT * FROM "{table}"').fetchall())
+            for table in tables
+        }
+    assert "mobile_device" in stored and "mobile_operation" in stored
+    for rows in stored.values():
+        assert first not in rows and second not in rows
+    assert hashlib.sha256(first.encode()).hexdigest() in stored["mobile_device"]
 
 
 def test_one_active_executor_and_validated_scopes(databases, tmp_path):

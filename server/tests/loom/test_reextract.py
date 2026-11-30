@@ -901,3 +901,15 @@ def test_render_footer_shows_calendar_update_count(tmp_path):
         ]
     )
     assert "캘린더 update 1건" in render(report)
+
+
+def test_cli_discard_plan_needs_no_database(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import weaver.app as app
+
+    settings = SimpleNamespace(state_root=tmp_path, database=SimpleNamespace(url=None))
+    monkeypatch.setattr(app, "_load", lambda *args, **kwargs: settings)
+    result = CliRunner().invoke(cli, ["reextract", "--discard-plan", "--yes", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout.splitlines()[-1]) == {"discarded": 0}

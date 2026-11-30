@@ -397,7 +397,7 @@ def test_damaged_spinner_cache_is_deleted_not_an_obstacle(world):
 
 
 @pytest.mark.parametrize(
-    "database, sql, label, option",
+    "store, sql, label, option",
     [
         (
             "summary",
@@ -413,8 +413,8 @@ def test_damaged_spinner_cache_is_deleted_not_an_obstacle(world):
         ),
     ],
 )
-def test_unreadable_protection_rows_refuse_apply(world, database, sql, label, option):
-    query(world.state / f"{database}.sqlite3", sql)
+def test_unreadable_protection_rows_refuse_apply(world, store, sql, label, option):
+    query(world.state / f"{store}.sqlite3", sql)
     before = [world.derived(sid) for sid in world.ids]
     result = world.invoke()
     assert result.exit_code == 0, result.output
