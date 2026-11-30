@@ -154,3 +154,34 @@ def status_command(config: ConfigOption = None) -> None:
         typer.echo(f"{row.version:04d}_{row.name}\t{row.state}\t{when}")
     if any(row.state in ("changed", "unknown") for row in rows):
         raise typer.Exit(code=1)
+
+
+@db_cli.command("import-sqlite")
+def import_sqlite_command(
+    config: ConfigOption = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run", help="Copy and verify in a transaction, then roll it back."
+        ),
+    ] = False,
+) -> None:
+    """Import the old per-file SQLite state once (server stopped).
+
+    Reads state_root and archive_root read-only, writes every area in one
+    transaction and commits only after the rows and the stores' reads match.
+    """
+    from weaver.app import _load
+    from weaver.db.importer import import_sqlite
+
+    settings = _load(config)
+    url = _with_connect_timeout(configured_url(settings))
+    code = import_sqlite(
+        url,
+        settings.state_root,
+        settings.archive_root,
+        dry_run=dry_run,
+        echo=typer.echo,
+    )
+    if code:
+        raise typer.Exit(code=code)
