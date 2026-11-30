@@ -22,6 +22,7 @@ from weaver.webex.cli import webex_cli
 
 if TYPE_CHECKING:
     from weaver.config import ServerConfig
+    from weaver.llm.ledger import Ledger
 
 cli = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 cli.add_typer(db_cli, name="db")
@@ -116,14 +117,26 @@ def policy_backlog(
     yes: Annotated[bool, typer.Option("--yes")] = False,
 ) -> None:
     """Show held scope/count/dates; resume only explicitly selected Sources."""
+    from weaver.db.cli import open_database
+    from weaver.llm.ledger import Ledger
+
+    settings = _load(config)
+    with open_database(settings) as database:
+        _policy_backlog(settings, Ledger(database), source_ids, resume, yes)
+
+
+def _policy_backlog(
+    settings: "ServerConfig",
+    ledger: "Ledger",
+    source_ids: list[str] | None,
+    resume: bool,
+    yes: bool,
+) -> None:
     import json
 
-    from weaver.llm.ledger import Ledger
     from weaver.llm.policy import PolicyBlocked, Provenance
     from weaver.llm.policy_archive import configured_policy
 
-    settings = _load(config)
-    ledger = Ledger(settings.state_root / "llm.sqlite3")
     rows = ledger.policy_backlog()
     selected = set(source_ids or [])
     reviewed = [(sid, at) for sid, at in rows if not selected or sid in selected]
@@ -404,18 +417,30 @@ def run(
     import logging
 
     from weaver.config import ConfigError
+    from weaver.db.cli import open_database
     from weaver.runtime import EXIT_ALREADY_RUNNING, AlreadyRunning, InstanceLock
     from weaver.runtime.logs import configure_logging
 
+    if settings.database.url is None:
+        typer.echo(
+            "Error: invalid configuration: database.url: not configured "
+            "(set [database] url or WEAVER_DATABASE_URL)",
+            err=True,
+        )
+        _hold_when_supervised()
+        raise typer.Exit(code=EX_CONFIG)
     log_file = configure_logging(settings.log_root, console=console)
     logger = logging.getLogger("weaver.runtime")
     try:
         # Lock before opening any store so a duplicate never touches state.
-        with InstanceLock(settings.state_root / "weaver.lock"):
+        with (
+            InstanceLock(settings.state_root / "weaver.lock"),
+            open_database(settings) as database,
+        ):
             from weaver.runtime.assemble import build_runtime
 
             try:
-                runtime = build_runtime(settings, interval=interval)
+                runtime = build_runtime(settings, database=database, interval=interval)
             except ConfigError as error:
                 logger.critical("runtime setup refused: %s", error)
                 typer.echo(f"Error: {error}", err=True)
@@ -488,6 +513,10 @@ def reextract(
     import sqlite3
     from contextlib import nullcontext
 
+    import psycopg
+
+    from weaver.action import ActionOutbox
+    from weaver.db.cli import open_database
     from weaver.llm import create_client
     from weaver.llm.policy_archive import configured_policy
     from weaver.loom.reextract import (
@@ -528,8 +557,10 @@ def reextract(
         with (
             InstanceLock(settings.state_root / "weaver.lock")
             if mutation
-            else nullcontext()
+            else nullcontext(),
+            open_database(settings) as database,
         ):
+            outbox = ActionOutbox(database)
             if discard:
                 if apply or plan or plan_out:
                     raise ValueError(
@@ -550,6 +581,7 @@ def reextract(
                 report = apply_report(
                     settings.state_root,
                     load_plan(plan),
+                    outbox=outbox,
                     archive_root=settings.archive_root,
                     default_sphere=settings.reference.default_sphere,
                 )
@@ -562,9 +594,11 @@ def reextract(
                     create_client(
                         settings.llm,
                         state_root=settings.state_root,
+                        database=database,
                         dry_run=True,
                         policy=configured_policy(settings, snapshot=True),
                     ),
+                    outbox=outbox,
                     source=source,
                     timezone=settings.time.timezone,
                     default_sphere=settings.reference.default_sphere,
@@ -580,7 +614,7 @@ def reextract(
             err=True,
         )
         raise typer.Exit(3) from None
-    except (ValueError, OSError, sqlite3.Error) as error:
+    except (ValueError, OSError, sqlite3.Error, psycopg.Error) as error:
         message = str(error) if isinstance(error, ValueError) else type(error).__name__
         typer.echo(
             json.dumps({"error": message}, ensure_ascii=False)

@@ -25,6 +25,7 @@ from weaver.alert.delivery import AlertDelivery
 from weaver.alert.history import AlertBodyExpired, AlertRevisionChanged
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
+from weaver.db.database import Database
 from weaver.loom.summary_state import SummaryState
 from weaver.schema import ActionResult
 from weaver.wiki.feedback import FeedbackStore
@@ -136,6 +137,7 @@ def create_app(
     config: ServerConfig,
     whois: Whois | None,
     *,
+    database: Database,
     store: MobileStore | None = None,
     archive: ArchiveStore | None = None,
     summary: SummaryState | None = None,
@@ -146,10 +148,10 @@ def create_app(
     mobile = config.mobile
     if mobile.bind is None and local_bind is None:
         raise ValueError("mobile.bind is not configured")
-    store = store or MobileStore(config.state_root)
+    store = store or MobileStore(database)
     archive = archive or ArchiveStore.from_config(config)
     summary = summary or SummaryState(config.state_root)
-    alerts = AlertDelivery(config).history
+    alerts = AlertDelivery(config, database).history
     pipeline = PipelineReadModel(config.state_root)
     reviews = ReviewService(summary, store)
     captures = CaptureService(

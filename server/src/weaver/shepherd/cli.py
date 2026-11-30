@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
@@ -51,6 +50,9 @@ def register(
     login_name: Annotated[str | None, typer.Option("--login-name")] = None,
 ) -> None:
     """Create/rotate a capture-only token; retain instance and capture IDs."""
+    import psycopg
+
+    from weaver.db.cli import open_database
     from weaver.mobile.store import MobileStore
     from weaver.private import PrivateFileError
 
@@ -60,14 +62,15 @@ def register(
     try:
         if transport not in ("loopback", "tailnet"):
             raise ValueError("invalid_shepherd_transport")
-        device = Registry(MobileStore(settings.state_root)).register(
-            instance_id,
-            private_path(token_file, settings),
-            transport="loopback" if transport == "loopback" else "tailnet",
-            node_id=node_id,
-            login_name=login_name,
-        )
-    except sqlite3.Error:
+        with open_database(settings) as database:
+            device = Registry(MobileStore(database)).register(
+                instance_id,
+                private_path(token_file, settings),
+                transport="loopback" if transport == "loopback" else "tailnet",
+                node_id=node_id,
+                login_name=login_name,
+            )
+    except psycopg.Error:
         typer.echo(
             "Error: registration_commit_failed; token may have changed — rerun register with the same instance and token file (등록 명령을 다시 실행하세요).",
             err=True,
@@ -82,11 +85,14 @@ def register(
 @shepherd_cli.command()
 def revoke(instance_id: str, config: ConfigOption = None) -> None:
     """Revoke immediately; keep instance namespace and all pending captures."""
+    from weaver.db.cli import open_database
     from weaver.mobile.store import MobileStore
 
     from .registry import Registry
 
-    if not Registry(MobileStore(_load(config).state_root)).revoke(instance_id):
+    with open_database(_load(config)) as database:
+        revoked = Registry(MobileStore(database)).revoke(instance_id)
+    if not revoked:
         typer.echo("Error: no active instance", err=True)
         raise typer.Exit(1)
     typer.echo(f"Revoked {instance_id}")
@@ -97,22 +103,26 @@ def serve(config: ConfigOption = None) -> None:
     """Run a separate loopback capture listener; no tailnet whois bypass."""
     import uvicorn
 
+    from weaver.db.cli import open_database
     from weaver.mobile.api import create_app
 
     os.umask(0o077)
     settings = _load(config)
     local = settings.shepherds.courier
-    app = create_app(settings, None, local_bind=(local.bind, local.port))
-    uvicorn.run(
-        app,
-        host=local.bind,
-        port=local.port,
-        proxy_headers=False,
-        server_header=False,
-        access_log=False,
-        log_level="warning",
-        ws="none",
-    )
+    with open_database(settings) as database:
+        app = create_app(
+            settings, None, database=database, local_bind=(local.bind, local.port)
+        )
+        uvicorn.run(
+            app,
+            host=local.bind,
+            port=local.port,
+            proxy_headers=False,
+            server_header=False,
+            access_log=False,
+            log_level="warning",
+            ws="none",
+        )
 
 
 outbox_cli = typer.Typer(add_completion=False, pretty_exceptions_enable=False)

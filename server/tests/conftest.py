@@ -102,3 +102,13 @@ def database(database_url, db_clock):
 
     with Database(database_url, clock=db_clock, max_size=8) as db:
         yield db
+
+
+@pytest.fixture
+def databases(postgres_server, postgres_template, db_clock):
+    """``databases(state_root)``: one fresh database per simulated server."""
+    from server.tests.harness.postgres import Databases
+
+    opened = Databases(postgres_server, postgres_template, db_clock)
+    yield opened
+    opened.close()

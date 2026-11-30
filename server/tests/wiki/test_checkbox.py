@@ -243,14 +243,14 @@ def test_fresh_tick_after_app_undo_and_rerender_is_recorded(tmp_path):
     assert len(checks(fabric)) == 1
 
 
-def test_staged_alert_publisher_reuses_staged_body(tmp_path):
+def test_staged_alert_publisher_reuses_staged_body(database, tmp_path):
     from weaver.alert.history import AlertHistory
     from weaver.runtime.assemble import staged_alert_publisher
     from weaver.schema import Alert
 
     class Delivery:
         def __init__(self):
-            self.history = AlertHistory(tmp_path / "alerts.db")
+            self.history = AlertHistory(database)
             self.sent = []
             self.config = type(
                 "Config",
@@ -449,7 +449,7 @@ def test_linter_whitespace_does_not_restore_or_alert(tmp_path):
     assert alerts == []
 
 
-def test_real_edits_update_the_unseen_alert_and_restore_the_page(tmp_path):
+def test_real_edits_update_the_unseen_alert_and_restore_the_page(database, tmp_path):
     from weaver.alert.history import AlertHistory
     from weaver.runtime.assemble import staged_alert_publisher
 
@@ -457,7 +457,7 @@ def test_real_edits_update_the_unseen_alert_and_restore_the_page(tmp_path):
 
     class Delivery:
         def __init__(self):
-            self.history = AlertHistory(tmp_path / "alerts.db")
+            self.history = AlertHistory(database)
             self.config = type(
                 "Config",
                 (),

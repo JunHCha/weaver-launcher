@@ -68,7 +68,7 @@ def test_feedback_history_and_stopped_do_not_become_done_on_restart(tmp_path):
     assert restarted.get(sid).status == "apply_stopped"
 
 
-def runtime_capture(tmp_path, failure_limit=5, counterpart=None):
+def runtime_capture(database, tmp_path, failure_limit=5, counterpart=None):
     import hashlib
     import json
 
@@ -131,7 +131,7 @@ def runtime_capture(tmp_path, failure_limit=5, counterpart=None):
         stream.write(f"\n[courier]\nmax_attempts = {failure_limit}\n")
     config = load_config(config_file, init_directories=True)
     llm = FakeLlm()
-    runtime = build_runtime(config, plugins=Plugins(client=llm))
+    runtime = build_runtime(config, database=database, plugins=Plugins(client=llm))
     cap = source().capture_id
     data = "가상 메모".encode()
     manifest = {
@@ -151,7 +151,7 @@ def runtime_capture(tmp_path, failure_limit=5, counterpart=None):
     return runtime, config, llm
 
 
-def test_capture_stop_recovery_and_committed_wiki_outputs(tmp_path, caplog):
+def test_capture_stop_recovery_and_committed_wiki_outputs(database, tmp_path, caplog):
     import hashlib
     import json
     import threading
@@ -160,7 +160,7 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(tmp_path, caplog):
     from weaver.schema import ReviewPackage
     from weaver.wiki.store import WikiStore
 
-    runtime, config, llm = runtime_capture(tmp_path)
+    runtime, config, llm = runtime_capture(database, tmp_path)
     runtime._tick(threading.Event())
     package = ReviewPackage.model_validate_json(
         next(config.courier.proposals.glob("*.json")).read_bytes()
@@ -198,7 +198,7 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(tmp_path, caplog):
     assert (
         PipelineItem.model_validate_json(path.read_bytes()).revision == stopped_revision
     )
-    restarted = build_runtime(config, plugins=Plugins(client=llm))
+    restarted = build_runtime(config, database=database, plugins=Plugins(client=llm))
     restarted._tick(threading.Event())
     still_stopped = PipelineItem.model_validate_json(path.read_bytes())
     assert still_stopped.status == "apply_stopped"
@@ -316,7 +316,7 @@ def test_output_path_contract_rejects_traversal_in_python_and_json_schema():
 @pytest.mark.parametrize("title", [None, "", "   ", "제품팀 주간 회의"])
 @pytest.mark.parametrize("action", ["approve", "reject"])
 def test_capture_card_legacy_title_and_thread_content_reach_phone_file(
-    tmp_path, title, action
+    database, tmp_path, title, action
 ):
     """Use the capture→review→Fabric path, including a pre-title package on disk."""
     import threading
@@ -325,7 +325,7 @@ def test_capture_card_legacy_title_and_thread_content_reach_phone_file(
     from weaver.runtime.assemble import Plugins, build_runtime
     from weaver.schema import ReviewPackage
 
-    runtime, config, llm = runtime_capture(tmp_path)
+    runtime, config, llm = runtime_capture(database, tmp_path)
     llm.summary_body = "\n  제품팀은 다음 주에 검색 시안을 검토한다.\n담당자는 민수다."
     llm.thread_content = (
         "민수와 검색 시안을 다음 주 화요일 검토하기로 했다.\n회의에서 합의했다."
@@ -394,7 +394,7 @@ def test_capture_card_legacy_title_and_thread_content_reach_phone_file(
     assert progress.journal.get(package.source_id) == journaled
     assert PipelineItem.model_validate_json(path.read_bytes()) == item
     path.unlink()
-    restarted = build_runtime(config, plugins=Plugins(client=llm))
+    restarted = build_runtime(config, database=database, plugins=Plugins(client=llm))
     restarted.publisher.progress.publish()
     assert PipelineItem.model_validate_json(path.read_bytes()) == item
 
@@ -436,10 +436,12 @@ def test_legacy_package_title_skips_metadata_and_formats_readable_excerpt(
     assert package_title(package, "수확한 데이터") == expected
 
 
-def test_observation_write_failure_does_not_repeat_paid_summary(tmp_path, monkeypatch):
+def test_observation_write_failure_does_not_repeat_paid_summary(
+    database, tmp_path, monkeypatch
+):
     import threading
 
-    runtime, config, _ = runtime_capture(tmp_path)
+    runtime, config, _ = runtime_capture(database, tmp_path)
     progress = runtime.publisher.progress
     original = progress.journal._write
 
@@ -459,13 +461,13 @@ def test_observation_write_failure_does_not_repeat_paid_summary(tmp_path, monkey
     assert item.location == "user"
 
 
-def test_custom_failure_limit_is_published_without_claiming_five(tmp_path):
+def test_custom_failure_limit_is_published_without_claiming_five(database, tmp_path):
     import json
     import threading
 
     from weaver.schema import ReviewPackage
 
-    runtime, config, _ = runtime_capture(tmp_path, failure_limit=1)
+    runtime, config, _ = runtime_capture(database, tmp_path, failure_limit=1)
     runtime._tick(threading.Event())
     package = ReviewPackage.model_validate_json(
         next(config.courier.proposals.glob("*.json")).read_bytes()
@@ -518,6 +520,7 @@ def test_pipeline_wire_keeps_counterpart_at_card_level_only():
 
 
 def test_card_metadata_uses_approved_summary_explicit_contact_and_recovers_legacy(
+    database,
     tmp_path,
 ):
     import threading
@@ -526,7 +529,7 @@ def test_card_metadata_uses_approved_summary_explicit_contact_and_recovers_legac
     from weaver.fabric import ThreadQuery
     from weaver.runtime.progress import card_tags
 
-    runtime, config, llm = runtime_capture(tmp_path, counterpart="민수")
+    runtime, config, llm = runtime_capture(database, tmp_path, counterpart="민수")
     context = ContextDictionary(config.state_root)
     context.add_entry("민수", "person")
     context.add_entry("검색", "area", aliases=("검색서비스",))

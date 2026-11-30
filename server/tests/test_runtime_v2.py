@@ -34,7 +34,7 @@ def open_policy():
     ],
 )
 def test_batch_backlog_creates_one_review_per_source(
-    tmp_path, count, batch_calls, bad_item, save_failure, monkeypatch
+    database, tmp_path, count, batch_calls, bad_item, save_failure, monkeypatch
 ):
     import hashlib
     import json
@@ -76,7 +76,9 @@ def test_batch_backlog_creates_one_review_per_source(
     )
     config = load_config(config_file, init_directories=True)
     llm = BatchLlm()
-    runtime = build_runtime(config, plugins=Plugins(client=llm, policy=open_policy()))
+    runtime = build_runtime(
+        config, database=database, plugins=Plugins(client=llm, policy=open_policy())
+    )
     if save_failure:
         drafts = runtime.processor.drafts
         save = drafts.save_response
@@ -141,7 +143,7 @@ class FakeLlm:
         raise AssertionError(task)
 
 
-def test_runtime_uses_courier_review_transport(tmp_path):
+def test_runtime_uses_courier_review_transport(database, tmp_path):
     config_file = tmp_path / "server.toml"
     config_file.write_text(
         "\n".join(
@@ -151,13 +153,15 @@ def test_runtime_uses_courier_review_transport(tmp_path):
     )
     config = load_config(config_file, init_directories=True)
     runtime = build_runtime(
-        config, plugins=Plugins(client=FakeLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     assert isinstance(runtime.scanner, Courier)
     assert runtime._tick(threading.Event()) == runtime.interval
 
 
-def test_capture_approval_and_restart(tmp_path):
+def test_capture_approval_and_restart(database, tmp_path):
     import hashlib
     import json
 
@@ -173,7 +177,9 @@ def test_capture_approval_and_restart(tmp_path):
     )
     config = load_config(config_file, init_directories=True)
     runtime = build_runtime(
-        config, plugins=Plugins(client=FakeLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     cap = "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     data = b"test text"
@@ -206,7 +212,9 @@ def test_capture_approval_and_restart(tmp_path):
     }
     (config.courier.decisions / paths[0].name).write_text(json.dumps(verdict))
     runtime = build_runtime(
-        config, plugins=Plugins(client=FakeLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     runtime._tick(threading.Event())
     assert not list(config.courier.decisions.glob("*.json"))
@@ -214,7 +222,7 @@ def test_capture_approval_and_restart(tmp_path):
     assert FabricStore.from_config(config).entries(ThreadQuery()) == []
 
 
-def test_review_budget_gate_stops_repeat_calls(tmp_path):
+def test_review_budget_gate_stops_repeat_calls(database, tmp_path):
     import json
 
     from weaver.llm.errors import BudgetExceeded
@@ -240,7 +248,7 @@ def test_review_budget_gate_stops_repeat_calls(tmp_path):
     config = load_config(config_file, init_directories=True)
     client = BudgetClient()
     runtime = build_runtime(
-        config, plugins=Plugins(client=client, policy=open_policy())
+        config, database=database, plugins=Plugins(client=client, policy=open_policy())
     )
     now = [1000.0]
     runtime.clock = lambda: now[0]
@@ -273,7 +281,7 @@ def test_review_budget_gate_stops_repeat_calls(tmp_path):
     assert client.calls == 2 and not decision.exists()
 
 
-def test_replacement_and_interrupted_review_replay(tmp_path, monkeypatch):
+def test_replacement_and_interrupted_review_replay(database, tmp_path, monkeypatch):
     import hashlib
     import json
 
@@ -289,7 +297,9 @@ def test_replacement_and_interrupted_review_replay(tmp_path, monkeypatch):
     )
     config = load_config(config_file, init_directories=True)
     runtime = build_runtime(
-        config, plugins=Plugins(client=FakeLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     cap = "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     data = b"test text"
@@ -346,7 +356,9 @@ def test_replacement_and_interrupted_review_replay(tmp_path, monkeypatch):
     assert not second_path.exists()  # Courier cleaned the committed review
     monkeypatch.setattr(review_module, "write_json_atomic", write)
     runtime = build_runtime(
-        config, plugins=Plugins(client=FakeLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     runtime._tick(threading.Event())
     summaries = [
@@ -365,7 +377,7 @@ def test_replacement_and_interrupted_review_replay(tmp_path, monkeypatch):
     assert not second_path.exists()  # successful retry marker was consumed
 
 
-def test_wiki_configuration_and_runtime_wiring(tmp_path):
+def test_wiki_configuration_and_runtime_wiring(database, tmp_path):
     config_file = tmp_path / "server.toml"
     config_file.write_text(
         "\n".join(
@@ -376,7 +388,9 @@ def test_wiki_configuration_and_runtime_wiring(tmp_path):
     )
     config = load_config(config_file, init_directories=True)
     runtime = build_runtime(
-        config, plugins=Plugins(client=FakeLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     assert config.wiki.enabled
     assert config.wiki.timezone == "UTC"
@@ -385,7 +399,7 @@ def test_wiki_configuration_and_runtime_wiring(tmp_path):
     assert (config.vault_root / "Notes/Wiki/열린 요청.md").exists()
 
 
-def test_capture_to_wiki_and_human_feedback(tmp_path, monkeypatch):
+def test_capture_to_wiki_and_human_feedback(database, tmp_path, monkeypatch):
     import hashlib
     import json
     import os
@@ -492,7 +506,7 @@ def test_capture_to_wiki_and_human_feedback(tmp_path, monkeypatch):
     config = load_config(config_file, init_directories=True)
     client = WikiFake()
     runtime = build_runtime(
-        config, plugins=Plugins(client=client, policy=open_policy())
+        config, database=database, plugins=Plugins(client=client, policy=open_policy())
     )
     cap = "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     data = b"test text"
@@ -525,7 +539,7 @@ def test_capture_to_wiki_and_human_feedback(tmp_path, monkeypatch):
     }
     (config.courier.decisions / paths[0].name).write_text(json.dumps(verdict))
     runtime = build_runtime(
-        config, plugins=Plugins(client=client, policy=open_policy())
+        config, database=database, plugins=Plugins(client=client, policy=open_policy())
     )
     runtime._tick(threading.Event())
     assert not list(config.courier.decisions.glob("*.json"))
@@ -584,7 +598,9 @@ def test_wiki_config_rejects_invalid_values(tmp_path):
             load_config(config_file, init_directories=True)
 
 
-def test_runtime_turns_approved_schedules_into_actions_and_records_results(tmp_path):
+def test_runtime_turns_approved_schedules_into_actions_and_records_results(
+    database, tmp_path
+):
     import json
     from datetime import UTC, datetime
 
@@ -649,7 +665,9 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(tmp_p
         runtime._tick(threading.Event())
 
     runtime = build_runtime(
-        config, plugins=Plugins(client=ScheduleLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=ScheduleLlm(), policy=open_policy()),
     )
     package, _ = runtime.processor.drafts.create(
         "src_01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -721,7 +739,9 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(tmp_p
     results.mkdir()
     (results / f"{action.action_id}.json").write_text(result.model_dump_json())
     runtime = build_runtime(
-        config, plugins=Plugins(client=ScheduleLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=ScheduleLlm(), policy=open_policy()),
     )
     tick(runtime)
     (recorded,) = fabric.entries(ThreadQuery(kind="실행"))
@@ -758,7 +778,9 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(tmp_p
     assert remove.external_id == "content://calendar/events/7"
 
 
-def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(tmp_path):
+def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(
+    database, tmp_path
+):
     import json
     from datetime import datetime
     from zoneinfo import ZoneInfo
@@ -809,10 +831,12 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(tmp_path)
     )
     config = load_config(config_file, init_directories=True)
     llm = MovingLlm()
-    runtime = build_runtime(config, plugins=Plugins(client=llm, policy=open_policy()))
+    runtime = build_runtime(
+        config, database=database, plugins=Plugins(client=llm, policy=open_policy())
+    )
     zone = ZoneInfo("Asia/Seoul")
     detector = ScheduleAlertDetector(
-        AlertHistory(config.state_root / "alerts.sqlite3"),
+        AlertHistory(database),
         timezone=zone,
         clock=lambda: datetime(2026, 1, 1, 12, 0, tzinfo=zone),
     )
@@ -878,7 +902,9 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(tmp_path)
         ],
     ],
 )
-def test_http_runtime_processes_capture_without_shared_folders(tmp_path, mobile, files):
+def test_http_runtime_processes_capture_without_shared_folders(
+    database, tmp_path, mobile, files
+):
     import hashlib
 
     from weaver.archive import ArchiveStore
@@ -917,7 +943,9 @@ def test_http_runtime_processes_capture_without_shared_folders(tmp_path, mobile,
     )
     source = ArchiveStore.from_config(config).commit(manifest, payload)
     runtime = build_runtime(
-        config, plugins=Plugins(client=FakeLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     runtime._tick(threading.Event())
     state = SummaryState(config.state_root)
@@ -933,13 +961,15 @@ def test_http_runtime_processes_capture_without_shared_folders(tmp_path, mobile,
     assert config.sync_root.exists() == files
     # A restart recovers the same journal, without publishing duplicate files.
     runtime = build_runtime(
-        config, plugins=Plugins(client=FakeLlm(), policy=open_policy())
+        config,
+        database=database,
+        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
     )
     runtime._tick(threading.Event())
     assert config.sync_root.exists() == files
 
 
-def test_wiki_refuses_unignored_git_vault(tmp_path):
+def test_wiki_refuses_unignored_git_vault(database, tmp_path):
     import subprocess
 
     from typer.testing import CliRunner
@@ -958,8 +988,16 @@ def test_wiki_refuses_unignored_git_vault(tmp_path):
     config = load_config(config_file, init_directories=True)
     subprocess.run(["git", "init", "-q", str(config.vault_root)], check=True)
     with pytest.raises(VaultNotIgnored):
-        build_runtime(config, plugins=Plugins(client=FakeLlm(), policy=open_policy()))
+        build_runtime(
+            config,
+            database=database,
+            plugins=Plugins(client=FakeLlm(), policy=open_policy()),
+        )
     assert not (config.vault_root / "Weaver").exists()
-    result = CliRunner().invoke(cli, ["run", "--config", str(config_file)])
+    result = CliRunner().invoke(
+        cli,
+        ["run", "--config", str(config_file)],
+        env={"WEAVER_DATABASE_URL": database.url},
+    )
     assert result.exit_code == 78
     assert not (config.vault_root / "Weaver").exists()

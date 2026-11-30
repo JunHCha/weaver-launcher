@@ -11,3 +11,5 @@ SCHEDULER = 2
 LANE_NAMESPACE = NAMESPACE + 1
 # Stage-run locks use (STAGE_NAMESPACE, hashtext(source_id)).
 STAGE_NAMESPACE = NAMESPACE + 2
+# Store write locks use (STORE_NAMESPACE, hashtext(store name)); see weaver.db.store.
+STORE_NAMESPACE = NAMESPACE + 3

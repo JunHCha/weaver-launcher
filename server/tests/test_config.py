@@ -547,7 +547,7 @@ def test_claude_cli_settings_rejected(tmp_path: Path, extra: str) -> None:
         load_config(path, environ={})
 
 
-def test_build_runtime_wires_claude_cli(tmp_path: Path) -> None:
+def test_build_runtime_wires_claude_cli(database, tmp_path: Path) -> None:
     from weaver.llm import ClaudeCliClient, create_client
     from weaver.runtime.assemble import build_runtime
 
@@ -558,10 +558,10 @@ def test_build_runtime_wires_claude_cli(tmp_path: Path) -> None:
         tmp_path, f'[llm]\nbackend = "claude_cli"\nclaude_path = "{fake}"\n'
     )
     config = load_config(path, environ={})
-    runtime = build_runtime(config, environ={})
+    runtime = build_runtime(config, database=database, environ={})
     assert not runtime.gate.available  # the fake binary reports no login
     assert runtime.gate.status.reason == "claude_not_logged_in"
-    client = create_client(config.llm, state_root=config.state_root)
+    client = create_client(config.llm, state_root=config.state_root, database=database)
     assert isinstance(client, ClaudeCliClient)
 
 

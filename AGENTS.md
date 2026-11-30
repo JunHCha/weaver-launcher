@@ -32,6 +32,38 @@ schema changes with `uv run --project server python -m weaver.app db migrate`
 (`db status` lists them). Migrations are `server/src/weaver/db/migrations/NNNN_name.sql`;
 add a new file, never edit an applied one.
 
+Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
+
+- A store subclasses `weaver.db.store.Store` and takes `Database | Conn` (plus an
+  optional `clock`), never a path. With a `Database` each public method is its own
+  transaction; with `uow.conn` it joins that Unit of Work as a savepoint. Writes go
+  in `with self._write() as conn:` (or `self._tx()` for lock-free upserts), reads in
+  `with self._read() as conn:`; module-level helpers take `conn`.
+- `_write()` holds `pg_advisory_xact_lock(STORE_NAMESPACE, hashtext(lock_name))`,
+  one name per former SQLite file. It replaces `BEGIN IMMEDIATE` and keeps commit
+  order for counters (e.g. the phone feed `seq`).
+- `%s` placeholders and dict rows (`row["col"]`). `INSERT OR IGNORE` -> `ON CONFLICT
+  DO NOTHING`; `INSERT OR REPLACE` -> `ON CONFLICT (key) DO UPDATE SET ...`;
+  `MAX(a, b)` -> `GREATEST`; integer flags -> `boolean`.
+- `rowid` order -> `row_id bigint GENERATED ALWAYS AS IDENTITY` and `ORDER BY row_id`;
+  `AUTOINCREMENT`/`lastrowid` -> an identity column read with `RETURNING`.
+- Instants the store writes are `timestamptz` from the injected clock (never SQL
+  `now()`), converted back to the strings callers saw (`astimezone(UTC)`). Domain
+  values keep their form: local day/month keys stay `text`, epoch seconds stay
+  `double precision`.
+- Queried JSON is `jsonb` (`Jsonb(value)`); a serialized document compared or
+  served byte for byte stays `text`.
+- Catch `psycopg.Error` (or a precise subclass such as `psycopg.IntegrityError`)
+  where `sqlite3.Error` was caught. Delete file chmod, WAL, `synchronous` and
+  `fullfsync` code; there is no dual SQLite support.
+- Tables are `<area>_<singular noun>` (`mobile_device`, `alert_ack`,
+  `llm_ledger_call`); per-file `meta` tables become `<area>_meta`. Each bundle adds
+  one numbered migration.
+- Each process opens one pool: CLIs use `weaver.db.cli.open_database(settings)`
+  (refuses missing config, unreachable servers and pending migrations without
+  printing the URL) and pass the `Database` down. Tests use `database`, or
+  `databases(state_root)` when one test simulates several servers.
+
 Tests that use the `database`/`database_url` fixtures start a temporary cluster
 once per session with `initdb` (`WEAVER_TEST_PG_BINDIR`, Homebrew
 `postgresql@17`, then `PATH`) and give each test a fresh migrated database;

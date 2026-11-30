@@ -14,6 +14,7 @@ from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
 from weaver.context.proposals import LocationProposals
 from weaver.courier import SCAN_INTERVAL_SECONDS, Courier
+from weaver.db.database import Database
 from weaver.fabric import FabricStore
 from weaver.ingest import VerdictIngest
 from weaver.llm import create_client
@@ -94,6 +95,7 @@ def staged_alert_publisher(delivery: AlertDelivery) -> Callable[[Alert], None]:
 def build_runtime(
     config: ServerConfig,
     *,
+    database: Database,
     plugins: Plugins | None = None,
     environ: Mapping[str, str] | None = None,
     interval: float = SCAN_INTERVAL_SECONDS,
@@ -102,7 +104,7 @@ def build_runtime(
     env = os.environ if environ is None else environ
     real: LlmClient | None
     policy = plugins.policy or configured_policy(config)
-    backlog = policy.backlog or LedgerBacklog(Ledger(config.state_root / "llm.sqlite3"))
+    backlog = policy.backlog or LedgerBacklog(Ledger(database))
     policy.backlog = backlog
     if plugins.client is not None:
         # An injected client never bypasses the central gate.
@@ -114,6 +116,7 @@ def build_runtime(
             create_client(
                 config.llm,
                 state_root=config.state_root,
+                database=database,
                 policy=policy,
             )
             if config.llm.backend in {"anthropic", "claude_cli", "codex_cli"}
@@ -195,7 +198,7 @@ def build_runtime(
         )
         progress.wiki = store
         progress.vault = config.wiki.vault_root or config.vault_root
-        publish_wiki_alert = staged_alert_publisher(AlertDelivery(config))
+        publish_wiki_alert = staged_alert_publisher(AlertDelivery(config, database))
 
         job = WikiJob(
             store,
@@ -223,7 +226,7 @@ def build_runtime(
 
     # Calendar commands: derived from Fabric, run by the phone, results come
     # back as 실행 Threads. Not LLM-gated; it only reads and writes local files.
-    outbox = ActionOutbox(config.state_root / "action-outbox.sqlite3")
+    outbox = ActionOutbox(database)
     action_courier = ActionCourier(
         config.sync_root,
         outbox,
@@ -242,13 +245,14 @@ def build_runtime(
         from weaver.mobile.store import MobileStore
         from weaver.mobile.transport import MobileRuntime
 
-        mobile_store = MobileStore(config.state_root)
+        mobile_store = MobileStore(database)
         mobile = MobileRuntime(
             config,
             mobile_store,
             MobileApplier(mobile_store, ingest, action_courier),
             ReviewService(review.state, mobile_store),
             action_courier,
+            AlertDelivery(config, database),
         )
         maintenance.append(MaintenanceTask("mobile", interval, mobile.run))
 
@@ -270,7 +274,10 @@ def build_runtime(
         publisher=ObservationPublisher(
             fabric,
             review.state,
-            (ScheduleAlertDetector.from_config(config), AlertDelivery(config)),
+            (
+                ScheduleAlertDetector.from_config(config, database),
+                AlertDelivery(config, database),
+            ),
             progress,
         ),
         maintenance=maintenance,

@@ -1,6 +1,7 @@
 """whois and token refusal, pairing, revocation: all with synthetic peers."""
 
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -37,8 +38,10 @@ WHOIS_JSON = json.dumps(
 ).encode()
 
 
-def test_unverifiable_peer_is_refused_before_the_token_is_considered(tmp_path):
-    h = Harness(tmp_path)
+def test_unverifiable_peer_is_refused_before_the_token_is_considered(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.whois.identity = None  # tailscaled down or unknown peer: fail closed
     response = h.client.get(CAPS, headers=headers)
@@ -48,8 +51,8 @@ def test_unverifiable_peer_is_refused_before_the_token_is_considered(tmp_path):
     assert h.client.get(CAPS).json()["code"] == "peer_unverified"
 
 
-def test_peer_must_be_the_node_the_token_is_bound_to(tmp_path):
-    h = Harness(tmp_path)
+def test_peer_must_be_the_node_the_token_is_bound_to(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.whois.identity = PeerIdentity("nOTHER", LOGIN)  # another own device
     response = h.client.get(CAPS, headers=headers)
@@ -64,8 +67,8 @@ def test_peer_must_be_the_node_the_token_is_bound_to(tmp_path):
     "authorization",
     [None, "", "Bearer", "Bearer wvr_nope", "Basic abc", "bearer " + "x" * 80],
 )
-def test_missing_or_unknown_token_is_401(tmp_path, authorization):
-    h = Harness(tmp_path)
+def test_missing_or_unknown_token_is_401(databases, tmp_path, authorization):
+    h = Harness(databases, tmp_path)
     h.pair()
     headers = {} if authorization is None else {"Authorization": authorization}
     response = h.client.get(CAPS, headers=headers)
@@ -74,8 +77,8 @@ def test_missing_or_unknown_token_is_401(tmp_path, authorization):
     assert response.headers["www-authenticate"] == "Bearer"
 
 
-def test_token_of_another_device_does_not_work_from_this_node(tmp_path):
-    h = Harness(tmp_path)
+def test_token_of_another_device_does_not_work_from_this_node(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     tablet = h.pair(node="nTABLET", label="tablet")
     h.pair(label="fold")  # bound to NODE
     # The tablet's token is replayed from the phone's tailnet node.
@@ -83,8 +86,8 @@ def test_token_of_another_device_does_not_work_from_this_node(tmp_path):
     assert h.client.get(CAPS, headers=tablet).json()["code"] == "node_mismatch"
 
 
-def test_host_origin_and_paths_are_locked_down(tmp_path):
-    h = Harness(tmp_path)
+def test_host_origin_and_paths_are_locked_down(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     assert (
         h.client.get(CAPS, headers={**headers, "Host": "evil.example"}).json()["code"]
@@ -108,8 +111,8 @@ def test_host_origin_and_paths_are_locked_down(tmp_path):
     assert h.client.options(CAPS, headers=headers).status_code == 405
 
 
-def test_scopes_separate_read_capture_review_action_and_edit(tmp_path):
-    h = Harness(tmp_path)
+def test_scopes_separate_read_capture_review_action_and_edit(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     assert h.client.get("/mobile/v1/read/now", headers=headers).status_code == 200
     for method, path in (
@@ -123,8 +126,8 @@ def test_scopes_separate_read_capture_review_action_and_edit(tmp_path):
         assert response.json()["code"] in {"scope_denied"}
 
 
-def test_revocation_closes_access_and_keeps_queued_work(tmp_path):
-    h = Harness(tmp_path)
+def test_revocation_closes_access_and_keeps_queued_work(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     package = h.client.get("/mobile/v1/reviews/pkg_a/revisions/1", headers=headers)
@@ -144,21 +147,19 @@ def test_revocation_closes_access_and_keeps_queued_work(tmp_path):
     assert not h.store.revoke(h.device.device_id)
 
 
-def test_tokens_are_256_bit_random_and_stored_only_as_hashes(tmp_path):
-    h = Harness(tmp_path)
+def test_tokens_are_256_bit_random_and_stored_only_as_hashes(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     _, first = h.store.create_device("a", "n1", frozenset({"read"}))
     _, second = h.store.create_device("b", "n2", frozenset({"read"}))
     assert first != second and len(base64.urlsafe_b64decode(first[4:] + "==")) == 32
-    database = (h.config.state_root / "mobile.sqlite3").read_bytes()
-    wal = h.config.state_root / "mobile.sqlite3-wal"
-    raw = database + (wal.read_bytes() if wal.exists() else b"")
-    assert first.encode() not in raw and second.encode() not in raw
-    mode = stat.S_IMODE((h.config.state_root / "mobile.sqlite3").stat().st_mode)
-    assert mode == 0o600
+    with h.database.connection() as db:
+        stored = repr(db.execute("SELECT * FROM mobile_device").fetchall())
+    assert first not in stored and second not in stored
+    assert hashlib.sha256(first.encode()).hexdigest() in stored
 
 
-def test_one_active_executor_and_validated_scopes(tmp_path):
-    h = Harness(tmp_path)
+def test_one_active_executor_and_validated_scopes(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     h.store.create_device("fold", "n1", frozenset({"read", "action"}), executor=True)
     with pytest.raises(DeviceError, match="executor_exists"):
         h.store.create_device("tab", "n2", frozenset({"action"}), executor=True)
@@ -168,8 +169,8 @@ def test_one_active_executor_and_validated_scopes(tmp_path):
     assert h.store.create_device("tab", "n2", frozenset({"action"}), executor=True)
 
 
-def test_logs_carry_only_opaque_ids_and_codes(tmp_path, caplog):
-    h = Harness(tmp_path)
+def test_logs_carry_only_opaque_ids_and_codes(databases, tmp_path, caplog):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.whois.identity = PeerIdentity("nOTHER", LOGIN)
     with caplog.at_level("DEBUG"):
@@ -316,8 +317,8 @@ def test_whois_answers_are_cached_per_peer_for_five_seconds(tmp_path):
     assert len(inner.calls) == 5
 
 
-def test_transient_whois_failure_is_503_and_unknown_peer_is_403(tmp_path):
-    h = Harness(tmp_path)
+def test_transient_whois_failure_is_503_and_unknown_peer_is_403(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.whois.unavailable = True
     down = h.client.get(CAPS, headers=headers)
@@ -336,8 +337,9 @@ def test_transient_whois_failure_is_503_and_unknown_peer_is_403(tmp_path):
 # ---- pairing CLI ---------------------------------------------------------------
 
 
-def test_pair_devices_and_revoke_commands(tmp_path, monkeypatch):
+def test_pair_devices_and_revoke_commands(database, tmp_path, monkeypatch):
     write_config(tmp_path)
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config = str(tmp_path / "config.toml")
     runner = CliRunner()
     result = runner.invoke(
@@ -409,8 +411,9 @@ def test_pair_devices_and_revoke_commands(tmp_path, monkeypatch):
     assert no_choice.exit_code != 0
 
 
-def test_pair_can_prefill_the_node_through_whois(tmp_path):
+def test_pair_can_prefill_the_node_through_whois(database, tmp_path, monkeypatch):
     write_config(tmp_path)
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     script = tmp_path / "tailscale"
     script.write_text(f"#!/bin/sh\nprintf '%s' '{WHOIS_JSON.decode()}'\n")
     script.chmod(0o755)
@@ -436,7 +439,7 @@ def test_pair_can_prefill_the_node_through_whois(tmp_path):
     assert result.exit_code == 0, result.output
     from weaver.mobile.store import MobileStore
 
-    (device,) = MobileStore(tmp_path / "state").devices()
+    (device,) = MobileStore(database).devices()
     assert (device.node_id, device.login_name) == (NODE, LOGIN)
 
 
@@ -471,12 +474,12 @@ def test_certificates_are_private_renewable_and_keep_the_ca(tmp_path):
     assert moved.server_cert.read_bytes() != original
 
 
-def test_https_listener_only_speaks_tls_and_requires_the_paired_ca(tmp_path):
+def test_https_listener_only_speaks_tls_and_requires_the_paired_ca(databases, tmp_path):
     import time
 
     import uvicorn
 
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     tls = ensure_certificates(tmp_path / "tls", "127.0.0.1")
     probe = socket.socket()

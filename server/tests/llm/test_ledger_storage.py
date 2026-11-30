@@ -1,81 +1,91 @@
-"""Permissions and durability must not depend on the process umask."""
+"""LLM accounting survives restarts, and a dry run never changes it.
 
-import os
-import sqlite3
-import stat
+Reservations, the subscription CLI daily cap, timeouts and policy holds live in
+PostgreSQL: a new ``Ledger`` over the same database sees everything an earlier
+one wrote. A dry-run ``MemoryLedger`` starts from the same totals and enforces
+the same caps, but whatever it records disappears with it.
+"""
 
 import pytest
 
-from weaver.llm.ledger import Ledger
+from weaver.llm.errors import BudgetExceeded
+from weaver.llm.ledger import NANO_USD, Ledger, MemoryLedger
+
+DAY = "2026-11-30"
 
 
-@pytest.mark.parametrize("mask", [0o022, 0o000])
-def test_database_is_private_before_sqlite_opens_it(tmp_path, monkeypatch, mask):
-    path = tmp_path / "llm.sqlite3"
-    connect = sqlite3.connect
-    modes_at_open = []
-
-    def inspect_connect(*args, **kwargs):
-        modes_at_open.append(
-            stat.S_IMODE(path.stat().st_mode) if path.exists() else None
-        )
-        return connect(*args, **kwargs)
-
-    monkeypatch.setattr(sqlite3, "connect", inspect_connect)
-    old = os.umask(mask)
-    try:
-        Ledger(path)
-    finally:
-        os.umask(old)
-    assert modes_at_open == [0o600]
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+def test_daily_refund_restores_capacity(database):
+    ledger = Ledger(database)
+    assert ledger.take_daily_call(DAY, 1)
+    ledger.refund_daily_call(DAY)
+    assert ledger.take_daily_call(DAY, 1)
 
 
-def test_reopen_repairs_database_and_wal_permissions_before_connect(
-    tmp_path, monkeypatch
-):
-    path = tmp_path / "llm.sqlite3"
-    ledger = Ledger(path)
-    ledger.reserve({"status": "pending"}, 1234)
-    external = sqlite3.connect(path)
-    try:
-        assert external.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
-        external.execute("CREATE TABLE fixture(value TEXT)")
-        external.commit()
-        paths = [
-            path,
-            path.with_name(path.name + "-wal"),
-            path.with_name(path.name + "-shm"),
-        ]
-        for private in paths:
-            private.chmod(0o644)
-        connect = sqlite3.connect
-        modes_at_open = []
+def test_daily_cap_and_records_survive_a_restart(database):
+    first = Ledger(database)
+    assert first.take_daily_call(DAY, 2)
+    call = first.reserve({"status": "pending", "task": "loom.summary"}, 5)
+    first.finish(call, {"status": "ok", "task": "loom.summary"}, 3)
 
-        def inspect_connect(*args, **kwargs):
-            modes_at_open.append([stat.S_IMODE(p.stat().st_mode) for p in paths])
-            return connect(*args, **kwargs)
+    restarted = Ledger(database)
 
-        monkeypatch.setattr(sqlite3, "connect", inspect_connect)
-        Ledger(path)
-        assert modes_at_open == [[0o600, 0o600, 0o600]]
-        assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in paths)
-        assert ledger.records()[0]["budget_held_usd"] == 1234 / 1_000_000_000
-    finally:
-        external.close()
+    assert restarted.take_daily_call(DAY, 2)
+    assert not restarted.take_daily_call(DAY, 2)
+    assert restarted.records() == [
+        {"status": "ok", "task": "loom.summary", "budget_held_usd": 3 / NANO_USD}
+    ]
 
 
-def test_each_connection_enables_full_disk_flush(tmp_path):
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+def test_monthly_stop_counts_reservations_of_every_client(database):
+    ledger = Ledger(database, warn_usd=1, stop_usd=1)
+    Ledger(database, warn_usd=1, stop_usd=1).reserve({"status": "pending"}, NANO_USD)
+
+    with pytest.raises(BudgetExceeded):
+        ledger.reserve({"status": "pending"}, 1)
+    assert [record["status"] for record in ledger.records()] == [
+        "pending",
+        "budget_exceeded",
+    ]
+
+
+def test_wiki_pauses_after_half_the_cap_in_timeouts(database):
+    ledger = Ledger(database)
     for _ in range(2):
-        with ledger._connect() as db:
-            assert db.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
-            assert db.execute("PRAGMA fullfsync").fetchone()[0] == 1
-            assert db.execute("PRAGMA checkpoint_fullfsync").fetchone()[0] == 1
+        assert ledger.take_daily_call(DAY, 4)
+        call = ledger.reserve({"status": "pending"}, 0)
+        ledger.finish(call, {"status": "timeout", "cli_day": DAY}, 0)
+
+    assert not ledger.wiki_available(DAY, 4)
+    assert Ledger(database).wiki_available(DAY, 5)
 
 
-def test_daily_refund_restores_capacity(tmp_path):
-    ledger = Ledger(tmp_path / "ledger.db")
-    assert ledger.take_daily_call("2026-11-13", 1)
-    ledger.refund_daily_call("2026-11-13")
-    assert ledger.take_daily_call("2026-11-13", 1)
+def test_dry_run_starts_from_saved_totals_and_never_persists(database):
+    ledger = Ledger(database)
+    assert ledger.take_daily_call(DAY, 2)
+    ledger.reserve({"status": "pending", "task": "saved"}, 0)
+    ledger.policy_block(frozenset({"call"}))
+
+    memory = MemoryLedger(database)
+    assert memory.take_daily_call(DAY, 2)
+    assert not memory.take_daily_call(DAY, 2)
+    memory.reserve({"status": "pending", "task": "preview"}, 0)
+    memory.policy_block(frozenset({"webex"}))
+    assert [record["task"] for record in memory.records()] == ["saved", "preview"]
+    memory.close()
+
+    assert [record["task"] for record in ledger.records()] == ["saved"]
+    assert [sid for sid, _ in ledger.policy_backlog()] == ["call"]
+    assert ledger.take_daily_call(DAY, 2)
+
+
+def test_policy_resume_accepts_only_the_reviewed_hold(database, db_clock):
+    ledger = Ledger(database)
+    ledger.policy_block(frozenset({"call"}))
+    reviewed = ledger.policy_backlog()
+    assert reviewed == [("call", db_clock().isoformat())]
+
+    ledger.policy_resume(reviewed)
+
+    assert ledger.policy_backlog() == []
+    with pytest.raises(ValueError, match="changed"):
+        ledger.policy_resume(reviewed)

@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from weaver.config import ServerConfig
+from weaver.db.database import Database
 from weaver.schema import Alert, ScheduleValue, Thread
 
 from .history import AlertHistory
@@ -98,9 +99,11 @@ class ScheduleAlertDetector:
         self._pending: dict[str, Pending] = {}
 
     @classmethod
-    def from_config(cls, config: ServerConfig) -> "ScheduleAlertDetector":
+    def from_config(
+        cls, config: ServerConfig, database: Database
+    ) -> "ScheduleAlertDetector":
         return cls(
-            AlertHistory(config.state_root / "alerts.sqlite3"),
+            AlertHistory(database),
             timezone=config.time.zone,
             structured=config.mobile.transport_for("alert") == "http",
         )

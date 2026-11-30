@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from weaver.action import ActionOutbox
 from weaver.action.courier import ActionCourier
+from weaver.alert.delivery import AlertDelivery
 from weaver.archive import ArchiveStore
 from weaver.config import CourierSettings, ServerConfig, load_config
 from weaver.courier import Courier
@@ -99,17 +100,22 @@ def write_config(root: Path, mobile: str = "") -> ServerConfig:
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, mobile: str = "", clock: Any = None) -> None:
+    """One phone API server; ``databases(tmp_path)`` gives its PostgreSQL state."""
+
+    def __init__(
+        self, databases: Any, tmp_path: Path, mobile: str = "", clock: Any = None
+    ) -> None:
         self.config = write_config(tmp_path, mobile)
+        self.database = databases(tmp_path)
         # These fixtures also exercise explicit rollback/file replay in HTTP mode.
         for directory in ("outbox", "receipts", "proposals", "decisions"):
             (self.config.sync_root / directory).mkdir(parents=True, exist_ok=True)
         self.whois = FakeWhois()
-        self.store = MobileStore(self.config.state_root)
+        self.store = MobileStore(self.database)
         self.archive = ArchiveStore.from_config(self.config)
         self.summary = SummaryState(self.config.state_root)
         self.fabric = FabricStore.from_config(self.config)
-        self.outbox = ActionOutbox(self.config.state_root / "action-outbox.sqlite3")
+        self.outbox = ActionOutbox(self.database)
         self.actions = ActionCourier(
             self.config.sync_root,
             self.outbox,
@@ -117,6 +123,7 @@ class Harness:
             publish_files=lambda: self.config.mobile.transport_for("action") == "files",
         )
         self.reviews = ReviewService(self.summary, self.store)
+        self.alerts = AlertDelivery(self.config, self.database)
         self.decisions = Decisions(self.summary)
         self.clock = [1000.0]
         self.ingest = VerdictIngest(
@@ -138,6 +145,7 @@ class Harness:
         self.app = create_app(
             self.config,
             self.whois,
+            database=self.database,
             store=self.store,
             archive=self.archive,
             summary=self.summary,

@@ -41,8 +41,8 @@ REPORT = {
 PATH = "/mobile/v1/diagnostics/crashes"
 
 
-def test_crash_authenticated_scope_free_durable_and_cli(tmp_path, caplog):
-    h = Harness(tmp_path)
+def test_crash_authenticated_scope_free_durable_and_cli(databases, tmp_path, caplog):
+    h = Harness(databases, tmp_path)
     # Read-only pairing can submit diagnostics without any write scope.
     _, token = h.store.create_device("synthetic", "nPHONE0001", frozenset({"read"}))
     headers = {"Authorization": f"Bearer {token}"}
@@ -75,8 +75,8 @@ def test_crash_authenticated_scope_free_durable_and_cli(tmp_path, caplog):
     assert missing.exit_code == 1 and "crash_not_found" in missing.output
 
 
-def test_crash_accepts_log_tab(tmp_path):
-    h = Harness(tmp_path)
+def test_crash_accepts_log_tab(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     log = {**REPORT, "screen": {**REPORT["screen"], "last_tab": "LOG"}}
     assert h.client.post(PATH, json=log, headers=headers).status_code == 201
@@ -96,8 +96,8 @@ def test_crash_accepts_log_tab(tmp_path):
     assert h.client.post(PATH, json=unknown, headers=headers).status_code == 422
 
 
-def test_crash_refuses_messages_conflicts_size_and_unauthenticated(tmp_path):
-    h = Harness(tmp_path)
+def test_crash_refuses_messages_conflicts_size_and_unauthenticated(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     assert h.client.post(PATH, json=REPORT).status_code == 401
     for malicious in (

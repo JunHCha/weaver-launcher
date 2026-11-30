@@ -35,9 +35,10 @@ class SyntheticWhois:
 
 
 class World:
-    def __init__(self, root, *, transport="files"):
+    def __init__(self, root, database, *, transport="files"):
         self.transport = transport
         self.root = root
+        self.database = database
         root.mkdir(parents=True)
         path = root / "config.toml"
         path.write_text(
@@ -68,18 +69,22 @@ class World:
     def restart(self):
         self.close()
         self.runtime = build_runtime(
-            self.config, plugins=Plugins(client=self.llm), environ={}
+            self.config,
+            database=self.database,
+            plugins=Plugins(client=self.llm),
+            environ={},
         )
         self.runtime.clock = lambda: self.now
         self.runtime._wait = lambda delay: True
         self.archive = self.runtime.feed
         self.fabric = FabricStore.from_config(self.config)
-        self.mobile = MobileStore(self.config.state_root)
+        self.mobile = MobileStore(self.database)
         self.summary = SummaryState(self.config.state_root)
         self.http = TestClient(
             create_app(
                 self.config,
                 SyntheticWhois(),
+                database=self.database,
                 store=self.mobile,
                 archive=self.archive,
                 summary=self.summary,

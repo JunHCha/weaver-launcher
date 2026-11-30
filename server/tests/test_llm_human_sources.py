@@ -47,14 +47,14 @@ def wiki_observation(config, fabric):
     return next(t for t in fabric.entries(ThreadQuery()) if t.actor == "human")
 
 
-def mobile_request(config, fabric, source_id):
+def mobile_request(database, config, fabric, source_id):
     from weaver.mobile.requests import RequestEdit, RequestEditService
     from weaver.mobile.store import MobileStore
 
     target = fabric.append(
         [draft("request", source_id=source_id, kind="요청", direction="받음")]
     )[0]
-    store = MobileStore(config.state_root)
+    store = MobileStore(database)
     device, _ = store.create_device("synthetic", "node", frozenset({"edit"}))
     RequestEditService(config, store).apply(
         device.device_id,
@@ -74,13 +74,13 @@ def mobile_request(config, fabric, source_id):
 
 
 @pytest.fixture(params=["wiki", "mobile"])
-def human_source(tmp_path, request):
+def human_source(database, tmp_path, request):
     config, source_id, _ = make_vault(tmp_path, webex=False)
     fabric = FabricStore.from_config(config)
     row = (
         wiki_observation(config, fabric)
         if request.param == "wiki"
-        else mobile_request(config, fabric, source_id)
+        else mobile_request(database, config, fabric, source_id)
     )
     assert row.actor == "human"
     return config, fabric, row.source_id
@@ -88,12 +88,14 @@ def human_source(tmp_path, request):
 
 @pytest.mark.parametrize("snapshot", [False, True])
 @pytest.mark.parametrize("webex", [False, True])
-def test_human_synthetic_lineage_uses_unknown_wiki_rule(human_source, snapshot, webex):
+def test_human_synthetic_lineage_uses_unknown_wiki_rule(
+    database, human_source, snapshot, webex
+):
     config, _, source_id = human_source
     if webex:
         archive_webex(config, 1, "SPACE_OPEN")
     policy = configured_policy(config, snapshot=snapshot)
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     assert source_id in policy.shared_sources()
     # Both direct Wiki lineage and shared maintenance must apply the same rule.
@@ -111,7 +113,7 @@ def test_human_synthetic_lineage_uses_unknown_wiki_rule(human_source, snapshot, 
 
 
 @pytest.mark.parametrize("actor", ["ai_approved", "system"])
-def test_nonhuman_reference_keeps_missing_source_closed(human_source, actor):
+def test_nonhuman_reference_keeps_missing_source_closed(database, human_source, actor):
     config, fabric, source_id = human_source
     policy = configured_policy(config)
     policy.check(Provenance(frozenset({source_id})))
@@ -126,20 +128,20 @@ def test_nonhuman_reference_keeps_missing_source_closed(human_source, actor):
             )
         ]
     )
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     with provenance_scope([source_id], shared=True), pytest.raises(PolicyBlocked):
         policy.prepare("s", "u")
     assert [sid for sid, _ in ledger.policy_backlog()] == [source_id]
 
 
-def test_archived_origin_wins_over_human_actor(human_source):
+def test_archived_origin_wins_over_human_actor(database, human_source):
     config, fabric, _ = human_source
     source_id = archive_webex(config, 1, "SPACE_PRIVATE")
     fabric.append([draft("archived", actor="human", source_id=source_id)])
     policy = configured_policy(config)
     policy.excluded_space_ids = frozenset({"SPACE_PRIVATE"})
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     with provenance_scope([source_id]), pytest.raises(PolicyBlocked):
         policy.prepare("s", "u")
@@ -154,11 +156,11 @@ def test_unreferenced_missing_source_stays_closed(human_source):
             policy.prepare("s", "u")
 
 
-def test_blocked_human_lineage_records_only_archived_requester(human_source):
+def test_blocked_human_lineage_records_only_archived_requester(database, human_source):
     config, _, source_id = human_source
     requester = archive_webex(config, 1, "SPACE_OPEN")
     policy = configured_policy(config)
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     with provenance_scope([source_id], shared=True, requester=requester):
         with pytest.raises(PolicyBlocked):
@@ -167,7 +169,7 @@ def test_blocked_human_lineage_records_only_archived_requester(human_source):
 
 
 @pytest.mark.parametrize("snapshot", [False, True])
-def test_human_source_without_archive_index_fails_closed(tmp_path, snapshot):
+def test_human_source_without_archive_index_fails_closed(database, tmp_path, snapshot):
     from weaver.config import load_config
 
     from .test_config import write_config
@@ -179,7 +181,7 @@ def test_human_source_without_archive_index_fails_closed(tmp_path, snapshot):
     )
     assert not (config.archive_root / "index.sqlite3").exists()
     policy = configured_policy(config, snapshot=snapshot)
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     with provenance_scope([source_id], shared=True):
         with pytest.raises(PolicyBlocked):
@@ -228,7 +230,7 @@ def test_normalization_reads_each_id_set_once(tmp_path, monkeypatch, snapshot):
 @pytest.mark.parametrize("snapshot", [False, True])
 @pytest.mark.parametrize("fault", ["archive_open", "archive_read", "fabric_open"])
 def test_normalization_database_fault_is_transient(
-    human_source, monkeypatch, snapshot, fault
+    database, human_source, monkeypatch, snapshot, fault
 ):
     config, fabric, source_id = human_source
     index = config.archive_root / "index.sqlite3"
@@ -247,7 +249,7 @@ def test_normalization_database_fault_is_transient(
 
         monkeypatch.setattr(sqlite3, "connect", fail_open)
     policy = configured_policy(config, snapshot=snapshot)
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     with pytest.raises(PolicyBlocked, match="^policy_blocked$"):
         policy.check(Provenance(frozenset({source_id}), requester=source_id))
@@ -278,7 +280,9 @@ def test_normalization_database_fault_is_transient(
 @pytest.mark.parametrize(
     "payload", ["not json", '{"source_id":"other","actor":"human"}']
 )
-def test_unrelated_corrupt_fabric_payload_fails_closed(human_source, snapshot, payload):
+def test_unrelated_corrupt_fabric_payload_fails_closed(
+    database, human_source, snapshot, payload
+):
     config, fabric, source_id = human_source
     # FabricStore creates the real format; inject corruption only in this
     # temporary DB to exercise the reader's failure path.
@@ -289,21 +293,19 @@ def test_unrelated_corrupt_fabric_payload_fails_closed(human_source, snapshot, p
         )
         db.commit()
     policy = configured_policy(config, snapshot=snapshot)
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     with pytest.raises(PolicyBlocked, match="^policy_blocked$"):
         policy.check(Provenance(frozenset({source_id}), requester=source_id))
     assert ledger.policy_backlog() == []
 
 
-@pytest.mark.parametrize("database", ["archive", "fabric"])
-def test_snapshot_normalization_rejects_active_wal(human_source, database):
+@pytest.mark.parametrize("store", ["archive", "fabric"])
+def test_snapshot_normalization_rejects_active_wal(human_source, database, store):
     config, fabric, source_id = human_source
-    path = (
-        config.archive_root / "index.sqlite3" if database == "archive" else fabric.path
-    )
+    path = config.archive_root / "index.sqlite3" if store == "archive" else fabric.path
     policy = configured_policy(config, snapshot=True)
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     policy.backlog = LedgerBacklog(ledger)
     with closing(sqlite3.connect(path)) as writer:
         writer.execute("PRAGMA journal_mode=WAL")

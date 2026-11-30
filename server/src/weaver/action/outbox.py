@@ -1,49 +1,25 @@
-"""Durable Action outbox in SQLite, separate from the Fabric log.
+"""Durable Action outbox in PostgreSQL, separate from the Fabric log.
 
 Fabric holds immutable facts. An Action is a command whose execution state
 changes (attempts, results), so it lives here. The outbox is derived: the
 engine can enqueue the same Actions again from Fabric, and idempotency keys
-make a replay a no-op. ``state_root/action-outbox.sqlite3`` is private (0600).
+make a replay a no-op. Tables: ``action_outbox`` and ``action_meta``.
 """
 
 import hashlib
-import os
-import sqlite3
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
+from weaver.db.conn import Conn
+from weaver.db.store import Store
 from weaver.schema import CalendarPayload
 from weaver.schema.models import ActionKind
 
 type Status = Literal["pending", "completed", "failed", "skipped"]
 TERMINAL: tuple[Status, ...] = ("completed", "failed", "skipped")
-
-_SCHEMA = (
-    """CREATE TABLE IF NOT EXISTS actions (
-        action_id TEXT PRIMARY KEY,
-        idempotency_key TEXT NOT NULL UNIQUE,
-        kind TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        source_id TEXT NOT NULL,
-        input_version INTEGER NOT NULL,
-        payload TEXT NOT NULL,
-        lineage TEXT NOT NULL,
-        position INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        next_attempt_at REAL,
-        error TEXT,
-        external_id TEXT,
-        UNIQUE (lineage, position)
-    )""",
-    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)",
-)
 
 
 def action_id_for(key: str) -> str:
@@ -113,59 +89,43 @@ _KIND: TypeAdapter[ActionKind] = TypeAdapter(ActionKind)
 _STATUS: TypeAdapter[Status] = TypeAdapter(Status)
 
 
-def _record(row: Sequence[object]) -> ActionRecord:
+def _record(row: Mapping[str, Any]) -> ActionRecord:
     return ActionRecord(
-        action_id=str(row[0]),
-        idempotency_key=str(row[1]),
-        kind=_KIND.validate_python(str(row[2])),
-        thread_id=str(row[3]),
-        seq=int(str(row[4])),
-        source_id=str(row[5]),
-        input_version=int(str(row[6])),
-        payload=CalendarPayload.model_validate_json(str(row[7])),
-        lineage=str(row[8]),
-        position=int(str(row[9])),
-        status=_STATUS.validate_python(str(row[10])),
-        attempts=int(str(row[11])),
-        next_attempt_at=None if row[12] is None else float(str(row[12])),
-        error=None if row[13] is None else str(row[13]),
-        external_id=None if row[14] is None else str(row[14]),
+        action_id=str(row["action_id"]),
+        idempotency_key=str(row["idempotency_key"]),
+        kind=_KIND.validate_python(str(row["kind"])),
+        thread_id=str(row["thread_id"]),
+        seq=int(row["seq"]),
+        source_id=str(row["source_id"]),
+        input_version=int(row["input_version"]),
+        payload=CalendarPayload.model_validate_json(str(row["payload"])),
+        lineage=str(row["lineage"]),
+        position=int(row["position"]),
+        status=_STATUS.validate_python(str(row["status"])),
+        attempts=int(row["attempts"]),
+        next_attempt_at=(
+            None if row["next_attempt_at"] is None else float(row["next_attempt_at"])
+        ),
+        error=None if row["error"] is None else str(row["error"]),
+        external_id=None if row["external_id"] is None else str(row["external_id"]),
     )
 
 
-class ActionOutbox:
+def _meta(conn: Conn, key: str) -> int | None:
+    row = conn.execute("SELECT value FROM action_meta WHERE key=%s", (key,)).fetchone()
+    return None if row is None else int(row["value"])
+
+
+class ActionOutbox(Store):
     """Actions plus the Fabric cursor the engine has fully processed."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600))
-        os.chmod(path, 0o600)
-        with self._connect() as db:
-            db.execute("PRAGMA journal_mode = WAL")
-            for statement in _SCHEMA:
-                db.execute(statement)
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        try:
-            db.execute("PRAGMA synchronous = FULL")
-            yield db
-        finally:
-            if db.in_transaction:
-                db.rollback()
-            db.close()
+    lock_name = "action_outbox"
 
     # ---- cursor and baseline -------------------------------------------------------
 
-    def _meta(self, db: sqlite3.Connection, key: str) -> int | None:
-        row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-        return None if row is None else int(row[0])
-
     def cursor(self) -> int:
-        with self._connect() as db:
-            return self._meta(db, "cursor") or 0
+        with self._read() as conn:
+            return _meta(conn, "cursor") or 0
 
     def baseline(self) -> int | None:
         """Fabric head when this outbox was created beside legacy schedule files.
@@ -174,24 +134,26 @@ class ActionOutbox:
         already have registered them) and are never enqueued. ``None`` means the
         outbox has not been initialized.
         """
-        with self._connect() as db:
-            return self._meta(db, "baseline")
+        with self._read() as conn:
+            return _meta(conn, "baseline")
 
     def initialize(self, baseline: int) -> None:
         """Record the baseline once; later calls keep the first value."""
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if self._meta(db, "baseline") is None:
-                db.execute("INSERT INTO meta VALUES ('baseline', ?)", (baseline,))
-                db.execute(
-                    "INSERT OR IGNORE INTO meta VALUES ('cursor', ?)", (baseline,)
+        with self._write() as conn:
+            if _meta(conn, "baseline") is None:
+                conn.execute(
+                    "INSERT INTO action_meta VALUES ('baseline', %s)", (baseline,)
                 )
-            db.commit()
+                conn.execute(
+                    "INSERT INTO action_meta VALUES ('cursor', %s)"
+                    " ON CONFLICT (key) DO NOTHING",
+                    (baseline,),
+                )
 
     def reset_cursor(self) -> None:
         """Replay Fabric from the start; idempotency keys prevent duplicates."""
-        with self._connect() as db:
-            db.execute("INSERT OR REPLACE INTO meta VALUES ('cursor', 0)")
+        with self._write() as conn:
+            _set_cursor(conn, 0)
 
     # ---- enqueue ---------------------------------------------------------------------
 
@@ -202,13 +164,12 @@ class ActionOutbox:
         Returns the number of Actions actually inserted.
         """
         inserted = 0
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._write() as conn:
             for item in actions:
-                cur = db.execute(
-                    f"INSERT INTO actions({_COLUMNS}) VALUES"
-                    " (?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)"
-                    " ON CONFLICT(idempotency_key) DO NOTHING",
+                cur = conn.execute(
+                    f"INSERT INTO action_outbox ({_COLUMNS}) VALUES"
+                    " (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL,%s,%s)"
+                    " ON CONFLICT (idempotency_key) DO NOTHING",
                     (
                         item.action_id,
                         item.idempotency_key,
@@ -227,37 +188,48 @@ class ActionOutbox:
                     ),
                 )
                 inserted += cur.rowcount
-            current = self._meta(db, "cursor") or 0
-            db.execute(
-                "INSERT OR REPLACE INTO meta VALUES ('cursor', ?)",
-                (max(current, cursor),),
-            )
-            db.commit()
+            current = _meta(conn, "cursor") or 0
+            _set_cursor(conn, max(current, cursor))
         return inserted
 
     # ---- queries ---------------------------------------------------------------------
 
     def get(self, action_id: str) -> ActionRecord | None:
-        with self._connect() as db:
-            row = db.execute(
-                f"SELECT {_COLUMNS} FROM actions WHERE action_id=?", (action_id,)
+        with self._read() as conn:
+            row = conn.execute(
+                f"SELECT {_COLUMNS} FROM action_outbox WHERE action_id=%s",
+                (action_id,),
             ).fetchone()
         return None if row is None else _record(row)
 
     def lineage(self, lineage: str) -> list[ActionRecord]:
-        with self._connect() as db:
-            rows = db.execute(
-                f"SELECT {_COLUMNS} FROM actions WHERE lineage=? ORDER BY position",
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {_COLUMNS} FROM action_outbox WHERE lineage=%s"
+                " ORDER BY position",
                 (lineage,),
             ).fetchall()
         return [_record(row) for row in rows]
 
     def all(self) -> list[ActionRecord]:
-        with self._connect() as db:
-            rows = db.execute(
-                f"SELECT {_COLUMNS} FROM actions ORDER BY rowid"
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {_COLUMNS} FROM action_outbox ORDER BY row_id"
             ).fetchall()
         return [_record(row) for row in rows]
+
+    def fingerprint_rows(self) -> list[tuple[object, ...]]:
+        """Every Action and cursor/baseline value, for change detection."""
+        with self._read() as conn:
+            actions = conn.execute(
+                f"SELECT {_COLUMNS} FROM action_outbox ORDER BY action_id"
+            ).fetchall()
+            meta = conn.execute(
+                "SELECT key, value FROM action_meta ORDER BY key"
+            ).fetchall()
+        return [tuple(row.values()) for row in actions] + [
+            tuple(row.values()) for row in meta
+        ]
 
     def dispatchable(
         self, now: float, lineage: str | None = None
@@ -303,44 +275,55 @@ class ActionOutbox:
         attempts: int,
     ) -> None:
         """Record a terminal result; a later Action that lost its target is skipped."""
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "UPDATE actions SET status=?, external_id=?, error=?, attempts=?,"
-                " next_attempt_at=NULL WHERE action_id=? AND status='pending'",
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE action_outbox SET status=%s, external_id=%s, error=%s,"
+                " attempts=%s, next_attempt_at=NULL"
+                " WHERE action_id=%s AND status='pending'",
                 (outcome, external_id, error, attempts, action_id),
             )
-            row = db.execute(
-                "SELECT lineage, position FROM actions WHERE action_id=?", (action_id,)
+            row = conn.execute(
+                "SELECT lineage FROM action_outbox WHERE action_id=%s", (action_id,)
             ).fetchone()
             if row is not None and outcome == "failed":
-                self._skip_orphans(db, row[0])
-            db.commit()
-
-    @staticmethod
-    def _skip_orphans(db: sqlite3.Connection, lineage: str) -> None:
-        """Mark updates and removes skipped when no event exists to act on."""
-        rows = db.execute(
-            "SELECT action_id, kind, status FROM actions WHERE lineage=?"
-            " ORDER BY position",
-            (lineage,),
-        ).fetchall()
-        has_event = False
-        for action_id, kind, status in rows:
-            if status == "completed":
-                has_event = kind != "calendar.remove"
-            elif status == "pending" and kind != "calendar.register" and not has_event:
-                db.execute(
-                    "UPDATE actions SET status='skipped', error='no_event'"
-                    " WHERE action_id=?",
-                    (action_id,),
-                )
+                _skip_orphans(conn, str(row["lineage"]))
 
     def record_error(self, action_id: str, error: str, next_attempt_at: float) -> None:
         """A server-side failure to record a result; the Action stays pending."""
-        with self._connect() as db:
-            db.execute(
-                "UPDATE actions SET attempts = attempts + 1, error=?,"
-                " next_attempt_at=? WHERE action_id=? AND status='pending'",
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE action_outbox SET attempts = attempts + 1, error=%s,"
+                " next_attempt_at=%s WHERE action_id=%s AND status='pending'",
                 (error, next_attempt_at, action_id),
+            )
+
+
+def _set_cursor(conn: Conn, value: int) -> None:
+    conn.execute(
+        "INSERT INTO action_meta VALUES ('cursor', %s)"
+        " ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+        (value,),
+    )
+
+
+def _skip_orphans(conn: Conn, lineage: str) -> None:
+    """Mark updates and removes skipped when no event exists to act on."""
+    rows = conn.execute(
+        "SELECT action_id, kind, status FROM action_outbox WHERE lineage=%s"
+        " ORDER BY position",
+        (lineage,),
+    ).fetchall()
+    has_event = False
+    for row in rows:
+        if row["status"] == "completed":
+            has_event = row["kind"] != "calendar.remove"
+        elif (
+            row["status"] == "pending"
+            and row["kind"] != "calendar.register"
+            and not has_event
+        ):
+            conn.execute(
+                "UPDATE action_outbox SET status='skipped', error='no_event'"
+                " WHERE action_id=%s",
+                (row["action_id"],),
             )

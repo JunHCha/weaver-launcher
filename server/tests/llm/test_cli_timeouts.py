@@ -18,7 +18,9 @@ pytestmark = pytest.mark.usefixtures("transport_policy")
 
 @pytest.mark.parametrize("backend", ["claude_cli", "codex_cli"])
 @pytest.mark.parametrize("behavior", ["progress", "stalled", "stderr", "overall"])
-def test_progress_watchdog_with_real_synthetic_cli(tmp_path, backend, behavior, caplog):
+def test_progress_watchdog_with_real_synthetic_cli(
+    database, tmp_path, backend, behavior, caplog
+):
     import subprocess
     import time
 
@@ -67,6 +69,7 @@ def test_progress_watchdog_with_real_synthetic_cli(tmp_path, backend, behavior, 
             cli_max_runtime_seconds=3 if behavior == "overall" else 600,
         ),
         state_root=tmp_path,
+        database=database,
     )
     started = time.monotonic()
     if behavior == "progress":
@@ -75,7 +78,7 @@ def test_progress_watchdog_with_real_synthetic_cli(tmp_path, backend, behavior, 
     else:
         with pytest.raises(LlmTimeout):
             client.generate_text("loom.summary", "s", "u")
-    [record] = Ledger(tmp_path / "llm.sqlite3").records()
+    [record] = Ledger(database).records()
     assert record["status"] == ("succeeded" if behavior == "progress" else "timeout")
     if behavior != "progress":
         diagnostic = record["timeout_diagnostics"]
@@ -85,17 +88,19 @@ def test_progress_watchdog_with_real_synthetic_cli(tmp_path, backend, behavior, 
     elif backend == "claude_cli":
         assert record["usage"][0]["output_tokens"] == 7
     assert "private" not in caplog.text + json.dumps(record)
-    with client.ledger._connect() as db:
-        assert db.execute("SELECT calls FROM cli_daily").fetchone()[0] == 1
-        rows = db.execute("SELECT calls FROM cli_timeouts").fetchall()
-        assert rows == ([] if behavior == "progress" else [(1,)])
+    with database.connection() as db:
+        assert db.execute("SELECT calls FROM llm_ledger_cli_daily").fetchall() == [
+            {"calls": 1}
+        ]
+        rows = db.execute("SELECT calls FROM llm_ledger_cli_timeout").fetchall()
+        assert rows == ([] if behavior == "progress" else [{"calls": 1}])
     if backend == "codex_cli":
         assert list((tmp_path / "codex-cli-workdir").iterdir()) == []
 
 
 @pytest.mark.parametrize("backend", ["claude_cli", "codex_cli"])
 def test_cli_client_logs_legacy_key_deprecation_once(
-    tmp_path, caplog, monkeypatch, backend
+    database, tmp_path, caplog, monkeypatch, backend
 ):
     import weaver.config as config_module
 
@@ -103,7 +108,7 @@ def test_cli_client_logs_legacy_key_deprecation_once(
     config = LlmConfig(backend, cli_timeout_seconds=300)
     assert "Deprecated" not in caplog.text
     for _ in range(2):
-        create_client(config, state_root=tmp_path)
+        create_client(config, state_root=tmp_path, database=database)
     assert caplog.text.count("Deprecated llm.cli_timeout_seconds") == 1
 
 
@@ -117,7 +122,9 @@ def test_invalid_overall_runtime_is_redacted(value):
 
 
 @pytest.mark.parametrize("backend", ["claude_cli", "codex_cli"])
-def test_delayed_fake_cli_uses_configured_timeout_and_wiki_override(tmp_path, backend):
+def test_delayed_fake_cli_uses_configured_timeout_and_wiki_override(
+    database, tmp_path, backend
+):
     binary = tmp_path / "fake-cli"
     binary.write_text(
         f"#!{sys.executable}\n"
@@ -137,7 +144,7 @@ def test_delayed_fake_cli_uses_configured_timeout_and_wiki_override(tmp_path, ba
         cli_idle_timeout_seconds=0.5,
         wiki_cli_idle_timeout_seconds=120,
     )
-    client = create_client(config, state_root=tmp_path)
+    client = create_client(config, state_root=tmp_path, database=database)
     with pytest.raises(LlmTimeout):
         client.generate_text("loom.summary", "private-system", "private-body")
     assert client.generate_text("wiki.compile_batch", "s", "u") == "ok"
@@ -147,7 +154,7 @@ def test_delayed_fake_cli_uses_configured_timeout_and_wiki_override(tmp_path, ba
 
 
 @pytest.mark.parametrize("backend", ["claude_cli", "codex_cli"])
-def test_default_and_custom_deadlines_reach_cli_runner(tmp_path, backend):
+def test_default_and_custom_deadlines_reach_cli_runner(database, tmp_path, backend):
     binary = tmp_path / "fake"
     binary.touch(mode=0o700)
     captured = []
@@ -158,7 +165,7 @@ def test_default_and_custom_deadlines_reach_cli_runner(tmp_path, backend):
 
     config = LlmConfig(backend, claude_path=binary, codex_path=binary)
     cls = ClaudeCliClient if backend == "claude_cli" else CodexCliClient
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     for settings, expected in (
         (config, [600, 600]),
         (
@@ -189,9 +196,9 @@ def test_invalid_cli_timeout_settings_are_redacted(field, value):
     assert "secret" not in str(error.value)
 
 
-def test_api_deadline_is_unchanged(tmp_path):
+def test_api_deadline_is_unchanged(database, tmp_path):
     config = LlmConfig(cli_idle_timeout_seconds=900, wiki_cli_idle_timeout_seconds=900)
-    client = create_client(config, state_root=tmp_path)
+    client = create_client(config, state_root=tmp_path, database=database)
     assert isinstance(client, AnthropicClient)
     assert client.deadline_seconds == 120
     with pytest.raises(ValueError):
@@ -200,7 +207,7 @@ def test_api_deadline_is_unchanged(tmp_path):
 
 @pytest.mark.parametrize("cap", [4, 5])
 def test_daily_timeout_guard_persists_is_shared_and_resets_next_day(
-    tmp_path, monkeypatch, caplog, cap
+    database, tmp_path, monkeypatch, caplog, cap
 ):
     import weaver.llm.cli as cli_module
     import weaver.llm.codex as codex_module
@@ -225,7 +232,7 @@ def test_daily_timeout_guard_persists_is_shared_and_resets_next_day(
     config = LlmConfig(
         "claude_cli", claude_path=binary, codex_path=binary, max_cli_calls_per_day=cap
     )
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     client = ClaudeCliClient(config, ledger, state_root=tmp_path, runner=runner)
     # Count all CLI timeouts, including source work, against the Wiki safeguard.
     for _ in range((cap + 1) // 2):
@@ -234,7 +241,7 @@ def test_daily_timeout_guard_persists_is_shared_and_resets_next_day(
     count = len(calls)
     other = CodexCliClient(
         replace(config, backend="codex_cli"),
-        Ledger(ledger.path),
+        Ledger(database),
         state_root=tmp_path,
         runner=runner,
     )
@@ -254,7 +261,7 @@ def test_daily_timeout_guard_persists_is_shared_and_resets_next_day(
     assert len(calls) == count + 2
     # A dry-run ledger sees the persisted safeguard without changing disk state.
     before = ledger.records()
-    memory = MemoryLedger(ledger.path)
+    memory = MemoryLedger(database)
     with pytest.raises(WikiTimeoutBudgetExceeded):
         memory.take_daily_call("2026-01-01", cap, wiki=True)
     assert ledger.records() == before
@@ -262,7 +269,7 @@ def test_daily_timeout_guard_persists_is_shared_and_resets_next_day(
 
 @pytest.mark.parametrize("timeout", [False, True])
 def test_codex_large_input_with_output_schema_and_timeout_diagnostics(
-    tmp_path, caplog, timeout
+    database, tmp_path, caplog, timeout
 ):
     from pydantic import BaseModel
 
@@ -291,12 +298,13 @@ def test_codex_large_input_with_output_schema_and_timeout_diagnostics(
             wiki_cli_idle_timeout_seconds=15 if timeout else 120,
         ),
         state_root=tmp_path,
+        database=database,
     )
     large = "private-input " * 40000
     if timeout:
         with pytest.raises(LlmTimeout):
             client.generate_json("wiki.compile_batch", "private-system", large, Answer)
-        record = Ledger(tmp_path / "llm.sqlite3").records()[0]
+        record = Ledger(database).records()[0]
         diagnostic = record["timeout_diagnostics"]
         assert diagnostic["last_event"] == "item.started"
         assert diagnostic["input_bytes"] > 500000
@@ -345,8 +353,8 @@ def test_codex_timeout_diagnostics_redact_untrusted_and_partial_events(
     assert "private" not in caplog.text + json.dumps(diagnostic)
 
 
-def test_existing_timeout_ledger_migrates_and_finish_is_idempotent(tmp_path):
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+def test_timeout_is_counted_once_and_survives_restart(database):
+    ledger = Ledger(database)
     now = RealDatetime.now().astimezone()
     day = now.date().isoformat()
     record = {
@@ -362,9 +370,7 @@ def test_existing_timeout_ledger_migrates_and_finish_is_idempotent(tmp_path):
     ledger.finish(call, record, 0)
     # At cap=3, one timeout is below half. Two would block Wiki.
     assert ledger.take_daily_call(day, 3, wiki=True)
-    with ledger._connect() as db:
-        db.execute("DROP TABLE cli_timeouts")
-    reopened = Ledger(ledger.path)
+    reopened = Ledger(database)
     with pytest.raises(WikiTimeoutBudgetExceeded):
         reopened.take_daily_call(day, 2, wiki=True)
     assert reopened.take_daily_call(day, 3, wiki=True)
@@ -372,7 +378,7 @@ def test_existing_timeout_ledger_migrates_and_finish_is_idempotent(tmp_path):
 
 @pytest.mark.parametrize("reason", ["timeout", "stop"])
 def test_codex_real_subprocess_timeout_or_signal_removes_process_group_and_temp_dir(
-    tmp_path, reason
+    database, tmp_path, reason
 ):
     import os
     import signal
@@ -401,6 +407,7 @@ def test_codex_real_subprocess_timeout_or_signal_removes_process_group_and_temp_
             cli_idle_timeout_seconds=15 if reason == "timeout" else 900,
         ),
         state_root=tmp_path,
+        database=database,
     )
     stop = threading.Event()
 
@@ -431,7 +438,7 @@ def test_codex_real_subprocess_timeout_or_signal_removes_process_group_and_temp_
         else:
             pytest.fail(f"fake process survived: {pid}")
     assert list((tmp_path / "codex-cli-workdir").iterdir()) == []
-    [record] = Ledger(tmp_path / "llm.sqlite3").records()
+    [record] = Ledger(database).records()
     assert record["status"] == ("timeout" if reason == "timeout" else "interrupted")
     assert stop.is_set() == (reason == "stop")
 

@@ -1,8 +1,14 @@
 """``weaver db``: apply and inspect PostgreSQL schema migrations (Typer)."""
 
-from typing import Annotated
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Annotated
 
 import typer
+
+if TYPE_CHECKING:
+    from weaver.config import ServerConfig
+    from weaver.db.database import Database
 
 db_cli = typer.Typer(
     add_completion=False,
@@ -15,9 +21,15 @@ ConfigOption = Annotated[
 
 
 def _database_url(config: str | None) -> str:
-    from weaver.app import EX_CONFIG, _load
+    from weaver.app import _load
 
-    settings = _load(config)
+    return configured_url(_load(config))
+
+
+def configured_url(settings: "ServerConfig") -> str:
+    """``[database] url``; exits 78 naming only the field when it is missing."""
+    from weaver.app import EX_CONFIG
+
     if settings.database.url is None:
         typer.echo(
             "Error: invalid configuration: database.url: not configured "
@@ -33,6 +45,34 @@ def _connection_error(error: Exception) -> typer.Exit:
     # output to the error class like other commands.
     typer.echo(f"Error: database unavailable ({type(error).__name__})", err=True)
     return typer.Exit(code=1)
+
+
+@contextmanager
+def open_database(settings: "ServerConfig") -> Iterator["Database"]:
+    """The process's one connection pool, closed when the command ends.
+
+    An unreachable server or a schema with pending or unknown migrations
+    exits 1; messages carry only the error class, never the URL.
+    """
+    import psycopg
+    import psycopg_pool
+
+    from weaver.db.database import Database
+    from weaver.db.migrate import status
+
+    url = configured_url(settings)
+    try:
+        if any(row.state != "applied" for row in status(url)):
+            typer.echo(
+                "Error: database schema is not current; run `weaver db migrate`",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        database = Database(url)
+    except (psycopg.Error, psycopg_pool.PoolTimeout) as error:
+        raise _connection_error(error) from None
+    with database:
+        yield database
 
 
 @db_cli.command("migrate")

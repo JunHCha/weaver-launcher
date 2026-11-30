@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from weaver.db.database import Database
 from weaver.loom.projection import ReviewProjection
 from weaver.loom.summary_state import SummaryState
 from weaver.mobile.feed import FeedProducer
@@ -70,11 +71,11 @@ def package(source_id: str) -> ReviewPackage:
 
 
 class World:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, database: Database) -> None:
         self.root = root
         self.state = SummaryState(root / "state")
         self.webex = WebexProvenanceStore(root / "state")
-        self.store = MobileStore(root / "mobile")
+        self.store = MobileStore(database)
         self.reviews = ReviewService(self.state, self.store)
         self.feed = FeedProducer(self.store, self.reviews, None, lambda: 0)
 
@@ -110,8 +111,8 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path: Path) -> World:
-    return World(tmp_path)
+def world(tmp_path: Path, database: Database) -> World:
+    return World(tmp_path, database)
 
 
 def run(world: World, value: WebexProvenance):
@@ -223,14 +224,14 @@ def test_original_revision_zero_is_never_superseded(world: World) -> None:
 
 
 def test_superseded_state_survives_a_restart_and_blocks_a_verdict(
-    world: World, tmp_path: Path
+    database, world: World, tmp_path: Path
 ) -> None:
     from weaver.mobile.errors import ApiError
 
     world.add(provenance(1, ["m1"]))
     world.add(provenance(2, ["m1"]))
     assert world.state.supersede(sid(1), sid(2))
-    reopened = World(tmp_path)  # new process, same files
+    reopened = World(tmp_path, database)  # new process, same state
     assert reopened.state.superseded_sources() == {sid(1): sid(2)}
     assert reopened.waiting() == {sid(2)}
     with pytest.raises(ApiError) as caught:

@@ -13,8 +13,8 @@ from .action_helpers import ROOT, Rig, retraction, schedule
 
 
 @pytest.fixture
-def rig(tmp_path):
-    return Rig(tmp_path)
+def rig(tmp_path, database):
+    return Rig(tmp_path, database)
 
 
 def validate(name: str, payload: object) -> None:

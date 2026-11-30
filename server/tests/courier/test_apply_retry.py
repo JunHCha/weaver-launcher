@@ -143,6 +143,7 @@ def test_retry_settings_reject_invalid_values(values):
 
 
 def test_cli_failure_ledger_does_not_grow_after_stop(
+    database,
     tmp_path,
     transport_policy,
     paths,
@@ -158,7 +159,7 @@ def test_cli_failure_ledger_does_not_grow_after_stop(
     binary = tmp_path / "fake-claude"
     binary.write_text("#!/bin/sh\nexit 1\n")
     binary.chmod(0o700)
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     runner_calls = []
 
     def runner(*args, **kwargs):
@@ -212,7 +213,7 @@ def test_apply_validation_logs_safe_reason(
 
 
 def test_policy_block_waits_without_spending_retries_and_resumes(
-    tmp_path, paths, captures, revisions, decisions
+    database, tmp_path, paths, captures, revisions, decisions
 ):
     """A closed gate holds an approval; it neither counts nor freezes it."""
     from weaver.llm.ledger import Ledger
@@ -233,7 +234,7 @@ def test_policy_block_waits_without_spending_retries_and_resumes(
         def generate_text(self, task, system, user):
             return "ok"
 
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     policy = LlmPolicy(
         Resolver(),
         excluded_space_ids=frozenset({"private-space"}),

@@ -29,8 +29,8 @@ class Resolver:
         return self.origins.get(source_id, ("call", None))
 
 
-def make_policy(tmp_path, resolver=None, **kwargs):
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+def make_policy(database, tmp_path, resolver=None, **kwargs):
+    ledger = Ledger(database)
     policy = LlmPolicy(
         resolver or Resolver({"closed": ("webex", "private")}),
         excluded_space_ids=frozenset({"private"}),
@@ -48,9 +48,12 @@ def test_allowed_channels_come_from_the_channel_type():
     assert ALLOWED_CHANNELS == set(get_args(Channel.__value__)) - {"webex"}
 
 
-def test_backlog_holds_only_closed_origins_and_the_requester_and_resumes(tmp_path):
+def test_backlog_holds_only_closed_origins_and_the_requester_and_resumes(
+    database, tmp_path
+):
     open_ids = [f"open{i}" for i in range(300)]
     policy, ledger = make_policy(
+        database,
         tmp_path,
         shared_sources=lambda: [*open_ids, "closed"],
         webex_present=lambda: True,
@@ -71,8 +74,9 @@ def test_backlog_holds_only_closed_origins_and_the_requester_and_resumes(tmp_pat
     assert ledger.policy_backlog() == []
 
 
-def test_sentinel_ids_are_never_recorded(tmp_path):
+def test_sentinel_ids_are_never_recorded(database, tmp_path):
     policy, ledger = make_policy(
+        database,
         tmp_path,
         shared_sources=lambda: [UNKNOWN_WIKI_SOURCE, UNKNOWN_DICTIONARY_SOURCE],
         webex_present=lambda: True,
@@ -83,7 +87,7 @@ def test_sentinel_ids_are_never_recorded(tmp_path):
     assert ledger.policy_backlog() == []
 
 
-def test_transient_faults_block_the_call_without_a_backlog_record(tmp_path):
+def test_transient_faults_block_the_call_without_a_backlog_record(database, tmp_path):
     class Flaky(Resolver):
         broken = True
 
@@ -93,7 +97,7 @@ def test_transient_faults_block_the_call_without_a_backlog_record(tmp_path):
             return super().resolve(source_id)
 
     resolver = Flaky()
-    policy, ledger = make_policy(tmp_path, resolver)
+    policy, ledger = make_policy(database, tmp_path, resolver)
     with provenance_scope(["req"], requester="req"):
         with pytest.raises(PolicyBlocked):
             policy.prepare("s", "u")
@@ -111,9 +115,12 @@ def test_transient_faults_block_the_call_without_a_backlog_record(tmp_path):
     assert ledger.policy_backlog() == []
 
 
-def test_unknown_lineage_is_allowed_only_while_no_webex_source_exists(tmp_path):
+def test_unknown_lineage_is_allowed_only_while_no_webex_source_exists(
+    database, tmp_path
+):
     present = [False]
     policy, ledger = make_policy(
+        database,
         tmp_path,
         shared_sources=lambda: [UNKNOWN_WIKI_SOURCE],
         webex_present=lambda: present[0],
@@ -131,14 +138,14 @@ def test_unknown_lineage_is_allowed_only_while_no_webex_source_exists(tmp_path):
     assert [sid for sid, _ in ledger.policy_backlog()] == ["req"]
 
 
-def test_check_without_requester_records_only_closed_origin(tmp_path):
-    policy, ledger = make_policy(tmp_path)
+def test_check_without_requester_records_only_closed_origin(database, tmp_path):
+    policy, ledger = make_policy(database, tmp_path)
     with pytest.raises(PolicyBlocked):
         policy.check(Provenance(frozenset({"closed", "other"})))
     assert [sid for sid, _ in ledger.policy_backlog()] == ["closed"]
 
 
-def test_injected_client_still_goes_through_the_policy(tmp_path):
+def test_injected_client_still_goes_through_the_policy(database, tmp_path):
     from weaver.runtime.assemble import Plugins, build_runtime
 
     class Fake:
@@ -149,7 +156,9 @@ def test_injected_client_still_goes_through_the_policy(tmp_path):
             raise AssertionError("must not be reached")
 
     config = load_config(write_config(tmp_path), environ={})
-    runtime = build_runtime(config, plugins=Plugins(client=Fake()), environ={})
+    runtime = build_runtime(
+        config, database=database, plugins=Plugins(client=Fake()), environ={}
+    )
     with pytest.raises(PolicyBlocked):  # unknown Source: not in the archive
         runtime.processor.drafts.create("src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "text")
     client = PolicyClient(Fake(), LlmPolicy())  # type: ignore[arg-type]
@@ -219,7 +228,9 @@ def test_missing_section_means_no_exclusions_but_still_fails_closed(tmp_path):
         policy.prepare("s", "u")
 
 
-def test_processor_resolves_webex_after_local_parse_and_holds_until_wired(tmp_path):
+def test_processor_resolves_webex_after_local_parse_and_holds_until_wired(
+    database, tmp_path
+):
     import threading
     from types import SimpleNamespace
 
@@ -250,7 +261,7 @@ def test_processor_resolves_webex_after_local_parse_and_holds_until_wired(tmp_pa
     from weaver.archive import ArchiveStore
 
     source = ArchiveStore.from_config(config).get(source_id)
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     policy = configured_policy(config)
     policy.backlog = LedgerBacklog(ledger)
     processor = SummaryProcessor(
@@ -311,7 +322,8 @@ def test_human_only_wiki_has_no_origins_and_broken_meta_is_unknown(
     assert source_ids(wiki_store, {}) == {UNKNOWN_WIKI_SOURCE}
 
 
-def test_reextract_survives_broken_wiki_metadata(tmp_path, monkeypatch):
+def test_reextract_survives_broken_wiki_metadata(database, tmp_path, monkeypatch):
+    from weaver.action import ActionOutbox
     from weaver.context import ContextDictionary
     from weaver.loom.reextract import reextract
     from weaver.wiki.store import WikiStore
@@ -337,7 +349,7 @@ def test_reextract_survives_broken_wiki_metadata(tmp_path, monkeypatch):
             seen.append(_current.get())
             return super().generate_json(task, system, user, schema)
 
-    report = reextract(state, wiki, Seen())
+    report = reextract(state, wiki, Seen(), outbox=ActionOutbox(database))
     assert report.valid
     assert all(UNKNOWN_WIKI_SOURCE in p.source_ids for p in seen if p)
     assert SOURCE

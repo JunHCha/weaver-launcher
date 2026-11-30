@@ -221,7 +221,12 @@ def test_cli_install_print_and_uninstall(tmp_path, monkeypatch, fake_launchctl):
 def test_cli_run_refuses_duplicate_instance(tmp_path, restore_logging):
     config = write_config(tmp_path)
     with InstanceLock(tmp_path / "state_root" / "weaver.lock"):
-        result = CliRunner().invoke(cli, ["run", "--config", str(config)])
+        # The lock is checked before the database is ever contacted.
+        result = CliRunner().invoke(
+            cli,
+            ["run", "--config", str(config)],
+            env={"WEAVER_DATABASE_URL": "postgresql://unused@127.0.0.1:9/none"},
+        )
     assert result.exit_code == 3
     # The duplicate never opened stores under state_root.
     assert not (tmp_path / "state_root" / "runtime.sqlite3").exists()
@@ -232,7 +237,7 @@ def test_cli_run_refuses_duplicate_instance(tmp_path, restore_logging):
     )
 
 
-def test_offline_tick_archives_and_reports_llm_skipped(tmp_path, caplog):
+def test_offline_tick_archives_and_reports_llm_skipped(database, tmp_path, caplog):
     body = "합성 공유 텍스트: 아무 일정도 없는 인사".encode()
     raw = json.loads((ROOT / "schema" / "examples" / "Manifest.json").read_text())
     raw |= {"sha256": hashlib.sha256(body).hexdigest(), "size": len(body)}
@@ -240,7 +245,7 @@ def test_offline_tick_archives_and_reports_llm_skipped(tmp_path, caplog):
     (config.courier.outbox / f"{CAP}.txt").write_bytes(body)
     (config.courier.outbox / f"{CAP}.json").write_text(json.dumps(raw))
 
-    runtime = build_runtime(config, environ={})
+    runtime = build_runtime(config, database=database, environ={})
     stop = threading.Event()
     waits = iter([False, True])
     runtime._wait = lambda _timeout: next(waits)  # two ticks, no real sleep
@@ -262,7 +267,7 @@ def test_offline_tick_archives_and_reports_llm_skipped(tmp_path, caplog):
     "backend,delay", [("claude_cli", 300), ("codex_cli", 300), ("anthropic", 300)]
 )
 def test_configured_backend_limit_schedule_is_visible_in_cli_status(
-    tmp_path, monkeypatch, fake_launchctl, backend, delay
+    database, tmp_path, monkeypatch, fake_launchctl, backend, delay
 ):
     path = write_config(tmp_path, f'[llm]\nbackend = "{backend}"\n')
     config = load_config(path, environ={})
@@ -270,7 +275,7 @@ def test_configured_backend_limit_schedule_is_visible_in_cli_status(
         "weaver.runtime.assemble.llm_status",
         lambda *_: LlmStatus(True, "configured"),
     )
-    runtime = build_runtime(config, environ={})
+    runtime = build_runtime(config, database=database, environ={})
     runtime.clock = lambda: 1_000_000.0
 
     def limited():
@@ -354,7 +359,7 @@ def test_logging_attaches_only_to_weaver_loggers(tmp_path):
         sys.excepthook = hook
 
 
-def test_damaged_archive_row_does_not_block_others(tmp_path):
+def test_damaged_archive_row_does_not_block_others(database, tmp_path):
     import sqlite3
 
     config = load_config(write_config(tmp_path), environ={})
@@ -370,7 +375,7 @@ def test_damaged_archive_row_does_not_block_others(tmp_path):
         }
         (config.courier.outbox / f"{cap}.txt").write_bytes(body)
         (config.courier.outbox / f"{cap}.json").write_text(json.dumps(raw))
-    runtime = build_runtime(config, environ={})
+    runtime = build_runtime(config, database=database, environ={})
     runtime.scanner.scan_once()
     rows = runtime.feed.source_rows()
     assert len(rows) == 2

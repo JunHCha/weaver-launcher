@@ -74,8 +74,9 @@ class DeterministicLlm:
 
 
 class World:
-    def __init__(self, config):
+    def __init__(self, config, database):
         self.config = config
+        self.database = database
         self.paths = config.courier
         self.client = DeterministicLlm()
         self.now = datetime.fromisoformat(AT).timestamp()
@@ -86,7 +87,10 @@ class World:
 
     def restart(self):
         self.runtime = build_runtime(
-            self.config, plugins=Plugins(client=self.client), environ={}
+            self.config,
+            database=self.database,
+            plugins=Plugins(client=self.client),
+            environ={},
         )
         self.runtime.clock = lambda: self.now
         # One complete run-loop pass, then a completion condition instead of sleep.
@@ -153,7 +157,7 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path, monkeypatch):
+def world(tmp_path, monkeypatch, database):
     config_file = tmp_path / "config.toml"
     config_file.write_text(
         "\n".join(
@@ -162,7 +166,7 @@ def world(tmp_path, monkeypatch):
         )
         + '\n[llm]\nbackend = "none"\n'
     )
-    return World(load_config(config_file, environ={}, init_directories=True))
+    return World(load_config(config_file, environ={}, init_directories=True), database)
 
 
 def test_fleece_is_archived_but_permanently_unsupported(world):

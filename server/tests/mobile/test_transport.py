@@ -27,12 +27,14 @@ HTTP = 'transport = "http"\n'
 
 def reconcile(h):
     return reconcile_transports(
-        h.config.mobile, h.store, h.reviews, h.actions, h.config
+        h.config.mobile, h.store, h.reviews, h.actions, h.config, h.alerts
     )
 
 
-def test_capabilities_report_the_transport_of_each_feature(tmp_path):
-    h = Harness(tmp_path, '[mobile.features]\ncapture = "http"\naction = "http"\n')
+def test_capabilities_report_the_transport_of_each_feature(databases, tmp_path):
+    h = Harness(
+        databases, tmp_path, '[mobile.features]\ncapture = "http"\naction = "http"\n'
+    )
     headers = h.pair("read")
     body = h.client.get("/mobile/v1/capabilities", headers=headers).json()
     assert body["transports"] == {
@@ -65,12 +67,12 @@ def test_settings_validation():
             MobileSettings(**kwargs)
 
 
-def test_config_file_parsing_and_rejection(tmp_path):
+def test_config_file_parsing_and_rejection(databases, tmp_path):
     import pytest
 
     from weaver.config import ConfigError, load_config
 
-    h = Harness(tmp_path / "ok", '[mobile.features]\nreview = "http"\n')
+    h = Harness(databases, tmp_path / "ok", '[mobile.features]\nreview = "http"\n')
     assert h.config.mobile.transport_for("review") == "http"
     assert h.config.mobile.transport_for("capture") == "files"
     assert h.config.mobile.whois == "cli"
@@ -95,9 +97,10 @@ def test_config_file_parsing_and_rejection(tmp_path):
 
 
 def test_switch_to_files_republishes_unfinished_items_and_blocks_http_dispatch(
+    databases,
     tmp_path,
 ):
-    h = Harness(tmp_path, HTTP)
+    h = Harness(databases, tmp_path, HTTP)
     job = ActionJob(h.fabric, h.outbox, h.actions)
     h.fabric.append([schedule("s1")])
     job.run()
@@ -117,7 +120,9 @@ def test_switch_to_files_republishes_unfinished_items_and_blocks_http_dispatch(
     h.fabric.append([schedule("s2", tags=("다른 사람",))])
     job.run()
 
-    back = Harness(tmp_path, "")  # restart with the transport set back to files
+    back = Harness(
+        databases, tmp_path, ""
+    )  # restart with the transport set back to files
     assert sorted(reconcile(back)) == ["action", "capture", "review"]
     assert {p.name for p in (back.config.courier.proposals).glob("pkg_a.r1.json")} == {
         "pkg_a.r1.json"
@@ -148,14 +153,16 @@ def test_switch_to_files_republishes_unfinished_items_and_blocks_http_dispatch(
     assert back.store.operation(late.json()["operation_id"]).status == "applied"
 
     # And switching to http again withdraws the files so one executor owns dispatch.
-    again = Harness(tmp_path, HTTP)
+    again = Harness(databases, tmp_path, HTTP)
     assert reconcile(again) == []
     again.actions.publish()
     assert list((again.config.sync_root / "actions").glob("*.json")) == []
 
 
-def test_pending_http_verdicts_survive_a_switch_and_are_applied_once(tmp_path):
-    h = Harness(tmp_path, HTTP)
+def test_pending_http_verdicts_survive_a_switch_and_are_applied_once(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path, HTTP)
     reconcile(h)
     headers = h.pair("review")
     h.add_package()
@@ -168,7 +175,7 @@ def test_pending_http_verdicts_survive_a_switch_and_are_applied_once(tmp_path):
         headers={**headers, "If-Match": etag},
     )
     assert queued.status_code == 202
-    back = Harness(tmp_path, "")
+    back = Harness(databases, tmp_path, "")
     reconcile(back)
     # The same decision now also arrives through the folder (phone back on files).
     (back.config.courier.decisions / "pkg_a.r1.json").write_text(json.dumps(verdict()))
@@ -178,8 +185,9 @@ def test_pending_http_verdicts_survive_a_switch_and_are_applied_once(tmp_path):
     assert len(back.decisions.applied) == 1
 
 
-def test_status_and_reconcile_commands(tmp_path):
-    h = Harness(tmp_path, HTTP)
+def test_status_and_reconcile_commands(databases, tmp_path, monkeypatch):
+    h = Harness(databases, tmp_path, HTTP)
+    monkeypatch.setenv("WEAVER_DATABASE_URL", h.database.url)
     config = str(h.config.config_file)
     runner = CliRunner()
     first = runner.invoke(cli, ["mobile", "reconcile", "--config", config])
@@ -197,12 +205,12 @@ def test_status_and_reconcile_commands(tmp_path):
 
 
 def test_resident_runtime_applies_phone_operations_through_the_real_journals(
-    tmp_path, caplog
+    databases, tmp_path, caplog
 ):
     """No LLM: capture archives and the verdict waits, visibly, for the gate."""
-    h = Harness(tmp_path, HTTP)
+    h = Harness(databases, tmp_path, HTTP)
     config = write_config(tmp_path, HTTP)
-    runtime = build_runtime(config, environ={})
+    runtime = build_runtime(config, database=h.database, environ={})
     assert "mobile" in [task.name for task in runtime.maintenance]
     headers = h.pair("capture", "review", "read")
     from .helpers import put_manifest, upload
@@ -234,7 +242,7 @@ def test_resident_runtime_applies_phone_operations_through_the_real_journals(
     )
 
 
-def test_runtime_without_a_bind_has_no_mobile_task(tmp_path):
+def test_runtime_without_a_bind_has_no_mobile_task(database, tmp_path):
     root = tmp_path / "plain"
     root.mkdir()
     path = root / "config.toml"
@@ -245,17 +253,22 @@ def test_runtime_without_a_bind_has_no_mobile_task(tmp_path):
     )
     from weaver.config import load_config
 
-    runtime = build_runtime(load_config(path, init_directories=True), environ={})
+    runtime = build_runtime(
+        load_config(path, init_directories=True), database=database, environ={}
+    )
     assert "mobile" not in [task.name for task in runtime.maintenance]
-    assert not (root / "state" / "mobile.sqlite3").exists()
+    with database.connection() as db:
+        assert db.execute("SELECT count(*) AS n FROM mobile_meta").fetchone() == {
+            "n": 0
+        }
 
 
 def test_failed_review_rollback_keeps_recorded_transport_for_retry(
-    tmp_path, monkeypatch
+    databases, tmp_path, monkeypatch
 ):
     import pytest
 
-    h = Harness(tmp_path, HTTP)
+    h = Harness(databases, tmp_path, HTTP)
     h.add_package()
     reconcile(h)
     settings = MobileSettings(
@@ -268,17 +281,19 @@ def test_failed_review_rollback_keeps_recorded_transport_for_retry(
     with monkeypatch.context() as patch:
         patch.setattr("weaver.loom.projection.write_json_atomic", fail)
         with pytest.raises(OSError):
-            reconcile_transports(settings, h.store, h.reviews, h.actions, h.config)
+            reconcile_transports(
+                settings, h.store, h.reviews, h.actions, h.config, h.alerts
+            )
     assert h.store.recorded_transport("review") == "http"
-    assert reconcile_transports(settings, h.store, h.reviews, h.actions, h.config) == [
-        "review"
-    ]
+    assert reconcile_transports(
+        settings, h.store, h.reviews, h.actions, h.config, h.alerts
+    ) == ["review"]
     assert (h.config.courier.proposals / "pkg_a.r1.json").is_file()
 
 
 @pytest.mark.parametrize("stage", ["PREPARED", "apply_stopped"])
-def test_rollback_does_not_republish_a_recorded_verdict(tmp_path, stage):
-    h = Harness(tmp_path, HTTP)
+def test_rollback_does_not_republish_a_recorded_verdict(databases, tmp_path, stage):
+    h = Harness(databases, tmp_path, HTTP)
     h.add_package()
     with h.summary.connect() as db:
         db.execute(
@@ -290,13 +305,13 @@ def test_rollback_does_not_republish_a_recorded_verdict(tmp_path, stage):
 
 
 def test_capture_rollback_recovers_lost_http_receipt_and_retries_io_failure(
-    tmp_path, monkeypatch
+    databases, tmp_path, monkeypatch
 ):
     from weaver.schema import Receipt
 
     from .helpers import CAP, put_manifest, upload
 
-    h = Harness(tmp_path, HTTP)
+    h = Harness(databases, tmp_path, HTTP)
     headers = h.pair()
     upload(h, headers)
     response = put_manifest(h, headers)
@@ -312,12 +327,19 @@ def test_capture_rollback_recovers_lost_http_receipt_and_retries_io_failure(
     with monkeypatch.context() as patch:
         patch.setattr("weaver.archive.store.ReceiptPublisher.publish", fail)
         with pytest.raises(OSError):
-            reconcile_transports(settings, h.store, h.reviews, h.actions, h.config)
+            reconcile_transports(
+                settings, h.store, h.reviews, h.actions, h.config, h.alerts
+            )
     assert h.store.recorded_transport("capture") == "http"
-    assert reconcile_transports(settings, h.store, h.reviews, h.actions, h.config) == [
-        "capture"
-    ]
+    assert reconcile_transports(
+        settings, h.store, h.reviews, h.actions, h.config, h.alerts
+    ) == ["capture"]
     assert Receipt.model_validate_json(path.read_bytes()) == Receipt.model_validate(
         response.json()
     )
-    assert reconcile_transports(settings, h.store, h.reviews, h.actions, h.config) == []
+    assert (
+        reconcile_transports(
+            settings, h.store, h.reviews, h.actions, h.config, h.alerts
+        )
+        == []
+    )

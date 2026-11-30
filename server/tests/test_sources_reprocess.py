@@ -45,11 +45,13 @@ class FakeLlm:
         raise AssertionError(task)
 
 
-def tick(config, client):
+def tick(database, config, client):
     policy = LlmPolicy(
         _AnyOrigin(), shared_sources=lambda: (), webex_present=lambda: False
     )
-    runtime = build_runtime(config, plugins=Plugins(client=client, policy=policy))
+    runtime = build_runtime(
+        config, database=database, plugins=Plugins(client=client, policy=policy)
+    )
     runtime._tick(threading.Event())
 
 
@@ -88,8 +90,9 @@ def tree(root):
 class World:
     """Two Sources stopped as failed/RateLimited after a real Spinner run."""
 
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, database):
         self.root = tmp_path
+        self.database = database
         self.config_file = tmp_path / "config.toml"
         self.config_file.write_text(
             "\n".join(
@@ -101,7 +104,7 @@ class World:
         self.state = self.config.state_root
         capture(self.config, 0)
         capture(self.config, 1)
-        tick(self.config, FakeLlm(limited=True))
+        tick(self.database, self.config, FakeLlm(limited=True))
         self.ledger = RuntimeLedger(self.state / "runtime.sqlite3")
         self.ids = [
             sid
@@ -166,8 +169,8 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path):
-    return World(tmp_path)
+def world(tmp_path, database):
+    return World(tmp_path, database)
 
 
 def test_preview_reports_every_store_and_writes_nothing(world):
@@ -305,14 +308,14 @@ def test_apply_is_refused_while_the_server_holds_the_lock(world):
     assert not (world.state / "backups").exists()
 
 
-def test_reprocessed_source_is_spun_again_and_gets_a_review_package(world):
+def test_reprocessed_source_is_spun_again_and_gets_a_review_package(database, world):
     first = world.ids[0]
     stages = "SELECT count(*) FROM attempts WHERE source_id=? AND stage='parse'"
     spinner = world.state / "spinner.sqlite3"
     assert query(spinner, stages, first) == [(1,)]
     assert world.invoke("--apply", "--limit", "1", input="y\n").exit_code == 0
     client = FakeLlm()
-    tick(world.config, client)
+    tick(database, world.config, client)
     assert client.tasks == ["loom.summary"]
     assert query(spinner, stages, first) == [(2,)]
     ((package,),) = query(
@@ -456,7 +459,7 @@ def test_apply_replans_after_acquiring_the_lock(world, monkeypatch):
     assert world.derived(first)["spinner"] == before
 
 
-def test_rebuilt_card_is_newer_than_the_one_the_phone_keeps(world):
+def test_rebuilt_card_is_newer_than_the_one_the_phone_keeps(database, world):
     first = world.ids[0]
     pipeline = world.state / "pipeline.sqlite3"
     projection = world.projections / f"{first}.json"
@@ -466,7 +469,7 @@ def test_rebuilt_card_is_newer_than_the_one_the_phone_keeps(world):
     query(pipeline, set_revision, 7, first)
     kept = json.loads(projection.read_text()) | {"revision": 7}
     assert world.invoke("--apply", "--limit", "1", input="y\n").exit_code == 0
-    tick(world.config, FakeLlm())
+    tick(database, world.config, FakeLlm())
     rebuilt = json.loads(projection.read_text())
     # PipelineStore.merge accepts only a higher revision of the same capture.
     assert rebuilt["status"] == "review"

@@ -567,7 +567,7 @@ def test_unverified_corrections_are_dropped_not_fatal(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("projection", ["enabled", "disabled", "io_error"])
 def test_prepared_legacy_feedback_is_recovered_without_llm(
-    tmp_path: Path, monkeypatch, projection
+    database, tmp_path: Path, monkeypatch, projection
 ) -> None:
     import json
 
@@ -626,7 +626,7 @@ def test_prepared_legacy_feedback_is_recovered_without_llm(
     from weaver.mobile.reviews import ReviewService
     from weaver.mobile.store import MobileStore
 
-    service = ReviewService(review.state, MobileStore(tmp_path / "state"))
+    service = ReviewService(review.state, MobileStore(database))
     assert service.package("pkg", 2) == revised
     monkeypatch.undo()
     service.republish(review.proposals)

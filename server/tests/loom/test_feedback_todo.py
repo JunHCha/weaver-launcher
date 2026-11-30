@@ -12,12 +12,12 @@ import json
 from datetime import date, datetime, timedelta
 
 import pytest
-from server.tests.loom.test_reextract import draft, hashes, seed
+from server.tests.loom.test_reextract import draft, hashes, reextract, seed
 from server.tests.loom.test_source_time import PROCESS_TIME, verdict
 from server.tests.loom.test_summary_review import FakeSink, package
 
 from weaver.context import ContextDictionary
-from weaver.loom.reextract import reextract, render
+from weaver.loom.reextract import render
 from weaver.loom.summary_review import Prepared, SummaryReview
 from weaver.loom.summary_state import SummaryState
 
@@ -176,7 +176,9 @@ def test_feedback_deadline_validation_uses_approval_even_with_estimated_source(
 
 
 @pytest.mark.parametrize("storage", ["applied_at", "summary"])
-def test_synthetic_reextract_preview_reproduces_original_approval(tmp_path, storage):
+def test_synthetic_reextract_preview_reproduces_original_approval(
+    database, tmp_path, storage
+):
     old = draft("original", occurred_at=SOURCE, recorded_at=APPROVAL)
     seed(tmp_path, old=old)
     state = SummaryState(tmp_path)
@@ -209,7 +211,7 @@ def test_synthetic_reextract_preview_reproduces_original_approval(tmp_path, stor
         )
     before = hashes(tmp_path)
     llm = FeedbackLlm()
-    report = reextract(tmp_path, tmp_path / "wiki", llm)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm)
     assert not report.errors and not report.sources[0].error
     (thread,) = report.sources[0].new
     assert thread.kind == "요청" and thread.direction == "받음"
@@ -277,7 +279,7 @@ def test_feedback_area_follows_source_threads_with_real_dictionary_areas(
     [(TODO, True), ("좋은 요약입니다", False)],
 )
 def test_reextract_without_saved_approval_time_only_fails_for_emitted_feedback_request(
-    tmp_path, feedback, emits
+    database, tmp_path, feedback, emits
 ):
     # Even old Threads with plausible recorded_at must not restore approval time:
     # their recorded_at could have been produced by an earlier re-extraction.
@@ -292,7 +294,7 @@ def test_reextract_without_saved_approval_time_only_fails_for_emitted_feedback_r
         db.execute("UPDATE reviews SET verdict=?", (json.dumps(decision),))
     llm = FeedbackLlm(emit_feedback=emits, mixed=True)
     before = hashes(tmp_path)
-    report = reextract(tmp_path, tmp_path / "wiki", llm)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm)
     assert not report.errors
     assert llm.inputs[0]["approved_at"] is None
     assert llm.inputs[0]["approval_today"] is None
