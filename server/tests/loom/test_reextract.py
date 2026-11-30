@@ -155,7 +155,9 @@ def hashes(root):
 def reextract(database, root, wiki, llm, *, apply=False, **kwargs):
     # Integration helper explicitly separates planning from model-free apply.
     outbox, spinner = ActionOutbox(database), SpinnerResults(database)
-    report = plan_reextract(root, wiki, llm, outbox=outbox, spinner=spinner, **kwargs)
+    report = plan_reextract(
+        root, wiki, llm, outbox=outbox, spinner=spinner, database=database, **kwargs
+    )
     return (
         apply_report(root, report, outbox=outbox, spinner=spinner) if apply else report
     )
@@ -635,6 +637,7 @@ def test_bootstrap_clean_rename_transcript_only_and_plan_tag_mapping(
         Llm(),
         outbox=ActionOutbox(database),
         spinner=SpinnerResults(database),
+        database=database,
     )
     assert not report.errors and not report.sources[0].error
     plan = report.sources[0]
@@ -779,6 +782,7 @@ def test_unmatched_goes_to_unclassified_and_one_summary_proposal(database, tmp_p
         FakeLlm(tags=["자유단어"]),
         outbox=ActionOutbox(database),
         spinner=SpinnerResults(database),
+        database=database,
         limit=5,
     )
     assert hashes(tmp_path) == before

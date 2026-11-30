@@ -195,6 +195,7 @@ def build_runtime(
             config.wiki.vault_root or config.vault_root, config.wiki.folder
         )
         store = WikiStore(
+            database,
             config.wiki.vault_root or config.vault_root,
             config.state_root,
             wiki_root=config.wiki.folder,
@@ -209,7 +210,7 @@ def build_runtime(
             fabric,
             context,
             client,
-            config.state_root,
+            database,
             ZoneInfo(config.wiki.timezone),
             summaries,
             journal=progress.journal,

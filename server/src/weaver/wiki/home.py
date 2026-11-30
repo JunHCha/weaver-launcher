@@ -6,19 +6,79 @@ store also records which vault and folder it serves; a changed location needs
 an explicit ``weaver wiki-rebind`` instead of silently mixing two vaults.
 """
 
+import os
 import shutil
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from weaver.config import ConfigError
 
-STATE_FILES = (
-    "wiki.git",
-    "wiki.sqlite3",
-    "wiki-compiler.sqlite3",
-    "wiki-documents.sqlite3",
-    "wiki-digest.sqlite3",
-    "wiki-queries.sqlite3",
+if TYPE_CHECKING:
+    from weaver.db.conn import Conn
+    from weaver.db.database import Database
+
+# Wiki state a rebind sets aside: the history repository and the tables that
+# replaced wiki.sqlite3, wiki-compiler.sqlite3, wiki-documents.sqlite3,
+# wiki-digest.sqlite3 and wiki-queries.sqlite3. Feedback and checkbox state
+# belong to documents, not to a location, and stay.
+STATE_FILES = ("wiki.git",)
+PAGE_TABLES = (
+    "wiki_page",
+    "wiki_page_id",
+    "wiki_pending_edit",
+    "wiki_human_edit",
+    "wiki_binding",
+)
+STATE_TABLES = (
+    *PAGE_TABLES,
+    "wiki_compiler_bookmark",
+    "wiki_compiler_edit",
+    "wiki_compiler_edit_failure",
+    "wiki_compiler_edit_entry",
+    "wiki_compiler_edit_proposal",
+    "wiki_compiler_edit_hunk",
+    "wiki_compiler_page",
+    "wiki_generation",
+    "wiki_compiler_section_failure",
+    "wiki_compiler_unclassified",
+    "wiki_compiler_batch",
+    "wiki_compiler_batch_failure",
+    "wiki_compiler_promotion",
+    "wiki_compiler_project_correction",
+    "wiki_compiler_project_activity",
+    "wiki_document",
+    "wiki_document_dirty",
+    "wiki_document_failure",
+    "wiki_document_kept_old",
+    "wiki_digest_page",
+    "wiki_digest_bookmark",
+    "wiki_digest_summary",
+    "wiki_digest_card",
+    "wiki_query_bookmark",
+)
+# Store locks of those tables, in the order a transaction takes them.
+STATE_LOCKS = ("wiki", "wiki-compiler", "wiki-digest", "wiki-documents", "wiki-queries")
+BACKUP_TABLES = "postgres"
+RESTORE_NOTE = """Wiki state set aside by Weaver (stop the server before restoring).
+Each <table>.copy is PostgreSQL COPY text format with every column, identity
+columns included. To restore, in psql for each table:
+    DELETE FROM <table>;
+    \\copy <table> FROM '<this directory>/<table>.copy'
+then move each identity sequence past the restored rows, for example
+    SELECT setval(pg_get_serial_sequence('wiki_pending_edit', 'row_id'),
+                  COALESCE(max(row_id), 1), max(row_id) IS NOT NULL)
+      FROM wiki_pending_edit;
+(identity columns: wiki_pending_edit.row_id, wiki_human_edit.row_id,
+wiki_compiler_unclassified.row_id, wiki_compiler_promotion.row_id,
+wiki_compiler_project_correction.row_id). Move wiki.git back into the state
+root as well when it was set aside.
+"""
+RECOVERY_NOTE = (
+    "If the command stops after emptying the tables but before moving wiki.git, "
+    "run it again with a new --backup directory: the first backup keeps the "
+    "rows, the second moves wiki.git."
 )
 
 
@@ -87,19 +147,79 @@ def _gitignore_lists(vault: Path, folder: str) -> bool:
     return ignored
 
 
-def rebind(state_root: Path, backup: Path, vault: Path | None = None) -> list[str]:
-    """Move Wiki state into a new ``backup`` directory; return moved names."""
+def dump_tables(conn: "Conn", tables: Sequence[str], directory: Path) -> list[str]:
+    """Write each table as COPY text into ``directory``; return non-empty ones.
+
+    Files are fsynced before returning, so a caller that deletes the rows in
+    the same transaction never commits before the copies are durable.
+    """
+    directory.mkdir(parents=True)
+    (directory / "README.txt").write_text(RESTORE_NOTE)
+    written: list[str] = []
+    for table in tables:
+        target = directory / f"{table}.copy"
+        with (
+            target.open("wb") as out,
+            conn.cursor().copy(f"COPY {table} TO STDOUT") as copy,
+        ):
+            for data in copy:
+                out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        if target.stat().st_size:
+            written.append(table)
+    _fsync_directory(directory)
+    _fsync_directory(directory.parent)
+    return written
+
+
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def rebind(
+    database: "Database", state_root: Path, backup: Path, vault: Path | None = None
+) -> list[str]:
+    """Set Wiki state aside in a new ``backup`` directory; return moved names.
+
+    The Wiki tables are copied into ``backup/postgres`` and emptied in one
+    transaction (the server must be stopped), then ``wiki.git`` is moved.
+    Returned names are ``wiki.git`` and the tables that held rows. A failure
+    before the tables are emptied removes ``backup`` so the same path can be
+    retried; see ``RECOVERY_NOTE`` for a stop between the two steps.
+    """
+    from weaver.db.store import lock
+
     if vault is not None and backup.resolve().is_relative_to(vault.resolve()):
         raise ConfigError("backup directory must be outside the vault")
     if backup.exists():
         raise ConfigError("backup directory must not exist")
     if backup.resolve().is_relative_to(state_root.resolve()):
         raise ConfigError("backup directory must be outside the state root")
-    moved: list[str] = []
     backup.mkdir(parents=True)
+    try:
+        with database.uow() as uow:
+            for name in STATE_LOCKS:
+                lock(uow.conn, name)
+            moved = dump_tables(uow.conn, STATE_TABLES, backup / BACKUP_TABLES)
+            for table in STATE_TABLES:
+                uow.conn.execute(f"DELETE FROM {table}")
+    except BaseException:
+        # Nothing was emptied: leave no half-written backup behind.
+        shutil.rmtree(backup, ignore_errors=True)
+        raise
     for name in STATE_FILES:
         source = state_root / name
         if source.exists():
-            shutil.move(str(source), str(backup / name))
-            moved.append(name)
+            try:
+                shutil.move(str(source), str(backup / name))
+            except OSError as error:
+                raise ConfigError(
+                    f"{name} was not moved ({type(error).__name__}). {RECOVERY_NOTE}"
+                ) from error
+            moved.insert(0, name)
     return moved

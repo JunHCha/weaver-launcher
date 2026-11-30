@@ -283,10 +283,10 @@ def test_processor_resolves_webex_after_local_parse_and_holds_until_wired(
 
 
 @pytest.fixture
-def wiki_store(tmp_path):
+def wiki_store(database, tmp_path):
     from weaver.wiki.store import WikiStore
 
-    return WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+    return WikiStore(database, tmp_path / "vault", tmp_path / "state", settle_seconds=0)
 
 
 def test_wiki_lineage_rules(wiki_store):
@@ -357,6 +357,7 @@ def test_reextract_survives_broken_wiki_metadata(database, tmp_path, monkeypatch
         Seen(),
         outbox=ActionOutbox(database),
         spinner=SpinnerResults(database),
+        database=database,
     )
     assert report.valid
     assert all(UNKNOWN_WIKI_SOURCE in p.source_ids for p in seen if p)
@@ -694,9 +695,7 @@ def test_non_webex_promotion_and_reextract_alias_do_not_poison_first_webex_summa
     archive_webex(database, config, 1, "OPEN")
     fabric = FabricStore.from_config(config)
     fabric.append([fact("one", day=5, source_id=origin), fact("two", source_id=origin)])
-    lifecycle = ProjectLifecycle(
-        config.state_root / "promotion.sqlite3", dictionary, fabric
-    )
+    lifecycle = ProjectLifecycle(database, dictionary, fabric)
     lifecycle.apply(
         [proposal()], fabric.entries(ThreadQuery()), NOW + timedelta(days=1)
     )
@@ -728,7 +727,7 @@ def test_compiler_dictionary_pages_include_page_and_section_sources(database, tm
 
     config, origin, _ = make_vault(database, tmp_path, webex=True)
     dictionary = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
-    store = WikiStore(config.vault_root, config.state_root / "wiki")
+    store = WikiStore(database, config.vault_root, config.state_root / "wiki")
     store.write("pages/Known.md", {"kind": "topic"}, "# Known", None)
     store.write_metadata(
         "pages/Known.md",
@@ -739,7 +738,7 @@ def test_compiler_dictionary_pages_include_page_and_section_sources(database, tm
         FabricStore.from_config(config),
         dictionary,
         FakeLLM(),
-        config.state_root / "compiler.sqlite3",
+        database,
         lambda _: Summary("s", "u"),
     )
     compiler._sync_pages()

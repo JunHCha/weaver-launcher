@@ -55,13 +55,13 @@ class FeedbackLlm(DocumentLlm):
         return FeedbackVerdict.model_validate(self.verdict)
 
 
-def fixture(tmp_path):
-    store, fabric, llm, compiler, context = setup(tmp_path)
+def fixture(database, tmp_path):
+    store, fabric, llm, compiler, context = setup(database, tmp_path)
     feedback_llm = FeedbackLlm()
     compiler.llm = llm = feedback_llm
     fabric.append([draft("r1", [PROJECT]), draft("r2", [PROJECT])])
     compiler.run()
-    feedback = FeedbackStore(tmp_path / "state" / "wiki-feedback.sqlite3")
+    feedback = FeedbackStore(database)
     compiler.directives = feedback.directives
     processor = FeedbackProcessor(compiler, feedback, fabric, llm)
     return store, fabric, llm, compiler, feedback, processor
@@ -94,8 +94,8 @@ def human_threads(fabric):
     return [t for t in fabric.entries(ThreadQuery()) if t.actor == "human"]
 
 
-def test_fact_feedback_becomes_human_thread(tmp_path):
-    _, fabric, llm, _, feedback, processor = fixture(tmp_path)
+def test_fact_feedback_becomes_human_thread(database, tmp_path):
+    _, fabric, llm, _, feedback, processor = fixture(database, tmp_path)
     item = submit(feedback, FACT)
     assert item.status == "pending"
     llm.verdict = fact_verdict()
@@ -117,8 +117,8 @@ def test_fact_feedback_becomes_human_thread(tmp_path):
     assert submit(feedback, "다른 말", key="op1").feedback_id == item.feedback_id
 
 
-def test_structure_feedback_feeds_next_compile(tmp_path):
-    _, fabric, llm, compiler, feedback, processor = fixture(tmp_path)
+def test_structure_feedback_feeds_next_compile(database, tmp_path):
+    _, fabric, llm, compiler, feedback, processor = fixture(database, tmp_path)
     item = submit(feedback, SPLIT)
     llm.verdict = structure_verdict()
     processor.process()
@@ -133,8 +133,8 @@ def test_structure_feedback_feeds_next_compile(tmp_path):
     assert documents[0][1]["documents"][0]["directives"] == [SPLIT]
 
 
-def test_undo_retracts_threads_and_directive(tmp_path):
-    store, fabric, llm, compiler, feedback, processor = fixture(tmp_path)
+def test_undo_retracts_threads_and_directive(database, tmp_path):
+    store, fabric, llm, compiler, feedback, processor = fixture(database, tmp_path)
     fact = submit(feedback, FACT, key="op1")
     llm.verdict = fact_verdict()
     processor.process()
@@ -162,8 +162,8 @@ def test_undo_retracts_threads_and_directive(tmp_path):
     assert feedback.get(structure.feedback_id).status == "undone"
 
 
-def test_undo_pending_never_processes(tmp_path):
-    _, fabric, llm, _, feedback, processor = fixture(tmp_path)
+def test_undo_pending_never_processes(database, tmp_path):
+    _, fabric, llm, _, feedback, processor = fixture(database, tmp_path)
     item = submit(feedback, FACT)
     llm.verdict = fact_verdict()
     before = len(llm.calls)
@@ -174,8 +174,8 @@ def test_undo_pending_never_processes(tmp_path):
     assert human_threads(fabric) == []
 
 
-def test_contract_failures_mark_failed_after_two(tmp_path):
-    _, _, llm, _, feedback, processor = fixture(tmp_path)
+def test_contract_failures_mark_failed_after_two(database, tmp_path):
+    _, _, llm, _, feedback, processor = fixture(database, tmp_path)
     item = submit(feedback, FACT)
     llm.verdict_fail = True
     for expected in ("pending", "failed", "failed"):
@@ -184,8 +184,8 @@ def test_contract_failures_mark_failed_after_two(tmp_path):
     assert [c[0] for c in llm.calls].count("wiki.feedback") == 2
 
 
-def test_none_verdict_and_long_directive_are_clipped(tmp_path):
-    _, fabric, llm, _, feedback, processor = fixture(tmp_path)
+def test_none_verdict_and_long_directive_are_clipped(database, tmp_path):
+    _, fabric, llm, _, feedback, processor = fixture(database, tmp_path)
     nothing = submit(feedback, "고맙습니다", key="op1")
     llm.verdict = {"classification": "none"}
     processor.process()
@@ -197,8 +197,8 @@ def test_none_verdict_and_long_directive_are_clipped(tmp_path):
     assert feedback.get(long.feedback_id).status == "applied"
 
 
-def test_directives_keep_latest_five_active(tmp_path):
-    _, _, llm, _, feedback, processor = fixture(tmp_path)
+def test_directives_keep_latest_five_active(database, tmp_path):
+    _, _, llm, _, feedback, processor = fixture(database, tmp_path)
     for n in range(7):
         submit(feedback, SPLIT, key=f"op{n}")
         llm.verdict = {"classification": "structure", "directive": f"지시 {n}"}
@@ -207,8 +207,8 @@ def test_directives_keep_latest_five_active(tmp_path):
     assert feedback.directives(ROUTER) == []
 
 
-def test_feedback_call_runs_inside_a_provenance_scope(tmp_path):
-    _, _, llm, _, feedback, processor = fixture(tmp_path)
+def test_feedback_call_runs_inside_a_provenance_scope(database, tmp_path):
+    _, _, llm, _, feedback, processor = fixture(database, tmp_path)
     submit(feedback, FACT)
     llm.verdict = fact_verdict()
     processor.process()
@@ -217,8 +217,8 @@ def test_feedback_call_runs_inside_a_provenance_scope(tmp_path):
     assert SRC in scope.source_ids
 
 
-def test_one_failing_item_does_not_block_others_or_compile(tmp_path):
-    store, fabric, llm, compiler, feedback, processor = fixture(tmp_path)
+def test_one_failing_item_does_not_block_others_or_compile(database, tmp_path):
+    store, fabric, llm, compiler, feedback, processor = fixture(database, tmp_path)
     first = submit(feedback, "첫째", key="op1")
     second = submit(feedback, "둘째", key="op2")
     llm.verdict = fact_verdict()
@@ -248,8 +248,8 @@ def test_job_swallows_unexpected_feedback_errors():
     WikiJob._process_feedback(SimpleNamespace(feedback=Boom()))
 
 
-def test_undo_with_same_key_is_idempotent(tmp_path):
-    _, fabric, _, _, feedback, _ = fixture(tmp_path)
+def test_undo_with_same_key_is_idempotent(database, tmp_path):
+    _, fabric, _, _, feedback, _ = fixture(database, tmp_path)
     item = submit(feedback, FACT)
     first = undo_feedback(feedback, fabric, item.feedback_id, NOW, "op-a")
     again = undo_feedback(feedback, fabric, item.feedback_id, NOW, "op-a")
@@ -258,8 +258,8 @@ def test_undo_with_same_key_is_idempotent(tmp_path):
         undo_feedback(feedback, fabric, item.feedback_id, NOW, "op-b")
 
 
-def test_undoing_a_directive_recompiles_without_it(tmp_path):
-    _, fabric, llm, compiler, feedback, processor = fixture(tmp_path)
+def test_undoing_a_directive_recompiles_without_it(database, tmp_path):
+    _, fabric, llm, compiler, feedback, processor = fixture(database, tmp_path)
     item = submit(feedback, SPLIT)
     llm.verdict = structure_verdict()
     processor.process()
@@ -272,8 +272,8 @@ def test_undoing_a_directive_recompiles_without_it(tmp_path):
     assert documents and documents[0][1]["documents"][0]["directives"] == []
 
 
-def test_bullet_ids_match_the_document_view_numbering(tmp_path):
-    store, _, _, compiler, _, _ = fixture(tmp_path)
+def test_bullet_ids_match_the_document_view_numbering(database, tmp_path):
+    store, _, _, compiler, _, _ = fixture(database, tmp_path)
     stored = compiler.bullets(PROJECT)
     assert len(stored) == 2
     lines = _split_sections(text(store, PROJECT_PAGE))["현재 상태"]
@@ -307,8 +307,8 @@ def test_llm_limit_in_feedback_reaches_the_loop_after_compiling(tmp_path):
     assert ran == ["compiler"]
 
 
-def test_failed_apply_after_append_queues_retraction(tmp_path, monkeypatch):
-    _, fabric, llm, _, feedback, processor = fixture(tmp_path)
+def test_failed_apply_after_append_queues_retraction(database, tmp_path, monkeypatch):
+    _, fabric, llm, _, feedback, processor = fixture(database, tmp_path)
     item = submit(feedback, FACT)
     llm.verdict = fact_verdict()
 

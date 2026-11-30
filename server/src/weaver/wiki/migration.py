@@ -3,9 +3,7 @@
 import fcntl
 import json
 import shutil
-import sqlite3
 import subprocess
-from contextlib import closing
 from difflib import unified_diff
 from pathlib import Path
 
@@ -36,18 +34,11 @@ class WikiMigration:
 
     def blocker(self, path: str) -> bool:
         data = self.store._path(path).read_bytes()
-        with self.store._db() as db:
-            row = db.execute(
-                "SELECT content, candidate FROM pages WHERE path=?", (path,)
-            ).fetchone()
-            if row and (row[1] is not None or row[0] != data):
-                return True
-            for table in ("pending", "human_edits"):
-                if any(
-                    json.loads(payload).get("path") == path
-                    for (payload,) in db.execute(f"SELECT payload FROM {table}")
-                ):
-                    return True
+        row = self.store.pages.get(path)
+        if row and (row.candidate is not None or row.content != data):
+            return True
+        if self.store.pages.has_edit(path):
+            return True
         props = _properties(data)
         digest = props.get(HASH_KEY)
         if isinstance(digest, str):
@@ -224,7 +215,7 @@ class WikiMigration:
                 "review the preview and explicitly confirm before applying"
             )
         # Use the same lock as the resident compiler, not a separate migration lock.
-        with (self.store.db_path.parent / "wiki-compiler.lock").open("a") as lock:
+        with (self.store.state_root / "wiki-compiler.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             current = self.preview()
             blocked = (
@@ -251,7 +242,7 @@ class WikiMigration:
             self.last_report = current
             root = backup.resolve()
             if root.is_relative_to(self.store.vault.resolve()) or root.is_relative_to(
-                self.store.db_path.parent.resolve()
+                self.store.state_root.resolve()
             ):
                 raise ValueError("backup must be outside the vault and server state")
             if backup.exists():
@@ -266,11 +257,7 @@ class WikiMigration:
                 self.store.check_write(str(item["path"]), str(item["before"]))
             backup.mkdir(parents=True)
             shutil.copytree(self.store.git_dir, backup / "wiki.git", symlinks=True)
-            with (
-                closing(sqlite3.connect(self.store.db_path)) as source,
-                closing(sqlite3.connect(backup / "wiki.sqlite3")) as dest,
-            ):
-                source.backup(dest)
+            self.store.pages.dump(backup / "postgres")
             (backup / "plan.json").write_text(
                 json.dumps(plan, ensure_ascii=False, indent=2)
             )

@@ -11,14 +11,14 @@ import glob
 import hashlib
 import logging
 import re
-import sqlite3
 from collections.abc import Callable
-from contextlib import closing
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from weaver.alert.detector import alert_id_for
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store
 from weaver.fabric.store import Fabric, FabricError
 from weaver.schema import Alert, Thread, ThreadDraft
 from weaver.wiki.layout import block_id, parse_task_marks
@@ -50,27 +50,54 @@ def _neutral(text: str) -> str:
     return _MARK_ONLY.sub(r"\1[ ]\2\3", text)
 
 
+class CheckboxState(Store):
+    """Blocks Weaver rendered done and edits already alerted (was wiki-checkbox.sqlite3)."""
+
+    lock_name = "wiki-checkbox"
+
+    def rendered(self, blocks: set[str]) -> set[str]:
+        """Record ``blocks`` as rendered done; return every block ever rendered."""
+        with self._write() as conn:
+            for block in sorted(blocks):
+                conn.execute(
+                    "INSERT INTO wiki_checkbox_rendered_done (block) VALUES (%s)"
+                    " ON CONFLICT DO NOTHING",
+                    (block,),
+                )
+            rows = conn.execute(
+                "SELECT block FROM wiki_checkbox_rendered_done"
+            ).fetchall()
+        return {str(row["block"]) for row in rows}
+
+    def alerted(self, path: str, digest: str) -> bool:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM wiki_checkbox_discard_alert WHERE path=%s AND digest=%s",
+                (path, digest),
+            ).fetchone()
+        return row is not None
+
+    def record_alert(self, path: str, digest: str) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_checkbox_discard_alert (path, digest)"
+                " VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (path, digest),
+            )
+
+
 class CheckboxWatcher:
     def __init__(
         self,
         store: WikiStore,
         fabric: Fabric,
-        state_path: Path,
+        database: Database | UnitOfWork,
         zone: ZoneInfo,
         publish_alert: Callable[[Alert], object] | None,
     ) -> None:
         self.store, self.fabric, self.zone = store, fabric, zone
-        self.state_path = state_path
+        self.state = CheckboxState(database)
         self.publish_alert = publish_alert
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(state_path)) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS discard_alerts "
-                "(path TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (path, digest))"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS rendered_done (block TEXT PRIMARY KEY)"
-            )
 
     def _ticks(self) -> tuple[dict[str, date | None], set[str]]:
         """Blocks a person checked: checked in a file or conflict copy, unchecked in baseline.
@@ -82,14 +109,14 @@ class CheckboxWatcher:
         pages = self.store.readonly_pages()
         # Blocks Weaver ever rendered checked: a stale conflict copy of such a
         # page must not complete the request again after an app undo.
-        with closing(sqlite3.connect(self.state_path)) as db, db:
-            for _, baseline in pages:
-                for block, mark in parse_task_marks(_text(baseline)).items():
-                    if mark.checked:
-                        db.execute(
-                            "INSERT OR IGNORE INTO rendered_done VALUES (?)", (block,)
-                        )
-            rendered = {row[0] for row in db.execute("SELECT block FROM rendered_done")}
+        rendered = self.state.rendered(
+            {
+                block
+                for _, baseline in pages
+                for block, mark in parse_task_marks(_text(baseline)).items()
+                if mark.checked
+            }
+        )
         for path, baseline in pages:
             try:
                 target = self.store.path_for(path)
@@ -223,34 +250,33 @@ class CheckboxWatcher:
         digest = hashlib.sha256(
             modified_ns.to_bytes(16, "big", signed=True) + (current or b"")
         ).hexdigest()
-        with closing(sqlite3.connect(self.state_path)) as db, db:
-            seen = db.execute(
-                "SELECT 1 FROM discard_alerts WHERE path=? AND digest=?",
-                (path, digest),
-            ).fetchone()
-            if seen is None and self.publish_alert is not None:
-                package = "wiki:" + self.store.page_id(path)
-                try:
-                    title = self._title(path)
-                    self.publish_alert(
-                        Alert(
-                            schema_version=2,
-                            alert_id=alert_id_for(package, "wiki-overwrite", digest),
-                            package_id=package,
-                            thread_id="wiki-overwrite",
-                            message=MESSAGE.format(title=title),
-                            created_at=created,
-                            subject_title=title,
-                            subject_kind="wiki_page",
-                            wiki_path=(
-                                self.store.root.relative_to(self.store.vault) / path
-                            ).as_posix(),
-                        )
+        # The alert goes out before the record, outside any transaction: a
+        # failed delivery keeps the edit and retries; a repeat is deduplicated
+        # by its alert ID.
+        seen = self.state.alerted(path, digest)
+        if not seen and self.publish_alert is not None:
+            package = "wiki:" + self.store.page_id(path)
+            try:
+                title = self._title(path)
+                self.publish_alert(
+                    Alert(
+                        schema_version=2,
+                        alert_id=alert_id_for(package, "wiki-overwrite", digest),
+                        package_id=package,
+                        thread_id="wiki-overwrite",
+                        message=MESSAGE.format(title=title),
+                        created_at=created,
+                        subject_title=title,
+                        subject_kind="wiki_page",
+                        wiki_path=(
+                            self.store.root.relative_to(self.store.vault) / path
+                        ).as_posix(),
                     )
-                except Exception:
-                    # Keep the edit until the alert can be delivered.
-                    logger.exception("wiki overwrite alert failed")
-                    return False
-            if seen is None:
-                db.execute("INSERT INTO discard_alerts VALUES (?, ?)", (path, digest))
+                )
+            except Exception:
+                # Keep the edit until the alert can be delivered.
+                logger.exception("wiki overwrite alert failed")
+                return False
+        if not seen:
+            self.state.record_alert(path, digest)
         return True

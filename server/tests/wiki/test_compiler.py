@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 import pytest
 from server.tests.fake_responses import edit_response, fixture_response
+from server.tests.wiki.sql import rows, run
 
 from weaver.context import ContextDictionary, Page
 from weaver.fabric.store import FabricStore, ThreadQuery
@@ -45,10 +46,12 @@ def draft():
 
 @pytest.mark.parametrize("legacy_confirmed", [False, True])
 def test_non_markdown_attachments_never_call_llm_or_create_threads(
-    tmp_path, legacy_confirmed
+    database, tmp_path, legacy_confirmed
 ):
     now = [10000.0]
-    store = WikiStore(tmp_path / "vault", tmp_path / "wiki", clock=lambda: now[0])
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "wiki", clock=lambda: now[0]
+    )
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
 
@@ -64,7 +67,7 @@ def test_non_markdown_attachments_never_call_llm_or_create_threads(
         fabric,
         context,
         NoCalls(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("합성 요약", "본문"),
     )
     for suffix in ("png", "apk", "txt", "json", "MD"):
@@ -72,27 +75,34 @@ def test_non_markdown_attachments_never_call_llm_or_create_threads(
         path.write_bytes(b"\xff" if suffix in ("png", "apk") else b"synthetic text")
         os.utime(path, (now[0], now[0]))
     if legacy_confirmed:
-        with store._db() as db:
-            for suffix in ("txt", "json", "MD"):
-                edit = HumanEdit(f"attachment.{suffix}", "base", suffix, "diff", {}, {})
-                payload = json.dumps(asdict(edit))
-                db.execute("INSERT INTO pending VALUES (?, ?)", (suffix, payload))
-                db.execute("INSERT INTO human_edits VALUES (?, ?)", (suffix, payload))
-        store = WikiStore(tmp_path / "vault", tmp_path / "wiki", clock=lambda: now[0])
+        for suffix in ("txt", "json", "MD"):
+            edit = HumanEdit(f"attachment.{suffix}", "base", suffix, "diff", {}, {})
+            payload = json.dumps(asdict(edit))
+            for table in ("wiki_pending_edit", "wiki_human_edit"):
+                run(
+                    database,
+                    f"INSERT INTO {table} (rev, payload) VALUES (%s, %s)",
+                    (suffix, payload),
+                )
+        store = WikiStore(
+            database,
+            tmp_path / "vault",
+            tmp_path / "wiki",
+            clock=lambda: now[0],
+        )
         compiler.store = store
     compiler.run()
     now[0] += 1801
     compiler.run()
     assert fabric.entries(ThreadQuery()) == []
     assert store.edit_states() == []
-    with store._db() as db:
-        assert db.execute("SELECT path FROM pages").fetchall() == []
+    assert rows(database, "SELECT path FROM wiki_page") == []
 
 
-def test_compile_and_bookmark_failure(tmp_path):
+def test_compile_and_bookmark_failure(database, tmp_path):
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, vault, tmp_path / "wiki", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person")])
@@ -102,7 +112,7 @@ def test_compile_and_bookmark_failure(tmp_path):
         fabric,
         context,
         FakeLLM(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("2025-01-01 홍길동 call", "요약"),
     )
     compiler.run()
@@ -130,13 +140,13 @@ def test_compile_and_bookmark_failure(tmp_path):
     assert compiler.bookmark() == 1
 
 
-def test_human_edit_retry_and_fields(tmp_path):
+def test_human_edit_retry_and_fields(database, tmp_path):
     from weaver.wiki.compiler import EditChange
     from weaver.wiki.store import HumanEdit
 
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, vault, tmp_path / "wiki", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
     fabric.append([draft()])
@@ -168,7 +178,7 @@ def test_human_edit_retry_and_fields(tmp_path):
         fabric,
         context,
         Edits(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     edit = HumanEdit(
@@ -210,7 +220,7 @@ def test_human_edit_retry_and_fields(tmp_path):
     assert next(t for t in threads if t.thread_id == "one").tags == ["김철수"]
 
 
-def test_unsettled_human_edit_is_never_overwritten(tmp_path):
+def test_unsettled_human_edit_is_never_overwritten(database, tmp_path):
     import os
     import time
 
@@ -218,7 +228,7 @@ def test_unsettled_human_edit_is_never_overwritten(tmp_path):
 
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", settle_seconds=1800)
+    store = WikiStore(database, vault, tmp_path / "wiki", settle_seconds=1800)
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person")])
@@ -228,7 +238,7 @@ def test_unsettled_human_edit_is_never_overwritten(tmp_path):
         fabric,
         context,
         FakeLLM(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     compiler.run()
@@ -243,11 +253,11 @@ def test_unsettled_human_edit_is_never_overwritten(tmp_path):
     assert compiler.bookmark() == 1
 
 
-def test_settled_human_edit_is_used_without_feedback_loop(tmp_path):
+def test_settled_human_edit_is_used_without_feedback_loop(database, tmp_path):
 
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, vault, tmp_path / "wiki", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person")])
@@ -257,7 +267,7 @@ def test_settled_human_edit_is_used_without_feedback_loop(tmp_path):
         fabric,
         context,
         FakeLLM(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     compiler.run()
@@ -274,10 +284,10 @@ def test_settled_human_edit_is_used_without_feedback_loop(tmp_path):
     assert store.scan(datetime.now(UTC).timestamp()) == []
 
 
-def test_frontmatter_follows_projected_fields_and_context(tmp_path):
+def test_frontmatter_follows_projected_fields_and_context(database, tmp_path):
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, vault, tmp_path / "wiki", settle_seconds=0)
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_from_pages([Page("홍길동", "person", ("별명",))])
@@ -300,7 +310,7 @@ def test_frontmatter_follows_projected_fields_and_context(tmp_path):
         fabric,
         context,
         FakeLLM(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("2025-01-01 홍길동 call", "요약"),
     )
     compiler.run()
@@ -318,7 +328,7 @@ def test_frontmatter_follows_projected_fields_and_context(tmp_path):
 
 
 def test_edit_uses_shared_rules_dictionary_validation_and_durable_proposals(
-    tmp_path, caplog
+    database, tmp_path, caplog
 ):
     import json
 
@@ -328,7 +338,7 @@ def test_edit_uses_shared_rules_dictionary_validation_and_durable_proposals(
 
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, vault, tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda edit: None
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
@@ -384,7 +394,7 @@ def test_edit_uses_shared_rules_dictionary_validation_and_durable_proposals(
         fabric,
         context,
         llm,
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     edit = HumanEdit("pages/자료.md", "old", "new", "합성 변경", {}, {})
@@ -407,7 +417,9 @@ def test_edit_uses_shared_rules_dictionary_validation_and_durable_proposals(
     assert "비공개미등록" not in caplog.text
 
 
-def test_field_sentences_state_tag_area_and_no_stem_fallback(tmp_path, caplog):
+def test_field_sentences_state_tag_area_and_no_stem_fallback(
+    database, tmp_path, caplog
+):
     from weaver.wiki.compiler import _field_text
     from weaver.wiki.store import HumanEdit
 
@@ -428,7 +440,7 @@ def test_field_sentences_state_tag_area_and_no_stem_fallback(tmp_path, caplog):
         == "일정을 11/18 13:30–14:00으로 변경"
     )
     assert _field_text("status", None, "보류") == "상태를 보류로 변경"
-    store = WikiStore(tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda _: None
     context = ContextDictionary(tmp_path / "context", archive=None)
     context.add_entry("자료", "topic", ("자료별칭",))
@@ -446,7 +458,7 @@ def test_field_sentences_state_tag_area_and_no_stem_fallback(tmp_path, caplog):
         fabric,
         context,
         FakeLLM(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     compiler._edit(
@@ -472,15 +484,15 @@ def test_field_sentences_state_tag_area_and_no_stem_fallback(tmp_path, caplog):
     assert "절대태그아님" not in caplog.text
 
 
-def test_wiki_roles_sync_to_para_kinds(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
+def test_wiki_roles_sync_to_para_kinds(database, tmp_path):
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
     context = ContextDictionary(tmp_path / "context", archive=None)
     compiler = Compiler(
         store,
         FabricStore(tmp_path / "fabric.db"),
         context,
         FakeLLM(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     for role, _expected in (
@@ -519,7 +531,7 @@ def test_field_text_korean_direction_particle(status, expected):
     assert _field_text("status", None, status) == f"상태를 {expected} 변경"
 
 
-def test_wiki_prompt_is_specific_and_counterpart_is_a_tag(tmp_path):
+def test_wiki_prompt_is_specific_and_counterpart_is_a_tag(database, tmp_path):
     from weaver.wiki.compiler import EditChange
     from weaver.wiki.prompts import (
         HUMAN_EDIT_PROMPT,
@@ -534,7 +546,7 @@ def test_wiki_prompt_is_specific_and_counterpart_is_a_tag(tmp_path):
     for forbidden in ("contact_name", "기록 주인", "검토 답", "corrections", "#149"):
         assert forbidden not in HUMAN_EDIT_PROMPT
     assert "태그 정정에는 영역이 필요 없다" in HUMAN_EDIT_PROMPT
-    store = WikiStore(tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda _: None
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
@@ -558,7 +570,7 @@ def test_wiki_prompt_is_specific_and_counterpart_is_a_tag(tmp_path):
         fabric,
         context,
         Party(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     compiler._edit(HumanEdit("pages/자료.md", "old", "new", "합성 변경", {}, {}))
@@ -569,13 +581,13 @@ def test_wiki_prompt_is_specific_and_counterpart_is_a_tag(tmp_path):
 
 @pytest.mark.parametrize("failure", ["area", "schema", "json", "missing", "refusal"])
 def test_wiki_contract_failure_is_bounded_durable_and_acknowledged_without_threads(
-    tmp_path, caplog, failure
+    database, tmp_path, caplog, failure
 ):
     from weaver.llm.errors import InvalidJson, MissingOutput, Refusal, SchemaMismatch
     from weaver.wiki.compiler import MAX_EDIT_CONTRACT_FAILURES, EditChange
     from weaver.wiki.store import HumanEdit
 
-    store = WikiStore(tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "wiki", settle_seconds=0)
     acknowledged = []
     store.acknowledge = acknowledged.append
     fabric = FabricStore(tmp_path / "fabric.db")
@@ -611,7 +623,7 @@ def test_wiki_contract_failure_is_bounded_durable_and_acknowledged_without_threa
         fabric,
         context,
         llm,
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     for _ in range(MAX_EDIT_CONTRACT_FAILURES - 1):
@@ -623,7 +635,7 @@ def test_wiki_contract_failure_is_bounded_durable_and_acknowledged_without_threa
         fabric,
         context,
         llm,
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     restarted._edit(edit)
@@ -643,7 +655,7 @@ def test_human_edit_prompt_has_content_rules() -> None:
     assert CONTENT_RULES in HUMAN_EDIT_PROMPT
 
 
-def _tree_edit(tmp_path, default_sphere, existing_tags=None):
+def _tree_edit(database, tmp_path, default_sphere, existing_tags=None):
     import json
 
     from weaver.context.tree import expand
@@ -652,7 +664,7 @@ def _tree_edit(tmp_path, default_sphere, existing_tags=None):
 
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, vault, tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda edit: None
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
@@ -686,7 +698,7 @@ def _tree_edit(tmp_path, default_sphere, existing_tags=None):
         fabric,
         context,
         Llm(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
         default_sphere,
     )
@@ -714,23 +726,23 @@ def _tree_edit(tmp_path, default_sphere, existing_tags=None):
     return seen, human
 
 
-def test_tree_mode_uses_tree_prompt(tmp_path):
-    seen, _ = _tree_edit(tmp_path, "가족")
+def test_tree_mode_uses_tree_prompt(database, tmp_path):
+    seen, _ = _tree_edit(database, tmp_path, "가족")
     assert "새 경로를 만들지 않는다" in seen["system"]
     assert "영역(area) 정확히 하나" not in seen["system"]
 
 
-def test_edit_free_words_fall_back_to_default_sphere(tmp_path):
-    _, human = _tree_edit(tmp_path, "가족")
+def test_edit_free_words_fall_back_to_default_sphere(database, tmp_path):
+    _, human = _tree_edit(database, tmp_path, "가족")
     assert [t.tags for t in human] == [["가족/미분류"]]
 
 
-def test_edit_fallback_root_follows_existing_page_threads(tmp_path):
-    _, human = _tree_edit(tmp_path, "회사", existing_tags=["가족/집"])
+def test_edit_fallback_root_follows_existing_page_threads(database, tmp_path):
+    _, human = _tree_edit(database, tmp_path, "회사", existing_tags=["가족/집"])
     assert ["가족/미분류"] in [t.tags for t in human]
 
 
-def _proposal_edit(tmp_path, order):
+def _proposal_edit(database, tmp_path, order):
     from weaver.context.proposals import LocationProposals
     from weaver.context.tree import expand
     from weaver.schema import TagCorrection
@@ -739,7 +751,7 @@ def _proposal_edit(tmp_path, order):
 
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, vault, tmp_path / "wiki", settle_seconds=0)
     store.acknowledge = lambda edit: None
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
@@ -763,7 +775,7 @@ def _proposal_edit(tmp_path, order):
         fabric,
         context,
         Llm(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     proposals = LocationProposals(tmp_path / "proposals")
@@ -780,8 +792,8 @@ def _proposal_edit(tmp_path, order):
 
 
 @pytest.mark.parametrize("order", ["business", "correction"])
-def test_human_edit_proposes_only_for_the_business_change(tmp_path, order):
-    compiler, fabric, proposals, edit = _proposal_edit(tmp_path, order)
+def test_human_edit_proposes_only_for_the_business_change(database, tmp_path, order):
+    compiler, fabric, proposals, edit = _proposal_edit(database, tmp_path, order)
     compiler._edit(edit)
     (item,) = proposals.pending()
     human = [t for t in fabric.entries(ThreadQuery()) if t.actor == "human"]
@@ -794,8 +806,10 @@ def test_human_edit_proposes_only_for_the_business_change(tmp_path, order):
     assert item.reason == "unknown_path"
 
 
-def test_human_edit_proposal_follows_append_and_retries_once(tmp_path, monkeypatch):
-    compiler, fabric, proposals, edit = _proposal_edit(tmp_path, "business")
+def test_human_edit_proposal_follows_append_and_retries_once(
+    database, tmp_path, monkeypatch
+):
+    compiler, fabric, proposals, edit = _proposal_edit(database, tmp_path, "business")
     original = fabric.append
 
     def broken(drafts):

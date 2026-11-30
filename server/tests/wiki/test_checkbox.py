@@ -18,21 +18,20 @@ PATH = "Digest/2026/11/2026-11-20.md"
 ZONE = ZoneInfo("Asia/Seoul")
 
 
-def build(tmp_path, settle=0.0):
+def build(database, tmp_path, settle=0.0):
     fabric = FabricStore(tmp_path / "fabric.db")
     wiki = WikiStore(
+        database,
         tmp_path / "vault",
         tmp_path / "wiki-state",
         settle_seconds=settle,
         clock=time.time,
     )
     builder = DigestBuilder(
-        wiki, tmp_path / "digest.db", ZONE, lambda s: f"Events/{s}", lambda e: None
+        wiki, database, ZONE, lambda s: f"Events/{s}", lambda e: None
     )
     alerts = []
-    watcher = CheckboxWatcher(
-        wiki, fabric, tmp_path / "checkbox.db", ZONE, alerts.append
-    )
+    watcher = CheckboxWatcher(wiki, fabric, database, ZONE, alerts.append)
     fabric.append(
         [
             request(
@@ -53,8 +52,8 @@ def checks(fabric):
     return [t for t in rows(fabric) if t.thread_id.startswith("wiki-check:")]
 
 
-def test_tick_in_digest_records_resolve_once(tmp_path):
-    fabric, wiki, builder, watcher, alerts = build(tmp_path)
+def test_tick_in_digest_records_resolve_once(database, tmp_path):
+    fabric, wiki, builder, watcher, alerts = build(database, tmp_path)
     file = wiki.root / PATH
     file.write_text(
         re.sub(r"- \[ \] (.*?) (\^w-)", r"- [x] \1 ✅ 2026-11-21 \2", file.read_text())
@@ -74,8 +73,10 @@ def test_tick_in_digest_records_resolve_once(tmp_path):
     assert re.search(r"- \[x\] 회의실 예약 확정 ✅ 2026-11-21 \^w-", file.read_text())
 
 
-def test_conflict_copy_tick_counts_once_and_app_undo_is_not_reapplied(tmp_path):
-    fabric, wiki, _, watcher, _ = build(tmp_path)
+def test_conflict_copy_tick_counts_once_and_app_undo_is_not_reapplied(
+    database, tmp_path
+):
+    fabric, wiki, _, watcher, _ = build(database, tmp_path)
     original = wiki.root / PATH
     copy = original.with_name("2026-11-20.sync-conflict-20261121-ABCDEF.md")
     copy.write_text(original.read_text().replace("- [ ] 회의실", "- [x] 회의실"))
@@ -100,8 +101,8 @@ def test_conflict_copy_tick_counts_once_and_app_undo_is_not_reapplied(tmp_path):
     assert copy.exists() and "- [x] 회의실" in copy.read_text()
 
 
-def test_checkbox_only_change_no_alert(tmp_path):
-    fabric, wiki, _, watcher, alerts = build(tmp_path)
+def test_checkbox_only_change_no_alert(database, tmp_path):
+    fabric, wiki, _, watcher, alerts = build(database, tmp_path)
     file = wiki.root / PATH
     file.write_text(file.read_text().replace("- [ ]", "- [x]"))
     wiki.restore_readonly(on_change=watcher.on_change)
@@ -109,8 +110,8 @@ def test_checkbox_only_change_no_alert(tmp_path):
     assert "- [ ] 회의실" in file.read_text()
 
 
-def test_other_edit_alerts_once_then_restores_after_settle(tmp_path):
-    fabric, wiki, _, watcher, alerts = build(tmp_path, settle=1800)
+def test_other_edit_alerts_once_then_restores_after_settle(database, tmp_path):
+    fabric, wiki, _, watcher, alerts = build(database, tmp_path, settle=1800)
     file = wiki.root / PATH
     baseline = file.read_text()
     edited = baseline.replace("요약", "고친 요약")
@@ -131,8 +132,8 @@ def test_other_edit_alerts_once_then_restores_after_settle(tmp_path):
     assert len(alerts) == 2
 
 
-def test_block_for_unknown_or_resolved_request_ignored(tmp_path):
-    fabric, wiki, _, watcher, _ = build(tmp_path)
+def test_block_for_unknown_or_resolved_request_ignored(database, tmp_path):
+    fabric, wiki, _, watcher, _ = build(database, tmp_path)
     file = wiki.root / PATH
     file.write_text(
         file.read_text()
@@ -185,16 +186,18 @@ def _undo(fabric):
     )
 
 
-def test_app_complete_render_undo_is_not_a_human_tick(tmp_path):
-    fabric, wiki, builder, watcher, _ = build(tmp_path)
+def test_app_complete_render_undo_is_not_a_human_tick(database, tmp_path):
+    fabric, wiki, builder, watcher, _ = build(database, tmp_path)
     _complete_and_render(fabric, builder, wiki)
     _undo(fabric)
     watcher.collect(rows(fabric))
     assert checks(fabric) == []
 
 
-def test_conflict_copy_taken_while_done_does_not_recomplete_after_undo(tmp_path):
-    fabric, wiki, builder, watcher, _ = build(tmp_path)
+def test_conflict_copy_taken_while_done_does_not_recomplete_after_undo(
+    database, tmp_path
+):
+    fabric, wiki, builder, watcher, _ = build(database, tmp_path)
     _complete_and_render(fabric, builder, wiki)
     file = wiki.root / PATH
     copy = file.with_name("2026-11-20.sync-conflict-20261121-ABCDEF.md")
@@ -207,8 +210,8 @@ def test_conflict_copy_taken_while_done_does_not_recomplete_after_undo(tmp_path)
     assert checks(fabric) == []
 
 
-def test_alert_failure_defers_restore_and_retries_deterministically(tmp_path):
-    fabric, wiki, _, watcher, _ = build(tmp_path)
+def test_alert_failure_defers_restore_and_retries_deterministically(database, tmp_path):
+    fabric, wiki, _, watcher, _ = build(database, tmp_path)
     bodies = []
 
     def flaky(alert):
@@ -229,8 +232,8 @@ def test_alert_failure_defers_restore_and_retries_deterministically(tmp_path):
     assert len(bodies) == 2 and bodies[0] == bodies[1]
 
 
-def test_fresh_tick_after_app_undo_and_rerender_is_recorded(tmp_path):
-    fabric, wiki, builder, watcher, _ = build(tmp_path)
+def test_fresh_tick_after_app_undo_and_rerender_is_recorded(database, tmp_path):
+    fabric, wiki, builder, watcher, _ = build(database, tmp_path)
     _complete_and_render(fabric, builder, wiki)
     watcher.collect(rows(fabric))  # next job start sees the rendered [x]
     _undo(fabric)
@@ -289,8 +292,10 @@ def tick(file, date="2026-11-21"):
     )
 
 
-def test_obsidian_tick_app_undo_then_fresh_tick_records_new_completion(tmp_path):
-    fabric, wiki, builder, watcher, _ = build(tmp_path)
+def test_obsidian_tick_app_undo_then_fresh_tick_records_new_completion(
+    database, tmp_path
+):
+    fabric, wiki, builder, watcher, _ = build(database, tmp_path)
     file = wiki.root / PATH
     original = file.read_text()
     tick(file)
@@ -325,8 +330,8 @@ def test_obsidian_tick_app_undo_then_fresh_tick_records_new_completion(tmp_path)
     assert both[1].resolves == "req" and both[1].source_id != both[0].source_id
 
 
-def test_stale_conflict_copy_cannot_record_again_after_undo(tmp_path):
-    fabric, wiki, builder, watcher, _ = build(tmp_path)
+def test_stale_conflict_copy_cannot_record_again_after_undo(database, tmp_path):
+    fabric, wiki, builder, watcher, _ = build(database, tmp_path)
     original = wiki.root / PATH
     copy = original.with_name("2026-11-20.sync-conflict-20261121-ABCDEF.md")
     copy.write_text(original.read_text().replace("- [ ] 회의실", "- [x] 회의실"))
@@ -381,8 +386,8 @@ def test_wiki_job_survives_checkbox_failure(tmp_path):
     assert calls == ["restore"]
 
 
-def test_editor_timestamps_do_not_restore_or_alert(tmp_path):
-    _, wiki, _, watcher, alerts = build(tmp_path)
+def test_editor_timestamps_do_not_restore_or_alert(database, tmp_path):
+    _, wiki, _, watcher, alerts = build(database, tmp_path)
     file = wiki.root / PATH
     edited = "---\nupdated: 2026-11-29\ncreated: 2026-11-20\n---\n" + file.read_text()
     file.write_text(edited)
@@ -391,8 +396,8 @@ def test_editor_timestamps_do_not_restore_or_alert(tmp_path):
     assert alerts == []
 
 
-def test_server_written_page_is_not_treated_as_an_edit(tmp_path):
-    _, wiki, _, watcher, alerts = build(tmp_path)
+def test_server_written_page_is_not_treated_as_an_edit(database, tmp_path):
+    _, wiki, _, watcher, alerts = build(database, tmp_path)
     file = wiki.root / PATH
     original = file.read_bytes()
     wiki.restore_readonly(on_change=watcher.on_change)
@@ -400,8 +405,8 @@ def test_server_written_page_is_not_treated_as_an_edit(tmp_path):
     assert alerts == []
 
 
-def test_editor_metadata_does_not_hide_a_real_edit(tmp_path):
-    _, wiki, _, watcher, alerts = build(tmp_path)
+def test_editor_metadata_does_not_hide_a_real_edit(database, tmp_path):
+    _, wiki, _, watcher, alerts = build(database, tmp_path)
     file = wiki.root / PATH
     baseline = file.read_text()
     edited = "---\nupdated: 2026-11-29\n---\n" + baseline.replace("요약", "고친 요약")
@@ -411,8 +416,8 @@ def test_editor_metadata_does_not_hide_a_real_edit(tmp_path):
     assert len(alerts) == 1
 
 
-def test_non_editor_frontmatter_change_is_restored_and_alerted(tmp_path):
-    _, wiki, _, watcher, alerts = build(tmp_path)
+def test_non_editor_frontmatter_change_is_restored_and_alerted(database, tmp_path):
+    _, wiki, _, watcher, alerts = build(database, tmp_path)
     file = wiki.root / PATH
     _, body, digest = wiki.read(PATH)
     wiki.write(PATH, {"status": "original"}, body, digest, readonly=True)
@@ -427,8 +432,10 @@ def test_non_editor_frontmatter_change_is_restored_and_alerted(tmp_path):
     assert len(alerts) == 1
 
 
-def test_editor_metadata_does_not_turn_a_checkbox_tick_into_an_alert(tmp_path):
-    _, wiki, _, watcher, alerts = build(tmp_path)
+def test_editor_metadata_does_not_turn_a_checkbox_tick_into_an_alert(
+    database, tmp_path
+):
+    _, wiki, _, watcher, alerts = build(database, tmp_path)
     file = wiki.root / PATH
     baseline = file.read_text()
     file.write_text(
@@ -439,8 +446,8 @@ def test_editor_metadata_does_not_turn_a_checkbox_tick_into_an_alert(tmp_path):
     assert alerts == []
 
 
-def test_linter_whitespace_does_not_restore_or_alert(tmp_path):
-    _, wiki, _, watcher, alerts = build(tmp_path)
+def test_linter_whitespace_does_not_restore_or_alert(database, tmp_path):
+    _, wiki, _, watcher, alerts = build(database, tmp_path)
     file = wiki.root / PATH
     edited = file.read_text().replace("\n", "  \n\n")
     file.write_text(edited)
@@ -453,7 +460,7 @@ def test_real_edits_update_the_unseen_alert_and_restore_the_page(database, tmp_p
     from weaver.alert.history import AlertHistory
     from weaver.runtime.assemble import staged_alert_publisher
 
-    _, wiki, _, watcher, _ = build(tmp_path)
+    _, wiki, _, watcher, _ = build(database, tmp_path)
 
     class Delivery:
         def __init__(self):

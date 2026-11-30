@@ -36,13 +36,13 @@ def wiki_observation(database, config, fabric):
                 },
             )
 
-    store = WikiStore(config.vault_root, config.state_root, settle_seconds=0)
+    store = WikiStore(database, config.vault_root, config.state_root, settle_seconds=0)
     compiler = Compiler(
         store,
         fabric,
         ContextDictionary(config.state_root, archive=ArchiveIndex(database)),
         Fake(),
-        config.state_root / "compiler.sqlite3",
+        database,
         lambda _: Summary("합성 요약", "합성 본문"),
     )
     store.acknowledge = lambda edit: None

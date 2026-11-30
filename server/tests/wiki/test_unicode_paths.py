@@ -2,11 +2,11 @@
 
 import json
 import os
-import sqlite3
 import unicodedata
 from pathlib import Path
 
 import pytest
+from server.tests.wiki.sql import rows, run
 
 from weaver.wiki.store import WikiStore
 
@@ -14,9 +14,11 @@ NFC = "한글/계정잠금.md"
 NFD = unicodedata.normalize("NFD", NFC)
 
 
-def test_nfd_file_write_and_real_human_edit(tmp_path: Path) -> None:
+def test_nfd_file_write_and_real_human_edit(database, tmp_path: Path) -> None:
     now = [10000.0]
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", clock=lambda: now[0])
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", clock=lambda: now[0]
+    )
     disk = store.root / NFD
     disk.parent.mkdir()
     disk.write_text("original")
@@ -28,8 +30,7 @@ def test_nfd_file_write_and_real_human_edit(tmp_path: Path) -> None:
     assert store.scan(now[0]) == []
     now[0] += 1801
     assert store.scan(now[0]) == []
-    with sqlite3.connect(store.db_path) as db:
-        assert db.execute("SELECT path FROM pages").fetchall() == [(NFC,)]
+    assert rows(database, "SELECT path FROM wiki_page") == [(NFC,)]
     assert len(list(store.root.rglob("*.md"))) == 1
     assert store._git("ls-tree", "-rz", "--name-only", "HEAD") == NFC + "\0"
 
@@ -45,73 +46,72 @@ def test_nfd_file_write_and_real_human_edit(tmp_path: Path) -> None:
     assert store.scan(now[0] + 1801) == []
 
 
-def test_nfd_write_uses_nfc_keys(tmp_path: Path) -> None:
-    store = WikiStore(tmp_path / "vault", tmp_path / "state")
+def test_nfd_write_uses_nfc_keys(database, tmp_path: Path) -> None:
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "state")
     digest = store.write(NFD, {}, "compiled", None)
     assert store.is_tracked_version(NFC, digest)
-    with sqlite3.connect(store.db_path) as db:
-        assert db.execute("SELECT path FROM pages").fetchall() == [(NFC,)]
+    assert rows(database, "SELECT path FROM wiki_page") == [(NFC,)]
 
 
-def test_head_equal_repairs_baseline_without_commit(tmp_path: Path) -> None:
-    store = WikiStore(tmp_path / "vault", tmp_path / "state")
+def test_head_equal_repairs_baseline_without_commit(database, tmp_path: Path) -> None:
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "state")
     store.write("page.md", {}, "compiled\n\n", None)
     target = store.root / "page.md"
     data = target.read_bytes()
     head = store._git("rev-parse", "HEAD")
-    with sqlite3.connect(store.db_path) as db:
-        db.execute("UPDATE pages SET content=?", (b"stale baseline",))
+    run(database, "UPDATE wiki_page SET content=%s", (b"stale baseline",))
     os.utime(target, (10000, 10000))
     assert store.scan(10000) == []
     assert store.scan(11801) == []
     assert store._git("rev-parse", "HEAD") == head
-    with sqlite3.connect(store.db_path) as db:
-        assert db.execute(
-            "SELECT content, rev, mtime, candidate, since FROM pages"
-        ).fetchone() == (data, head, 10000, None, None)
-        assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
+    assert rows(
+        database, "SELECT content, rev, mtime, candidate, since FROM wiki_page"
+    ) == [(data, head, 10000, None, None)]
+    assert rows(database, "SELECT count(*) FROM wiki_pending_edit") == [(0,)]
 
 
 @pytest.mark.parametrize("canonical_exists", [False, True])
-def test_migrate_paths_idempotently(tmp_path: Path, canonical_exists: bool) -> None:
+def test_migrate_paths_idempotently(
+    database, tmp_path: Path, canonical_exists: bool
+) -> None:
     vault, state = tmp_path / "vault", tmp_path / "state"
-    store = WikiStore(vault, state)
+    store = WikiStore(database, vault, state)
     store.write(NFC, {}, "compiled", None)
-    with sqlite3.connect(store.db_path) as db:
-        original = db.execute("SELECT * FROM pages").fetchone()
-        db.execute(
-            "INSERT INTO pages VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (NFD, b"old", "legacy", 0, "candidate", 1, 2),
-        )
-        if not canonical_exists:
-            db.execute("DELETE FROM pages WHERE path=?", (NFC,))
-        db.execute(
-            "INSERT INTO pending VALUES (?, ?)", ("pending", json.dumps({"path": NFD}))
-        )
+    columns = "path, content, rev, readonly, candidate, since, mtime"
+    [original] = rows(database, f"SELECT {columns} FROM wiki_page")
+    run(
+        database,
+        f"INSERT INTO wiki_page ({columns}) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (NFD, b"old", "legacy", False, "candidate", 1, 2),
+    )
+    if not canonical_exists:
+        run(database, "DELETE FROM wiki_page WHERE path=%s", (NFC,))
+    run(
+        database,
+        "INSERT INTO wiki_pending_edit (rev, payload) VALUES (%s, %s)",
+        ("pending", json.dumps({"path": NFD})),
+    )
     for _ in range(2):
-        store = WikiStore(vault, state)
-        with sqlite3.connect(store.db_path) as db:
-            rows = db.execute("SELECT * FROM pages").fetchall()
-            assert len(rows) == 1
-            assert rows[0][0] == NFC
-            assert rows[0][1:] == (
-                original[1:]
-                if canonical_exists
-                else (b"old", "legacy", 0, "candidate", 1, 2)
-            )
-            assert (
-                json.loads(db.execute("SELECT payload FROM pending").fetchone()[0])[
-                    "path"
-                ]
-                == NFC
-            )
+        store = WikiStore(database, vault, state)
+        pages = rows(database, f"SELECT {columns} FROM wiki_page")
+        assert len(pages) == 1
+        assert pages[0][0] == NFC
+        assert pages[0][1:] == (
+            original[1:]
+            if canonical_exists
+            else (b"old", "legacy", False, "candidate", 1, 2)
+        )
+        [(payload,)] = rows(database, "SELECT payload FROM wiki_pending_edit")
+        assert json.loads(payload)["path"] == NFC
 
 
-def test_existing_decomposed_wiki_root_and_symlink_guard(tmp_path: Path) -> None:
+def test_existing_decomposed_wiki_root_and_symlink_guard(
+    database, tmp_path: Path
+) -> None:
     vault = tmp_path / "vault"
     root = vault / unicodedata.normalize("NFD", "위키")
     root.mkdir(parents=True)
-    store = WikiStore(vault, tmp_path / "state", wiki_root="위키")
+    store = WikiStore(database, vault, tmp_path / "state", wiki_root="위키")
     assert store.root.samefile(root)
     assert len(list(vault.iterdir())) == 1
     outside = tmp_path / "outside"
@@ -122,9 +122,11 @@ def test_existing_decomposed_wiki_root_and_symlink_guard(tmp_path: Path) -> None
     assert list(outside.iterdir()) == []
 
 
-def test_nfd_path_and_text_without_real_edit_produces_no_thread(tmp_path: Path) -> None:
+def test_nfd_path_and_text_without_real_edit_produces_no_thread(
+    database, tmp_path: Path
+) -> None:
     """11/12 regression: decomposition alone must never publish a human edit."""
-    store = WikiStore(tmp_path / "vault", tmp_path / "state")
+    store = WikiStore(database, tmp_path / "vault", tmp_path / "state")
     store.write(NFC, {}, "한글 본문", None)
     original = store.root / NFC
     data = original.read_text()
@@ -136,5 +138,4 @@ def test_nfd_path_and_text_without_real_edit_produces_no_thread(tmp_path: Path) 
     os.utime(decomposed, (10000, 10000))
     assert store.scan(10000) == []
     assert store.scan(11801) == []
-    with sqlite3.connect(store.db_path) as db:
-        assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
+    assert rows(database, "SELECT count(*) FROM wiki_pending_edit") == [(0,)]

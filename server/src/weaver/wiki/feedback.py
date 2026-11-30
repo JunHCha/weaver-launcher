@@ -3,23 +3,20 @@
 A factual correction becomes human Threads through the same extraction a Wiki
 edit uses. A structure instruction becomes a directive that the next document
 compile receives. Undo retracts the created Threads and switches the directive
-off. State lives in its own SQLite file; the LLM only classifies.
+off. State lives in PostgreSQL (``wiki_feedback_*``); the LLM only classifies.
 """
 
 import hashlib
 import json
 import logging
-import os
-import sqlite3
-from collections.abc import Iterator
-from contextlib import closing, contextmanager, suppress
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
 
 from weaver.context.proposals import ProposalDraft
+from weaver.db.store import Store, storable
 from weaver.fabric import ThreadQuery
 from weaver.fabric.store import Fabric
 from weaver.llm.errors import (
@@ -82,62 +79,26 @@ _COLUMNS = (
 )
 
 
-class FeedbackStore:
-    """SQLite store of feedback items, their stored plans and active directives."""
+class FeedbackStore(Store):
+    """Feedback items, their stored plans and active directives."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS feedback ("
-                "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "feedback_id TEXT NOT NULL UNIQUE, "
-                "client_key TEXT NOT NULL UNIQUE, "
-                "document_id TEXT NOT NULL, page_key TEXT NOT NULL, "
-                "bullet_id TEXT, text TEXT NOT NULL, chips TEXT NOT NULL, "
-                "status TEXT NOT NULL, classification TEXT, result TEXT, "
-                "thread_ids TEXT NOT NULL, directive TEXT, "
-                "directive_active INTEGER NOT NULL DEFAULT 0, "
-                "plan TEXT, attempts INTEGER NOT NULL DEFAULT 0, "
-                "retract_pending INTEGER NOT NULL DEFAULT 0, undone_at TEXT, "
-                "undone_key TEXT, "
-                "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-            )
-            db.execute("CREATE TABLE IF NOT EXISTS changed (page_key TEXT PRIMARY KEY)")
-
-    def _secure(self) -> None:
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        for suffix in ("-wal", "-shm", "-journal"):
-            with suppress(FileNotFoundError):
-                os.chmod(f"{self.path}{suffix}", 0o600)
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        self._secure()
-        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
-            yield db
-        self._secure()
+    lock_name = "wiki-feedback"
 
     @staticmethod
-    def _item(row: tuple[Any, ...]) -> FeedbackItem:
+    def _item(row: Mapping[str, Any]) -> FeedbackItem:
         return FeedbackItem.model_validate(
             {
-                "feedback_id": row[0],
-                "document_id": row[1],
-                "bullet_id": row[2],
-                "text": row[3],
-                "chips": json.loads(row[4]),
-                "status": row[5],
-                "classification": row[6],
-                "result": row[7],
-                "thread_ids": json.loads(row[8]),
-                "created_at": row[9],
-                "updated_at": row[10],
+                "feedback_id": row["feedback_id"],
+                "document_id": row["document_id"],
+                "bullet_id": row["bullet_id"],
+                "text": row["text"],
+                "chips": json.loads(row["chips"]),
+                "status": row["status"],
+                "classification": row["classification"],
+                "result": row["result"],
+                "thread_ids": json.loads(row["thread_ids"]),
+                "created_at": _stamp(row["created_at"]),
+                "updated_at": _stamp(row["updated_at"]),
             }
         )
 
@@ -155,23 +116,23 @@ class FeedbackStore:
         now: datetime,
     ) -> FeedbackItem:
         """Store a note; the same ``client_key`` always returns the same item."""
-        stamp = _stamp(now)
-        with self._connect() as db:
-            db.execute(
-                "INSERT OR IGNORE INTO feedback (feedback_id, client_key, "
-                "document_id, page_key, bullet_id, text, chips, status, "
-                "thread_ids, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '[]', ?, ?)",
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO wiki_feedback_item (feedback_id, client_key,"
+                " document_id, page_key, bullet_id, text, chips, status,"
+                " thread_ids, created_at, updated_at)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending', '[]', %s, %s)"
+                " ON CONFLICT DO NOTHING",
                 (
                     feedback_id(client_key),
-                    client_key,
-                    document_id,
-                    page_key,
-                    bullet_id,
-                    text,
+                    storable(client_key),
+                    storable(document_id),
+                    storable(page_key),
+                    storable(bullet_id),
+                    storable(text),
                     json.dumps(list(dict.fromkeys(chips)), ensure_ascii=False),
-                    stamp,
-                    stamp,
+                    now,
+                    now,
                 ),
             )
         item = self.get(feedback_id(client_key))
@@ -190,68 +151,72 @@ class FeedbackStore:
     ) -> None:
         """Finish a pending item. An item undone meanwhile keeps its status but
         its new Threads are still queued for retraction."""
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT page_key, status FROM feedback WHERE feedback_id=?", (fid,)
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT page_key, status FROM wiki_feedback_item WHERE feedback_id=%s",
+                (fid,),
             ).fetchone()
             if row is None:
                 raise FeedbackNotFound(fid)
-            page_key, status = row
+            page_key, status = row["page_key"], row["status"]
             live = status == "pending"
-            db.execute(
-                "UPDATE feedback SET classification=?, result=?, thread_ids=?, "
-                "directive=?, directive_active=?, status=?, retract_pending=?, "
-                "updated_at=? WHERE feedback_id=?",
+            conn.execute(
+                "UPDATE wiki_feedback_item SET classification=%s, result=%s,"
+                " thread_ids=%s, directive=%s, directive_active=%s, status=%s,"
+                " retract_pending=%s, updated_at=%s WHERE feedback_id=%s",
                 (
                     classification,
                     result,
                     json.dumps(thread_ids),
-                    directive,
-                    int(live and directive is not None),
+                    storable(directive),
+                    live and directive is not None,
                     "applied" if live else status,
-                    int(status == "undone" and bool(thread_ids)),
-                    _stamp(now),
+                    status == "undone" and bool(thread_ids),
+                    now,
                     fid,
                 ),
             )
             if live and directive is not None:
-                db.execute("INSERT OR IGNORE INTO changed VALUES (?)", (page_key,))
+                conn.execute(
+                    "INSERT INTO wiki_feedback_changed (page_key) VALUES (%s)"
+                    " ON CONFLICT DO NOTHING",
+                    (page_key,),
+                )
 
     def fail(self, fid: str, *, result: str, now: datetime) -> None:
-        with self._connect() as db:
-            db.execute(
-                "UPDATE feedback SET status='failed', result=?, updated_at=? "
-                "WHERE feedback_id=? AND status='pending'",
-                (result, _stamp(now), fid),
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE wiki_feedback_item SET status='failed', result=%s,"
+                " updated_at=%s WHERE feedback_id=%s AND status='pending'",
+                (result, now, fid),
             )
 
     def fail_appended(
         self, fid: str, *, result: str, thread_ids: list[str], now: datetime
     ) -> None:
         """Fail an item whose Threads were already appended; queue their retraction."""
-        with self._connect() as db:
-            db.execute(
-                "UPDATE feedback SET status=CASE WHEN status='pending' "
-                "THEN 'failed' ELSE status END, result=?, thread_ids=?, "
-                "undone_at=COALESCE(undone_at, ?), retract_pending=1, updated_at=? "
-                "WHERE feedback_id=?",
-                (result, json.dumps(thread_ids), _stamp(now), _stamp(now), fid),
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE wiki_feedback_item SET status=CASE WHEN status='pending'"
+                " THEN 'failed' ELSE status END, result=%s, thread_ids=%s,"
+                " undone_at=COALESCE(undone_at, %s), retract_pending=true,"
+                " updated_at=%s WHERE feedback_id=%s",
+                (result, json.dumps(thread_ids), now, now, fid),
             )
 
     def record_attempt(self, fid: str) -> int:
-        with self._connect() as db:
-            db.execute(
-                "UPDATE feedback SET attempts=attempts+1 WHERE feedback_id=?", (fid,)
-            )
-            row = db.execute(
-                "SELECT attempts FROM feedback WHERE feedback_id=?", (fid,)
+        with self._write() as conn:
+            row = conn.execute(
+                "UPDATE wiki_feedback_item SET attempts=attempts+1"
+                " WHERE feedback_id=%s RETURNING attempts",
+                (fid,),
             ).fetchone()
-        return int(row[0]) if row else 0
+        return int(row["attempts"]) if row else 0
 
     def save_plan(self, fid: str, plan: dict[str, Any]) -> None:
-        with self._connect() as db:
-            db.execute(
-                "UPDATE feedback SET plan=? WHERE feedback_id=?",
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE wiki_feedback_item SET plan=%s WHERE feedback_id=%s",
                 (json.dumps(plan, ensure_ascii=False), fid),
             )
 
@@ -259,118 +224,137 @@ class FeedbackStore:
         """Mark undone, switch the directive off and queue Thread retractions.
 
         The same ``key`` repeating an undo it already made returns the item."""
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT status, page_key, thread_ids, directive_active, undone_key "
-                "FROM feedback WHERE feedback_id=?",
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT status, page_key, thread_ids, directive_active, undone_key"
+                " FROM wiki_feedback_item WHERE feedback_id=%s",
                 (fid,),
             ).fetchone()
             if row is None:
                 raise FeedbackNotFound(fid)
-            status, page_key, thread_ids, active, undone_key = row
+            status = row["status"]
             if status == "undone":
-                if key is not None and key == undone_key:
-                    item = self.get(fid)
-                    assert item is not None
-                    return item
-                raise FeedbackAlreadyUndone(fid)
-            db.execute(
-                "UPDATE feedback SET status='undone', directive_active=0, "
-                "retract_pending=?, undone_at=?, undone_key=?, updated_at=? "
-                "WHERE feedback_id=?",
-                (
-                    int(status == "applied" and json.loads(thread_ids) != []),
-                    _stamp(now),
-                    key,
-                    _stamp(now),
-                    fid,
-                ),
-            )
-            if active:
-                db.execute("INSERT OR IGNORE INTO changed VALUES (?)", (page_key,))
+                if key is None or key != row["undone_key"]:
+                    raise FeedbackAlreadyUndone(fid)
+            else:
+                conn.execute(
+                    "UPDATE wiki_feedback_item SET status='undone',"
+                    " directive_active=false, retract_pending=%s, undone_at=%s,"
+                    " undone_key=%s, updated_at=%s WHERE feedback_id=%s",
+                    (
+                        status == "applied" and json.loads(row["thread_ids"]) != [],
+                        now,
+                        storable(key),
+                        now,
+                        fid,
+                    ),
+                )
+                if row["directive_active"]:
+                    conn.execute(
+                        "INSERT INTO wiki_feedback_changed (page_key) VALUES (%s)"
+                        " ON CONFLICT DO NOTHING",
+                        (row["page_key"],),
+                    )
         item = self.get(fid)
         assert item is not None
         return item
 
     def retractions_done(self, fid: str) -> None:
-        with self._connect() as db:
-            db.execute(
-                "UPDATE feedback SET retract_pending=0 WHERE feedback_id=?", (fid,)
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE wiki_feedback_item SET retract_pending=false"
+                " WHERE feedback_id=%s",
+                (fid,),
             )
 
     def take_changed_pages(self) -> list[str]:
         """Pages whose directives changed; the caller marks them for recompile."""
-        with self._connect() as db:
-            return [r[0] for r in db.execute("SELECT page_key FROM changed")]
+        with self._read() as conn:
+            rows = conn.execute(
+                'SELECT page_key FROM wiki_feedback_changed ORDER BY page_key COLLATE "C"'
+            ).fetchall()
+        return [str(row["page_key"]) for row in rows]
 
     def release_changed_page(self, page_key: str) -> None:
-        with self._connect() as db:
-            db.execute("DELETE FROM changed WHERE page_key=?", (page_key,))
+        with self._write() as conn:
+            conn.execute(
+                "DELETE FROM wiki_feedback_changed WHERE page_key=%s", (page_key,)
+            )
 
     # -- reads --------------------------------------------------------------
 
     def get(self, fid: str) -> FeedbackItem | None:
-        with self._connect() as db:
-            row = db.execute(
-                f"SELECT {_COLUMNS} FROM feedback WHERE feedback_id=?", (fid,)
+        with self._read() as conn:
+            row = conn.execute(
+                f"SELECT {_COLUMNS} FROM wiki_feedback_item WHERE feedback_id=%s",
+                (fid,),
             ).fetchone()
         return None if row is None else self._item(row)
 
     def pending(self) -> list[FeedbackItem]:
-        with self._connect() as db:
-            rows = db.execute(
-                f"SELECT {_COLUMNS} FROM feedback WHERE status='pending' ORDER BY seq"
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {_COLUMNS} FROM wiki_feedback_item WHERE status='pending'"
+                " ORDER BY seq"
             ).fetchall()
         return [self._item(r) for r in rows]
 
     def for_document(self, document_id: str) -> list[FeedbackItem]:
-        with self._connect() as db:
-            rows = db.execute(
-                f"SELECT {_COLUMNS} FROM feedback WHERE document_id=? "
-                "ORDER BY seq DESC",
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {_COLUMNS} FROM wiki_feedback_item WHERE document_id=%s"
+                " ORDER BY seq DESC",
                 (document_id,),
             ).fetchall()
         return [self._item(r) for r in rows]
 
     def page_key(self, fid: str) -> str:
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT page_key FROM feedback WHERE feedback_id=?", (fid,)
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT page_key FROM wiki_feedback_item WHERE feedback_id=%s", (fid,)
             ).fetchone()
         if row is None:
             raise FeedbackNotFound(fid)
-        return str(row[0])
+        return str(row["page_key"])
 
     def bullet_id(self, fid: str) -> str | None:
         item = self.get(fid)
         return item.bullet_id if item else None
 
     def plan(self, fid: str) -> dict[str, Any] | None:
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT plan FROM feedback WHERE feedback_id=?", (fid,)
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT plan FROM wiki_feedback_item WHERE feedback_id=%s", (fid,)
             ).fetchone()
-        return json.loads(row[0]) if row and row[0] else None
+        return json.loads(row["plan"]) if row and row["plan"] else None
 
     def directives(self, page_key: str) -> list[str]:
         """Active structure directives for a page, oldest first, latest five."""
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT directive FROM feedback WHERE page_key=? AND status='applied' "
-                "AND directive_active=1 AND directive IS NOT NULL "
-                "AND classification IN ('structure', 'both') "
-                "ORDER BY seq DESC LIMIT ?",
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT directive FROM wiki_feedback_item WHERE page_key=%s"
+                " AND status='applied' AND directive_active"
+                " AND directive IS NOT NULL"
+                " AND classification IN ('structure', 'both')"
+                " ORDER BY seq DESC LIMIT %s",
                 (page_key, MAX_DIRECTIVES),
             ).fetchall()
-        return [r[0] for r in reversed(rows)]
+        return [str(r["directive"]) for r in reversed(rows)]
 
     def pending_retractions(self) -> list[tuple[str, list[str], datetime]]:
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT feedback_id, thread_ids, undone_at FROM feedback "
-                "WHERE retract_pending=1"
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT feedback_id, thread_ids, undone_at FROM wiki_feedback_item"
+                " WHERE retract_pending ORDER BY seq"
             ).fetchall()
-        return [(r[0], json.loads(r[1]), datetime.fromisoformat(r[2])) for r in rows]
+        return [
+            (
+                str(r["feedback_id"]),
+                json.loads(r["thread_ids"]),
+                r["undone_at"].astimezone(UTC),
+            )
+            for r in rows
+        ]
 
 
 def finish_retractions(store: FeedbackStore, fabric: Fabric) -> int:

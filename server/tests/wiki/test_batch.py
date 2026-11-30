@@ -1,11 +1,11 @@
 """Whole-corpus generation with fake models and isolated temporary vaults."""
 
 import json
-import sqlite3
 from datetime import UTC, datetime
 
 import pytest
 from server.tests.fake_responses import edit_response
+from server.tests.wiki.sql import rows
 
 from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore, ThreadQuery
@@ -90,8 +90,10 @@ class Llm:
         raise AssertionError("batch generation must use a single structured call")
 
 
-def setup(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def setup(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     fabric = FabricStore(tmp_path / "fabric.db")
     fabric.append([draft("one", ["네트워크", "TODO"]), draft("two", ["도구", "확인"])])
     llm = Llm()
@@ -100,14 +102,16 @@ def setup(tmp_path):
         fabric,
         ContextDictionary(tmp_path / "context", archive=None),
         llm,
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("승인된 통화", "요약 전문과 제약 조건"),
     )
     return store, fabric, llm, compiler
 
 
-def test_whole_snapshot_once_summaries_and_index_without_generic_pages(tmp_path):
-    store, fabric, llm, compiler = setup(tmp_path)
+def test_whole_snapshot_once_summaries_and_index_without_generic_pages(
+    database, tmp_path
+):
+    store, fabric, llm, compiler = setup(database, tmp_path)
     original = fabric.entries(ThreadQuery())
     compiler.run()
     assert len(llm.calls) == 1 and llm.calls[0][0] == "wiki.compile_batch"
@@ -131,8 +135,10 @@ def test_whole_snapshot_once_summaries_and_index_without_generic_pages(tmp_path)
 @pytest.mark.parametrize(
     "problem", ["link", "anchor", "evidence", "missing", "title", "generic"]
 )
-def test_invalid_batch_never_publishes_pages_or_advances_bookmark(tmp_path, problem):
-    store, _, llm, compiler = setup(tmp_path)
+def test_invalid_batch_never_publishes_pages_or_advances_bookmark(
+    database, tmp_path, problem
+):
+    store, _, llm, compiler = setup(database, tmp_path)
 
     def change(data):
         if problem == "link":
@@ -156,8 +162,10 @@ def test_invalid_batch_never_publishes_pages_or_advances_bookmark(tmp_path, prob
     assert compiler.bookmark() == 0
 
 
-def test_partial_write_resumes_same_batch_without_another_call(tmp_path, monkeypatch):
-    store, _, llm, compiler = setup(tmp_path)
+def test_partial_write_resumes_same_batch_without_another_call(
+    database, tmp_path, monkeypatch
+):
+    store, _, llm, compiler = setup(database, tmp_path)
     original_write = store.write
 
     def write(path, *args, **kwargs):
@@ -176,8 +184,8 @@ def test_partial_write_resumes_same_batch_without_another_call(tmp_path, monkeyp
     assert len(llm.calls) == 1 and compiler.bookmark() == 2
 
 
-def test_unsettled_human_edit_blocks_before_generation(tmp_path):
-    store, fabric, llm, compiler = setup(tmp_path)
+def test_unsettled_human_edit_blocks_before_generation(database, tmp_path):
+    store, fabric, llm, compiler = setup(database, tmp_path)
     compiler.run()
     page = store.root / "pages/네트워크 운영.md"
     page.write_text(page.read_text() + "사람 표현 유지\n")
@@ -188,8 +196,10 @@ def test_unsettled_human_edit_blocks_before_generation(tmp_path):
     assert "사람 표현 유지" in page.read_text()
 
 
-def test_human_typo_after_partial_write_invalidates_cached_batch(tmp_path, monkeypatch):
-    store, _, llm, compiler = setup(tmp_path)
+def test_human_typo_after_partial_write_invalidates_cached_batch(
+    database, tmp_path, monkeypatch
+):
+    store, _, llm, compiler = setup(database, tmp_path)
     original_write = store.write
 
     def write(path, *args, **kwargs):
@@ -213,12 +223,11 @@ def test_human_typo_after_partial_write_invalidates_cached_batch(tmp_path, monke
     compiler.run()
     assert len(llm.calls) == 2
     assert "사람 표현 유지" in page.read_text()
-    with sqlite3.connect(compiler.state_path) as db:
-        assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
+    assert rows(database, "SELECT count(*) FROM wiki_compiler_batch") == [(1,)]
 
 
-def test_invalid_batch_is_suppressed_until_snapshot_changes(tmp_path, caplog):
-    _, fabric, llm, compiler = setup(tmp_path)
+def test_invalid_batch_is_suppressed_until_snapshot_changes(database, tmp_path, caplog):
+    _, fabric, llm, compiler = setup(database, tmp_path)
     llm.transform = lambda data: (
         data | {"excluded_threads": [{"thread_id": "secret", "reason": "private"}]}
     )
@@ -233,8 +242,8 @@ def test_invalid_batch_is_suppressed_until_snapshot_changes(tmp_path, caplog):
     assert len(llm.calls) == 2
 
 
-def test_validation_reason_is_specific_and_redacted(tmp_path, caplog):
-    _, _, llm, compiler = setup(tmp_path)
+def test_validation_reason_is_specific_and_redacted(database, tmp_path, caplog):
+    _, _, llm, compiler = setup(database, tmp_path)
 
     def invalid(data):
         data["pages"][0]["body"] += "[[private secret]]"
@@ -243,18 +252,17 @@ def test_validation_reason_is_specific_and_redacted(tmp_path, caplog):
     llm.transform = invalid
     with pytest.raises(ValueError):
         compiler.run()
-    with sqlite3.connect(compiler.state_path) as db:
-        reason = db.execute("SELECT reason FROM batch_failures").fetchone()[0]
+    [(reason,)] = rows(database, "SELECT reason FROM wiki_compiler_batch_failure")
     assert "wiki batch contains an unknown link" in reason
     assert "private secret" not in reason + caplog.text
 
 
-def test_job_compiles_and_updates_digest_in_one_call(tmp_path):
+def test_job_compiles_and_updates_digest_in_one_call(database, tmp_path):
     from zoneinfo import ZoneInfo
 
     from weaver.runtime.wiki import WikiJob
 
-    store, fabric, llm, _ = setup(tmp_path)
+    store, fabric, llm, _ = setup(database, tmp_path)
     # Use a fresh Fabric with exactly one Thread for the call-count regression.
     fabric = FabricStore(tmp_path / "one-thread.db")
     fabric.append([draft("one", ["네트워크"])])
@@ -270,7 +278,7 @@ def test_job_compiles_and_updates_digest_in_one_call(tmp_path):
         fabric,
         ContextDictionary(tmp_path / "job-context", archive=None),
         llm,
-        tmp_path / "job-state",
+        database,
         ZoneInfo("UTC"),
         lambda _: Summary("승인된 통화", "요약"),
     )
@@ -279,7 +287,7 @@ def test_job_compiles_and_updates_digest_in_one_call(tmp_path):
     assert store.read("Digest/2026/11/2026-11-01.md")
 
 
-def make_job(tmp_path, store, fabric, llm):
+def make_job(database, tmp_path, store, fabric, llm):
     from zoneinfo import ZoneInfo
 
     from weaver.runtime.wiki import WikiJob
@@ -289,14 +297,14 @@ def make_job(tmp_path, store, fabric, llm):
         fabric,
         ContextDictionary(tmp_path / "job-context", archive=None),
         llm,
-        tmp_path / "job-state",
+        database,
         ZoneInfo("UTC"),
         lambda _: Summary("승인된 통화", "요약"),
     )
 
 
-def test_invalid_digest_sentence_does_not_discard_pages(tmp_path, caplog):
-    store, fabric, llm, _ = setup(tmp_path)
+def test_invalid_digest_sentence_does_not_discard_pages(database, tmp_path, caplog):
+    store, fabric, llm, _ = setup(database, tmp_path)
 
     def invalid(result):
         result["digests"][0]["sentences"].append(
@@ -305,7 +313,7 @@ def test_invalid_digest_sentence_does_not_discard_pages(tmp_path, caplog):
         return result
 
     llm.transform = invalid
-    make_job(tmp_path, store, fabric, llm).run()
+    make_job(database, tmp_path, store, fabric, llm).run()
     assert store.read("pages/네트워크 운영.md")
     body = store.read("Digest/2026/11/2026-11-01.md")[1]
     assert "요약" in body and "secret" not in body
@@ -313,14 +321,14 @@ def test_invalid_digest_sentence_does_not_discard_pages(tmp_path, caplog):
     assert "digest sentence rejected" in caplog.text
 
 
-def test_missing_digest_reappears_with_next_batch(tmp_path):
-    store, fabric, llm, _ = setup(tmp_path)
+def test_missing_digest_reappears_with_next_batch(database, tmp_path):
+    store, fabric, llm, _ = setup(database, tmp_path)
     path = "Digest/2026/11/2026-11-01.md"
     llm.transform = lambda result: (
         result
         | {"digests": [entry for entry in result["digests"] if entry["path"] != path]}
     )
-    job = make_job(tmp_path, store, fabric, llm)
+    job = make_job(database, tmp_path, store, fabric, llm)
     job.run()
     assert not (store.root / path).exists()
     job.run()
@@ -338,12 +346,12 @@ def test_missing_digest_reappears_with_next_batch(tmp_path):
     assert len(llm.calls) == 2
 
 
-def test_readonly_digest_edit_is_restored_without_blocking_pages(tmp_path):
+def test_readonly_digest_edit_is_restored_without_blocking_pages(database, tmp_path):
     import os
     import time
 
-    store, fabric, llm, _ = setup(tmp_path)
-    job = make_job(tmp_path, store, fabric, llm)
+    store, fabric, llm, _ = setup(database, tmp_path)
+    job = make_job(database, tmp_path, store, fabric, llm)
     job.run()
     path = "Digest/2026/11/2026-11-01.md"
     for target in store.root.rglob("*.md"):
@@ -366,10 +374,10 @@ def test_readonly_digest_edit_is_restored_without_blocking_pages(tmp_path):
 
 
 def test_batch_cache_reused_with_digest_after_interrupted_page_write(
-    tmp_path, monkeypatch
+    database, tmp_path, monkeypatch
 ):
-    store, fabric, llm, _ = setup(tmp_path)
-    job = make_job(tmp_path, store, fabric, llm)
+    store, fabric, llm, _ = setup(database, tmp_path)
+    job = make_job(database, tmp_path, store, fabric, llm)
     original = store.write
 
     def blocked(path, *args, **kwargs):
@@ -386,9 +394,11 @@ def test_batch_cache_reused_with_digest_after_interrupted_page_write(
     assert store.read("Digest/2026/11/2026-11-01.md")
 
 
-def test_batch_cache_survives_failure_after_digest_writes(tmp_path, monkeypatch):
-    store, fabric, llm, _ = setup(tmp_path)
-    job = make_job(tmp_path, store, fabric, llm)
+def test_batch_cache_survives_failure_after_digest_writes(
+    database, tmp_path, monkeypatch
+):
+    store, fabric, llm, _ = setup(database, tmp_path)
+    job = make_job(database, tmp_path, store, fabric, llm)
     original = job.compiler._sync_pages
 
     def blocked():
@@ -432,8 +442,8 @@ def execution(key, executes, at):
     )
 
 
-def test_executions_are_not_knowledge_and_trigger_no_new_batch(tmp_path):
-    _, fabric, llm, compiler = setup(tmp_path)
+def test_executions_are_not_knowledge_and_trigger_no_new_batch(database, tmp_path):
+    _, fabric, llm, compiler = setup(database, tmp_path)
     compiler.run()
     assert len(llm.calls) == 1 and compiler.bookmark() == 2
     fabric.append([execution("exe_1", "one", datetime(2026, 11, 2, tzinfo=UTC))])
@@ -443,8 +453,8 @@ def test_executions_are_not_knowledge_and_trigger_no_new_batch(tmp_path):
     assert all("exe_1" not in json.dumps(call[1]) for call in llm.calls)
 
 
-def test_managed_evidence_is_not_fed_back_to_next_batch(tmp_path):
-    store, fabric, llm, compiler = setup(tmp_path)
+def test_managed_evidence_is_not_fed_back_to_next_batch(database, tmp_path):
+    store, fabric, llm, compiler = setup(database, tmp_path)
     compiler.run()
     assert "\n## 근거\n" in store.read("pages/네트워크 운영.md")[1]
     fabric.append([draft("three", ["네트워크"])])
@@ -455,8 +465,8 @@ def test_managed_evidence_is_not_fed_back_to_next_batch(tmp_path):
     assert compiler.bookmark() == 3
 
 
-def test_echoed_trailing_evidence_section_is_dropped_not_fatal(tmp_path):
-    store, _, llm, compiler = setup(tmp_path)
+def test_echoed_trailing_evidence_section_is_dropped_not_fatal(database, tmp_path):
+    store, _, llm, compiler = setup(database, tmp_path)
 
     def echo(data):
         data["pages"][0]["body"] += "\n## 근거\n- [[summaries/옛 출처]]\n"
@@ -470,8 +480,8 @@ def test_echoed_trailing_evidence_section_is_dropped_not_fatal(tmp_path):
     assert compiler.bookmark() == 2
 
 
-def test_evidence_heading_inside_body_is_still_rejected(tmp_path):
-    store, _, llm, compiler = setup(tmp_path)
+def test_evidence_heading_inside_body_is_still_rejected(database, tmp_path):
+    store, _, llm, compiler = setup(database, tmp_path)
 
     def middle(data):
         body = data["pages"][0]["body"]
@@ -484,10 +494,12 @@ def test_evidence_heading_inside_body_is_still_rejected(tmp_path):
     assert compiler.bookmark() == 0
 
 
-def test_area_derived_from_tree_path(tmp_path):
+def test_area_derived_from_tree_path(database, tmp_path):
     from weaver.context.tree import expand
 
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     fabric = FabricStore(tmp_path / "fabric.db")
     fabric.append([draft("one", ["회사/infra/network/router"])])
     context = ContextDictionary(tmp_path / "context", archive=None)
@@ -507,17 +519,19 @@ def test_area_derived_from_tree_path(tmp_path):
         fabric,
         context,
         llm,
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("승인된 통화", "요약 전문과 제약 조건"),
     ).run()
     props, _, _ = store.read("pages/네트워크 운영.md")
     assert props["area"] == "회사/infra/network"
 
 
-def test_tree_subject_topic_is_a_promotion_grouping_key(tmp_path):
+def test_tree_subject_topic_is_a_promotion_grouping_key(database, tmp_path):
     from weaver.context.tree import expand
 
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
@@ -529,7 +543,7 @@ def test_tree_subject_topic_is_a_promotion_grouping_key(tmp_path):
         fabric,
         context,
         Llm(),
-        tmp_path / "compiler.db",
+        database,
         lambda _: Summary("요약", "본문"),
     )
     candidates = compiler._promotion_candidates(fabric.entries(ThreadQuery()), new)

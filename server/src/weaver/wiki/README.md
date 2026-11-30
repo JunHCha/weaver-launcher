@@ -188,8 +188,9 @@ as `변환 불가`; other pages remain reviewable. Preview lists keys moved into
 Rollback: stop the resident server; first save the current vault and state in a
 new external directory to retain changes made after migration. Restore the
 backup's `files/` tree into the Wiki folder. Move the current `state/wiki.git`
-and `state/wiki.sqlite3` aside, then copy the backup's `wiki.git` and
-`wiki.sqlite3` into those paths. Do not roll back Fabric or remove newer user
+aside and copy the backup's `wiki.git` into its place; restore the page tables
+from the backup's `postgres/*.copy` files (COPY text format, see its
+`README.txt`) after emptying them. Do not roll back Fabric or remove newer user
 files. Inspect the restored files and pending edits before restarting `run`.
 
 ## No-model measurement

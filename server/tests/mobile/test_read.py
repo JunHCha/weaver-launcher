@@ -380,7 +380,10 @@ def test_wiki_pages_list_detail_and_conditional_get(databases, tmp_path):
     headers = h.pair("read")
     assert h.client.get(f"{READ}/wiki/pages", headers=headers).json()["items"] == []
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     store.write(
         "pages/방화벽 교체.md",
@@ -425,7 +428,10 @@ def test_wiki_pending_human_edit_is_not_published_to_the_phone(databases, tmp_pa
     h = Harness(databases, tmp_path)
     headers = h.pair("read")
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     store.write("pages/메모.md", {"kind": "topic"}, "원문", None)
     page = h.client.get(f"{READ}/wiki/pages", headers=headers).json()["items"][0]

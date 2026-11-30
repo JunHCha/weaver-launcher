@@ -66,10 +66,12 @@ def test_pages_direction_dates_contacts_and_determinism(tmp_path):
     assert "홍길동" in pages["사람별 연락.md"] and "계획" not in pages["사람별 연락.md"]
 
 
-def test_readonly_restore(tmp_path):
+def test_readonly_restore(database, tmp_path):
     fabric = FabricStore(tmp_path / "fabric.db")
     context = ContextDictionary(tmp_path / "context", archive=None)
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     write_pages(fabric, context, store, now=datetime(2026, 11, 10, tzinfo=UTC))
     page = store.root / "열린 요청.md"
     baseline = page.read_bytes()

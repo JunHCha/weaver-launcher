@@ -352,10 +352,10 @@ def test_summary_polish_and_resummary_keep_source_lineage(tmp_path):
     assert len(checked.inputs) == 4
 
 
-def test_wiki_batch_and_retry_keep_thread_origins(tmp_path):
+def test_wiki_batch_and_retry_keep_thread_origins(database, tmp_path):
     from .wiki.test_batch import draft, setup
 
-    _, fabric, fake, compiler = setup(tmp_path)
+    _, fabric, fake, compiler = setup(database, tmp_path)
     source_id = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     resolver = Resolver()
     resolver.origins[source_id] = ("webex", "allowed-space")
@@ -393,6 +393,7 @@ def test_reextract_bootstrap_and_approval_keep_original_source(database, tmp_pat
         checked,
         outbox=ActionOutbox(database),
         spinner=SpinnerResults(database),
+        database=database,
     )
     assert report.valid
     assert [task for task, _ in checked.inputs] == [
@@ -407,6 +408,7 @@ def test_reextract_bootstrap_and_approval_keep_original_source(database, tmp_pat
         checked,
         outbox=ActionOutbox(database),
         spinner=SpinnerResults(database),
+        database=database,
     )
     assert any("PolicyBlocked" in (plan.error or "") for plan in denied.sources)
     assert len(checked.inputs) == 2
@@ -518,10 +520,12 @@ def test_backlog_cli_resumes_only_reviewed_known_sources(database, tmp_path):
     assert [sid for sid, _ in ledger.policy_backlog()] == ["unknown"]
 
 
-def test_unknown_wiki_page_provenance_is_denied_before_external_call(tmp_path):
+def test_unknown_wiki_page_provenance_is_denied_before_external_call(
+    database, tmp_path
+):
     from .wiki.test_batch import setup
 
-    store, _, fake, compiler = setup(tmp_path)
+    store, _, fake, compiler = setup(database, tmp_path)
     source_id = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     resolver = Resolver()
     resolver.origins[source_id] = ("webex", "allowed-space")
@@ -606,7 +610,7 @@ def test_wiki_maintenance_blocks_then_resumes_through_the_real_policy(
 ):
     from .wiki.test_batch import setup
 
-    _, _, fake, compiler = setup(tmp_path)
+    _, _, fake, compiler = setup(database, tmp_path)
     source_id = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     resolver = Resolver()
     resolver.origins[source_id] = ("webex", "private-space")
@@ -652,6 +656,7 @@ def test_loom_approval_blocks_then_resumes_through_the_real_policy(database, tmp
         checked,
         outbox=ActionOutbox(database),
         spinner=SpinnerResults(database),
+        database=database,
     )
     assert any("PolicyBlocked" in (plan.error or "") for plan in denied.sources)
     assert checked.inputs == []
@@ -664,6 +669,7 @@ def test_loom_approval_blocks_then_resumes_through_the_real_policy(database, tmp
         checked,
         outbox=ActionOutbox(database),
         spinner=SpinnerResults(database),
+        database=database,
     ).valid
     assert "loom.approve" in [task for task, _ in checked.inputs]
 
