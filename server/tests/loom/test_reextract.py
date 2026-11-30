@@ -16,12 +16,12 @@ from weaver.context import ContextDictionary
 from weaver.context.proposals import LocationProposals
 from weaver.context.tree import expand
 from weaver.fabric import FabricStore, ThreadQuery
+from weaver.instance_lock import InstanceLock
 from weaver.llm.ledger import Ledger, MemoryLedger
 from weaver.loom.reextract import Report, apply_report, render
 from weaver.loom.reextract import reextract as plan_reextract
 from weaver.loom.summary_review import Prepared
 from weaver.loom.summary_state import SummaryState
-from weaver.runtime import InstanceLock
 from weaver.schema import ReviewPackage, ThreadDraft, Verdict
 from weaver.spinner.pipeline import SpinnerResults
 

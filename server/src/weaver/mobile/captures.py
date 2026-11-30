@@ -16,8 +16,8 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from weaver.archive import ArchiveStore, PayloadMismatch
-from weaver.courier.atomic import fsync_directory
 from weaver.courier.ports import CaptureConflict
+from weaver.fsio import fsync_directory
 from weaver.schema import Manifest, Receipt
 from weaver.schema.models import ULID
 

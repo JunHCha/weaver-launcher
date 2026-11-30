@@ -18,8 +18,9 @@ from typer.testing import CliRunner
 
 from weaver.app import cli
 from weaver.config import load_config
+from weaver.instance_lock import InstanceLock
 from weaver.llm.errors import RateLimited
-from weaver.runtime import InstanceLock, LlmStatus, MaintenanceTask, launchd
+from weaver.runtime import LlmStatus, MaintenanceTask, launchd
 from weaver.runtime.assemble import build_runtime
 
 ROOT = Path(__file__).resolve().parents[2]

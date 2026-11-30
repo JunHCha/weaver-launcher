@@ -18,9 +18,9 @@ from weaver.context.proposals import (
     nearest_parent,
 )
 from weaver.context.tree import UNCLASSIFIED, root_of
-from weaver.courier.atomic import write_json_atomic
 from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import ThreadQuery
+from weaver.fsio import write_json_atomic
 from weaver.llm.policy import ScopedClient
 from weaver.llm.types import LlmClient
 from weaver.loom.projection import ReviewProjection

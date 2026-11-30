@@ -221,7 +221,7 @@ def poll(
     import httpx
 
     from weaver.app import _load
-    from weaver.runtime.loop import AlreadyRunning, InstanceLock
+    from weaver.instance_lock import AlreadyRunning, InstanceLock
     from weaver.shepherd.cli import _outbox
     from weaver.shepherd.outbox import CapacityError
 
@@ -366,7 +366,7 @@ def poll_resume(
 ) -> None:
     """After checking account access, retry isolated Spaces from saved cursors."""
     from weaver.app import _load
-    from weaver.runtime.loop import AlreadyRunning, InstanceLock
+    from weaver.instance_lock import AlreadyRunning, InstanceLock
     from weaver.shepherd.cli import _outbox
     from weaver.shepherd.outbox import CapacityError
 

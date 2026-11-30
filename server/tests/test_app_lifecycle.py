@@ -12,6 +12,7 @@ from datetime import datetime
 
 import pytest
 
+from weaver.instance_lock import AlreadyRunning, InstanceLock
 from weaver.llm.errors import (
     AuthenticationError,
     BudgetExceeded,
@@ -24,8 +25,6 @@ from weaver.llm.errors import (
     UsageLimited,
 )
 from weaver.runtime import (
-    AlreadyRunning,
-    InstanceLock,
     Interrupted,
     LlmGate,
     LlmStatus,

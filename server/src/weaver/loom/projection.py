@@ -4,7 +4,7 @@ import json
 import logging
 from pathlib import Path
 
-from weaver.courier.atomic import write_bytes_atomic, write_json_atomic
+from weaver.fsio import write_bytes_atomic, write_json_atomic
 from weaver.loom.summary_state import SummaryState
 from weaver.schema import ReviewPackage
 

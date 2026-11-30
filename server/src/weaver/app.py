@@ -250,7 +250,7 @@ def wiki_rebind(
     """
     from weaver.config import ConfigError
     from weaver.db.cli import open_database
-    from weaver.runtime import AlreadyRunning, InstanceLock
+    from weaver.instance_lock import AlreadyRunning, InstanceLock
     from weaver.wiki.home import rebind
 
     if backup == Path():
@@ -432,7 +432,11 @@ def run(
 
     from weaver.config import ConfigError
     from weaver.db.cli import open_database
-    from weaver.runtime import EXIT_ALREADY_RUNNING, AlreadyRunning, InstanceLock
+    from weaver.instance_lock import (
+        EXIT_ALREADY_RUNNING,
+        AlreadyRunning,
+        InstanceLock,
+    )
     from weaver.runtime.logs import configure_logging
 
     if settings.database.url is None:
@@ -531,6 +535,7 @@ def reextract(
     from weaver.action import ActionOutbox
     from weaver.archive import ArchiveIndex
     from weaver.db.cli import open_database
+    from weaver.instance_lock import AlreadyRunning, InstanceLock
     from weaver.llm import create_client
     from weaver.llm.policy_archive import configured_policy
     from weaver.loom.reextract import (
@@ -542,7 +547,6 @@ def reextract(
         wiki_root,
     )
     from weaver.loom.reextract import reextract as execute
-    from weaver.runtime import AlreadyRunning, InstanceLock
     from weaver.spinner.pipeline import SpinnerResults
 
     settings = _load(config, llm=llm)

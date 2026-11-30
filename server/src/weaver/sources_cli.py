@@ -135,7 +135,7 @@ def _refuse(rows: str, risk: str, option: str) -> None:
 def _errors(action: str) -> Iterator[None]:
     import psycopg
 
-    from weaver.runtime import EXIT_ALREADY_RUNNING, AlreadyRunning
+    from weaver.instance_lock import EXIT_ALREADY_RUNNING, AlreadyRunning
 
     try:
         yield
@@ -168,7 +168,7 @@ def retry(
     """
     from weaver.app import _load
     from weaver.db.cli import open_database
-    from weaver.runtime import InstanceLock
+    from weaver.instance_lock import InstanceLock
     from weaver.runtime.source_retry import reset_targets
 
     settings = _load(config)
@@ -245,7 +245,7 @@ def reprocess(
     """
     from weaver.app import _load
     from weaver.db.cli import open_database
-    from weaver.runtime import InstanceLock
+    from weaver.instance_lock import InstanceLock
     from weaver.runtime import source_reprocess as service
 
     settings = _load(config)

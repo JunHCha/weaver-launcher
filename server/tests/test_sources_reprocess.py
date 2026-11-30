@@ -19,12 +19,12 @@ from typer.testing import CliRunner
 from weaver.app import cli
 from weaver.archive import ArchiveIndex
 from weaver.config import load_config
+from weaver.instance_lock import EXIT_ALREADY_RUNNING, InstanceLock
 from weaver.llm.errors import RateLimited
 from weaver.llm.policy import LlmPolicy
 from weaver.runtime import source_reprocess
 from weaver.runtime.assemble import Plugins, build_runtime
 from weaver.runtime.ledger import RuntimeLedger
-from weaver.runtime.loop import EXIT_ALREADY_RUNNING, InstanceLock
 
 
 class _AnyOrigin:

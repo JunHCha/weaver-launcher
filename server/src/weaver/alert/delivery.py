@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from weaver.config import ServerConfig
-from weaver.courier.atomic import fsync_directory, write_json_atomic
 from weaver.db.database import Database
+from weaver.fsio import fsync_directory, write_json_atomic
 from weaver.schema import Alert
 
 from .history import AlertHistory

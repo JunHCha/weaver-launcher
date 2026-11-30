@@ -42,7 +42,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from weaver.config import ServerConfig
-from weaver.courier.atomic import fsync_directory, full_fsync, write_bytes_atomic
 from weaver.courier.ports import (
     CaptureConflict,
     CaptureStatus,
@@ -51,6 +50,7 @@ from weaver.courier.ports import (
 )
 from weaver.db.database import Database, UnitOfWork
 from weaver.db.store import Store, storable
+from weaver.fsio import fsync_directory, full_fsync, write_bytes_atomic
 from weaver.schema import Manifest, Receipt, Source
 from weaver.schema.internal import ArchivedSource
 

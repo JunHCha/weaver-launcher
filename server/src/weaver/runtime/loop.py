@@ -26,7 +26,6 @@ Logs carry only opaque IDs, counts and exception type names, never content.
 """
 
 import contextlib
-import fcntl
 import json
 import logging
 import os
@@ -42,7 +41,8 @@ from types import FrameType
 from typing import Literal, Protocol
 from zoneinfo import ZoneInfo
 
-from weaver.courier.atomic import write_bytes_atomic
+from weaver.fsio import write_bytes_atomic
+from weaver.instance_lock import EXIT_ALREADY_RUNNING, AlreadyRunning, InstanceLock
 from weaver.llm.cli import cancel_cli_on_stop
 from weaver.llm.errors import (
     AuthenticationError,
@@ -68,7 +68,6 @@ logger = logging.getLogger("weaver.runtime")
 
 type Outcome = Literal["done", "waiting_llm"]
 
-EXIT_ALREADY_RUNNING = 3
 MAX_TICK_BACKOFF_SECONDS = 300.0
 MAX_RETRY_BACKOFF_SECONDS = 3600.0
 MAX_RETRY_ATTEMPTS = 20
@@ -90,39 +89,6 @@ _LLM_OFF = (
     UsageLimited,
 )
 _HOURLY_REASONS = (InsufficientCredit.code, UsageLimited.code)
-
-
-class AlreadyRunning(Exception):
-    """Another process holds this state_root's instance lock."""
-
-
-class InstanceLock:
-    """Non-blocking advisory flock; released by the kernel if the process dies."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._fd: int | None = None
-
-    def __enter__(self) -> "InstanceLock":
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            raise AlreadyRunning() from None
-        except BaseException:
-            os.close(fd)
-            raise
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode())
-        self._fd = fd
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        if self._fd is not None:
-            os.close(self._fd)  # releases the flock
-            self._fd = None
 
 
 class Scanner(Protocol):

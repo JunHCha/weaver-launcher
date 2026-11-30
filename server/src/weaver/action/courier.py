@@ -13,7 +13,6 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from weaver.courier.atomic import write_bytes_atomic
 from weaver.courier.files import (
     CourierFileError,
     is_conflict,
@@ -21,6 +20,7 @@ from weaver.courier.files import (
     load_versioned,
 )
 from weaver.fabric import Fabric, FabricError
+from weaver.fsio import write_bytes_atomic
 from weaver.schema import Action, ActionResult, ExecutionValue, ThreadDraft
 
 from .outbox import ActionOutbox, ActionRecord, execution_thread_id
