@@ -112,7 +112,7 @@ class Harness:
             (self.config.sync_root / directory).mkdir(parents=True, exist_ok=True)
         self.whois = FakeWhois()
         self.store = MobileStore(self.database)
-        self.archive = ArchiveStore.from_config(self.config)
+        self.archive = ArchiveStore.from_config(self.database, self.config)
         self.summary = SummaryState(self.config.state_root)
         self.fabric = FabricStore.from_config(self.config)
         self.outbox = ActionOutbox(self.database)
@@ -316,7 +316,7 @@ def receive_pipeline(
     from weaver.schema import Source
 
     journal = PipelineJournal(
-        h.config.state_root, h.config.courier.proposals, publish_files=False
+        h.database, h.config.courier.proposals, publish_files=False
     )
     source = Source.model_validate(
         {

@@ -197,7 +197,7 @@ HTTP 유지보수 로그 `waiting_review_devices`는 보존 본문 중 하나라
 (문서 syncthing-removal-http-migration 확정). **다시 http로 돌아오면 그 kind의 현재 항목을 모두 새 seq로 다시 알린다**
 (files 구간에 snapshot을 받은 폰이 놓치지 않게 한다). `wiki`는 files 경로가 없어 롤백 대상이 아니다.
 Alert hint는 `/alerts`가 서빙하는 본문(보존 중인 `alert_delivery` 행, `AlertHistory.bodies/body`)과 같은 집합이며, 본문이 만료되면 tombstone이다.
-tombstone은 리소스 제거(review/action 종료, 만료된 Alert 본문, 사라진 Wiki 페이지·pipeline 항목)만 뜻한다. 원천(pipeline.sqlite3,
+tombstone은 리소스 제거(review/action 종료, 만료된 Alert 본문, 사라진 Wiki 페이지·pipeline 항목)만 뜻한다. 원천(PostgreSQL `pipeline_item`,
 wiki.sqlite3)을 일시적으로 읽지 못하면 그 kind는 갱신을 건너뛰고 기존 항목을 보존한다(누락을 삭제로 해석하지 않는다).
 페이지는 `limit`개 또는 `max_feed_bytes`(4 MiB, 항목 JSON의 UTF-8 바이트 기준)에서 끊기고 `has_more=true`이며 `next_cursor`로 이어 간다(최소 1개는 항상 보낸다).
 영속 `seq`+`feed_epoch`, 리소스별 최신
@@ -208,7 +208,7 @@ wiki.sqlite3)을 일시적으로 읽지 못하면 그 kind는 갱신을 건너�
 ### 읽기 모델 (scope `read`)
 
 - `GET /read/pipeline?cursor&limit(≤500, 기본 500)` → `{items:[PipelineItem v2], next_cursor}`, `source_id` 순.
-  `transports.pipeline=http`(`features.pipeline=true`)일 때만이고 아니면 409 `transport_files`. 원천은 `pipeline.sqlite3`이며
+  `transports.pipeline=http`(`features.pipeline=true`)일 때만이고 아니면 409 `transport_files`. 원천은 PostgreSQL `pipeline_item`이며
   Courier 파일 projection을 읽지 않는다. 기본값 key(`capture_hosts`·`summary`·`counterpart`·`related_tags`·`wiki_edit`)는 생략한다.
   cursor는 목록 세대를 고정하므로 목록이 바뀐 뒤 쓰면 410 `cursor_expired`이다. **클라이언트는 cursor 없이 목록 전체를 다시 받아
   가진 목록을 통째로 교체해야 한다**(일부 페이지만 이어 붙이지 않는다). 형식이 틀리면 422 `invalid_cursor`, 원천을 일시적으로 못 읽으면
@@ -299,7 +299,7 @@ vault 스냅샷·첨부 API는 아직 없다.
 **W5-A5 APK 이전에는 `pipeline="http"`를 운영에 켜지 않는다.** 구형 APK는 `/pipeline` 호환 경로로 지도를 갱신하지만 feed·tombstone·410 재시작을 모르고, review가 files이면 지도를 읽지 않는다.
 배포 순서는 APK 먼저, 서버 설정은 나중이다. Alert·pipeline HTTP는 위의 명시적 APK 배포 gate를 따른다.
 검토 패키지·legacy diff 파일(`proposals/`)은 review transport가 `files`일 때만 선택적으로 게시한다.
-요약 journal과 private archive 및 `pipeline.sqlite3` 관찰이 원천이며 공유 폴더 쓰기 실패는 HTTP durable
+요약 journal과 private archive 및 PostgreSQL `pipeline_item` 관찰이 원천이며 공유 폴더 쓰기 실패는 HTTP durable
 commit을 실패로 바꾸지 않는다. Pipeline 파일 projection은 `pipeline`을 명시하지 않았다면 capture/review/action/alert 중 하나라도 `files`일 때 유지한다(미설정 `pipeline`은 files로 세지 않아
 기존 all-http 설정이 그대로 동작한다). `pipeline`을 명시하면 그 값이 판정을 덮어쓴다(`http`면 게시하지 않고 `files`면 게시).
 모든 transport가 HTTP면 설정 로딩·초기화도 공유 Courier 폴더의 존재/쓰기 권한을 요구하거나 폴더를 만들지 않는다.

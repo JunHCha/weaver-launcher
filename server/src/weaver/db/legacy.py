@@ -1,10 +1,11 @@
 """Refuse to start over unimported per-file SQLite state (ADR-054 stage 2).
 
-Each ported area names the SQLite file it replaced in ``state_root``. When that
-file still exists but ``legacy_import`` has no row for the area, the data was
-never imported: starting would create a fresh server identity, empty LLM caps
-and alert history. The import command records the row with ``mark_imported``
-in the same transaction that copies the area.
+Each ported area names the SQLite file it replaced in ``state_root`` (the
+archive index lives in ``archive_root``). When that file still exists but
+``legacy_import`` has no row for the area, the data was never imported:
+starting would create a fresh server identity, empty LLM caps and alert
+history, or an archive whose bodies no index names. The import command records
+the row with ``mark_imported`` in the same transaction that copies the area.
 
 Later bundles add their areas to ``LEGACY_FILES``.
 """
@@ -15,21 +16,29 @@ from pathlib import Path
 
 from weaver.db.conn import Conn
 
+# Rebuilt rather than imported (ADR-054), so their old files never block a
+# start: runtime.sqlite3 (runtime ledger) and pipeline.sqlite3 (progress).
 LEGACY_FILES: Mapping[str, str] = {
     "llm": "llm.sqlite3",
     "alert": "alerts.sqlite3",
     "mobile": "mobile.sqlite3",
     "action": "action-outbox.sqlite3",
+    "spinner": "spinner.sqlite3",
+    "webex": "webex-provenance.sqlite3",
+}
+# Areas whose old file is under ``archive_root`` instead.
+ARCHIVE_LEGACY_FILES: Mapping[str, str] = {
+    "archive": "index.sqlite3",
 }
 
 
-def unimported(conn: Conn, state_root: Path) -> list[Path]:
-    """Old files under ``state_root`` whose area has not been imported."""
-    present = {
-        area: state_root / name
-        for area, name in LEGACY_FILES.items()
-        if (state_root / name).exists()
+def unimported(conn: Conn, state_root: Path, archive_root: Path) -> list[Path]:
+    """Old files under either root whose area has not been imported."""
+    candidates = {area: state_root / name for area, name in LEGACY_FILES.items()}
+    candidates |= {
+        area: archive_root / name for area, name in ARCHIVE_LEGACY_FILES.items()
     }
+    present = {area: path for area, path in candidates.items() if path.exists()}
     if not present:
         return []
     rows = conn.execute(
@@ -41,7 +50,7 @@ def unimported(conn: Conn, state_root: Path) -> list[Path]:
 
 def mark_imported(conn: Conn, area: str, *, at: datetime) -> None:
     """Record that ``area`` was imported; call inside the import transaction."""
-    if area not in LEGACY_FILES:
+    if area not in LEGACY_FILES and area not in ARCHIVE_LEGACY_FILES:
         raise ValueError(f"unknown legacy area: {area}")
     conn.execute(
         "INSERT INTO legacy_import (area, imported_at) VALUES (%s, %s)"

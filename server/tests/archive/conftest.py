@@ -1,9 +1,9 @@
-"""Archive fixtures. Everything lives in pytest's temporary directory: no
-Syncthing, vault, LLM or speech model is touched."""
+"""Archive fixtures. Bodies live in pytest's temporary directory and the index
+in a fresh PostgreSQL database: no Syncthing, vault, LLM or speech model is
+touched."""
 
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -38,15 +38,6 @@ def outbox_file(outbox: Path, m: Manifest, body: bytes) -> Path:
     return path
 
 
-class Clock:
-    def __init__(self):
-        self.now = datetime(2026, 11, 7, 6, 32, tzinfo=UTC)
-
-    def __call__(self):
-        self.now += timedelta(seconds=1)
-        return self.now
-
-
 @pytest.fixture
 def dirs(tmp_path):
     layout = {
@@ -60,14 +51,9 @@ def dirs(tmp_path):
 
 
 @pytest.fixture
-def clock():
-    return Clock()
-
-
-@pytest.fixture
-def open_store(dirs, clock):
+def open_store(dirs, database):
     def factory(**kwargs):
-        return ArchiveStore(dirs["archive"], dirs["receipts"], clock=clock, **kwargs)
+        return ArchiveStore(database, dirs["archive"], dirs["receipts"], **kwargs)
 
     return factory
 

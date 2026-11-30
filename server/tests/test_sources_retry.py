@@ -1,4 +1,12 @@
-"""Recovery tests use only synthetic SQLite data under tmp_path."""
+"""`weaver sources retry` resets failed Sources so the loop processes them again.
+
+Preview writes nothing. Apply needs a stopped server and confirmation, never
+resets a done Source or one with a review package, resets every selected
+Source in one transaction, and the loop then works through the backlog in
+archive arrival order under the daily LLM cap. Runtime progress and the
+archive index are synthetic PostgreSQL rows; review packages are a synthetic
+``summary.sqlite3`` under tmp_path.
+"""
 
 import json
 import sqlite3
@@ -6,6 +14,7 @@ import threading
 from contextlib import closing
 from types import SimpleNamespace
 
+import psycopg
 import pytest
 from typer.testing import CliRunner
 
@@ -14,15 +23,32 @@ from weaver.archive import ArchiveStore
 from weaver.config import load_config
 from weaver.llm.errors import UsageLimited
 from weaver.llm.ledger import Ledger
-from weaver.runtime import source_retry
 from weaver.runtime.gate import LlmGate, LlmStatus
 from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.loop import EXIT_ALREADY_RUNNING, InstanceLock, Runtime
 from weaver.runtime.source_retry import reset_targets, select_targets
 
 
+def archive_row(database, source_id, source_json):
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO archive_source (source_id, sha256, payload_ref, channel,"
+            " source_json) VALUES (%s, %s, 'unused', 'share_text', %s)",
+            (source_id, source_id, source_json),
+        )
+
+
+def set_source_json(database, source_id, source_json):
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE archive_source SET source_json=%s WHERE source_id=%s",
+            (source_json, source_id),
+        )
+
+
 @pytest.fixture
-def data(tmp_path):
+def data(tmp_path, database, monkeypatch):
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config = tmp_path / "config.toml"
     config.write_text(
         "\n".join(
@@ -31,35 +57,30 @@ def data(tmp_path):
         )
     )
     settings = load_config(config, init_directories=True)
-    archive = ArchiveStore(settings.archive_root)
-    runtime = RuntimeLedger(settings.state_root / "runtime.sqlite3")
-    with closing(sqlite3.connect(settings.archive_root / "index.sqlite3")) as db, db:
-        for i in range(40):
-            sid = f"src_{i:03}"
-            db.execute(
-                "INSERT INTO sources VALUES (?, ?, ?, ?)",
-                (
-                    sid,
-                    str(i),
-                    "unused",
-                    json.dumps(
-                        {
-                            "source_id": sid,
-                            "captured_at": f"2026-11-{i // 10 + 24:02}T00:00:00Z",
-                        }
-                    ),
-                ),
+    archive = ArchiveStore(database, settings.archive_root)
+    runtime = RuntimeLedger(database)
+    for i in range(40):
+        sid = f"src_{i:03}"
+        archive_row(
+            database,
+            sid,
+            json.dumps(
+                {
+                    "source_id": sid,
+                    "captured_at": f"2026-11-{i // 10 + 24:02}T00:00:00Z",
+                }
+            ),
+        )
+        if i < 39:
+            runtime.record(
+                sid,
+                "done" if i == 38 else "failed",
+                attempts=20,
+                contract_failures=3,
+                timeout_failures=4,
+                next_attempt_at=99999999999,
+                error_class="RateLimited",
             )
-            if i < 39:
-                runtime.record(
-                    sid,
-                    "done" if i == 38 else "failed",
-                    attempts=20,
-                    contract_failures=3,
-                    timeout_failures=4,
-                    next_attempt_at=99999999999,
-                    error_class="RateLimited",
-                )
     with closing(sqlite3.connect(settings.state_root / "summary.sqlite3")) as db, db:
         db.execute("CREATE TABLE packages (package TEXT)")
         db.execute(
@@ -73,26 +94,32 @@ def dump(path):
         return list(db.iterdump())
 
 
+def tables(database):
+    with database.connection() as conn:
+        return [
+            conn.execute(
+                f'SELECT * FROM {table} ORDER BY source_id COLLATE "C"'
+            ).fetchall()
+            for table in ("runtime_source", "archive_source")
+        ]
+
+
 def invoke(data, *args, input=None):
     return CliRunner().invoke(
         cli, ["sources", "retry", "--config", str(data[0]), *args], input=input
     )
 
 
-def test_preview_filters_limit_and_no_writes(data):
+def test_preview_filters_limit_and_no_writes(data, database):
     _, settings, _, ledger = data
-    databases = [
-        settings.state_root / "runtime.sqlite3",
-        settings.state_root / "summary.sqlite3",
-        settings.archive_root / "index.sqlite3",
-    ]
-    before = [dump(path) for path in databases]
+    summary = settings.state_root / "summary.sqlite3"
+    before = (dump(summary), tables(database))
     result = invoke(data, "--limit", "10", "--error-class", "RateLimited")
     assert result.exit_code == 0, result.output
     assert "Eligible Sources: 10 (limit: 10)" in result.output
     assert "RateLimited: 10" in result.output
     assert "src_009" in result.output and "src_010" not in result.output
-    assert before == [dump(path) for path in databases]
+    assert before == (dump(summary), tables(database))
     assert ledger.counts() == {"done": 1, "failed": 38}
     result = invoke(
         data, "--since", "2026-11-25T00:00:00Z", "--until", "2026-11-26T00:00:00Z"
@@ -105,7 +132,7 @@ def test_preview_filters_limit_and_no_writes(data):
 
 
 def test_apply_requires_confirmation_and_excludes_protected(data):
-    _, settings, _, ledger = data
+    _, _, _, ledger = data
     assert invoke(data, "--apply", input="n\n").exit_code != 0
     assert invoke(data, "--apply").exit_code != 0
     assert ledger.counts() == {"done": 1, "failed": 38}
@@ -118,13 +145,7 @@ def test_apply_requires_confirmation_and_excludes_protected(data):
         and p.next_attempt_at is None
         for p in ledger.progress().values()
     )
-    with sqlite3.connect(settings.state_root / "runtime.sqlite3") as db:
-        assert (
-            db.execute(
-                "SELECT count(*) FROM sources WHERE error_class IS NULL"
-            ).fetchone()[0]
-            == 37
-        )
+    assert sum(error is None for _, _, error, _ in ledger.statuses()) == 37
 
 
 def test_lock_refuses_apply_but_allows_preview(data):
@@ -167,31 +188,9 @@ def test_preview_of_stopped_server_creates_no_files(data):
         }
 
     before = files()
-    for name in ("runtime.sqlite3", "index.sqlite3"):
-        assert any(
-            path.name == name and content[18:20] == b"\x02\x02"
-            for path, content in before.items()
-        )
-    assert [p.name for p in before if p.name.endswith(("-wal", "-shm"))] == []
     result = invoke(data)
     assert "Eligible Sources: 37" in result.output, result.output
     assert files() == before
-
-
-def test_preview_rereads_when_writer_appears_during_immutable_read(data, monkeypatch):
-    fetch = source_retry._fetch
-    changed = []
-
-    def fetch_then_write(path, options, sql):
-        rows = fetch(path, options, sql)
-        if path.name == "runtime.sqlite3" and not changed:
-            assert "immutable=1" in options
-            changed.append(True)
-            data[3].record("src_000", "done")
-        return rows
-
-    monkeypatch.setattr(source_retry, "_fetch", fetch_then_write)
-    assert "Eligible Sources: 36" in invoke(data).output
 
 
 @pytest.mark.parametrize(
@@ -222,13 +221,12 @@ def test_apply_refuses_unreadable_package_rows_unless_allowed(data):
     assert ledger.counts() == {"done": 1, "failed": 1, "retry": 37}
 
 
-def test_preview_explains_each_excluded_source_id(data):
-    _, settings, _, ledger = data
+def test_preview_explains_each_excluded_source_id(data, database):
+    _, _, _, ledger = data
     ledger.record("src_001", "waiting_llm")
     ledger.record("src_002", "failed", error_class="Other")
     ledger.record("src_ghost", "failed", error_class="RateLimited")
-    with sqlite3.connect(settings.archive_root / "index.sqlite3") as db:
-        db.execute("UPDATE sources SET source_json='{}' WHERE source_id='src_003'")
+    set_source_json(database, "src_003", "{}")
     expected = {
         "src_typo": "no runtime record",
         "src_039": "no runtime record",
@@ -259,31 +257,24 @@ def test_preview_explains_each_excluded_source_id(data):
     assert "Excluded src_004" not in result.output
 
 
-def test_preview_sees_committed_live_wal_and_apply_limit(data):
-    path = data[1].state_root / "runtime.sqlite3"
-    with sqlite3.connect(path) as writer:
-        writer.execute("PRAGMA journal_mode=WAL")
-        writer.execute(
-            "UPDATE sources SET error_class='Other' WHERE source_id='src_000'"
-        )
-        writer.commit()
-        with InstanceLock(data[1].state_root / "weaver.lock"):
-            result = invoke(data, "--error-class", "Other")
-            assert result.exit_code == 0, result.output
-            assert "Eligible Sources: 1" in result.output
+def test_preview_while_the_server_runs_sees_its_committed_progress(data):
+    ledger = data[3]
+    with InstanceLock(data[1].state_root / "weaver.lock"):
+        ledger.record("src_000", "failed", error_class="Other")
+        result = invoke(data, "--error-class", "Other")
+        assert result.exit_code == 0, result.output
+        assert "Eligible Sources: 1" in result.output
     result = invoke(data, "--apply", "--limit", "10", input="y\n")
     assert result.exit_code == 0, result.output
-    assert list(data[3].progress()) == [f"src_{i:03}" for i in range(10)]
+    assert sorted(ledger.progress()) == [f"src_{i:03}" for i in range(10)]
 
 
-def test_limit_follows_arrival_order_not_captured_at(data):
+def test_limit_follows_arrival_order_not_captured_at(data, database):
     _, settings, _, _ = data
-    with sqlite3.connect(settings.archive_root / "index.sqlite3") as db:
-        db.execute(
-            "UPDATE sources SET source_json=? WHERE source_id='src_000'",
-            (json.dumps({"captured_at": "2026-12-31T00:00:00Z"}),),
-        )
-    targets = select_targets(settings.state_root, settings.archive_root, limit=2)
+    set_source_json(
+        database, "src_000", json.dumps({"captured_at": "2026-12-31T00:00:00Z"})
+    )
+    targets = select_targets(database, settings.state_root, limit=2)
     assert [t.source_id for t in targets] == ["src_000", "src_001"]
 
 
@@ -291,27 +282,31 @@ def test_limit_follows_arrival_order_not_captured_at(data):
     "raw",
     ["not json", "{}", "[]", '{"captured_at": "2026-11-24T00:00:00"}'],
 )
-def test_damaged_archive_row_does_not_block_other_targets(data, raw):
-    _, settings, _, ledger = data
-    with sqlite3.connect(settings.archive_root / "index.sqlite3") as db:
-        db.execute("UPDATE sources SET source_json=? WHERE source_id='src_000'", (raw,))
+def test_damaged_archive_row_does_not_block_other_targets(data, database, raw):
+    _, _, _, ledger = data
+    set_source_json(database, "src_000", raw)
     result = invoke(data, "--apply", "--limit", "2", input="y\n")
     assert result.exit_code == 0, result.output
     assert "Skipped unreadable archive row: src_000" in result.output
-    assert list(ledger.progress()) == ["src_001", "src_002"]
+    assert sorted(ledger.progress()) == ["src_001", "src_002"]
 
 
-def test_reset_transaction_rolls_back_all_targets(data):
+def test_reset_transaction_rolls_back_all_targets(data, database):
     _, settings, _, ledger = data
-    targets = select_targets(settings.state_root, settings.archive_root)
-    with sqlite3.connect(settings.state_root / "runtime.sqlite3") as db:
-        db.execute(
-            "CREATE TRIGGER reject_reset BEFORE UPDATE ON sources "
-            "WHEN NEW.source_id='src_010' BEGIN SELECT RAISE(ABORT, 'test'); END"
+    targets = select_targets(database, settings.state_root)
+    with database.connection() as conn:
+        conn.execute(
+            "CREATE FUNCTION reject_reset() RETURNS trigger LANGUAGE plpgsql AS"
+            " $$ BEGIN RAISE EXCEPTION 'test'; END $$"
+        )
+        conn.execute(
+            "CREATE TRIGGER reject_reset BEFORE UPDATE ON runtime_source"
+            " FOR EACH ROW WHEN (NEW.source_id = 'src_010')"
+            " EXECUTE FUNCTION reject_reset()"
         )
     with InstanceLock(settings.state_root / "weaver.lock"):
-        with pytest.raises(sqlite3.IntegrityError):
-            reset_targets(settings.state_root, targets)
+        with pytest.raises(psycopg.errors.RaiseException):
+            reset_targets(database, targets)
     assert ledger.counts() == {"done": 1, "failed": 38}
 
 
@@ -333,9 +328,9 @@ def test_backlog_arrival_order_daily_cap_and_new_source(
     database, data, calls_per_source
 ):
     _, settings, archive, ledger = data
-    targets = select_targets(settings.state_root, settings.archive_root)
+    targets = select_targets(database, settings.state_root)
     with InstanceLock(settings.state_root / "weaver.lock"):
-        assert reset_targets(settings.state_root, targets) == 37
+        assert reset_targets(database, targets) == 37
     accounting = Ledger(database)
     day = ["2026-11-28"]
     processed = []

@@ -23,6 +23,7 @@ from weaver.llm.policy import (
     provenance_scope,
 )
 from weaver.llm.types import BackendReply
+from weaver.spinner.pipeline import SpinnerResults
 
 from .test_config import write_config
 
@@ -386,7 +387,13 @@ def test_reextract_bootstrap_and_approval_keep_original_source(database, tmp_pat
     resolver = Resolver()
     resolver.origins[SOURCE] = ("webex", "allowed-space")
     checked = CheckedFake(FakeLlm(), policy_for(resolver, shared_sources=lambda: ()))
-    report = reextract(state, wiki, checked, outbox=ActionOutbox(database))
+    report = reextract(
+        state,
+        wiki,
+        checked,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+    )
     assert report.valid
     assert [task for task, _ in checked.inputs] == [
         "loom.reextract_bootstrap",
@@ -394,7 +401,13 @@ def test_reextract_bootstrap_and_approval_keep_original_source(database, tmp_pat
     ]
     assert all(p.source_ids == frozenset({SOURCE}) for _, p in checked.inputs)
     resolver.origins[SOURCE] = ("webex", "private-space")
-    denied = reextract(state, wiki, checked, outbox=ActionOutbox(database))
+    denied = reextract(
+        state,
+        wiki,
+        checked,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+    )
     assert any("PolicyBlocked" in (plan.error or "") for plan in denied.sources)
     assert len(checked.inputs) == 2
 
@@ -453,17 +466,18 @@ def test_invalid_privacy_never_initializes_directories(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["config.toml"]
 
 
-def test_archive_adapter_checks_all_deduplicated_capture_origins(tmp_path):
+def test_archive_adapter_checks_all_deduplicated_capture_origins(database, tmp_path):
     from weaver.archive import ArchiveStore
     from weaver.llm.policy_archive import ArchiveProvenanceResolver
+    from weaver.spinner.webex import WebexProvenanceStore
 
     from .archive.conftest import CAP2, TEXT, manifest, outbox_file
 
     config = load_config(write_config(tmp_path), environ={})
-    store = ArchiveStore.from_config(config)
+    store = ArchiveStore.from_config(database, config)
     first = manifest(kind="text", channel="share_text")
     source = store.put(first, outbox_file(config.courier.outbox, first, TEXT))
-    resolver = ArchiveProvenanceResolver(config.archive_root)
+    resolver = ArchiveProvenanceResolver(store, WebexProvenanceStore(database))
     assert resolver.resolve(source.source_id) == ("share_text", None)
     second = manifest(CAP2, kind="text", channel="kakao")
     assert store.put(second, outbox_file(config.courier.outbox, second, TEXT)) == source
@@ -480,7 +494,7 @@ def test_backlog_cli_resumes_only_reviewed_known_sources(database, tmp_path):
     path = write_config(tmp_path)
     config = load_config(path, environ={})
     capture = manifest(kind="text", channel="share_text")
-    source = ArchiveStore.from_config(config).put(
+    source = ArchiveStore.from_config(database, config).put(
         capture, outbox_file(config.courier.outbox, capture, TEXT)
     )
     ledger = Ledger(database)
@@ -559,14 +573,16 @@ def test_runtime_uses_one_policy_for_source_preflight_and_outbound_calls(
     assert isinstance(policy.backlog, LedgerBacklog)
 
 
-def test_unprocessed_denied_capture_does_not_taint_unrelated_shared_input(tmp_path):
+def test_unprocessed_denied_capture_does_not_taint_unrelated_shared_input(
+    database, tmp_path
+):
     from weaver.archive import ArchiveStore
     from weaver.llm.policy_archive import configured_policy
 
     from .archive.conftest import CAP2, TEXT, manifest, outbox_file
 
     config = load_config(write_config(tmp_path), environ={})
-    archive = ArchiveStore.from_config(config)
+    archive = ArchiveStore.from_config(database, config)
     first = manifest(kind="text", channel="share_text")
     source = archive.put(first, outbox_file(config.courier.outbox, first, TEXT))
     second_body = TEXT + b" other"
@@ -577,7 +593,7 @@ def test_unprocessed_denied_capture_does_not_taint_unrelated_shared_input(tmp_pa
     resolver = Resolver()
     resolver.origins[source.source_id] = ("call", None)
     resolver.origins[excluded.source_id] = ("webex", "private-space")
-    policy = configured_policy(config)
+    policy = configured_policy(config, database)
     policy.resolver = resolver
     policy.excluded_space_ids = frozenset({"private-space"})
     with provenance_scope([source.source_id], shared=True):
@@ -630,13 +646,25 @@ def test_loom_approval_blocks_then_resumes_through_the_real_policy(database, tmp
         FakeLlm(),
         policy_for(resolver, shared_sources=lambda: (), backlog=LedgerBacklog(ledger)),
     )
-    denied = reextract(state, wiki, checked, outbox=ActionOutbox(database))
+    denied = reextract(
+        state,
+        wiki,
+        checked,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+    )
     assert any("PolicyBlocked" in (plan.error or "") for plan in denied.sources)
     assert checked.inputs == []
     assert [sid for sid, _ in ledger.policy_backlog()] == [SOURCE]
     resolver.origins[SOURCE] = ("call", None)
     ledger.policy_resume(ledger.policy_backlog())
-    assert reextract(state, wiki, checked, outbox=ActionOutbox(database)).valid
+    assert reextract(
+        state,
+        wiki,
+        checked,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+    ).valid
     assert "loom.approve" in [task for task, _ in checked.inputs]
 
 

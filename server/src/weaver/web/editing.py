@@ -16,7 +16,12 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from weaver.config import ServerConfig
-from weaver.context import ContextDictionary, DictionarySnapshot, EntryAlreadyExists
+from weaver.context import (
+    ContextDictionary,
+    DictionarySnapshot,
+    EntryAlreadyExists,
+    WebexPresence,
+)
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.llm.policy import HUMAN_DICTIONARY_SOURCE
 from weaver.runtime.loop import AlreadyRunning, InstanceLock
@@ -116,7 +121,9 @@ class MergeEdit(Input):
 
 
 @contextmanager
-def writable_dictionary(config: ServerConfig) -> Iterator[ContextDictionary]:
+def writable_dictionary(
+    config: ServerConfig, archive: WebexPresence | None
+) -> Iterator[ContextDictionary]:
     path = config.state_root / "context.sqlite3"
     version = None
     if path.is_file():
@@ -133,7 +140,7 @@ def writable_dictionary(config: ServerConfig) -> Iterator[ContextDictionary]:
     )
     try:
         with lock:
-            yield ContextDictionary(config.state_root, archive_root=config.archive_root)
+            yield ContextDictionary(config.state_root, archive=archive)
     except AlreadyRunning:
         raise HTTPException(
             503,
@@ -178,6 +185,7 @@ def apply_tags(
     ids: list[str],
     edit: TagEdit,
     *,
+    archive: WebexPresence | None,
     new_id: Callable[[str], str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, object]:
@@ -240,7 +248,7 @@ def apply_tags(
                 )
         missing = [name for name in needed if snapshot.resolve(name) is None]
         if missing:
-            with writable_dictionary(config) as dictionary:
+            with writable_dictionary(config, archive) as dictionary:
                 for name in missing:
                     dictionary.add_entry(
                         name,
@@ -302,7 +310,9 @@ def apply_tags(
     }
 
 
-def edit_entry(config: ServerConfig, edit: EntryEdit) -> dict[str, str]:
+def edit_entry(
+    config: ServerConfig, edit: EntryEdit, *, archive: WebexPresence | None
+) -> dict[str, str]:
     entry = dictionary_snapshot(config).resolve(edit.entry)
     if entry is None:
         raise EditRejected(404, "entry_not_found", "사전 항목을 찾을 수 없습니다.")
@@ -311,7 +321,7 @@ def edit_entry(config: ServerConfig, edit: EntryEdit) -> dict[str, str]:
         raise EditRejected(
             422, "one_change_required", "이름 또는 종류 중 하나만 변경하세요."
         )
-    with writable_dictionary(config) as dictionary:
+    with writable_dictionary(config, archive) as dictionary:
         if edit.name is not None:
             entry = dictionary.rename(edit.entry, edit.name, source_ids=HUMAN_EDIT)
         elif edit.kind is not None:
@@ -319,8 +329,10 @@ def edit_entry(config: ServerConfig, edit: EntryEdit) -> dict[str, str]:
     return {"name": entry.name}
 
 
-def add_alias(config: ServerConfig, edit: AliasEdit) -> dict[str, str]:
-    with writable_dictionary(config) as dictionary:
+def add_alias(
+    config: ServerConfig, edit: AliasEdit, *, archive: WebexPresence | None
+) -> dict[str, str]:
+    with writable_dictionary(config, archive) as dictionary:
         return {
             "name": dictionary.add_alias(
                 edit.entry, edit.alias, source_ids=HUMAN_EDIT
@@ -328,8 +340,10 @@ def add_alias(config: ServerConfig, edit: AliasEdit) -> dict[str, str]:
         }
 
 
-def remove_alias(config: ServerConfig, edit: AliasEdit) -> dict[str, str]:
-    with writable_dictionary(config) as dictionary:
+def remove_alias(
+    config: ServerConfig, edit: AliasEdit, *, archive: WebexPresence | None
+) -> dict[str, str]:
+    with writable_dictionary(config, archive) as dictionary:
         return {
             "name": dictionary.remove_alias(
                 edit.entry, edit.alias, source_ids=HUMAN_EDIT
@@ -337,8 +351,10 @@ def remove_alias(config: ServerConfig, edit: AliasEdit) -> dict[str, str]:
         }
 
 
-def merge(config: ServerConfig, edit: MergeEdit) -> dict[str, str]:
-    with writable_dictionary(config) as dictionary:
+def merge(
+    config: ServerConfig, edit: MergeEdit, *, archive: WebexPresence | None
+) -> dict[str, str]:
+    with writable_dictionary(config, archive) as dictionary:
         snapshot = dictionary.snapshot()
         source, target = snapshot.resolve(edit.entry), snapshot.resolve(edit.target)
         if source and target and source.kind != target.kind and edit.kind is None:
@@ -394,7 +410,7 @@ def dictionary_entries(config: ServerConfig) -> list[dict[str, object]]:
     ]
 
 
-def editing_router(config: ServerConfig) -> APIRouter:
+def editing_router(config: ServerConfig, archive: WebexPresence) -> APIRouter:
     router = APIRouter(route_class=EditRoute)
     token = secrets.token_urlsafe(32)
 
@@ -459,11 +475,11 @@ def editing_router(config: ServerConfig) -> APIRouter:
 
     @router.post("/api/threads/tags/batch", dependencies=writes)
     def batch_tags(edit: BatchTagEdit) -> dict[str, object]:
-        return apply_tags(config, edit.thread_ids, edit)
+        return apply_tags(config, edit.thread_ids, edit, archive=archive)
 
     @router.post("/api/threads/{thread_id}/tags", dependencies=writes)
     def edit_tags(thread_id: str, edit: TagEdit) -> Thread:
-        result = apply_tags(config, [thread_id], edit)
+        result = apply_tags(config, [thread_id], edit, archive=archive)
         corrections = result["corrections"]
         assert isinstance(corrections, list)
         if corrections:
@@ -529,24 +545,24 @@ def editing_router(config: ServerConfig) -> APIRouter:
 
     @router.post("/api/dictionary/dismissed", dependencies=writes)
     def dismiss(edit: DismissPair) -> dict[str, bool]:
-        with writable_dictionary(config) as dictionary:
+        with writable_dictionary(config, archive) as dictionary:
             dictionary.dismiss_pair(edit.a, edit.b)
         return {"dismissed": True}
 
     @router.patch("/api/dictionary", dependencies=writes)
     def patch_entry(edit: EntryEdit) -> dict[str, str]:
-        return edit_entry(config, edit)
+        return edit_entry(config, edit, archive=archive)
 
     @router.post("/api/dictionary/aliases", dependencies=writes)
     def post_alias(edit: AliasEdit) -> dict[str, str]:
-        return add_alias(config, edit)
+        return add_alias(config, edit, archive=archive)
 
     @router.delete("/api/dictionary/aliases", dependencies=writes)
     def delete_alias(edit: AliasEdit) -> dict[str, str]:
-        return remove_alias(config, edit)
+        return remove_alias(config, edit, archive=archive)
 
     @router.post("/api/dictionary/merge", dependencies=writes)
     def post_merge(edit: MergeEdit) -> dict[str, str]:
-        return merge(config, edit)
+        return merge(config, edit, archive=archive)
 
     return router

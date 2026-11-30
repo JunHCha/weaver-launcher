@@ -941,7 +941,7 @@ def test_http_runtime_processes_capture_without_shared_folders(
             "hints": {"counterpart": None},
         }
     )
-    source = ArchiveStore.from_config(config).commit(manifest, payload)
+    source = ArchiveStore.from_config(database, config).commit(manifest, payload)
     runtime = build_runtime(
         config,
         database=database,
@@ -951,9 +951,9 @@ def test_http_runtime_processes_capture_without_shared_folders(
     state = SummaryState(config.state_root)
     with state.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM packages").fetchone()[0] == 1
-    item = PipelineJournal(
-        config.state_root, config.courier.proposals, publish_files=False
-    ).get(source.source_id)
+    item = PipelineJournal(database, config.courier.proposals, publish_files=False).get(
+        source.source_id
+    )
     assert item.location == "user" and item.status == "review"
     assert (
         config.courier.proposals / "pipeline" / f"{source.source_id}.json"

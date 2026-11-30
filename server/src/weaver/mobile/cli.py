@@ -266,6 +266,7 @@ def reconcile(config: ConfigOption = None) -> None:
             actions,
             settings,
             AlertDelivery(settings, database),
+            database=database,
         )
     typer.echo("republished: " + (", ".join(changed) if changed else "nothing"))
 

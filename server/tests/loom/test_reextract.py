@@ -23,6 +23,7 @@ from weaver.loom.summary_review import Prepared
 from weaver.loom.summary_state import SummaryState
 from weaver.runtime import InstanceLock
 from weaver.schema import ReviewPackage, ThreadDraft, Verdict
+from weaver.spinner.pipeline import SpinnerResults
 
 NOW = datetime(2026, 11, 1, tzinfo=UTC)
 SOURCE = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -153,9 +154,11 @@ def hashes(root):
 
 def reextract(database, root, wiki, llm, *, apply=False, **kwargs):
     # Integration helper explicitly separates planning from model-free apply.
-    outbox = ActionOutbox(database)
-    report = plan_reextract(root, wiki, llm, outbox=outbox, **kwargs)
-    return apply_report(root, report, outbox=outbox) if apply else report
+    outbox, spinner = ActionOutbox(database), SpinnerResults(database)
+    report = plan_reextract(root, wiki, llm, outbox=outbox, spinner=spinner, **kwargs)
+    return (
+        apply_report(root, report, outbox=outbox, spinner=spinner) if apply else report
+    )
 
 
 def test_preview_is_readonly_and_shows_full_diff(database, tmp_path):
@@ -620,7 +623,11 @@ def test_bootstrap_clean_rename_transcript_only_and_plan_tag_mapping(
             )
 
     report = plan_reextract(
-        root, tmp_path / "wiki", Llm(), outbox=ActionOutbox(database)
+        root,
+        tmp_path / "wiki",
+        Llm(),
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
     )
     assert not report.errors and not report.sources[0].error
     plan = report.sources[0]
@@ -630,7 +637,9 @@ def test_bootstrap_clean_rename_transcript_only_and_plan_tag_mapping(
     assert plan.human_changes[0].new_tags == ["김철수"]
     assert report.notices
     assert not any(e.aliases for e in plan.additions)
-    applied = apply_report(root, report, outbox=ActionOutbox(database))
+    applied = apply_report(
+        root, report, outbox=ActionOutbox(database), spinner=SpinnerResults(database)
+    )
     assert applied.sources[0].done
     entry = context.resolve("김철수")
     assert not entry.human_edited and not entry.aliases
@@ -661,7 +670,12 @@ def test_reextract_carries_area_and_counterpart_in_plan_preview_and_apply(
     assert "업무 운영" in planned.tags
     assert planned.counterpart == "김철수"
     assert "counterpart=김철수" in render(report)
-    apply_report(tmp_path, report, outbox=ActionOutbox(database))
+    apply_report(
+        tmp_path,
+        report,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+    )
     assert (
         next(
             t
@@ -734,7 +748,12 @@ def test_incomplete_plan_cannot_apply(database, tmp_path):
     fabric = FabricStore(tmp_path / "fabric.sqlite3")
     before = fabric.entries(ThreadQuery(include_executions=True))
     with pytest.raises(ValueError, match="계획이 끝나지 않았습니다"):
-        apply_report(tmp_path, report, outbox=ActionOutbox(database))
+        apply_report(
+            tmp_path,
+            report,
+            outbox=ActionOutbox(database),
+            spinner=SpinnerResults(database),
+        )
     assert fabric.entries(ThreadQuery(include_executions=True)) == before
 
 
@@ -748,6 +767,7 @@ def test_unmatched_goes_to_unclassified_and_one_summary_proposal(database, tmp_p
         tmp_path / "wiki",
         FakeLlm(tags=["자유단어"]),
         outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
         limit=5,
     )
     assert hashes(tmp_path) == before
@@ -755,12 +775,22 @@ def test_unmatched_goes_to_unclassified_and_one_summary_proposal(database, tmp_p
     assert report.unclassified == 2
     assert not (tmp_path / "proposals.sqlite3").exists()
     assert "미분류 2건 · 남은 원본 0개 · 오늘 LLM 3회" in render(report)
-    apply_report(tmp_path, report, outbox=ActionOutbox(database))
+    apply_report(
+        tmp_path,
+        report,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+    )
     found = [
         p for p in LocationProposals(tmp_path).pending() if p.kind == "unclassified"
     ]
     assert len(found) == 1 and found[0].count == 2
-    apply_report(tmp_path, report, outbox=ActionOutbox(database))
+    apply_report(
+        tmp_path,
+        report,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+    )
     assert len(LocationProposals(tmp_path).pending()) == 1
 
 

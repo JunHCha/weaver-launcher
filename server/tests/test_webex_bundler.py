@@ -408,7 +408,7 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
         base_url="http://127.0.0.1:8788",
         client=("127.0.0.1", 40000),
     )
-    archive = ArchiveStore.from_config(config)
+    archive = ArchiveStore.from_config(database, config)
     dropped: list[str] = []
     puts: list[str] = []
 
@@ -475,7 +475,7 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
 
     state_root = config.state_root / "loom"
     llm = Llm()
-    provenance = WebexProvenanceStore(state_root)
+    provenance = WebexProvenanceStore(database)
     drafts = SummaryDrafts(
         llm,
         ContextDictionary(state_root),
@@ -483,7 +483,7 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
         state_root=state_root,
     )
     processor = SummaryProcessor(
-        Spinner(archive, state_root, configuration_version="t"),
+        Spinner(archive, state_root, database=database, configuration_version="t"),
         drafts,
         LlmGate(lambda: LlmStatus(True, "ok")),
         policy=LlmPolicy(provenance, excluded_space_ids=frozenset()),

@@ -115,7 +115,9 @@ def gate(available=True, reason="configured"):
     return LlmGate(lambda: LlmStatus(available, reason))
 
 
-def make(tmp_path, *, scanner=None, sources=None, processor=None, waits=1, **kw):
+def make(
+    database, tmp_path, *, scanner=None, sources=None, processor=None, waits=1, **kw
+):
     clock = Clock()
     stop = threading.Event()
     waiter = Waiter(clock, stop, waits)
@@ -125,7 +127,7 @@ def make(tmp_path, *, scanner=None, sources=None, processor=None, waits=1, **kw)
         sources=sources or FakeSources(),
         decode=decode,
         processor=processor or FakeProcessor(),
-        ledger=RuntimeLedger(tmp_path / "runtime.sqlite3"),
+        ledger=RuntimeLedger(database),
         gate=kw.pop("gate", None) or gate(),
         interval=5.0,
         clock=clock,
@@ -135,16 +137,21 @@ def make(tmp_path, *, scanner=None, sources=None, processor=None, waits=1, **kw)
     return runtime, stop, waiter, clock
 
 
-def counts(tmp_path):
-    return RuntimeLedger(tmp_path / "runtime.sqlite3").counts()
+def counts(database):
+    return RuntimeLedger(database).counts()
 
 
-def test_startup_rescans_backlog_and_never_reprocesses_done(tmp_path):
+def test_startup_rescans_backlog_and_never_reprocesses_done(databases, tmp_path):
     sources = FakeSources([FakeSource("src_a"), FakeSource("src_b")])
     processor = FakeProcessor()
     scanner = FakeScanner()
     runtime, stop, _, _ = make(
-        tmp_path, scanner=scanner, sources=sources, processor=processor, waits=2
+        databases(tmp_path),
+        tmp_path,
+        scanner=scanner,
+        sources=sources,
+        processor=processor,
+        waits=2,
     )
     runtime.run(stop)
     # Startup scan handles files that arrived while the process was down,
@@ -155,18 +162,25 @@ def test_startup_rescans_backlog_and_never_reprocesses_done(tmp_path):
     assert sources.excluded[-1] == {"src_a", "src_b"}
 
     restarted = FakeProcessor()
-    again, stop2, _, _ = make(tmp_path, sources=sources, processor=restarted)
+    again, stop2, _, _ = make(
+        databases(tmp_path), tmp_path, sources=sources, processor=restarted
+    )
     again.run(stop2)
     assert restarted.seen == []
-    assert counts(tmp_path) == {"done": 2}
+    assert counts(databases(tmp_path)) == {"done": 2}
 
 
-def test_resume_after_sleep_gap_is_detected_and_rescanned(tmp_path, caplog):
+def test_resume_after_sleep_gap_is_detected_and_rescanned(databases, tmp_path, caplog):
     sources = FakeSources()
     processor = FakeProcessor()
     scanner = FakeScanner()
     runtime, stop, waiter, _ = make(
-        tmp_path, scanner=scanner, sources=sources, processor=processor, waits=3
+        databases(tmp_path),
+        tmp_path,
+        scanner=scanner,
+        sources=sources,
+        processor=processor,
+        waits=3,
     )
 
     def arrive_while_asleep(n: int) -> None:
@@ -187,7 +201,7 @@ def test_resume_after_sleep_gap_is_detected_and_rescanned(tmp_path, caplog):
     assert status["sources"] == {"done": 1}
 
 
-def test_sigterm_stops_between_sources_then_exits(tmp_path):
+def test_sigterm_stops_between_sources_then_exits(databases, tmp_path):
     sources = FakeSources([FakeSource("src_a"), FakeSource("src_b")])
     scanner = FakeScanner()
 
@@ -204,7 +218,7 @@ def test_sigterm_stops_between_sources_then_exits(tmp_path):
         sources=sources,
         decode=decode,
         processor=processor,
-        ledger=RuntimeLedger(tmp_path / "runtime.sqlite3"),
+        ledger=RuntimeLedger(databases(tmp_path)),
         gate=gate(),
         interval=60.0,
         clock=Clock(),
@@ -215,7 +229,7 @@ def test_sigterm_stops_between_sources_then_exits(tmp_path):
     # The in-flight source completed durably; the next one was not started.
     assert processor.seen == ["src_a"]
     assert scanner.scans == 1
-    assert counts(tmp_path) == {"done": 1}
+    assert counts(databases(tmp_path)) == {"done": 1}
     assert signal.getsignal(signal.SIGTERM) == previous
     assert json.loads((tmp_path / "runtime-status.json").read_text())["state"] == (
         "stopped"
@@ -224,19 +238,25 @@ def test_sigterm_stops_between_sources_then_exits(tmp_path):
         pass
 
 
-def test_interrupted_stage_is_not_recorded(tmp_path):
+def test_interrupted_stage_is_not_recorded(databases, tmp_path):
     processor = FakeProcessor({"src_a": Interrupted()})
     runtime, stop, _, _ = make(
-        tmp_path, sources=FakeSources([FakeSource("src_a")]), processor=processor
+        databases(tmp_path),
+        tmp_path,
+        sources=FakeSources([FakeSource("src_a")]),
+        processor=processor,
     )
     runtime.run(stop)
-    assert counts(tmp_path) == {}
+    assert counts(databases(tmp_path)) == {}
 
 
-def test_duplicate_instance_refuses_to_run(tmp_path):
+def test_duplicate_instance_refuses_to_run(databases, tmp_path):
     processor = FakeProcessor()
     runtime, _, _, _ = make(
-        tmp_path, sources=FakeSources([FakeSource("src_a")]), processor=processor
+        databases(tmp_path),
+        tmp_path,
+        sources=FakeSources([FakeSource("src_a")]),
+        processor=processor,
     )
     with InstanceLock(tmp_path / "weaver.lock"):
         with pytest.raises(AlreadyRunning):
@@ -248,20 +268,22 @@ def test_duplicate_instance_refuses_to_run(tmp_path):
     assert mode == 0o600
 
 
-def test_damaged_archive_row_fails_alone(tmp_path):
+def test_damaged_archive_row_fails_alone(databases, tmp_path):
     sources = FakeSources([FakeSource("src_ok")], raw={"src_bad": "{not json"})
     processor = FakeProcessor()
-    runtime, stop, _, _ = make(tmp_path, sources=sources, processor=processor)
+    runtime, stop, _, _ = make(
+        databases(tmp_path), tmp_path, sources=sources, processor=processor
+    )
     runtime.run(stop)
     assert processor.seen == ["src_ok"]
-    assert counts(tmp_path) == {"done": 1, "failed": 1}
+    assert counts(databases(tmp_path)) == {"done": 1, "failed": 1}
     status = json.loads((tmp_path / "runtime-status.json").read_text())
     assert status["failed"] == [
         {"source_id": "src_bad", "error_class": "JSONDecodeError"}
     ]
 
 
-def test_failures_are_classified_and_backed_off(tmp_path, caplog):
+def test_failures_are_classified_and_backed_off(databases, tmp_path, caplog):
     secret = "원문 비밀 내용"
     processor = FakeProcessor(
         {
@@ -274,6 +296,7 @@ def test_failures_are_classified_and_backed_off(tmp_path, caplog):
         [FakeSource("src_bad"), FakeSource("src_flaky"), FakeSource("src_llm")]
     )
     runtime, stop, _, _ = make(
+        databases(tmp_path),
         tmp_path,
         sources=sources,
         processor=processor,
@@ -287,7 +310,7 @@ def test_failures_are_classified_and_backed_off(tmp_path, caplog):
     assert processor.seen.count("src_bad") == 1
     assert processor.seen.count("src_llm") == 1
     assert processor.seen.count("src_flaky") == 2
-    assert counts(tmp_path) == {"failed": 1, "retry": 1, "waiting_llm": 1}
+    assert counts(databases(tmp_path)) == {"failed": 1, "retry": 1, "waiting_llm": 1}
     assert all(secret not in r.getMessage() for r in caplog.records)
     assert any(
         "llm stage skipped: api_key_missing" in r.getMessage() for r in caplog.records
@@ -301,37 +324,43 @@ def test_failures_are_classified_and_backed_off(tmp_path, caplog):
 
 
 @pytest.mark.parametrize("error", [InvalidJson(), SchemaMismatch(), Refusal()])
-def test_contract_violation_fails_after_three(tmp_path, error):
+def test_contract_violation_fails_after_three(databases, tmp_path, error):
     processor = FakeProcessor({"src_a": error})
     runtime, stop, _, clock = make(
-        tmp_path, sources=FakeSources([FakeSource("src_a")]), processor=processor
+        databases(tmp_path),
+        tmp_path,
+        sources=FakeSources([FakeSource("src_a")]),
+        processor=processor,
     )
     for _ in range(5):  # jump past every backoff so each tick retries
         runtime._tick(stop)
         clock.now += 4000
     assert processor.seen == ["src_a"] * 3
-    assert counts(tmp_path) == {"failed": 1}
+    assert counts(databases(tmp_path)) == {"failed": 1}
 
 
 @pytest.mark.parametrize(
     "error", [RateLimited(), TransientError(), LlmTimeout(), OSError()]
 )
-def test_transient_errors_retry_until_cap(tmp_path, error):
+def test_transient_errors_retry_until_cap(databases, tmp_path, error):
     from weaver.runtime.loop import MAX_RETRY_ATTEMPTS
 
     processor = FakeProcessor({"src_a": error})
     runtime, stop, _, clock = make(
-        tmp_path, sources=FakeSources([FakeSource("src_a")]), processor=processor
+        databases(tmp_path),
+        tmp_path,
+        sources=FakeSources([FakeSource("src_a")]),
+        processor=processor,
     )
     for _ in range(MAX_RETRY_ATTEMPTS + 3):
         runtime._tick(stop)
         clock.now += 4000
     assert len(processor.seen) == MAX_RETRY_ATTEMPTS
-    assert counts(tmp_path) == {"failed": 1}
+    assert counts(databases(tmp_path)) == {"failed": 1}
 
 
 @pytest.mark.parametrize("error", [AuthenticationError(), BudgetExceeded()])
-def test_auth_or_budget_turns_llm_off_and_rechecks(tmp_path, error):
+def test_auth_or_budget_turns_llm_off_and_rechecks(databases, tmp_path, error):
     state = {"available": True}
     probes = []
 
@@ -342,13 +371,14 @@ def test_auth_or_budget_turns_llm_off_and_rechecks(tmp_path, error):
     llm = LlmGate(probe)
     processor = FakeProcessor({"src_a": [error, "done"]})
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a")]),
         processor=processor,
         gate=llm,
     )
     runtime._tick(stop)
-    assert counts(tmp_path) == {"waiting_llm": 1}
+    assert counts(databases(tmp_path)) == {"waiting_llm": 1}
     assert not llm.available and llm.status.reason == error.code
     clock.now += 5
     runtime._tick(stop)  # gate off: not retried, first recheck only arms
@@ -357,52 +387,61 @@ def test_auth_or_budget_turns_llm_off_and_rechecks(tmp_path, error):
     runtime._tick(stop)  # re-probed after a minute: available again
     assert llm.available and len(probes) == 2
     assert processor.seen == ["src_a", "src_a"]
-    assert counts(tmp_path) == {"done": 1}
+    assert counts(databases(tmp_path)) == {"done": 1}
 
 
-def test_waiting_llm_sources_resume_when_llm_available(tmp_path):
+def test_waiting_llm_sources_resume_when_llm_available(databases, tmp_path):
     sources = FakeSources([FakeSource("src_llm")])
     first = FakeProcessor({"src_llm": "waiting_llm"})
     runtime, stop, _, _ = make(
-        tmp_path, sources=sources, processor=first, gate=gate(False, "backend_none")
+        databases(tmp_path),
+        tmp_path,
+        sources=sources,
+        processor=first,
+        gate=gate(False, "backend_none"),
     )
     runtime.run(stop)
     second = FakeProcessor()
-    again, stop2, _, _ = make(tmp_path, sources=sources, processor=second)
+    again, stop2, _, _ = make(
+        databases(tmp_path), tmp_path, sources=sources, processor=second
+    )
     again.run(stop2)
     assert second.seen == ["src_llm"]
 
 
-def test_tick_failure_backs_off_without_crashing(tmp_path):
+def test_tick_failure_backs_off_without_crashing(databases, tmp_path):
     class Broken:
         def scan_once(self):
             raise RuntimeError("boom with 원문")
 
-    runtime, stop, waiter, _ = make(tmp_path, scanner=Broken(), waits=4)
+    runtime, stop, waiter, _ = make(
+        databases(tmp_path), tmp_path, scanner=Broken(), waits=4
+    )
     runtime.run(stop)
     assert waiter.gaps == [10.0, 20.0, 40.0, 80.0]
 
 
-def test_maintenance_runs_on_its_own_interval(tmp_path):
+def test_maintenance_runs_on_its_own_interval(databases, tmp_path):
     calls = []
     task = MaintenanceTask("purge", 12.0, lambda: calls.append(1))
-    runtime, stop, _, _ = make(tmp_path, maintenance=[task], waits=5)
+    runtime, stop, _, _ = make(
+        databases(tmp_path), tmp_path, maintenance=[task], waits=5
+    )
     runtime.run(stop)
     # Ticks at t=0,5,10,15,20: due at 0 and 15 (>= 12s since the last run).
     assert len(calls) == 2
 
 
-def test_ledger_and_status_files_are_private(tmp_path):
-    runtime, stop, _, _ = make(tmp_path, sources=FakeSources([FakeSource("src_a")]))
+def test_status_file_is_private(databases, tmp_path):
+    runtime, stop, _, _ = make(
+        databases(tmp_path), tmp_path, sources=FakeSources([FakeSource("src_a")])
+    )
     runtime.run(stop)
-    for name in ("runtime.sqlite3", "runtime-status.json"):
-        assert stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o600
-    ledger = RuntimeLedger(tmp_path / "runtime.sqlite3")
-    assert ledger.pragma("journal_mode") == "wal"
-    assert ledger.pragma("synchronous") == 2  # FULL
+    path = tmp_path / "runtime-status.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
-def test_insufficient_credit_waits_hourly_and_reports_reason(tmp_path):
+def test_insufficient_credit_waits_hourly_and_reports_reason(databases, tmp_path):
     from weaver.llm.errors import InsufficientCredit
     from weaver.runtime.loop import CREDIT_RECHECK_SECONDS
 
@@ -415,13 +454,14 @@ def test_insufficient_credit_waits_hourly_and_reports_reason(tmp_path):
     llm = LlmGate(probe)
     processor = FakeProcessor({"src_a": [InsufficientCredit(), "done"]})
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a")]),
         processor=processor,
         gate=llm,
     )
     runtime._tick(stop)
-    assert counts(tmp_path) == {"waiting_llm": 1}
+    assert counts(databases(tmp_path)) == {"waiting_llm": 1}
     status = json.loads((tmp_path / "runtime-status.json").read_text())
     assert {k: status["llm"][k] for k in ("available", "reason")} == {
         "available": False,
@@ -435,10 +475,10 @@ def test_insufficient_credit_waits_hourly_and_reports_reason(tmp_path):
     clock.now += CREDIT_RECHECK_SECONDS
     runtime._tick(stop)  # resolved: exactly one more processing
     assert processor.seen == ["src_a", "src_a"]
-    assert counts(tmp_path) == {"done": 1}
+    assert counts(databases(tmp_path)) == {"done": 1}
 
 
-def test_credit_error_after_recovery_still_waits_full_hour(tmp_path):
+def test_credit_error_after_recovery_still_waits_full_hour(databases, tmp_path):
     from weaver.llm.errors import InsufficientCredit
     from weaver.runtime.loop import CREDIT_RECHECK_SECONDS
 
@@ -447,7 +487,7 @@ def test_credit_error_after_recovery_still_waits_full_hour(tmp_path):
     sources = FakeSources()
     processor = FakeProcessor({"src_a": [InsufficientCredit(), "done"]})
     runtime, stop, _, clock = make(
-        tmp_path, sources=sources, processor=processor, gate=llm
+        databases(tmp_path), tmp_path, sources=sources, processor=processor, gate=llm
     )
     runtime._tick(stop)  # startup probe: unavailable
     state["available"] = True
@@ -465,16 +505,17 @@ def test_credit_error_after_recovery_still_waits_full_hour(tmp_path):
     clock.now += CREDIT_RECHECK_SECONDS
     runtime._tick(stop)  # an hour later it retries
     assert processor.seen == ["src_a", "src_a"]
-    assert counts(tmp_path) == {"done": 1}
+    assert counts(databases(tmp_path)) == {"done": 1}
 
 
-def test_usage_limited_waits_hourly_without_retry_storm(tmp_path):
+def test_usage_limited_waits_hourly_without_retry_storm(databases, tmp_path):
     from weaver.llm.errors import UsageLimited
     from weaver.runtime.loop import CREDIT_RECHECK_SECONDS
 
     llm = LlmGate(lambda: LlmStatus(True, "configured"))
     processor = FakeProcessor({"src_a": [UsageLimited(), "done"]})
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a")]),
         processor=processor,
@@ -482,7 +523,7 @@ def test_usage_limited_waits_hourly_without_retry_storm(tmp_path):
     )
     runtime._tick(stop)
     # Never failed or retry: waiting with the reason visible in status.
-    assert counts(tmp_path) == {"waiting_llm": 1}
+    assert counts(databases(tmp_path)) == {"waiting_llm": 1}
     status = json.loads((tmp_path / "runtime-status.json").read_text())
     assert {k: status["llm"][k] for k in ("available", "reason")} == {
         "available": False,
@@ -495,16 +536,17 @@ def test_usage_limited_waits_hourly_without_retry_storm(tmp_path):
     clock.now += CREDIT_RECHECK_SECONDS
     runtime._tick(stop)  # released: exactly one more processing
     assert processor.seen == ["src_a", "src_a"]
-    assert counts(tmp_path) == {"done": 1}
+    assert counts(databases(tmp_path)) == {"done": 1}
 
 
-def test_usage_limited_never_becomes_failed(tmp_path):
+def test_usage_limited_never_becomes_failed(databases, tmp_path):
     from weaver.llm.errors import UsageLimited
     from weaver.runtime.loop import CREDIT_RECHECK_SECONDS, MAX_RETRY_ATTEMPTS
 
     llm = LlmGate(lambda: LlmStatus(True, "configured"))
     processor = FakeProcessor({"src_a": [UsageLimited()]})
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a")]),
         processor=processor,
@@ -513,13 +555,13 @@ def test_usage_limited_never_becomes_failed(tmp_path):
     for _ in range(MAX_RETRY_ATTEMPTS + 2):
         runtime._tick(stop)
         clock.now += CREDIT_RECHECK_SECONDS
-    assert counts(tmp_path) == {"waiting_llm": 1}
+    assert counts(databases(tmp_path)) == {"waiting_llm": 1}
 
 
 @pytest.mark.parametrize("backend", ["claude_cli", "codex_cli"])
 @pytest.mark.parametrize("error", [RateLimited(), UsageLimited()])
 def test_subscription_limits_preserve_attempts_and_recover_after_backoff(
-    tmp_path, backend, error
+    databases, tmp_path, backend, error
 ):
     from weaver.runtime.loop import CREDIT_RECHECK_SECONDS, MAX_RETRY_ATTEMPTS
 
@@ -527,6 +569,7 @@ def test_subscription_limits_preserve_attempts_and_recover_after_backoff(
     llm = LlmGate(lambda: probes.append(1) or LlmStatus(True, "configured"))
     processor = FakeProcessor({"src_a": error})
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a")]),
         processor=processor,
@@ -562,7 +605,7 @@ def test_subscription_limits_preserve_attempts_and_recover_after_backoff(
     processor.outcomes["src_a"] = "done"
     llm.note_success()  # as GatedLlm does when the real call returns
     runtime._tick(stop)
-    assert counts(tmp_path) == {"done": 1}
+    assert counts(databases(tmp_path)) == {"done": 1}
     assert "src_a" in runtime.ledger.final_ids()
     status = json.loads((tmp_path / "runtime-status.json").read_text())["llm"]
     assert status["available"] is True
@@ -581,12 +624,13 @@ def test_subscription_limits_preserve_attempts_and_recover_after_backoff(
 
 @pytest.mark.parametrize("backend", ["claude_cli", "codex_cli"])
 def test_subscription_rate_limit_holds_wiki_and_preserves_other_source(
-    tmp_path, backend
+    databases, tmp_path, backend
 ):
     from weaver.runtime.gate import LlmUnavailable
 
     wiki_calls = []
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a"), FakeSource("src_b")]),
         processor=FakeProcessor({"src_a": RateLimited(), "src_b": LlmUnavailable()}),
@@ -604,7 +648,9 @@ def test_subscription_rate_limit_holds_wiki_and_preserves_other_source(
 
 @pytest.mark.parametrize("backend", ["claude_cli", "codex_cli"])
 @pytest.mark.parametrize("error", [RateLimited(), UsageLimited()])
-def test_processor_skipping_on_limited_gate_spends_no_attempt(tmp_path, backend, error):
+def test_processor_skipping_on_limited_gate_spends_no_attempt(
+    databases, tmp_path, backend, error
+):
     llm = gate()
 
     class GateAwareProcessor(FakeProcessor):
@@ -616,6 +662,7 @@ def test_processor_skipping_on_limited_gate_spends_no_attempt(tmp_path, backend,
             return "done" if llm.available else "waiting_llm"
 
     runtime, stop, _, _ = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a"), FakeSource("src_b")]),
         processor=GateAwareProcessor(),
@@ -649,7 +696,7 @@ def recheck_delay(tmp_path, clock):
 
 
 @pytest.mark.parametrize("real_call", [False, True])
-def test_only_a_successful_llm_call_resets_rate_backoff(tmp_path, real_call):
+def test_only_a_successful_llm_call_resets_rate_backoff(databases, tmp_path, real_call):
     from weaver.runtime.pipeline import GatedLlm
 
     llm = gate()
@@ -665,6 +712,7 @@ def test_only_a_successful_llm_call_resets_rate_backoff(tmp_path, real_call):
 
     sources = FakeSources([FakeSource("src_a")])
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         sources=sources,
         processor=Processor(),
@@ -680,7 +728,7 @@ def test_only_a_successful_llm_call_resets_rate_backoff(tmp_path, real_call):
     assert recheck_delay(tmp_path, clock) == (300 if real_call else 600)
 
 
-def test_swallowed_usage_limit_keeps_reason_and_hourly_recheck(tmp_path):
+def test_swallowed_usage_limit_keeps_reason_and_hourly_recheck(databases, tmp_path):
     from weaver.runtime.pipeline import GatedLlm
 
     llm = gate()
@@ -693,6 +741,7 @@ def test_swallowed_usage_limit_keeps_reason_and_hourly_recheck(tmp_path):
         client.generate_text("wiki.compile", "s", "u")
 
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         gate=llm,
         llm_backend="claude_cli",
@@ -706,7 +755,7 @@ def test_swallowed_usage_limit_keeps_reason_and_hourly_recheck(tmp_path):
 
 
 @pytest.mark.parametrize("error", [RateLimited(), UsageLimited()])
-def test_limit_during_verdict_apply_is_reported(tmp_path, error):
+def test_limit_during_verdict_apply_is_reported(databases, tmp_path, error):
     from weaver.runtime.pipeline import GatedLlm
 
     llm = gate()
@@ -717,6 +766,7 @@ def test_limit_during_verdict_apply_is_reported(tmp_path, error):
             client.generate_text("loom.reextract", "s", "u")
 
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         scanner=FakeScanner(on_scan=[apply]),
         gate=llm,
@@ -728,9 +778,10 @@ def test_limit_during_verdict_apply_is_reported(tmp_path, error):
     assert datetime.fromisoformat(status["last_limit_at"]).timestamp() == clock.now
 
 
-def test_waiting_source_resumes_after_restart(tmp_path):
+def test_waiting_source_resumes_after_restart(databases, tmp_path):
     sources = FakeSources([FakeSource("src_a")])
     first, stop, _, _ = make(
+        databases(tmp_path),
         tmp_path,
         sources=sources,
         processor=FakeProcessor({"src_a": RateLimited()}),
@@ -742,15 +793,20 @@ def test_waiting_source_resumes_after_restart(tmp_path):
     assert (held.status, held.attempts) == ("waiting_llm", 19)
     processor = FakeProcessor()
     second, stop, _, _ = make(
-        tmp_path, sources=sources, processor=processor, llm_backend="claude_cli"
+        databases(tmp_path),
+        tmp_path,
+        sources=sources,
+        processor=processor,
+        llm_backend="claude_cli",
     )
     second._tick(stop)
     assert processor.seen == ["src_a"]
-    assert counts(tmp_path) == {"done": 1}
+    assert counts(databases(tmp_path)) == {"done": 1}
 
 
-def test_api_rate_limit_retains_source_retry_and_exposes_schedule(tmp_path):
+def test_api_rate_limit_retains_source_retry_and_exposes_schedule(databases, tmp_path):
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a")]),
         processor=FakeProcessor({"src_a": RateLimited()}),
@@ -770,7 +826,7 @@ def test_api_rate_limit_retains_source_retry_and_exposes_schedule(tmp_path):
 
 
 @pytest.mark.parametrize("backend", ["claude_cli", "codex_cli"])
-def test_subscription_wiki_rate_limit_uses_shared_backoff(tmp_path, backend):
+def test_subscription_wiki_rate_limit_uses_shared_backoff(databases, tmp_path, backend):
     calls = []
 
     def limited():
@@ -778,6 +834,7 @@ def test_subscription_wiki_rate_limit_uses_shared_backoff(tmp_path, backend):
         raise RateLimited()
 
     runtime, stop, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         llm_backend=backend,
         maintenance=[MaintenanceTask("wiki", 0, limited)],
@@ -808,14 +865,18 @@ def test_subscription_wiki_rate_limit_uses_shared_backoff(tmp_path, backend):
 
 
 @pytest.mark.parametrize("error, delay", [(RateLimited(), 300), (UsageLimited(), 3600)])
-def test_wiki_maintenance_limit_disables_gate_until_recheck(tmp_path, error, delay):
+def test_wiki_maintenance_limit_disables_gate_until_recheck(
+    databases, tmp_path, error, delay
+):
     calls = []
 
     def run():
         calls.append(1)
         raise error
 
-    runtime, _, _, clock = make(tmp_path, maintenance=[MaintenanceTask("wiki", 0, run)])
+    runtime, _, _, clock = make(
+        databases(tmp_path), tmp_path, maintenance=[MaintenanceTask("wiki", 0, run)]
+    )
     runtime._run_maintenance()
     clock.now += delay - 1
     runtime._recheck_llm()
@@ -828,17 +889,19 @@ def test_wiki_maintenance_limit_disables_gate_until_recheck(tmp_path, error, del
     assert len(calls) == 2
 
 
-def test_maintenance_value_error_log_is_redacted(tmp_path, caplog):
+def test_maintenance_value_error_log_is_redacted(databases, tmp_path, caplog):
     def run():
         raise ValueError("private content")
 
-    runtime, _, _, _ = make(tmp_path, maintenance=[MaintenanceTask("wiki", 0, run)])
+    runtime, _, _, _ = make(
+        databases(tmp_path), tmp_path, maintenance=[MaintenanceTask("wiki", 0, run)]
+    )
     runtime._run_maintenance()
     assert "ValueError validation_failed" in caplog.text
     assert "private content" not in caplog.text
 
 
-def test_wiki_rate_limit_backoff_grows_caps_and_resets(tmp_path):
+def test_wiki_rate_limit_backoff_grows_caps_and_resets(databases, tmp_path):
     calls = []
     fail = [True]
 
@@ -847,7 +910,9 @@ def test_wiki_rate_limit_backoff_grows_caps_and_resets(tmp_path):
         if fail[0]:
             raise RateLimited()
 
-    runtime, _, _, clock = make(tmp_path, maintenance=[MaintenanceTask("wiki", 0, run)])
+    runtime, _, _, clock = make(
+        databases(tmp_path), tmp_path, maintenance=[MaintenanceTask("wiki", 0, run)]
+    )
     runtime._run_maintenance()
     for delay in (300, 600, 1200, 2400, 3600, 3600):
         clock.now += delay - 1
@@ -871,7 +936,9 @@ def test_wiki_rate_limit_backoff_grows_caps_and_resets(tmp_path):
     assert runtime.gate.available
 
 
-def test_wiki_timeout_backoff_grows_caps_and_success_resets(tmp_path, caplog):
+def test_wiki_timeout_backoff_grows_caps_and_success_resets(
+    databases, tmp_path, caplog
+):
     calls = []
     fail = [True]
 
@@ -881,7 +948,7 @@ def test_wiki_timeout_backoff_grows_caps_and_success_resets(tmp_path, caplog):
             raise LlmTimeout()
 
     runtime, _, _, clock = make(
-        tmp_path, maintenance=[MaintenanceTask("wiki", 60, run)]
+        databases(tmp_path), tmp_path, maintenance=[MaintenanceTask("wiki", 60, run)]
     )
     runtime._run_maintenance()
     for delay in (120, 240, 480, 960, 1920, 3600, 3600):
@@ -904,11 +971,14 @@ def test_wiki_timeout_backoff_grows_caps_and_success_resets(tmp_path, caplog):
 
 
 def test_source_timeout_backoff_survives_restart_is_independent_and_success_resets(
+    databases,
     tmp_path,
 ):
     processor = FakeProcessor({"src_a": LlmTimeout()})
     sources = FakeSources([FakeSource("src_a"), FakeSource("src_b")])
-    runtime, stop, _, clock = make(tmp_path, processor=processor, sources=sources)
+    runtime, stop, _, clock = make(
+        databases(tmp_path), tmp_path, processor=processor, sources=sources
+    )
     runtime._process_sources(stop)
     assert processor.seen == ["src_a", "src_b"]
     assert runtime.ledger.counts() == {"done": 1, "retry": 1}
@@ -921,20 +991,21 @@ def test_source_timeout_backoff_survives_restart_is_independent_and_success_rese
         assert len(processor.seen) == count
         clock.now += 1
         # Re-open the durable source retry ledger on every attempt.
-        runtime.ledger = RuntimeLedger(tmp_path / "runtime.sqlite3")
+        runtime.ledger = RuntimeLedger(databases(tmp_path))
         runtime._process_sources(stop)
     processor.outcomes["src_a"] = "done"
     clock.now = runtime.ledger.progress()["src_a"].next_attempt_at
     runtime._process_sources(stop)
     assert runtime.ledger.counts() == {"done": 2}
-    with runtime.ledger._connect() as db:
-        assert db.execute(
-            "SELECT timeout_failures, next_attempt_at FROM sources WHERE source_id='src_a'"
-        ).fetchone() == (0, None)
+    with databases(tmp_path).connection() as conn:
+        assert conn.execute(
+            "SELECT timeout_failures, next_attempt_at FROM runtime_source"
+            " WHERE source_id='src_a'"
+        ).fetchone() == {"timeout_failures": 0, "next_attempt_at": None}
 
 
 def test_wiki_daily_timeout_guard_keeps_gate_and_other_maintenance_available(
-    tmp_path, caplog
+    databases, tmp_path, caplog
 ):
     from weaver.llm.errors import WikiTimeoutBudgetExceeded
 
@@ -944,6 +1015,7 @@ def test_wiki_daily_timeout_guard_keeps_gate_and_other_maintenance_available(
         raise WikiTimeoutBudgetExceeded()
 
     runtime, _, _, _ = make(
+        databases(tmp_path),
         tmp_path,
         maintenance=[
             MaintenanceTask("wiki", 60, wiki),
@@ -955,10 +1027,13 @@ def test_wiki_daily_timeout_guard_keeps_gate_and_other_maintenance_available(
     assert not caplog.records
 
 
-def test_source_timeout_streak_resets_after_other_error(tmp_path):
+def test_source_timeout_streak_resets_after_other_error(databases, tmp_path):
     processor = FakeProcessor({"src_a": [LlmTimeout(), OSError(), LlmTimeout()]})
     runtime, stop, _, clock = make(
-        tmp_path, processor=processor, sources=FakeSources([FakeSource("src_a")])
+        databases(tmp_path),
+        tmp_path,
+        processor=processor,
+        sources=FakeSources([FakeSource("src_a")]),
     )
     runtime._process_sources(stop)
     clock.now = runtime.ledger.progress()["src_a"].next_attempt_at
@@ -971,27 +1046,8 @@ def test_source_timeout_streak_resets_after_other_error(tmp_path):
     assert progress.next_attempt_at - clock.now == 40
 
 
-def test_runtime_ledger_upgrades_existing_source_rows(tmp_path):
-    import sqlite3
-
-    path = tmp_path / "runtime.sqlite3"
-    with sqlite3.connect(path) as db:
-        db.execute(
-            "CREATE TABLE sources (source_id TEXT PRIMARY KEY, status TEXT NOT NULL, error_class TEXT, attempts INTEGER NOT NULL DEFAULT 0, contract_failures INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL, updated_at TEXT NOT NULL)"
-        )
-        db.execute(
-            "INSERT INTO sources VALUES ('src_a', 'retry', 'LlmTimeout', 2, 0, 1234, '2026-01-01')"
-        )
-    ledger = RuntimeLedger(path)
-    progress = ledger.progress()["src_a"]
-    assert progress.attempts == 2 and progress.next_attempt_at == 1234
-    assert progress.timeout_failures == 0
-    ledger.record("src_a", "retry", timeout_failures=1, next_attempt_at=1244)
-    assert RuntimeLedger(path).progress()["src_a"].timeout_failures == 1
-
-
 @pytest.mark.parametrize("other", [OSError(), RateLimited(), UsageLimited()])
-def test_wiki_timeout_backoff_only_resets_on_success(tmp_path, other):
+def test_wiki_timeout_backoff_only_resets_on_success(databases, tmp_path, other):
     results = [LlmTimeout(), other, LlmTimeout(), None, LlmTimeout()]
 
     def wiki():
@@ -1000,7 +1056,7 @@ def test_wiki_timeout_backoff_only_resets_on_success(tmp_path, other):
             raise error
 
     runtime, _, _, clock = make(
-        tmp_path, maintenance=[MaintenanceTask("wiki", 60, wiki)]
+        databases(tmp_path), tmp_path, maintenance=[MaintenanceTask("wiki", 60, wiki)]
     )
     runtime._run_maintenance()
     assert runtime._wiki_timeout_failures == 1
@@ -1021,7 +1077,7 @@ def test_wiki_timeout_backoff_only_resets_on_success(tmp_path, other):
 
 
 def test_paused_wiki_skips_compile_reservations_and_warns_once_per_day(
-    database, tmp_path, monkeypatch, caplog, transport_policy
+    databases, database, tmp_path, monkeypatch, caplog, transport_policy
 ):
     from dataclasses import replace
     from datetime import datetime as RealDatetime
@@ -1060,6 +1116,7 @@ def test_paused_wiki_skips_compile_reservations_and_warns_once_per_day(
         client.generate_text("wiki.compile_batch", "s", "u")
 
     runtime, _, _, clock = make(
+        databases(tmp_path),
         tmp_path,
         maintenance=[MaintenanceTask("wiki", 60, wiki, allowed=client.wiki_available)],
     )
@@ -1087,7 +1144,9 @@ def test_paused_wiki_skips_compile_reservations_and_warns_once_per_day(
     assert len(ledger.records()) == len(before) + 1
 
 
-def test_runtime_stop_cancels_cli_without_recording_source_failure(database, tmp_path):
+def test_runtime_stop_cancels_cli_without_recording_source_failure(
+    databases, database, tmp_path
+):
     from weaver.config import LlmConfig
     from weaver.llm import create_client
     from weaver.llm.ledger import Ledger
@@ -1105,7 +1164,10 @@ def test_runtime_stop_cancels_cli_without_recording_source_failure(database, tmp
             raise AssertionError("cancelled call returned")
 
     runtime, stop, _, _ = make(
-        tmp_path, processor=Processor(), sources=FakeSources([FakeSource("src_a")])
+        databases(tmp_path),
+        tmp_path,
+        processor=Processor(),
+        sources=FakeSources([FakeSource("src_a")]),
     )
     runtime._tick(stop)
     assert stop.is_set()
@@ -1113,12 +1175,13 @@ def test_runtime_stop_cancels_cli_without_recording_source_failure(database, tmp
     assert Ledger(database).records() == []
 
 
-def test_policy_held_source_is_skipped_until_resumed(tmp_path):
+def test_policy_held_source_is_skipped_until_resumed(databases, tmp_path):
     from weaver.llm.policy import PolicyBlocked
 
     held = {"src_a"}
     processor = FakeProcessor({"src_a": PolicyBlocked()})
     runtime, _, _, _ = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a")]),
         processor=processor,
@@ -1128,14 +1191,15 @@ def test_policy_held_source_is_skipped_until_resumed(tmp_path):
     stop = threading.Event()
     runtime.run(stop)
     assert processor.seen == ["src_a"]  # blocked once, then skipped while held
-    assert counts(tmp_path) == {"waiting_llm": 1}
+    assert counts(databases(tmp_path)) == {"waiting_llm": 1}
 
 
-def test_transiently_blocked_source_is_evaluated_again(tmp_path):
+def test_transiently_blocked_source_is_evaluated_again(databases, tmp_path):
     from weaver.llm.policy import PolicyBlocked
 
     processor = FakeProcessor({"src_a": PolicyBlocked()})
     runtime, stop, _, _ = make(
+        databases(tmp_path),
         tmp_path,
         sources=FakeSources([FakeSource("src_a")]),
         processor=processor,

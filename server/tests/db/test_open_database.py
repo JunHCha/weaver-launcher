@@ -4,6 +4,8 @@ A missing ``[database] url`` exits 78 naming only the field. An unreachable
 server, a schema that does not match this code, or per-file SQLite state that
 was never imported exits 1 before any store is built, without printing the URL
 or its password. A new install (no old files) or an imported area starts.
+State that is rebuilt rather than imported (runtime ledger, pipeline
+progress) never blocks a start.
 """
 
 import logging
@@ -15,7 +17,7 @@ from typer.testing import CliRunner
 
 from weaver.app import cli
 from weaver.db.cli import open_database
-from weaver.db.legacy import LEGACY_FILES, mark_imported
+from weaver.db.legacy import ARCHIVE_LEGACY_FILES, LEGACY_FILES, mark_imported
 
 from ..mobile.helpers import write_config
 
@@ -23,7 +25,13 @@ SECRET_URL = "postgresql://weaver:secret-pw@127.0.0.1:9/weaver"
 
 
 def settings(url, state_root):
-    return SimpleNamespace(database=SimpleNamespace(url=url), state_root=state_root)
+    archive_root = state_root / "archive"
+    archive_root.mkdir(exist_ok=True)
+    return SimpleNamespace(
+        database=SimpleNamespace(url=url),
+        state_root=state_root,
+        archive_root=archive_root,
+    )
 
 
 def refused(url, state_root, capsys, log=None):
@@ -87,6 +95,24 @@ def test_unimported_sqlite_state_is_refused_naming_the_file(
     code, err = refused(database_url, tmp_path, capsys)
     assert code == 1
     assert LEGACY_FILES[area] in err and "import" in err
+
+
+@pytest.mark.parametrize("area", sorted(ARCHIVE_LEGACY_FILES))
+def test_unimported_archive_index_is_refused_naming_the_file(
+    database_url, tmp_path, capsys, area
+):
+    (tmp_path / "archive" / ARCHIVE_LEGACY_FILES[area]).parent.mkdir(exist_ok=True)
+    (tmp_path / "archive" / ARCHIVE_LEGACY_FILES[area]).write_bytes(b"old index")
+    code, err = refused(database_url, tmp_path, capsys)
+    assert code == 1
+    assert str(tmp_path / "archive" / ARCHIVE_LEGACY_FILES[area]) in err
+
+
+@pytest.mark.parametrize("name", ["runtime.sqlite3", "pipeline.sqlite3"])
+def test_rebuilt_state_files_never_block_a_start(database_url, tmp_path, name):
+    (tmp_path / name).write_bytes(b"old progress")
+    with open_database(settings(database_url, tmp_path)) as opened:
+        assert not opened.pool.closed
 
 
 def test_refused_server_writes_nothing(database, tmp_path, monkeypatch):

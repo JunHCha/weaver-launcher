@@ -1209,10 +1209,11 @@ def test_open_requests_are_active_budgeted_ranked_and_validated(tmp_path, caplog
     )
 
 
-def test_contact_metadata_survives_restart_and_legacy_spinner_fallback(tmp_path):
-    import sqlite3
-
+def test_contact_metadata_survives_restart_and_legacy_spinner_fallback(
+    database, tmp_path
+):
     from weaver.loom.summary_state import SummaryState, read_contact_name
+    from weaver.spinner.pipeline import SpinnerResults
 
     state = SummaryState(tmp_path)
     state.save_package(package(), "합성 원문", "김철수")
@@ -1220,13 +1221,17 @@ def test_contact_metadata_survives_restart_and_legacy_spinner_fallback(tmp_path)
     assert SummaryState(tmp_path).contact_name("pkg", SOURCE) == "김철수"
     with state.connect() as db:
         db.execute("DROP TABLE contacts")
-    with sqlite3.connect(tmp_path / "spinner.sqlite3") as db:
-        db.execute("CREATE TABLE results (source_id TEXT, version TEXT, source TEXT)")
-        db.execute(
-            "INSERT INTO results VALUES (?, ?, ?)",
-            (SOURCE, "1", json.dumps({"hints": {"counterpart": "김영희"}})),
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO spinner_result (source_id, version, source)"
+            " VALUES (%s, '1', %s)",
+            (SOURCE, json.dumps({"hints": {"counterpart": "김영희"}})),
         )
-    assert read_contact_name(tmp_path, "pkg", SOURCE) == "김영희"
+    spinner = SpinnerResults(database)
+    assert read_contact_name(tmp_path, "pkg", SOURCE, spinner=spinner) == "김영희"
+    assert SummaryState(tmp_path, spinner=spinner).contact_name("pkg", SOURCE) == (
+        "김영희"
+    )
 
 
 @pytest.mark.parametrize("action", ["approve", "edit"])

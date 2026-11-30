@@ -27,11 +27,20 @@ def sync(
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     from weaver.app import _load
+    from weaver.archive import ArchiveIndex
+    from weaver.db.cli import open_database
     from weaver.reference import ReferenceSyncError, sync_all
 
     settings = _load(config)
     try:
-        reports = sync_all(settings, sphere=sphere, full=full, reclone=reclone)
+        with open_database(settings) as database:
+            reports = sync_all(
+                settings,
+                sphere=sphere,
+                full=full,
+                reclone=reclone,
+                archive=ArchiveIndex(database),
+            )
     except ReferenceSyncError as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(1) from None

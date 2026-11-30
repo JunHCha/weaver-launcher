@@ -472,7 +472,7 @@ def test_all_shared_config_tables_coexist(tmp_path: Path) -> None:
     assert config.time.timezone == "America/New_York"
 
 
-def test_spinner_retry_config_and_factory(tmp_path: Path) -> None:
+def test_spinner_retry_config_and_factory(tmp_path: Path, database) -> None:
     from weaver.spinner import Spinner
 
     path = write_config(
@@ -488,8 +488,10 @@ def test_spinner_retry_config_and_factory(tmp_path: Path) -> None:
         def locate(self, source_id):
             raise AssertionError("factory must not read payloads")
 
-    spinner = Spinner.from_config(NoReads(), config, configuration_version="test-v1")
-    assert spinner.path == config.state_root / "spinner.sqlite3"
+    spinner = Spinner.from_config(
+        NoReads(), config, database=database, configuration_version="test-v1"
+    )
+    assert spinner.lock_path == config.state_root / "spinner.lock"
 
 
 @pytest.mark.parametrize(

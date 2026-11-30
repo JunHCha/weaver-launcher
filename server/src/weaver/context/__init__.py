@@ -15,7 +15,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
+
+import psycopg
 
 if TYPE_CHECKING:
     from weaver.context.tree import TreeNode
@@ -51,6 +53,12 @@ class ContextEntry:
     promoted: bool = False
     archived: bool = False
     promotion_reverted: bool = False
+
+
+class WebexPresence(Protocol):
+    """The archive index (``weaver.archive.ArchiveIndex``) as the dictionary uses it."""
+
+    def has_webex_source(self) -> bool: ...
 
 
 class SchemaVersionError(RuntimeError):
@@ -226,8 +234,11 @@ class EntryAlreadyExists(ValueError):
 class ContextDictionary:
     """SQLite dictionary; read/modify/write operations share a write transaction."""
 
-    def __init__(self, state_root: Path, *, archive_root: Path | None = None) -> None:
+    def __init__(
+        self, state_root: Path, *, archive: "WebexPresence | None" = None
+    ) -> None:
         self._readonly = False
+        self._archive = archive
         state_root.mkdir(parents=True, exist_ok=True)
         self._path = state_root / "context.sqlite3"
         with self._connect() as db:
@@ -261,15 +272,6 @@ class ContextDictionary:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS origin_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
-            if archive_root is not None:
-                db.execute(
-                    "INSERT OR REPLACE INTO origin_config VALUES ('archive', ?)",
-                    (str(archive_root.resolve()),),
-                )
-            binding = db.execute(
-                "SELECT value FROM origin_config WHERE key='archive'"
-            ).fetchone()
-            self._archive = Path(binding[0]) if binding else None
             db.execute(
                 "CREATE TABLE IF NOT EXISTS project_lifecycle "
                 "(name TEXT PRIMARY KEY, promoted INTEGER NOT NULL, archived INTEGER NOT NULL)"
@@ -523,21 +525,9 @@ class ContextDictionary:
     def _has_webex(self) -> bool:
         if self._archive is None:
             return True  # No archive binding is not evidence of a non-Webex write.
-        index = self._archive / "index.sqlite3"
-        if not index.exists():
-            return False
         try:
-            db = sqlite3.connect(f"{index.as_uri()}?mode=ro", uri=True)
-            try:
-                return (
-                    db.execute(
-                        "SELECT 1 FROM sources WHERE json_extract(source_json, '$.channel')='webex' LIMIT 1"
-                    ).fetchone()
-                    is not None
-                )
-            finally:
-                db.close()
-        except sqlite3.Error:
+            return self._archive.has_webex_source()
+        except psycopg.Error:
             return True
 
     def _record_origin(

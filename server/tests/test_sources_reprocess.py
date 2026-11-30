@@ -1,4 +1,12 @@
-"""Reprocess tests: synthetic data under tmp_path and a fake LLM only."""
+"""`weaver sources reprocess` discards a failed Source's derived artifacts.
+
+Only the runtime row, Spinner results, the pipeline item and its projection
+file change; everything else stays byte- or row-identical. Apply backs up what
+it changes, needs a stopped server and confirmation, stops safely part-way
+(Sources stay failed until a rerun finishes) and a rebuilt card is newer than
+the one the phone keeps. Synthetic data under tmp_path and PostgreSQL, and a
+fake LLM only.
+"""
 
 import hashlib
 import json
@@ -11,6 +19,7 @@ from server.tests.fake_responses import fixture_response
 from typer.testing import CliRunner
 
 from weaver.app import cli
+from weaver.archive import ArchiveIndex
 from weaver.config import load_config
 from weaver.llm.errors import RateLimited
 from weaver.llm.policy import LlmPolicy
@@ -79,6 +88,19 @@ def query(path, sql, *args):
         return db.execute(sql, args).fetchall()
 
 
+def pg(database, sql, *args):
+    with database.connection() as conn:
+        cursor = conn.execute(sql, args)
+        return cursor.fetchall() if cursor.description else []
+
+
+RUNTIME_ROW = (
+    "SELECT source_id, status, error_class, attempts, contract_failures,"
+    " next_attempt_at, updated_at, timeout_failures FROM runtime_source"
+    " WHERE source_id=%s"
+)
+
+
 def tree(root):
     """Every file's bytes, including SQLite sidecars."""
     return {
@@ -90,7 +112,8 @@ def tree(root):
 class World:
     """Two Sources stopped as failed/RateLimited after a real Spinner run."""
 
-    def __init__(self, tmp_path, database):
+    def __init__(self, tmp_path, database, monkeypatch):
+        monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
         self.root = tmp_path
         self.database = database
         self.config_file = tmp_path / "config.toml"
@@ -105,14 +128,8 @@ class World:
         capture(self.config, 0)
         capture(self.config, 1)
         tick(self.database, self.config, FakeLlm(limited=True))
-        self.ledger = RuntimeLedger(self.state / "runtime.sqlite3")
-        self.ids = [
-            sid
-            for (sid,) in query(
-                self.config.archive_root / "index.sqlite3",
-                "SELECT source_id FROM sources ORDER BY rowid",
-            )
-        ]
+        self.ledger = RuntimeLedger(database)
+        self.ids = ArchiveIndex(database).source_ids()
         for sid in self.ids:
             self.ledger.record(sid, "failed", attempts=20, error_class="RateLimited")
         self.projections = self.config.courier.proposals / "pipeline"
@@ -126,19 +143,13 @@ class World:
 
     def derived(self, sid):
         return {
-            "runtime": query(
-                self.state / "runtime.sqlite3",
-                "SELECT * FROM sources WHERE source_id=?",
-                sid,
+            "runtime": pg(self.database, RUNTIME_ROW, sid),
+            "spinner": pg(
+                self.database, "SELECT * FROM spinner_result WHERE source_id=%s", sid
             ),
-            "spinner": query(
-                self.state / "spinner.sqlite3",
-                "SELECT * FROM results WHERE source_id=?",
-                sid,
-            ),
-            "pipeline": query(
-                self.state / "pipeline.sqlite3",
-                "SELECT * FROM items WHERE source_id=?",
+            "pipeline": pg(
+                self.database,
+                "SELECT source_id, payload FROM pipeline_item WHERE source_id=%s",
                 sid,
             ),
             "projection": (self.projections / f"{sid}.json").read_bytes()
@@ -148,20 +159,15 @@ class World:
 
     def kept(self):
         """Everything reprocess must leave byte- or row-identical."""
-        changed = {
-            "state/runtime.sqlite3",
-            "state/spinner.sqlite3",
-            "state/pipeline.sqlite3",
-        }
         files = {
             name: data
             for name, data in tree(self.root).items()
-            if name not in changed
-            and not name.startswith(("state/backups", "sync/proposals/pipeline/"))
+            if not name.startswith(("state/backups", "sync/proposals/pipeline/"))
             and not name.endswith(("-wal", "-shm", "weaver.lock"))
         }
-        attempts = query(self.state / "spinner.sqlite3", "SELECT * FROM attempts")
-        return files, attempts
+        attempts = pg(self.database, "SELECT * FROM spinner_attempt ORDER BY id")
+        archive = pg(self.database, "SELECT * FROM archive_source ORDER BY row_id")
+        return files, attempts, archive
 
     def backup(self):
         (path,) = (self.state / "backups").iterdir()
@@ -169,43 +175,47 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path, database):
-    return World(tmp_path, database)
+def world(tmp_path, database, monkeypatch):
+    return World(tmp_path, database, monkeypatch)
 
 
 def test_preview_reports_every_store_and_writes_nothing(world):
-    before = tree(world.root)
+    before = tree(world.root), world.kept(), [world.derived(s) for s in world.ids]
     result = world.invoke()
     assert result.exit_code == 0, result.output
     for line in (
         "Eligible Sources: 2",
         "RateLimited: 2",
         "Captured range: 2026-01-01T00:00:00+00:00 .. 2026-01-02",
-        "runtime.sqlite3 sources rows to reset: 2",
-        "spinner.sqlite3 results rows to delete: 2",
-        "pipeline.sqlite3 items rows to delete: 2",
+        "runtime_source rows to reset: 2",
+        "spinner_result rows to delete: 2",
+        "pipeline_item rows to delete: 2",
         "pipeline projection files to delete: 2",
         "Estimated LLM calls to rebuild review documents: 2 ",
     ):
         assert line in result.output
-    assert tree(world.root) == before
+    assert (tree(world.root), world.kept(), [world.derived(s) for s in world.ids]) == (
+        before
+    )
 
 
 def restore(world, backup):
     """The documented manual procedure, run with the server stopped."""
-    for database, table, filename in (
-        ("runtime", "sources", "runtime_sources.json"),
-        ("spinner", "results", "spinner_results.json"),
-        ("pipeline", "items", "pipeline_items.json"),
+    for table, key, filename in (
+        ("runtime_source", "source_id", "runtime_sources.json"),
+        ("spinner_result", "source_id, version", "spinner_results.json"),
+        ("pipeline_item", "source_id", "pipeline_items.json"),
     ):
-        with closing(sqlite3.connect(world.state / f"{database}.sqlite3")) as db, db:
-            for row in json.loads((backup / filename).read_text()):
-                columns = ", ".join(row)
-                marks = ", ".join("?" * len(row))
-                db.execute(
-                    f"INSERT OR REPLACE INTO {table} ({columns}) VALUES ({marks})",
-                    list(row.values()),
-                )
+        for row in json.loads((backup / filename).read_text()):
+            columns = ", ".join(row)
+            marks = ", ".join(["%s"] * len(row))
+            updates = ", ".join(f"{name}=excluded.{name}" for name in row)
+            pg(
+                world.database,
+                f"INSERT INTO {table} ({columns}) VALUES ({marks})"
+                f" ON CONFLICT ({key}) DO UPDATE SET {updates}",
+                *row.values(),
+            )
     for path in (backup / "projections").iterdir():
         (world.projections / path.name).write_bytes(path.read_bytes())
 
@@ -223,7 +233,14 @@ def test_apply_cleans_four_stores_keeps_the_rest_and_can_be_restored(world):
         [],
         None,
     )
-    assert cleaned["runtime"][0][1:6] == ("retry", None, 0, 0, None)
+    [runtime] = cleaned["runtime"]
+    assert (
+        runtime["status"],
+        runtime["error_class"],
+        runtime["attempts"],
+        runtime["contract_failures"],
+        runtime["next_attempt_at"],
+    ) == ("retry", None, 0, 0, None)
     assert world.derived(second) == other
     assert world.kept() == kept
 
@@ -310,14 +327,15 @@ def test_apply_is_refused_while_the_server_holds_the_lock(world):
 
 def test_reprocessed_source_is_spun_again_and_gets_a_review_package(database, world):
     first = world.ids[0]
-    stages = "SELECT count(*) FROM attempts WHERE source_id=? AND stage='parse'"
-    spinner = world.state / "spinner.sqlite3"
-    assert query(spinner, stages, first) == [(1,)]
+    stages = (
+        "SELECT count(*) AS n FROM spinner_attempt WHERE source_id=%s AND stage='parse'"
+    )
+    assert pg(database, stages, first) == [{"n": 1}]
     assert world.invoke("--apply", "--limit", "1", input="y\n").exit_code == 0
     client = FakeLlm()
     tick(database, world.config, client)
     assert client.tasks == ["loom.summary"]
-    assert query(spinner, stages, first) == [(2,)]
+    assert pg(database, stages, first) == [{"n": 2}]
     ((package,),) = query(
         world.state / "summary.sqlite3", "SELECT package FROM packages"
     )
@@ -331,7 +349,12 @@ def test_reprocessed_source_is_spun_again_and_gets_a_review_package(database, wo
 def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
     world, monkeypatch, stage
 ):
-    databases = {"items": "pipeline", "results": "spinner", "sources": "runtime"}
+    tables = {
+        "items": "pipeline_item",
+        "results": "spinner_result",
+        "sources": "runtime_source",
+    }
+    remove = source_reprocess._remove
     if stage == "projection":
 
         def fail(paths, done):
@@ -339,12 +362,16 @@ def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
 
         monkeypatch.setattr(source_reprocess, "_remove", fail)
     else:
-        path = world.state / f"{databases[stage]}.sqlite3"
         action = "UPDATE" if stage == "sources" else "DELETE"
-        query(
-            path,
-            f"CREATE TRIGGER reject BEFORE {action} ON {stage}"
-            " BEGIN SELECT RAISE(ABORT, 'test'); END",
+        pg(
+            world.database,
+            "CREATE FUNCTION reject() RETURNS trigger LANGUAGE plpgsql AS"
+            " $$ BEGIN RAISE EXCEPTION 'test'; END $$",
+        )
+        pg(
+            world.database,
+            f"CREATE TRIGGER reject BEFORE {action} ON {tables[stage]}"
+            " FOR EACH ROW EXECUTE FUNCTION reject()",
         )
     result = world.invoke("--apply", input="y\n")
     assert result.exit_code == 1, result.output
@@ -353,9 +380,9 @@ def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
     if stage == "sources":
         assert "spinner results deleted: 2" in result.output
     if stage == "projection":
-        monkeypatch.undo()
+        monkeypatch.setattr(source_reprocess, "_remove", remove)
     else:
-        query(path, "DROP TRIGGER reject")
+        pg(world.database, f"DROP TRIGGER reject ON {tables[stage]}")
     result = world.invoke("--apply", input="y\n")
     assert result.exit_code == 0, result.output
     assert world.ledger.counts() == {"retry": 2}
@@ -370,24 +397,25 @@ def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
 
 def test_llm_estimate_counts_correction_calls_for_long_or_unknown_scripts(world):
     first, second = world.ids
-    spinner = world.state / "spinner.sqlite3"
-    ((raw,),) = query(spinner, "SELECT parsed FROM results WHERE source_id=?", first)
-    parsed = json.loads(raw) | {"text": "가" * 30001, "segments": []}
-    query(
-        spinner,
-        "UPDATE results SET parsed=? WHERE source_id=?",
+    [row] = pg(
+        world.database, "SELECT parsed FROM spinner_result WHERE source_id=%s", first
+    )
+    parsed = json.loads(row["parsed"]) | {"text": "가" * 30001, "segments": []}
+    pg(
+        world.database,
+        "UPDATE spinner_result SET parsed=%s WHERE source_id=%s",
         json.dumps(parsed),
         first,
     )
-    query(spinner, "DELETE FROM results WHERE source_id=?", second)
+    pg(world.database, "DELETE FROM spinner_result WHERE source_id=%s", second)
     result = world.invoke()
     assert "review documents: 3..4 " in result.output, result.output
 
 
 def test_damaged_spinner_cache_is_deleted_not_an_obstacle(world):
-    query(
-        world.state / "spinner.sqlite3",
-        "UPDATE results SET parsed='not json' WHERE source_id=?",
+    pg(
+        world.database,
+        "UPDATE spinner_result SET parsed='not json' WHERE source_id=%s",
         world.ids[0],
     )
     result = world.invoke("--apply", input="y\n")
@@ -461,12 +489,15 @@ def test_apply_replans_after_acquiring_the_lock(world, monkeypatch):
 
 def test_rebuilt_card_is_newer_than_the_one_the_phone_keeps(database, world):
     first = world.ids[0]
-    pipeline = world.state / "pipeline.sqlite3"
     projection = world.projections / f"{first}.json"
-    set_revision = (
-        "UPDATE items SET payload=json_set(payload, '$.revision', ?) WHERE source_id=?"
+    pg(
+        database,
+        "UPDATE pipeline_item SET payload ="
+        " jsonb_set(payload::jsonb, '{revision}', to_jsonb(%s::int))::text"
+        " WHERE source_id=%s",
+        7,
+        first,
     )
-    query(pipeline, set_revision, 7, first)
     kept = json.loads(projection.read_text()) | {"revision": 7}
     assert world.invoke("--apply", "--limit", "1", input="y\n").exit_code == 0
     tick(database, world.config, FakeLlm())
@@ -479,16 +510,16 @@ def test_rebuilt_card_is_newer_than_the_one_the_phone_keeps(database, world):
 
 def test_revision_floor_never_goes_down_when_applied_again(world):
     first = world.ids[0]
-    pipeline = world.state / "pipeline.sqlite3"
-    floor = "SELECT revision FROM revision_floors WHERE source_id=?"
+    floor = "SELECT revision FROM pipeline_revision_floor WHERE source_id=%s"
     for revision, expected in ((9, 9), (2, 9), (12, 12)):
-        query(
-            pipeline,
-            "INSERT OR REPLACE INTO items VALUES (?, ?)",
+        pg(
+            world.database,
+            "INSERT INTO pipeline_item (source_id, payload) VALUES (%s, %s)"
+            " ON CONFLICT (source_id) DO UPDATE SET payload=excluded.payload",
             first,
             json.dumps({"revision": revision}),
         )
         world.ledger.record(first, "failed", error_class="RateLimited")
         result = world.invoke("--apply", "--source-id", first, input="y\n")
         assert result.exit_code == 0, result.output
-        assert query(pipeline, floor, first) == [(expected,)]
+        assert pg(world.database, floor, first) == [{"revision": expected}]

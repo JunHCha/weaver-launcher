@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from weaver.config import ServerConfig
-from weaver.context import EntryAlreadyExists
+from weaver.context import EntryAlreadyExists, WebexPresence
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.web.editing import (
     AliasEdit,
@@ -54,9 +54,15 @@ class MobileMergeEdit(MergeEdit):
 
 
 class EditService:
-    def __init__(self, config: ServerConfig, store: MobileStore) -> None:
+    def __init__(
+        self,
+        config: ServerConfig,
+        store: MobileStore,
+        archive: WebexPresence | None = None,
+    ) -> None:
         self.config = config
         self.store = store
+        self.archive = archive
 
     def _journal(
         self, device_id: str, kind: str, name: str, body: BaseModel, client_id: str
@@ -144,6 +150,7 @@ class EditService:
                     self.config,
                     plain.thread_ids,
                     plain,
+                    archive=self.archive,
                     new_id=new_id,
                     now=datetime.fromisoformat(operation.created_at),
                 )
@@ -180,11 +187,19 @@ class EditService:
 
             def run() -> dict[str, object]:
                 if name in ("rename", "kind"):
-                    return dict(edit_entry(self.config, EntryEdit(**raw)))
+                    return dict(
+                        edit_entry(self.config, EntryEdit(**raw), archive=self.archive)
+                    )
                 if name == "alias-add":
-                    return dict(add_alias(self.config, AliasEdit(**raw)))
+                    return dict(
+                        add_alias(self.config, AliasEdit(**raw), archive=self.archive)
+                    )
                 if name == "alias-remove":
-                    return dict(remove_alias(self.config, AliasEdit(**raw)))
-                return dict(merge(self.config, MergeEdit(**raw)))
+                    return dict(
+                        remove_alias(
+                            self.config, AliasEdit(**raw), archive=self.archive
+                        )
+                    )
+                return dict(merge(self.config, MergeEdit(**raw), archive=self.archive))
 
             return self._finish(operation, run)

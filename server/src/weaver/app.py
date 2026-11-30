@@ -22,6 +22,7 @@ from weaver.webex.cli import webex_cli
 
 if TYPE_CHECKING:
     from weaver.config import ServerConfig
+    from weaver.db.database import Database
     from weaver.llm.ledger import Ledger
 
 cli = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
@@ -122,11 +123,12 @@ def policy_backlog(
 
     settings = _load(config)
     with open_database(settings) as database:
-        _policy_backlog(settings, Ledger(database), source_ids, resume, yes)
+        _policy_backlog(settings, database, Ledger(database), source_ids, resume, yes)
 
 
 def _policy_backlog(
     settings: "ServerConfig",
+    database: "Database",
     ledger: "Ledger",
     source_ids: list[str] | None,
     resume: bool,
@@ -167,7 +169,7 @@ def _policy_backlog(
         raise typer.Exit(2)
     try:
         # Approval does not override a closed/unknown channel or excluded Space.
-        configured_policy(settings).check(Provenance(frozenset(selected)))
+        configured_policy(settings, database).check(Provenance(frozenset(selected)))
         ledger.policy_resume(reviewed)
     except (PolicyBlocked, ValueError) as error:
         typer.echo(f"Error: {error}", err=True)
@@ -516,6 +518,7 @@ def reextract(
     import psycopg
 
     from weaver.action import ActionOutbox
+    from weaver.archive import ArchiveIndex
     from weaver.db.cli import open_database
     from weaver.llm import create_client
     from weaver.llm.policy_archive import configured_policy
@@ -529,6 +532,7 @@ def reextract(
     )
     from weaver.loom.reextract import reextract as execute
     from weaver.runtime import AlreadyRunning, InstanceLock
+    from weaver.spinner.pipeline import SpinnerResults
 
     settings = _load(config, llm=llm)
     mutation = apply or discard
@@ -574,6 +578,7 @@ def reextract(
                 return
             database = stack.enter_context(open_database(settings))
             outbox = ActionOutbox(database)
+            spinner = SpinnerResults(database)
             if apply:
                 if plan is None or plan_out is not None or source is not None:
                     raise ValueError(
@@ -583,7 +588,8 @@ def reextract(
                     settings.state_root,
                     load_plan(plan),
                     outbox=outbox,
-                    archive_root=settings.archive_root,
+                    spinner=spinner,
+                    archive=ArchiveIndex(database),
                     default_sphere=settings.reference.default_sphere,
                 )
             else:
@@ -597,9 +603,10 @@ def reextract(
                         state_root=settings.state_root,
                         database=database,
                         dry_run=True,
-                        policy=configured_policy(settings, snapshot=True),
+                        policy=configured_policy(settings, database, snapshot=True),
                     ),
                     outbox=outbox,
+                    spinner=spinner,
                     source=source,
                     timezone=settings.time.timezone,
                     default_sphere=settings.reference.default_sphere,
@@ -769,7 +776,10 @@ def web(
         )
     elif not static_dir.is_dir():
         raise typer.BadParameter("static-dir must be an existing directory")
-    uvicorn.run(create_app(settings, static_dir), host=host, port=port)
+    from weaver.db.cli import open_database
+
+    with open_database(settings) as database:
+        uvicorn.run(create_app(settings, database, static_dir), host=host, port=port)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

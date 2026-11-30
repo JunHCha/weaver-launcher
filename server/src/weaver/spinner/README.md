@@ -46,22 +46,20 @@ no LLM is involved for those channels). `LlmReviser.version` includes the
 prompt content and production model identifier; custom clients can advertise their
 own `version`. Bump the built-in parser constant when parsing rules change and an
 adapter's version when its behavior changes. Unversioned adapters remain supported
-and require a caller version bump. Versions retain independent results in `state_root/spinner.sqlite3`; a Source identity mismatch is an error.
+and require a caller version bump. Versions retain independent results in PostgreSQL (`spinner_result`, attempts in `spinner_attempt`); a Source identity mismatch is an error.
 
-SQLite stores original Source metadata, parsed Script checkpoints, complete
-Scripts and stage attempts. Completed results become visible in one SQLite
-commit with the successful revision attempt. A crash after that commit reuses the
+PostgreSQL stores original Source metadata, parsed Script checkpoints, complete
+Scripts and stage attempts. Completed results become visible in one
+transaction with the successful revision attempt. A crash after that commit reuses the
 result without another LLM request; a crash before commit leaves neither success
 nor a complete result. A response lost before commit can still require another
 request. Parsing commits with its successful attempt before revision, so failed
 revisions and process restarts reuse that checkpoint. `reprocess=True` clears only the current version's parsed
 and complete values before starting; attempt history and other versions remain.
-A separate `spinner.sqlite3.lock` flock serializes the entire operation per DB,
-including retries, across instances/processes. Files are private (0600), commits
-use WAL, FULL synchronous and fullfsync, matching ArchiveStore and FabricStore.
-WAL lets readers inspect attempts while a stage commits and preserves the existing
-SQLite durability settings; flock still serializes writers. A missing state root
-is created with mode 0700. Archived payloads are opened with `O_NOFOLLOW`.
+A `state_root/spinner.lock` flock (0600) serializes the entire operation,
+including retries and LLM revision, across instances/processes; no database
+transaction stays open while the reviser runs. Readers may inspect attempts while
+a stage commits. A missing state root is created with mode 0700. Archived payloads are opened with `O_NOFOLLOW`.
 
 `[spinner]` has `max_attempts=3`, `backoff_seconds=0.25`, and
 `max_backoff_seconds=4`. Only `SpinnerTransientError` requests bounded exponential

@@ -115,7 +115,7 @@ def test_deadline_folds_into_mobile_web_and_state_without_calendar_action(
     assert any(e["thread"]["thread_id"] == "req" for e in now["recent"])
     state = h.fabric.state("work")
     assert state.open_requests[0].value == "2030-12-01"
-    web = TestClient(create_app(h.config), base_url="http://127.0.0.1")
+    web = TestClient(create_app(h.config, h.database), base_url="http://127.0.0.1")
     payload = web.get("/api/threads").json()
     assert (
         next(t for t in payload if t["thread_id"] == "req")["effective_deadline"]

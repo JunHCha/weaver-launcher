@@ -5,15 +5,12 @@ contains only message text, display speakers and timestamps. No network or LLM.
 """
 
 import json
-import os
-import sqlite3
-from contextlib import closing
 from datetime import UTC
-from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import Field, ValidationError, model_validator
 
+from weaver.db.store import Store, storable
 from weaver.schema import Script, Segment, Source
 from weaver.schema.models import Contract, NonEmpty, Timestamp
 
@@ -158,33 +155,13 @@ def parse_webex(source: Source, text: str) -> tuple[Script, WebexProvenance]:
     )
 
 
-class WebexProvenanceStore:
-    """Private archive-source lookup; structurally matches B2's resolver port."""
+class WebexProvenanceStore(Store):
+    """Private archive-source lookup; structurally matches B2's resolver port.
 
-    def __init__(self, state_root: Path) -> None:
-        state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.path = state_root / "webex-provenance.sqlite3"
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute("PRAGMA fullfsync=ON")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS provenance "
-                "(source_id TEXT PRIMARY KEY, body TEXT NOT NULL)"
-            )
-            db.execute("PRAGMA secure_delete=ON")
-            for source_id, body in db.execute(
-                "SELECT source_id,body FROM provenance"
-            ).fetchall():
-                value = self._decode(body)
-                db.execute(
-                    "UPDATE provenance SET body=? WHERE source_id=?",
-                    (value.model_dump_json(), source_id),
-                )
+    Table ``webex_provenance``: the serialized value plus its Space and day.
+    """
+
+    lock_name = "webex_provenance"
 
     @staticmethod
     def _decode(body: str) -> WebexProvenance:
@@ -205,15 +182,13 @@ class WebexProvenanceStore:
         return WebexProvenance.model_validate(raw)
 
     def save(self, value: WebexProvenance) -> None:
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute("PRAGMA fullfsync=ON")
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT body FROM provenance WHERE source_id=?", (value.source_id,)
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT body FROM webex_provenance WHERE source_id=%s",
+                (value.source_id,),
             ).fetchone()
             if row is not None:
-                previous = self._decode(row[0])
+                previous = self._decode(row["body"])
                 if (previous.sha256, previous.instance_id, previous.space_id) != (
                     value.sha256,
                     value.instance_id,
@@ -222,24 +197,34 @@ class WebexProvenanceStore:
                     raise ValueError("webex_provenance_conflict")
             # Refresh derived mapping/defaults, never confuse model evolution
             # with changes to the immutable archived identity.
-            db.execute(
-                "INSERT INTO provenance(source_id,body) VALUES(?,?) "
-                "ON CONFLICT(source_id) DO UPDATE SET body=excluded.body",
-                (value.source_id, value.model_dump_json()),
+            conn.execute(
+                "INSERT INTO webex_provenance (source_id, space_id, day, body)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT (source_id) DO UPDATE SET"
+                " space_id=excluded.space_id, day=excluded.day, body=excluded.body",
+                (
+                    value.source_id,
+                    storable(value.space_id),
+                    storable(value.day),
+                    value.model_dump_json(),
+                ),
             )
 
     def get(self, source_id: str) -> WebexProvenance | None:
-        with closing(sqlite3.connect(self.path)) as db, db:
-            row = db.execute(
-                "SELECT body FROM provenance WHERE source_id=?", (source_id,)
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT body FROM webex_provenance WHERE source_id=%s", (source_id,)
             ).fetchone()
-        return self._decode(row[0]) if row else None
+        return self._decode(row["body"]) if row else None
 
     def siblings(self, space_id: str, day: str) -> list[WebexProvenance]:
         """Every known Source of one Space-day (all parts and revisions)."""
-        with closing(sqlite3.connect(self.path)) as db, db:
-            rows = db.execute("SELECT body FROM provenance").fetchall()
-        found = [self._decode(body) for (body,) in rows]
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT body FROM webex_provenance WHERE space_id=%s AND day=%s"
+                ' ORDER BY source_id COLLATE "C"',
+                (storable(space_id), storable(day)),
+            ).fetchall()
+        found = [self._decode(row["body"]) for row in rows]
         return [v for v in found if v.space_id == space_id and v.day == day]
 
     def resolve(self, source_id: str) -> tuple[str, str] | None:

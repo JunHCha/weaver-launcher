@@ -27,8 +27,8 @@ def source():
     )
 
 
-def test_journal_survives_restart_and_publishes_missing_files(tmp_path):
-    journal = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+def test_journal_survives_restart_and_publishes_missing_files(database, tmp_path):
+    journal = PipelineJournal(database, tmp_path / "proposals")
     item = journal.receive(source(), datetime(2026, 1, 1, 0, 1, tzinfo=UTC))
     assert item.stage_times["수집"] == source().captured_at
     assert item.stage_times["전송"].minute == 1
@@ -39,14 +39,14 @@ def test_journal_survives_restart_and_publishes_missing_files(tmp_path):
     assert journal.update(item.source_id, location="user", status="review") == seen
     path = tmp_path / "proposals" / "pipeline" / f"{item.source_id}.json"
     path.unlink()
-    restarted = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+    restarted = PipelineJournal(database, tmp_path / "proposals")
     restarted.publish()
     assert PipelineItem.model_validate_json(path.read_bytes()) == seen
     assert restarted.get(item.source_id).revision == seen.revision
 
 
-def test_feedback_history_and_stopped_do_not_become_done_on_restart(tmp_path):
-    journal = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+def test_feedback_history_and_stopped_do_not_become_done_on_restart(database, tmp_path):
+    journal = PipelineJournal(database, tmp_path / "proposals")
     sid = journal.receive(source(), datetime.now(UTC)).source_id
     for location, status in [
         ("loom", "working"),
@@ -56,7 +56,7 @@ def test_feedback_history_and_stopped_do_not_become_done_on_restart(tmp_path):
         ("loom", "apply_stopped"),
     ]:
         journal.update(sid, location=location, status=status)
-    restarted = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+    restarted = PipelineJournal(database, tmp_path / "proposals")
     assert restarted.get(sid).history == [
         "spinner",
         "loom",
@@ -493,8 +493,8 @@ def test_custom_failure_limit_is_published_without_claiming_five(database, tmp_p
     assert observed.apply_failure_limit == 1
 
 
-def test_unknown_hosts_are_omitted_from_projection(tmp_path):
-    journal = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+def test_unknown_hosts_are_omitted_from_projection(database, tmp_path):
+    journal = PipelineJournal(database, tmp_path / "proposals")
     item = journal.receive(source(), datetime.now(UTC))
     path = tmp_path / "proposals" / "pipeline" / f"{item.source_id}.json"
     assert "capture_hosts" not in json.loads(path.read_text())
@@ -525,12 +525,13 @@ def test_card_metadata_uses_approved_summary_explicit_contact_and_recovers_legac
 ):
     import threading
 
+    from weaver.archive import ArchiveIndex
     from weaver.context import ContextDictionary
     from weaver.fabric import ThreadQuery
     from weaver.runtime.progress import card_tags
 
     runtime, config, llm = runtime_capture(database, tmp_path, counterpart="민수")
-    context = ContextDictionary(config.state_root)
+    context = ContextDictionary(config.state_root, archive=ArchiveIndex(database))
     context.add_entry("민수", "person")
     context.add_entry("검색", "area", aliases=("검색서비스",))
     llm.summary_body = "# 승인 전 초안"
@@ -607,8 +608,8 @@ def test_card_metadata_uses_approved_summary_explicit_contact_and_recovers_legac
     assert progress.journal.get(package.source_id).revision == recovered.revision
 
 
-def test_default_card_keys_are_omitted_and_present_when_set(tmp_path):
-    journal = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+def test_default_card_keys_are_omitted_and_present_when_set(database, tmp_path):
+    journal = PipelineJournal(database, tmp_path / "proposals")
     item = journal.receive(source(), datetime.now(UTC))
     path = tmp_path / "proposals" / "pipeline" / f"{item.source_id}.json"
     wire = json.loads(path.read_text())
@@ -646,10 +647,10 @@ def test_card_summary_bounds_skips_headings_and_falls_through():
 
 @pytest.mark.parametrize("publish_files", [False, True])
 def test_projection_failure_does_not_interrupt_durable_observations(
-    tmp_path, monkeypatch, publish_files
+    database, tmp_path, monkeypatch, publish_files
 ):
     journal = PipelineJournal(
-        tmp_path / "state", tmp_path / "proposals", publish_files=publish_files
+        database, tmp_path / "proposals", publish_files=publish_files
     )
 
     def fail(*args):
@@ -661,13 +662,11 @@ def test_projection_failure_does_not_interrupt_durable_observations(
         first.source_id, location="loom", summary="합성 요약", capture_hosts=["mac"]
     )
     journal.publish()
-    restarted = PipelineJournal(
-        tmp_path / "state", tmp_path / "proposals", publish_files=False
-    )
+    restarted = PipelineJournal(database, tmp_path / "proposals", publish_files=False)
     assert restarted.get(first.source_id) == updated
     assert updated.revision == first.revision + 1
     assert updated.history == ["spinner", "loom"]
     monkeypatch.undo()
-    PipelineJournal(tmp_path / "state", tmp_path / "proposals").publish()
+    PipelineJournal(database, tmp_path / "proposals").publish()
     data = (tmp_path / "proposals/pipeline" / f"{first.source_id}.json").read_bytes()
     assert PipelineItem.model_validate_json(data) == updated

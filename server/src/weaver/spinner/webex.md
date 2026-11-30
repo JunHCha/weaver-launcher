@@ -23,7 +23,7 @@ private provenance. Attachments are never fetched. No Fabric rows are created.
 `TextSpinner` remains the legacy Kakao/share-text adapter; use durable `Spinner`
 for Webex, so provenance commits before the parsed-success checkpoint.
 
-`WebexProvenanceStore(state_root)` writes `webex-provenance.sqlite3` (0600) outside
+`WebexProvenanceStore(database)` writes the PostgreSQL `webex_provenance` table, outside
 shared schemas and vault projections. `get(source_id)` returns sorted message
 provenance; `resolve(source_id) -> tuple[str, str] | None` returns
 `("webex", space_id)` or None. Writes are immutable and idempotent by archive Source

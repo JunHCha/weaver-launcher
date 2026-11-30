@@ -10,14 +10,18 @@ import json
 import logging
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Collection, Sequence
+from datetime import datetime
 from functools import wraps
 from pathlib import Path
 from typing import Any
 
+import psycopg
+
 from weaver.archive import ArchiveStore
 from weaver.context import ContextDictionary, DictionarySnapshot
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store
 from weaver.fabric import Fabric, ThreadQuery
 from weaver.loom.summary_review import Prepared
 from weaver.loom.summary_state import SummaryState
@@ -50,11 +54,6 @@ def package_title(package: ReviewPackage, fallback: str) -> str:
     )
 
 
-# Highest revision of each item that `sources reprocess` discarded.
-REVISION_FLOORS = (
-    "CREATE TABLE IF NOT EXISTS revision_floors "
-    "(source_id TEXT PRIMARY KEY, revision INTEGER NOT NULL)"
-)
 SUMMARY_LIMIT = 120
 TAG_LIMIT = 8
 
@@ -128,37 +127,41 @@ def observation[**P](operation: Callable[P, None]) -> Callable[P, None]:
     return attempt
 
 
-class PipelineJournal:
+class PipelineJournal(Store):
+    """Pipeline observations (``pipeline_item``) and their file projection.
+
+    Readers that never publish construct it with ``publish_files=False``.
+    """
+
+    lock_name = "pipeline"
+
     def __init__(
         self,
-        state: Path,
-        proposals: Path,
+        source: Database | UnitOfWork,
+        proposals: Path | None = None,
         *,
         failure_limit: int = 5,
         publish_files: bool = True,
     ) -> None:
+        super().__init__(source)
         if failure_limit < 1:
             raise ValueError("pipeline failure limit must be positive")
         self.failure_limit = failure_limit
-        state.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.path = state / "pipeline.sqlite3"
-        self.directory = proposals / "pipeline"
-        self.projection = PipelineProjection(self.directory) if publish_files else None
-        with sqlite3.connect(self.path) as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS items (source_id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
-            )
-            db.execute(REVISION_FLOORS)
-        self.path.chmod(0o600)
+        self.directory = proposals / "pipeline" if proposals is not None else None
+        self.projection = (
+            PipelineProjection(self.directory)
+            if publish_files and self.directory is not None
+            else None
+        )
 
     def get(self, source_id: str) -> PipelineItem:
-        with sqlite3.connect(self.path) as db:
-            row = db.execute(
-                "SELECT payload FROM items WHERE source_id=?", (source_id,)
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT payload FROM pipeline_item WHERE source_id=%s", (source_id,)
             ).fetchone()
         if row is None:
             raise LookupError("unknown pipeline source")
-        return PipelineItem.model_validate_json(row[0])
+        return PipelineItem.model_validate_json(row["payload"])
 
     def receive(self, source: Source, received_at: datetime) -> PipelineItem:
         try:
@@ -184,52 +187,48 @@ class PipelineJournal:
             digest=None,
             updated_at=received_at,
         )
-        with sqlite3.connect(self.path) as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._write() as conn:
             # A discarded item's revision stays below the new one: phones ignore
             # an observation that is not newer than the copy they keep.
-            floor = db.execute(
-                "SELECT revision FROM revision_floors WHERE source_id=?",
+            floor = conn.execute(
+                "SELECT revision FROM pipeline_revision_floor WHERE source_id=%s",
                 (item.source_id,),
             ).fetchone()
             if floor is not None:
-                item = item.model_copy(update={"revision": floor[0] + 1})
-            db.execute(
-                "INSERT OR IGNORE INTO items VALUES (?, ?)",
+                item = item.model_copy(update={"revision": floor["revision"] + 1})
+            conn.execute(
+                "INSERT INTO pipeline_item (source_id, payload) VALUES (%s, %s)"
+                " ON CONFLICT DO NOTHING",
                 (item.source_id, item.model_dump_json()),
             )
         item = self.get(source.source_id)
-        self._write(item)
+        self._write_file(item)
         return item
 
     def receive_wiki_edit(self, item: PipelineItem) -> PipelineItem:
         """Wiki-origin observations have no capture receipt or review package."""
         if item.wiki_edit is None:
             raise ValueError("expected Wiki edit observation")
-        with sqlite3.connect(self.path) as db:
-            db.execute(
-                "INSERT OR IGNORE INTO items VALUES (?, ?)",
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO pipeline_item (source_id, payload) VALUES (%s, %s)"
+                " ON CONFLICT DO NOTHING",
                 (item.source_id, item.model_dump_json()),
             )
         return self.get(item.source_id)
 
     def wiki_edits(self) -> list[PipelineItem]:
-        with sqlite3.connect(self.path) as db:
-            items = [
-                PipelineItem.model_validate_json(row[0])
-                for row in db.execute("SELECT payload FROM items")
-            ]
+        items = [PipelineItem.model_validate_json(raw) for _, raw in self.payloads()]
         return [item for item in items if item.wiki_edit is not None]
 
     def update(self, source_id: str, **changes: Any) -> PipelineItem:
-        with sqlite3.connect(self.path) as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT payload FROM items WHERE source_id=?", (source_id,)
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT payload FROM pipeline_item WHERE source_id=%s", (source_id,)
             ).fetchone()
             if row is None:
                 raise LookupError("unknown pipeline source")
-            current = PipelineItem.model_validate_json(row[0])
+            current = PipelineItem.model_validate_json(row["payload"])
             values = current.model_dump()
             values.update(changes)
             if values["location"] != current.location:
@@ -238,19 +237,17 @@ class PipelineJournal:
             if item == current:
                 return current
             item = item.model_copy(
-                update={
-                    "revision": current.revision + 1,
-                    "updated_at": datetime.now(UTC),
-                }
+                update={"revision": current.revision + 1, "updated_at": self.clock()}
             )
-            db.execute(
-                "UPDATE items SET payload=? WHERE source_id=?",
+            conn.execute(
+                "UPDATE pipeline_item SET payload=%s,"
+                " version=nextval('pipeline_item_version') WHERE source_id=%s",
                 (item.model_dump_json(), source_id),
             )
-        self._write(item)
+        self._write_file(item)
         return item
 
-    def _write(self, item: PipelineItem) -> None:
+    def _write_file(self, item: PipelineItem) -> None:
         if self.projection is None:
             return
         try:
@@ -259,10 +256,62 @@ class PipelineJournal:
             logger.warning("pipeline projection unavailable: %s", type(error).__name__)
 
     def publish(self) -> None:
-        with sqlite3.connect(self.path) as db:
-            rows = db.execute("SELECT payload FROM items").fetchall()
-        for (raw,) in rows:
-            self._write(PipelineItem.model_validate_json(raw))
+        for _, raw in self.payloads():
+            self._write_file(PipelineItem.model_validate_json(raw))
+
+    # ---- readers -------------------------------------------------------------------
+
+    def payloads(self) -> list[tuple[str, str]]:
+        """(source_id, serialized item) ordered by source_id, unvalidated."""
+        with self._read() as conn:
+            rows = conn.execute(
+                'SELECT source_id, payload FROM pipeline_item ORDER BY source_id COLLATE "C"'
+            ).fetchall()
+        return [(str(row["source_id"]), str(row["payload"])) for row in rows]
+
+    def change_key(self) -> tuple[int, int]:
+        """Changes whenever an item is written or deleted (a cache key)."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT count(*) AS n, coalesce(max(version), 0) AS v FROM pipeline_item"
+            ).fetchone()
+        assert row is not None
+        return int(row["n"]), int(row["v"])
+
+    # ---- `sources reprocess` --------------------------------------------------------
+
+    def rows(self, source_ids: Collection[str]) -> list[dict[str, Any]]:
+        """Whole items for ``source_ids`` (backups), as {source_id, payload}."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT source_id, payload FROM pipeline_item"
+                " WHERE source_id = ANY(%s)",
+                (list(source_ids),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def discard(self, source_ids: Collection[str]) -> int:
+        """Delete items, keeping each one's revision as its floor, atomically."""
+        with self._write() as conn:
+            rows = conn.execute(
+                "SELECT source_id, payload FROM pipeline_item WHERE source_id = ANY(%s)",
+                (sorted(source_ids),),
+            ).fetchall()
+            for row in rows:
+                try:
+                    revision = int(json.loads(row["payload"])["revision"])
+                except (ValueError, KeyError, TypeError):
+                    continue  # a damaged item has no revision to preserve
+                conn.execute(
+                    "INSERT INTO pipeline_revision_floor VALUES (%s, %s)"
+                    " ON CONFLICT (source_id) DO UPDATE SET revision ="
+                    " GREATEST(pipeline_revision_floor.revision, excluded.revision)",
+                    (row["source_id"], revision),
+                )
+            return conn.execute(
+                "DELETE FROM pipeline_item WHERE source_id = ANY(%s)",
+                (sorted(source_ids),),
+            ).rowcount
 
 
 class PipelinePublisher:
@@ -360,7 +409,7 @@ class PipelinePublisher:
                 source = Source.model_validate_json(raw)
                 self.receive(source)
                 self._reconcile(source)
-            except (ValueError, LookupError, OSError, sqlite3.Error):
+            except (ValueError, LookupError, OSError, sqlite3.Error, psycopg.Error):
                 logger.warning("pipeline observation unavailable: %s", sid)
         self.journal.publish()
 

@@ -6,7 +6,10 @@ from typer.testing import CliRunner
 from weaver.app import cli
 
 
-def test_reference_sync_cli(origin: Origin, make_config: ConfigFactory) -> None:
+def test_reference_sync_cli(
+    origin: Origin, make_config: ConfigFactory, database, monkeypatch
+) -> None:
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     origin.commit({"ops/notes.md": "# Notes\n운영 메모 내용\n".encode()})
     _, path = make_config(company_toml(origin))
     runner = CliRunner()

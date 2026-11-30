@@ -24,7 +24,11 @@ from weaver.llm.policy import ScopedClient
 from weaver.llm.types import LlmClient
 from weaver.loom.projection import ReviewProjection
 from weaver.loom.schedules import schedule_title, valid_title
-from weaver.loom.summary_state import SummaryState, read_source_reference
+from weaver.loom.summary_state import (
+    SpinnerSources,
+    SummaryState,
+    read_source_reference,
+)
 from weaver.loom.tagging import (
     FACT_RULES,
     MAX_NEW_ENTRIES,
@@ -698,6 +702,7 @@ class SummaryReview(ApprovalExtractor):
         timezone: str = "Asia/Seoul",
         default_sphere: str = "회사",
         location_proposals: LocationProposals | None = None,
+        spinner: SpinnerSources | None = None,
     ) -> None:
         super().__init__(
             llm, context, sink, timezone=timezone, default_sphere=default_sphere
@@ -706,7 +711,7 @@ class SummaryReview(ApprovalExtractor):
         self.location_proposals = location_proposals
         self.context: ContextDictionary = context
         self.archive = archive
-        self.state = SummaryState(state_root)
+        self.state = SummaryState(state_root, spinner=spinner)
         self.proposals = proposals or state_root / "proposals"
         self.projection = ReviewProjection(self.proposals, enabled=publish_files)
 
@@ -891,7 +896,9 @@ class SummaryReview(ApprovalExtractor):
         self.contact_name = self.state.contact_name(
             package.package_id, package.source_id
         )
-        reference = read_source_reference(self.state.path.parent, package)
+        reference = read_source_reference(
+            self.state.path.parent, package, spinner=self.state.spinner
+        )
         self.source_occurred_at = reference.occurred_at
         self.source_time_is_fallback = reference.is_fallback
         return self._prepare(package, script, verdict, timestamp, replaces)

@@ -149,10 +149,10 @@ def create_app(
     if mobile.bind is None and local_bind is None:
         raise ValueError("mobile.bind is not configured")
     store = store or MobileStore(database)
-    archive = archive or ArchiveStore.from_config(config)
+    archive = archive or ArchiveStore.from_config(database, config)
     summary = summary or SummaryState(config.state_root)
     alerts = AlertDelivery(config, database).history
-    pipeline = PipelineReadModel(config.state_root)
+    pipeline = PipelineReadModel(database)
     reviews = ReviewService(summary, store)
     captures = CaptureService(
         archive,
@@ -164,7 +164,7 @@ def create_app(
     read = ReadModel(config, archive, clock)
     results = ResultModel(read)
     request_edits = RequestEditService(config, store)
-    edits = EditService(config, store)
+    edits = EditService(config, store, archive)
     feedback_store = FeedbackStore(config.state_root / "wiki-feedback.sqlite3")
     feedback = FeedbackService(config, store, feedback_store, results)
     feed = FeedProducer(

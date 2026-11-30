@@ -1,8 +1,9 @@
 """Select recovery targets separately from their reset step.
 
 Call reset only while holding the resident server's InstanceLock. Selection
-uses read-only connections and never constructs stores or runs migrations.
-A closed WAL database is read without creating its -wal/-shm files.
+only reads: runtime progress and the archive index from PostgreSQL, review
+packages from ``summary.sqlite3`` through read-only connections (a closed WAL
+database is read without creating its -wal/-shm files).
 """
 
 import json
@@ -10,11 +11,14 @@ import sqlite3
 from collections.abc import Collection
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from weaver.archive.store import INDEX_NAME
+from weaver.archive import ArchiveIndex
+from weaver.db.database import Database
+
+from .ledger import RuntimeLedger
 
 
 @dataclass(frozen=True)
@@ -60,8 +64,8 @@ def query_readonly(path: Path, sql: str) -> list[tuple[Any, ...]]:
 
 
 def select_targets(
+    database: Database,
     state_root: Path,
-    archive_root: Path,
     *,
     status: str = "failed",
     error_class: str | None = None,
@@ -93,21 +97,17 @@ def select_targets(
         raise ValueError("--since must be earlier than --until")
     reasons = dict.fromkeys(source_ids, "no runtime record")
     eligible: dict[str, str | None] = {}
-    runtime = state_root / "runtime.sqlite3"
-    if runtime.exists():
-        for sid, current, error in query_readonly(
-            runtime, "SELECT source_id, status, error_class FROM sources"
-        ):
-            if source_ids and sid not in reasons:
-                continue
-            if current == "done":
-                reasons[sid] = "done"
-            elif current != status:
-                reasons[sid] = f"status is {current}, not {status}"
-            elif error_class is not None and error != error_class:
-                reasons[sid] = f"error class is {error or '(none)'}, not {error_class}"
-            else:
-                eligible[sid] = error
+    for sid, current, error, _ in RuntimeLedger(database).statuses():
+        if source_ids and sid not in reasons:
+            continue
+        if current == "done":
+            reasons[sid] = "done"
+        elif current != status:
+            reasons[sid] = f"status is {current}, not {status}"
+        elif error_class is not None and error != error_class:
+            reasons[sid] = f"error class is {error or '(none)'}, not {error_class}"
+        else:
+            eligible[sid] = error
     for sid in approved:
         if sid in eligible:
             del eligible[sid]
@@ -131,10 +131,7 @@ def select_targets(
     targets: list[RetryTarget] = []
     if eligible:
         reasons.update(dict.fromkeys(eligible, "not in archive index"))
-        for sid, raw in query_readonly(
-            archive_root / INDEX_NAME,
-            "SELECT source_id, source_json FROM sources ORDER BY rowid",
-        ):
+        for sid, raw in ArchiveIndex(database).source_rows():
             if sid not in eligible:
                 continue
             try:
@@ -164,7 +161,7 @@ def select_targets(
     return targets
 
 
-def reset_targets(state_root: Path, targets: list[RetryTarget]) -> int:
+def reset_targets(database: Database, targets: list[RetryTarget]) -> int:
     """Reset runtime state in one transaction; caller holds InstanceLock.
 
     This is the recovery step to extend with explicit artifact cleanup later.
@@ -172,17 +169,4 @@ def reset_targets(state_root: Path, targets: list[RetryTarget]) -> int:
     """
     if not targets:
         return 0
-    with closing(sqlite3.connect(state_root / "runtime.sqlite3")) as db:
-        db.execute("PRAGMA synchronous=FULL")
-        db.execute("PRAGMA fullfsync=ON")
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            changed = 0
-            for target in targets:
-                changed += db.execute(
-                    "UPDATE sources SET status='retry', error_class=NULL, attempts=0,"
-                    " contract_failures=0, timeout_failures=0, next_attempt_at=NULL,"
-                    " updated_at=? WHERE source_id=? AND status != 'done'",
-                    (datetime.now(UTC).isoformat(), target.source_id),
-                ).rowcount
-    return changed
+    return RuntimeLedger(database).reset([target.source_id for target in targets])

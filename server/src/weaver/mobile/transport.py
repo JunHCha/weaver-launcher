@@ -15,6 +15,7 @@ from weaver.action.courier import ActionCourier
 from weaver.alert.delivery import AlertDelivery
 from weaver.archive import ArchiveStore
 from weaver.config import TRANSPORT_FEATURES, MobileSettings, ServerConfig
+from weaver.db.database import Database
 
 from .applier import MobileApplier
 from .reviews import ReviewService
@@ -30,6 +31,8 @@ def reconcile_transports(
     actions: ActionCourier,
     config: ServerConfig,
     alerts: AlertDelivery,
+    *,
+    database: Database,
 ) -> list[str]:
     """Record the configured transports; republish when a feature returns to files."""
     alerts.reconcile()
@@ -41,7 +44,7 @@ def reconcile_transports(
             continue
         if before == "http" and wanted == "files":
             if feature == "capture":
-                ArchiveStore.from_config(config).republish_receipts()
+                ArchiveStore.from_config(database, config).republish_receipts()
             elif feature == "review":
                 reviews.republish(config.courier.proposals)
             elif feature == "action":
@@ -56,7 +59,7 @@ def reconcile_transports(
             elif feature == "pipeline":
                 from weaver.runtime.progress import PipelineJournal
 
-                PipelineJournal(config.state_root, config.courier.proposals).publish()
+                PipelineJournal(database, config.courier.proposals).publish()
             republished.append(feature)
             logger.info("mobile transport %s: http -> files, republished", feature)
         store.record_transport(feature, wanted)
@@ -75,8 +78,11 @@ class MobileRuntime:
         actions: ActionCourier,
         alerts: AlertDelivery,
         clock: Callable[[], datetime] | None = None,
+        *,
+        database: Database,
     ) -> None:
         self.config = config
+        self.database = database
         self.alerts = alerts
         self.store = store
         self.applier = applier
@@ -96,6 +102,7 @@ class MobileRuntime:
             self.actions,
             self.config,
             self.alerts,
+            database=self.database,
         )
         self.applier.run()
         if self.config.mobile.transport_for("alert") == "http":

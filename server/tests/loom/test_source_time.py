@@ -24,6 +24,7 @@ from weaver.loom.summary import SummaryDrafts
 from weaver.loom.summary_review import SummaryReview
 from weaver.loom.summary_state import SummaryState, read_source_occurred_at
 from weaver.schema import Verdict
+from weaver.spinner.pipeline import SpinnerResults
 
 SOURCE_TIME = datetime.fromisoformat("2026-11-12T10:30:00+09:00")
 PROCESS_TIME = datetime(2026, 11, 17, tzinfo=UTC)
@@ -156,25 +157,29 @@ def test_temporal_values_compare_source_not_processing_clock(
     assert sink.drafts[0].field == (field if retained else None)
 
 
-@pytest.mark.parametrize("occurred", [None, SOURCE_TIME.isoformat()])
-def test_legacy_spinner_recovers_occurrence_or_capture_readonly(tmp_path, occurred):
-    SummaryState(tmp_path).save_package(package(), "원문")
-    with sqlite3.connect(tmp_path / "spinner.sqlite3") as db:
-        db.execute("CREATE TABLE results (source_id TEXT, version TEXT, source TEXT)")
-        db.execute(
-            "INSERT INTO results VALUES (?, '1', ?)",
-            (
-                package().source_id,
-                json.dumps(
-                    {
-                        "occurred_at": occurred,
-                        "captured_at": SOURCE_TIME.isoformat(),
-                    }
-                ),
-            ),
+def spinner_result(database, source_id, source):
+    """A Spinner result recorded before review packages kept source times."""
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO spinner_result (source_id, version, source)"
+            " VALUES (%s, '1', %s)",
+            (source_id, json.dumps(source)),
         )
+
+
+@pytest.mark.parametrize("occurred", [None, SOURCE_TIME.isoformat()])
+def test_legacy_spinner_recovers_occurrence_or_capture_readonly(
+    database, tmp_path, occurred
+):
+    SummaryState(tmp_path).save_package(package(), "원문")
+    spinner_result(
+        database,
+        package().source_id,
+        {"occurred_at": occurred, "captured_at": SOURCE_TIME.isoformat()},
+    )
     before = hashes(tmp_path)
-    assert read_source_occurred_at(tmp_path, package()) == SOURCE_TIME
+    spinner = SpinnerResults(database)
+    assert read_source_occurred_at(tmp_path, package(), spinner=spinner) == SOURCE_TIME
     assert hashes(tmp_path) == before
 
 
@@ -207,21 +212,9 @@ def test_synthetic_reextract_preview_reproduces_source_reference(
     if storage == "metadata":
         state.save_package(saved, script, source_occurred_at=SOURCE_TIME)
     else:
-        with sqlite3.connect(tmp_path / "spinner.sqlite3") as db:
-            db.execute(
-                "CREATE TABLE results (source_id TEXT, version TEXT, source TEXT)"
-            )
-            db.execute(
-                "INSERT INTO results VALUES (?, '1', ?)",
-                (
-                    saved.source_id,
-                    json.dumps(
-                        {
-                            "occurred_at": SOURCE_TIME.isoformat(),
-                        }
-                    ),
-                ),
-            )
+        spinner_result(
+            database, saved.source_id, {"occurred_at": SOURCE_TIME.isoformat()}
+        )
     before = hashes(tmp_path)
     report = reextract(database, tmp_path, tmp_path / "wiki", RelativeLlm())
     assert not report.errors and not report.sources[0].error
@@ -313,23 +306,14 @@ def test_fallback_keeps_imported_history_in_approval_and_preview(
             saved, script, source_occurred_at=SOURCE_TIME, source_time_is_fallback=True
         )
     elif storage == "captured_spinner":
-        with sqlite3.connect(tmp_path / "spinner.sqlite3") as db:
-            db.execute(
-                "CREATE TABLE results (source_id TEXT, version TEXT, source TEXT)"
-            )
-            db.execute(
-                "INSERT INTO results VALUES (?, '1', ?)",
-                (
-                    saved.source_id,
-                    json.dumps(
-                        {
-                            "occurred_at": None,
-                            "captured_at": SOURCE_TIME.isoformat(),
-                        }
-                    ),
-                ),
-            )
-    assert read_source_reference(tmp_path, saved).is_fallback
+        spinner_result(
+            database,
+            saved.source_id,
+            {"occurred_at": None, "captured_at": SOURCE_TIME.isoformat()},
+        )
+    assert read_source_reference(
+        tmp_path, saved, spinner=SpinnerResults(database)
+    ).is_fallback
     llm = RelativeLlm(
         occurrence=datetime(2020, 2, 1, tzinfo=UTC), field=field, value=value
     )
@@ -524,7 +508,7 @@ def test_past_schedule_drops_its_existing_update_link(tmp_path):
 
 @pytest.mark.parametrize("has_occurrence", [True, False])
 def test_summary_processor_stores_occurrence_or_capture_with_provenance(
-    tmp_path, has_occurrence
+    database, tmp_path, has_occurrence
 ):
     import threading
 
@@ -546,6 +530,7 @@ def test_summary_processor_stores_occurrence_or_capture_with_provenance(
     spinner = Spinner(
         Store(tmp_path, src, "합성 메모"),
         tmp_path / "state",
+        database=database,
         configuration_version="test",
     )
     drafts = SummaryDrafts(

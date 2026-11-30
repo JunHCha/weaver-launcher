@@ -137,7 +137,7 @@ def seed(h: Harness, deadline: str = "2026-11-10") -> None:
 
 
 def web_client(h: Harness) -> TestClient:
-    return TestClient(create_app(h.config), base_url="http://127.0.0.1")
+    return TestClient(create_app(h.config, h.database), base_url="http://127.0.0.1")
 
 
 def test_fact_history_split_matches_the_web(databases, tmp_path):

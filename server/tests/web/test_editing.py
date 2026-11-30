@@ -14,13 +14,13 @@ from .test_web import config_at, draft
 
 
 @pytest.fixture
-def state(tmp_path):
+def state(tmp_path, database):
     config = config_at(tmp_path)
     FabricStore.from_config(config).append([draft("record", tags=["Alpha", "old"])])
     dictionary = ContextDictionary(config.state_root)
     dictionary.add_entry("Alpha", "project", ("A",))
     dictionary.add_entry("Beta", "person")
-    client = TestClient(create_app(config), base_url="http://127.0.0.1")
+    client = TestClient(create_app(config, database), base_url="http://127.0.0.1")
     headers = {
         "X-Weaver-Token": client.get("/api/session").json()["token"],
         "Origin": "http://127.0.0.1",
@@ -55,10 +55,10 @@ def test_rejects_missing_token_or_foreign_origin(state, headers):
     assert (config.state_root / "fabric.sqlite3").read_bytes() == before
 
 
-def test_token_process_scope_and_referer_fallback(state):
+def test_token_process_scope_and_referer_fallback(database, state):
     config, client, headers = state
     assert client.get("/api/session").headers["cache-control"] == "no-store"
-    other = TestClient(create_app(config), base_url="http://127.0.0.1")
+    other = TestClient(create_app(config, database), base_url="http://127.0.0.1")
     assert (
         other.post(
             "/api/threads/record/tags", headers=headers, json={"add": ["A"]}
@@ -230,7 +230,7 @@ def test_gets_remain_readonly_under_daemon_writer(state, endpoint):
         "weaver.web.editing.ContextDictionary.add_alias",
     ],
 )
-def test_locked_write_has_retry_hint(state, store):
+def test_locked_write_has_retry_hint(database, state, store):
     _, client, headers = state
     with patch(store, side_effect=sqlite3.OperationalError("database is locked")):
         if store.endswith("web_edit"):
@@ -247,9 +247,9 @@ def test_locked_write_has_retry_hint(state, store):
     assert response.headers["retry-after"] == "1"
 
 
-def test_empty_reads_create_no_state(tmp_path):
+def test_empty_reads_create_no_state(database, tmp_path):
     config = config_at(tmp_path)
-    client = TestClient(create_app(config), base_url="http://127.0.0.1")
+    client = TestClient(create_app(config, database), base_url="http://127.0.0.1")
     assert client.get("/api/dictionary").json() == []
     assert client.get("/api/session").status_code == 200
     assert list(config.state_root.iterdir()) == []
@@ -281,11 +281,11 @@ def test_development_proxy_keeps_origin_and_token_checks(state):
     )
 
 
-@pytest.mark.parametrize("database", ["fabric.sqlite3", "context.sqlite3"])
-def test_real_writer_lock_returns_503_without_lost_data(state, database, monkeypatch):
+@pytest.mark.parametrize("state_file", ["fabric.sqlite3", "context.sqlite3"])
+def test_real_writer_lock_returns_503_without_lost_data(state, state_file, monkeypatch):
     config, client, headers = state
     connect = sqlite3.connect
-    path = config.state_root / database
+    path = config.state_root / state_file
     before = path.read_bytes()
     with connect(path) as writer:
         writer.execute("BEGIN IMMEDIATE")
@@ -296,7 +296,7 @@ def test_real_writer_lock_returns_503_without_lost_data(state, database, monkeyp
             return connect(*args, **kwargs)
 
         monkeypatch.setattr(sqlite3, "connect", bounded_connect)
-        if database == "fabric.sqlite3":
+        if state_file == "fabric.sqlite3":
             response = client.post(
                 "/api/threads/record/tags", headers=headers, json={"add": ["Beta"]}
             )
@@ -441,7 +441,9 @@ def test_unknown_entry_checked_before_write_and_combined_edit_rejected(state):
     assert (config.state_root / "context.sqlite3").read_bytes() == before
 
 
-def test_value_errors_are_fixed_messages_and_only_edit_routes_translate(state):
+def test_value_errors_are_fixed_messages_and_only_edit_routes_translate(
+    database, state
+):
     config, client, headers = state
     with patch(
         "weaver.web.editing.ContextDictionary.rename",
@@ -457,7 +459,9 @@ def test_value_errors_are_fixed_messages_and_only_edit_routes_translate(state):
         "detail": "사전 편집 값을 확인하세요. 이름 또는 별칭이 충돌할 수 있습니다."
     }
     safe_client = TestClient(
-        create_app(config), base_url="http://127.0.0.1", raise_server_exceptions=False
+        create_app(config, database),
+        base_url="http://127.0.0.1",
+        raise_server_exceptions=False,
     )
     with patch("weaver.web.sources", side_effect=ValueError("SECRET")):
         assert safe_client.get("/api/status").status_code == 500
@@ -496,13 +500,15 @@ def test_value_errors_are_fixed_messages_and_only_edit_routes_translate(state):
         ),
     ],
 )
-def test_running_v1_daemon_blocks_upgrade_on_every_write(tmp_path, method, path, body):
+def test_running_v1_daemon_blocks_upgrade_on_every_write(
+    database, tmp_path, method, path, body
+):
     from weaver.runtime.loop import InstanceLock
 
     config = config_at(tmp_path)
     FabricStore.from_config(config).append([draft("record", tags=["Alpha"])])
-    database = config.state_root / "context.sqlite3"
-    with sqlite3.connect(database) as db:
+    context_db = config.state_root / "context.sqlite3"
+    with sqlite3.connect(context_db) as db:
         db.executescript("""
             CREATE TABLE wiki(name TEXT PRIMARY KEY, kind TEXT, summary TEXT);
             CREATE TABLE wiki_alias(name TEXT, alias TEXT, PRIMARY KEY(name,alias));
@@ -513,21 +519,21 @@ def test_running_v1_daemon_blocks_upgrade_on_every_write(tmp_path, method, path,
             INSERT INTO wiki_alias VALUES ('Alpha','A');
             PRAGMA user_version=1;
         """)
-    client = TestClient(create_app(config), base_url="http://127.0.0.1")
+    client = TestClient(create_app(config, database), base_url="http://127.0.0.1")
     headers = {
         "Origin": "http://127.0.0.1",
         "X-Weaver-Token": client.get("/api/session").json()["token"],
     }
-    before = database.read_bytes()
+    before = context_db.read_bytes()
     with InstanceLock(config.state_root / "weaver.lock"):
         assert client.get("/api/dictionary").status_code == 200
         response = client.request(method, path, headers=headers, json=body)
         assert response.status_code == 503
         assert "데몬을 종료" in response.json()["detail"]
         assert response.headers["retry-after"] == "1"
-        assert database.read_bytes() == before
+        assert context_db.read_bytes() == before
     assert client.request(method, path, headers=headers, json=body).status_code == 200
-    with sqlite3.connect(database) as db:
+    with sqlite3.connect(context_db) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
@@ -814,7 +820,9 @@ def test_concurrent_undo_has_one_retraction_and_requires_explicit_provenance(sta
     assert ContextDictionary(config.state_root).resolve("Beta") is not None
 
 
-def test_dismissal_persists_in_dictionary_and_cross_kind_merge_needs_choice(state):
+def test_dismissal_persists_in_dictionary_and_cross_kind_merge_needs_choice(
+    database, state
+):
     config, client, headers = state
     endpoint = "/api/dictionary/dismissed"
     assert client.post(endpoint, json={"a": "Alpha", "b": "Other"}).status_code == 403
@@ -824,7 +832,7 @@ def test_dismissal_persists_in_dictionary_and_cross_kind_merge_needs_choice(stat
         ).status_code
         == 200
     )
-    other = TestClient(create_app(config), base_url="http://127.0.0.1")
+    other = TestClient(create_app(config, database), base_url="http://127.0.0.1")
     assert other.get(endpoint).json() == [["alpha", "other"]]
     merge = {"entry": "Alpha", "target": "Beta"}
     assert (

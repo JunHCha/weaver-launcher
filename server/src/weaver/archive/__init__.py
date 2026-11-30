@@ -2,6 +2,7 @@
 
 from .store import (
     ArchiveError,
+    ArchiveIndex,
     ArchiveIntegrityError,
     ArchiveStore,
     CaptureRecord,
@@ -13,6 +14,7 @@ from .ulid import new_source_id
 
 __all__ = [
     "ArchiveError",
+    "ArchiveIndex",
     "ArchiveIntegrityError",
     "ArchiveStore",
     "CaptureRecord",

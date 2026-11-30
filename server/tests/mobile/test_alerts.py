@@ -41,7 +41,13 @@ def test_invalid_file_does_not_block_startup_or_reconciliation(
     create_app(h.config, None, database=h.database, local_bind=("127.0.0.1", 8788))
     assert (
         reconcile_transports(
-            h.config.mobile, h.store, h.reviews, h.actions, h.config, h.alerts
+            h.config.mobile,
+            h.store,
+            h.reviews,
+            h.actions,
+            h.config,
+            h.alerts,
+            database=h.database,
         )
         == []
     )
@@ -197,7 +203,13 @@ def test_transport_reconciliation_replays_acks_only_once(databases, tmp_path):
 
     def reconcile(h):
         return reconcile_transports(
-            h.config.mobile, h.store, h.reviews, h.actions, h.config, h.alerts
+            h.config.mobile,
+            h.store,
+            h.reviews,
+            h.actions,
+            h.config,
+            h.alerts,
+            database=h.database,
         )
 
     assert reconcile(h) == []
@@ -270,6 +282,7 @@ def test_maintenance_collects_only_http_bodies_received_by_active_reviewers(
             h.actions,
             h.alerts,
             clock=lambda now=now: now,
+            database=h.database,
         )
         runtime.run()
         assert history.body(body.alert_id) == body  # no receipt, however old
