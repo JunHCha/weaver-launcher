@@ -164,6 +164,8 @@ def create_app(
         max_payload_bytes=mobile.max_payload_bytes,
         staging_days=mobile.staging_days,
     )
+    # One injected clock for "now" reads and acks: the stores' clock unless overridden.
+    clock = clock or database.clock
     read = ReadModel(config, archive, clock, database=database)
     results = ResultModel(read)
     request_edits = RequestEditService(database, store)
@@ -439,7 +441,7 @@ def create_app(
             received = alerts.ack(
                 who.device.device_id,
                 alert_id,
-                (clock or (lambda: datetime.now(UTC)))(),
+                clock(),
                 occurrences,
             )
         except AlertBodyExpired:

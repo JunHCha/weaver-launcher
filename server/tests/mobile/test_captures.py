@@ -1,7 +1,6 @@
 """capture upload: staging, manifest, Receipt, retries and lost responses."""
 
 import hashlib
-import time
 
 import pytest
 
@@ -221,11 +220,13 @@ def test_unfinished_staging_expires_but_committed_archives_do_not(databases, tmp
         staging_days=1,
     )
     assert service.collect_garbage() == []
-    assert service.collect_garbage(now=time.time() + 3 * 86400) == [CAP]
+    h.database.clock.advance(days=3)
+    assert service.collect_garbage() == [CAP]
     assert h.store.staged(CAP) is None
     assert upload(h, headers).status_code == 201  # the phone can upload again
     put_manifest(h, headers)
-    assert service.collect_garbage(now=time.time() + 30 * 86400) == []
+    h.database.clock.advance(days=30)
+    assert service.collect_garbage() == []
     assert h.archive.stored_capture(CAP) is not None
 
 
