@@ -372,12 +372,17 @@ class SummaryProcessor:
         self._supersede(decision, source)
         return "done"
 
-    def _supersede(self, decision: ReviewDecision, source: Source) -> None:
-        """After this correction's page exists, retire the older undecided ones."""
-        # Like the earlier any(): stops after the first review it supersedes.
-        for old in decision.supersedes:
-            if self.drafts.state.supersede(old, source.source_id):
-                break
+    def _supersede(self, decision: ReviewDecision, source: Source) -> bool:
+        """After this correction's page exists, retire every older undecided one.
+
+        Returns whether any review was retired. Each one is tried: one that
+        already received a Verdict is kept without stopping the rest.
+        """
+        retired = [
+            self.drafts.state.supersede(old, source.source_id)
+            for old in decision.supersedes
+        ]
+        return any(retired)
 
 
 class AlertSink(Protocol):

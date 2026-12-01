@@ -183,6 +183,27 @@ def test_two_unreviewed_corrections_leave_only_the_newest_waiting(world: World) 
     }
 
 
+def test_every_unreviewed_older_correction_is_retired_not_only_the_first(
+    world: World,
+) -> None:
+    original = provenance(0, ["m1"])
+    world.add(original)
+    for revision in (1, 2, 3):
+        world.add(provenance(revision, ["m1"]))
+    assert world.waiting() == {sid(0), sid(1), sid(2), sid(3)}
+    newest = provenance(4, ["m1"])
+    world.webex.save(newest)
+    assert set(world.decide(newest).supersedes) >= {sid(1), sid(2), sid(3)}
+    outcome, created = run(world, newest)
+    assert (outcome, created) == ("done", [sid(4)])
+    assert world.waiting() == {sid(0), sid(4)}
+    assert world.state.superseded_sources() == {
+        sid(1): sid(4),
+        sid(2): sid(4),
+        sid(3): sid(4),
+    }
+
+
 def test_older_correction_processed_after_the_newer_one_is_never_reviewed(
     world: World,
 ) -> None:
