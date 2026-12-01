@@ -246,3 +246,47 @@ def test_an_empty_old_llm_ledger_is_replaced(empty_database_url):
 
     assert not set(LEDGER_TABLES) & _tables(empty_database_url)
     assert {row.state for row in status(empty_database_url)} == {"applied"}
+
+
+def _before_received_reviews(url: str) -> None:
+    shipped = load_migrations()
+    migrate(url, migrations=[m for m in shipped if m.version < 10])
+
+
+def _review(url: str, stage: str) -> None:
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+            " VALUES ('pkg', 1, '{}', '{}', %s)",
+            (stage,),
+        )
+
+
+def test_a_half_applied_review_refuses_the_received_stage_migration(
+    empty_database_url,
+):
+    _before_received_reviews(empty_database_url)
+    _review(empty_database_url, "PREPARED")
+    with pytest.raises(psycopg.errors.RaiseException, match="PREPARED"):
+        migrate(empty_database_url)
+    assert [r.state for r in status(empty_database_url) if r.version == 10] == [
+        "pending"
+    ]
+
+
+def test_reviews_are_received_or_applied_after_the_migration(empty_database_url):
+    _before_received_reviews(empty_database_url)
+    _review(empty_database_url, "APPLIED")
+    migrate(empty_database_url)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with psycopg.connect(empty_database_url, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+                " VALUES ('pkg', 2, '{}', '{}', 'PREPARED')"
+            )
+    _review_received = (
+        "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+        " VALUES ('pkg', 3, '{}', '{}', 'RECEIVED')"
+    )
+    with psycopg.connect(empty_database_url, autocommit=True) as conn:
+        conn.execute(_review_received)

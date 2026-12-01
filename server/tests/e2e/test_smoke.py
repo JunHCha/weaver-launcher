@@ -114,9 +114,8 @@ class World:
         )
 
     def tick(self):
-        # One scheduler tick, the worker until idle and one LegacyTick pass.
+        # One scheduler tick, then the worker until idle.
         self.runtime.tick()
-        assert self.runtime.legacy.consecutive_failures == 0
         assert self.human.read_text() == "사람이 쓴 합성 메모\n"
 
     def manifest(self, n=1, *, text=TEXT, channel="share_text", kind="text"):

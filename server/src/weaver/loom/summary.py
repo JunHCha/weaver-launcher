@@ -325,8 +325,7 @@ class SummaryDrafts:
         if journal is not None:
             draft.save_to(journal)
             return
-        with self.state.lock():
-            draft.save_to(self.state)
+        draft.save_to(self.state)  # one transaction under the summary lock
 
     @staticmethod
     def _apply_revision(

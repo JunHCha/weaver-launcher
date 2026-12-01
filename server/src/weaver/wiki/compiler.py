@@ -1,6 +1,5 @@
 """Compile Fabric snapshots into protected wiki pages and ingest human edits."""
 
-import fcntl
 import hashlib
 import json
 import logging
@@ -1083,20 +1082,18 @@ class Compiler:
             self.on_progress()
 
     def run(self) -> None:
-        """Collect settled edits and advance only after every page is durable."""
-        # A file lock, not a transaction: a run waits on the model, and the
-        # pool must not hold a connection meanwhile.
-        with (self.store.state_root / f"{self.scope}.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            threads = self.fabric.entries(ThreadQuery())
-            with provenance_scope(
-                {t.source_id for t in threads}
-                | wiki_source_ids(
-                    self.store, {t.thread_id: t.source_id for t in threads}
-                ),
-                shared=True,
-            ):
-                self._run()
+        """Collect settled edits and advance only after every page is durable.
+
+        One compiler runs at a time: the worker's ``wiki`` lane runs one job
+        and the worker is single; offline Wiki commands need it stopped.
+        """
+        threads = self.fabric.entries(ThreadQuery())
+        with provenance_scope(
+            {t.source_id for t in threads}
+            | wiki_source_ids(self.store, {t.thread_id: t.source_id for t in threads}),
+            shared=True,
+        ):
+            self._run()
 
     def _run(self) -> None:
         self.store.restore_readonly()

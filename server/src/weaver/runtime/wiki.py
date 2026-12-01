@@ -51,7 +51,8 @@ class QueryBookmark(Store):
 
 
 class WikiJob:
-    """Run independent consumers, retrying protected pages on the next interval."""
+    """Run independent consumers, retrying protected pages on the next pass
+    (``wiki.compile``, ``weaver.work.wiki``)."""
 
     def __init__(
         self,
@@ -216,6 +217,16 @@ class WikiJob:
                 "?" if remaining is None else f"{remaining:.0f}",
             )
             self._waiting[consumer] = status
+
+    def settles_at(self) -> float | None:
+        """When the earliest page a person is editing may be written (epoch
+        seconds of the store's clock), or None when nothing waits for one."""
+        times = [ready for _, ready in self._waiting.values() if ready is not None]
+        return min(times, default=None)
+
+    def deferred(self) -> bool:
+        """Whether the last pass left a page a person is editing unwritten."""
+        return bool(self._waiting)
 
     def run(self) -> None:
         self._feedback_error = None

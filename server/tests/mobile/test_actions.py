@@ -214,7 +214,7 @@ def test_a_queued_result_that_fails_for_now_stays_queued_and_is_retried(
     monkeypatch.setattr(FabricStore, "append", flaky)
     assert finish_pending_results(h.database) == PendingResults(remaining=1)
     assert state(h, fold, operation_id)["state"] == "queued"
-    # The worker's LegacyTick runs another pass every minute (action-results).
+    # The next api start runs another pass.
     assert finish_pending_results(h.database) == PendingResults(remaining=1)
     assert finish_pending_results(h.database) == PendingResults(applied=1)
     assert state(h, fold, operation_id)["state"] == "applied"

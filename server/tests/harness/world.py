@@ -1,10 +1,9 @@
 """Capture and approval go through the phone HTTP API over temporary durable stores.
 
-Restart reopens the worker process (with its LegacyTick), the scheduler and
-the HTTP objects over the same directories. Only the provider sink and peer
-lookup are fake; no SQL rows stand in for domain work. ``step`` is one
-scheduler tick, the worker until no job is ready and one LegacyTick pass, so
-specifications use observable outcomes.
+Restart reopens the worker process, the scheduler and the HTTP objects over
+the same directories. Only the provider sink and peer lookup are fake; no SQL
+rows stand in for domain work. ``step`` is one scheduler tick and the worker
+until no job is ready, so specifications use observable outcomes.
 """
 
 import hashlib
@@ -91,13 +90,16 @@ class World:
             self.http.close()
 
     def advance(self, seconds=60):
+        """Move time on: job backoffs and schedules follow the database clock."""
         self.now += seconds
         self.server.now[0] = self.now
+        clock = getattr(self.database.clock, "advance", None)
+        if clock is not None:
+            clock(seconds=seconds)
 
     def step(self):
         self.advance()
         self.server.tick()
-        assert self.server.legacy.consecutive_failures == 0
         assert self.human.read_text() == "합성 사람이 쓴 메모\n"
 
     def run_until(self, outcome, *, passes=5):

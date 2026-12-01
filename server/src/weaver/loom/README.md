@@ -53,17 +53,20 @@ or overwrite later human dictionary edits.
 
 ## Durability
 
-Every verdict is journaled with its prepared side effects (`Prepared`, stage
-PREPARED) before anything is written, under the `summary.lock` file lock that
-serializes whole review operations (they call the LLM and write files, so no
-database transaction is held for them). The steps then commit one by one: the
-summary archive file, dictionary entries, the Fabric append, learned corrections,
-location proposals, and finally stage APPLIED together with the pending file
-projection. Replaying the same verdict after a crash at any step reuses the
-journaled summary, Thread IDs and timestamps; a different verdict for the same
-revision is rejected. Thread IDs derive from the summary digest and index, and
-`FabricStore.append` is idempotent by `thread_id`, so a replay never appends a
-fact twice or skips one.
+A phone Verdict is recorded in its request: the review row `RECEIVED` (with the
+reception time, the approval time the prompt uses) and a `review.apply` job.
+The worker asks the model outside any transaction (`SummaryReview.prepare_review`),
+then writes in one Unit of Work the dictionary entries, the Fabric append, the
+learned corrections, the location proposals (a savepoint: their failure is only
+logged) and the review `APPLIED`, together with the phone operation, the stages
+and the progress item (`weaver.work.reviews`). A crash before that commit leaves
+nothing of the approval, and the job asks the model again; a different verdict
+for the same revision is rejected. The content-addressed summary file is written
+after the commit, so a rolled-back attempt leaves none; one lost to a crash after
+the commit is written again by `restore_summaries` (worker start, every
+`wiki.compile`). Thread IDs derive from the summary digest and index, and
+`FabricStore.append` is idempotent by `thread_id`. A rejection needs no model and
+is finished in the request.
 
 `call.py` and `kakao.py` are the Script parsers used by Spinner.
 

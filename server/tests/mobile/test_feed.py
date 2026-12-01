@@ -44,7 +44,7 @@ def test_feed_reports_reviews_and_tombstones_them_when_applied(databases, tmp_pa
         json=verdict(revision=2),
         headers={**headers, "If-Match": etag},
     )
-    h.applier.run()
+    h.tick()
     page = pull(h, headers, page.json()["next_cursor"])
     assert kinds(page) == [("review", "pkg_a", "tombstone")]
 
@@ -177,7 +177,7 @@ def test_actions_enter_the_feed_without_leaking_content(databases, tmp_path):
         json=result(action["id"]),
         headers=fold,
     )
-    h.applier.run()
+    h.tick()
     later = pull(h, fold, page.json()["next_cursor"])
     assert ("action", action["id"], "tombstone") in kinds(later)
     # A device without the action scope never sees action entries.

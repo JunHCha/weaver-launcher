@@ -55,8 +55,8 @@ api_key_env = "ANTHROPIC_API_KEY"
 # refreshes the inactivity timer; stderr diagnostics do not count as progress.
 # The Wiki value applies to all wiki.* calls, including compile_batch/digest.
 # Consecutive timeouts double source/Wiki retry intervals, capped at one hour.
-# Success resets the interval; Wiki backoff is process-local (the worker's
-# LegacyTick), source retries and the LLM gate persist in the database.
+# Success resets the interval; the Wiki backoff, source retries and the LLM
+# gate are kept in the database (job rows and llm_call), across restarts.
 # When CLI timeouts consume >= half the daily call cap, Wiki CLI calls stop
 # for the rest of the local day. Source calls can still use the remaining cap.
 

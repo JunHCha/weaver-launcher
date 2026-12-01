@@ -79,7 +79,7 @@ class World:
         self.state = SummaryState(database, root / "state", spinner=None)
         self.webex = WebexProvenanceStore(database)
         self.store = MobileStore(database)
-        self.reviews = ReviewService(self.state, self.store)
+        self.reviews = ReviewService(self.state, self.store, database=database)
         self.feed = FeedProducer(self.store, self.reviews, None, lambda: 0)
 
     def add(self, value: WebexProvenance, *, packaged: bool = True) -> None:
@@ -106,7 +106,7 @@ class World:
         return {p.source_id for p in self.reviews.open_packages()}
 
     def verdict_received(self, source_id: str) -> None:
-        self.state.prepare_review("pkg_" + source_id, 1, "{}", "{}")
+        self.state.receive_review("pkg_" + source_id, 1, "{}", "{}")
 
 
 @pytest.fixture

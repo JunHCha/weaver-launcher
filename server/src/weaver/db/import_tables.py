@@ -1308,7 +1308,9 @@ TABLES: tuple[TableSpec, ...] = (
             int4("revision"),
             text("verdict"),
             text("prepared"),
-            text("stage", allowed=frozenset({"PREPARED", "APPLIED"})),
+            # A PREPARED review (side effects half replayed) is refused: the
+            # old server applies it before it stops (migration 0010).
+            text("stage", allowed=frozenset({"APPLIED"})),
         ),
         ("id", "revision"),
         row_id=True,

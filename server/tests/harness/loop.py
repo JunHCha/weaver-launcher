@@ -1,16 +1,14 @@
-"""Drive the worker, scheduler and LegacyTick of one database by hand.
+"""Drive the worker and the scheduler of one database by hand.
 
 ``capture``, ``decide`` and ``report`` call the functions the capture, verdict
 and Action result handlers call (``CaptureService``, ``ReviewService.submit``,
 ``mobile.actions.report_result``), so they accept exactly what the API would:
 a capture registers its ``source.interpret`` job in its own unit, an Action
-result is applied at once, a verdict by ``LegacyTick``'s mobile task.
-``start`` assembles the worker process as ``weaver worker`` does (and runs its
-start-up repair) with one test clock for ``LegacyTick`` and the verdict
-retries; ``step`` advances that clock past every backoff and task interval,
-then runs one scheduler tick, the worker until no job is ready, and one
-``LegacyTick`` pass, all on the calling thread. Job backoffs follow the
-database clock, which only the test moves.
+result and a rejection are applied at once, an approval by the worker's
+``review.apply`` job. ``start`` assembles the worker process as ``weaver
+worker`` does (and runs its start-up repair); ``tick`` runs one scheduler tick
+and then the worker until no job is ready, all on the calling thread. Job
+backoffs and schedules follow the database clock, which only the test moves.
 """
 
 import asyncio
@@ -35,14 +33,13 @@ from weaver.mobile.store import Device, MobileStore
 from weaver.runtime.ledger import RuntimeLedger
 from weaver.schema import ActionResult, Manifest, ReviewPackage, Source, Verdict
 from weaver.work.assemble import Plugins, Services
-from weaver.work.legacy import LegacyTick
 
 MAX_JOBS_PER_STEP = 500
 
 
 @dataclass
 class Server:
-    """One worker process (with its LegacyTick) and the scheduler."""
+    """One worker process and the scheduler."""
 
     database: Database
     worker: Worker
@@ -50,10 +47,6 @@ class Server:
     scheduler: Scheduler
     now: list[float] = field(default_factory=lambda: [1000.0])
     ran: list[Job] = field(default_factory=list)
-
-    @property
-    def legacy(self) -> LegacyTick:
-        return self.services.legacy
 
     @property
     def ledger(self) -> RuntimeLedger:
@@ -75,11 +68,9 @@ class Server:
         raise AssertionError("the worker never ran out of ready jobs")
 
     def tick(self) -> list[Job]:
-        """One scheduler tick, the worker until idle, one LegacyTick pass."""
+        """One scheduler tick, then the worker until idle."""
         self.scheduler.tick()
-        ran = self.drain()
-        self.legacy.tick()
-        return ran
+        return self.drain()
 
 
 ROOTS = ("archive", "vault", "state", "log")
@@ -108,10 +99,6 @@ def start(
     scheduler = build_scheduler(database, config)
     scheduler.register()
     server = Server(database, process.worker, process.services, scheduler)
-    now = server.now
-    server.legacy.clock = lambda: now[0]
-    if process.services.ingest is not None:
-        process.services.ingest._clock = lambda: now[0]
     process.services.start()
     return server
 
@@ -192,7 +179,10 @@ def decide(
 ) -> str:
     """Submit the phone's verdict as ``PUT …/verdict`` does; returns the operation ID."""
     reviews = ReviewService(
-        SummaryState(database, config.state_root, spinner=None), MobileStore(database)
+        SummaryState(database, config.state_root, spinner=None),
+        MobileStore(database),
+        database=database,
+        failure_limit=config.courier_settings.max_attempts,
     )
     current = reviews.package(package.package_id, package.revision)
     verdict = Verdict(

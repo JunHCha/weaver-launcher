@@ -324,6 +324,32 @@ class JobQueue:
         )
         return cursor.rowcount
 
+    def retry(self, job_id: int) -> Job:
+        """Queue a failed job again with all its attempts (an operator's
+        explicit retry). ``ValueError`` unless it is failed, or while another
+        unfinished job holds its dedupe key."""
+        job = self.get(job_id)
+        if job is None or job.state != "failed":
+            raise ValueError("only a failed job can be retried")
+        if job.dedupe_key is not None:
+            other = self.conn.execute(
+                f"SELECT id FROM job WHERE dedupe_key = %s AND state IN {_UNFINISHED}",
+                (job.dedupe_key,),
+            ).fetchone()
+            if other is not None:
+                raise ValueError(f"job {other['id']} with the same key is unfinished")
+        row = self.conn.execute(
+            "UPDATE job SET state = 'queued', attempts = 0, run_after = %s,"
+            " last_error = NULL, finished_at = NULL, hold_reason = NULL,"
+            " locked_by = NULL, heartbeat_at = NULL, defers = 0,"
+            " exhaust_failures = 0, exhaustion_unhandled = false"
+            " WHERE id = %s AND state = 'failed' RETURNING *",
+            (self.clock(), job_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("only a failed job can be retried")
+        return Job(**row)
+
     def complete(self, job_id: int, worker_id: str) -> None:
         self._finish_owned(
             job_id,

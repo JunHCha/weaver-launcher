@@ -3,8 +3,9 @@
 The approval prompt carries only a budgeted slice of the dictionary and
 existing tags (areas and transcript matches first, then recent tags), yet every
 returned tag is validated against the full dictionary. Human edits, answers and
-feedback are preserved; a failed sink, lost response or crash replays the same
-prepared batch instead of calling the model again. Synthetic reviews and a fake
+feedback are preserved; an approval is written in one transaction, so a failed
+write keeps none of it and applying it again asks the model again, while an
+applied revision is never asked or written again. Synthetic reviews and a fake
 model only."""
 
 import json
@@ -151,7 +152,9 @@ def test_approve_restarts_without_duplicate_or_new_llm_call(
     assert second.state.load_package("pkg", 1) == (package(), "홍길돈 원문")
 
 
-def test_sink_failure_replays_prepared_threads(tmp_path: Path, database) -> None:
+def test_sink_failure_is_retried_with_the_same_thread_ids(
+    tmp_path: Path, database
+) -> None:
     class RetrySink(FakeSink):
         def __init__(self) -> None:
             super().__init__()
@@ -287,7 +290,9 @@ def test_edit_reject_and_replay(tmp_path: Path, database) -> None:
     assert len(sink.drafts) == 2 and sink.drafts[-1].kind == "거절"
 
 
-def test_fabric_lost_response_replays_same_batch(tmp_path: Path, database) -> None:
+def test_fabric_lost_response_does_not_duplicate_the_batch(
+    tmp_path: Path, database
+) -> None:
     import pytest
 
     from weaver.fabric import FabricStore, ThreadQuery
@@ -619,56 +624,6 @@ def test_unverified_corrections_are_dropped_not_fatal(tmp_path: Path, database) 
     assert context.candidates("원문에 없음") == []
 
 
-def test_prepared_legacy_feedback_is_recovered_without_llm(
-    database, tmp_path: Path
-) -> None:
-    import json
-
-    from weaver.runtime.summary import ReviewAdapter
-
-    class NoLlm(FakeLlm):
-        def generate_json[T: BaseModel](
-            self, task: str, system: str, user: str, schema: type[T]
-        ) -> T:
-            raise AssertionError("recovery must not call the LLM")
-
-    review = SummaryReview(
-        NoLlm(),
-        ContextDictionary(database, archive=None),
-        FakeSink(),
-        tmp_path / "archive",
-        database=database,
-        state_root=tmp_path / "state",
-    )
-    old = package()
-    revised = old.model_copy(update={"revision": 2, "draft_body": "수정된 본문"})
-    review.state.save_package(old, "원문")
-    verdict = {
-        "schema_version": 2,
-        "package_id": "pkg",
-        "revision": 1,
-        "action": "feedback",
-        "answers": [],
-        "edited_body": None,
-        "feedback": "수정",
-    }
-    prepared = {
-        "package": revised.model_dump(mode="json"),
-        "diff": "diff",
-        "applied_at": NOW.isoformat(),
-    }
-    review.state.prepare_review("pkg", 1, json.dumps(verdict), json.dumps(prepared))
-    ReviewAdapter(review, None)  # type: ignore[arg-type]
-    assert review.state.load_package("pkg", 2) == (revised, "원문")
-    # The phone reads the full revision body over HTTP.
-    from weaver.mobile.reviews import ReviewService
-    from weaver.mobile.store import MobileStore
-
-    service = ReviewService(review.state, MobileStore(database))
-    assert service.package("pkg", 2) == revised
-    assert review.state.review("pkg", 1).stage == "APPLIED"
-
-
 def test_schedule_change_links_only_a_real_existing_schedule(
     tmp_path: Path, database
 ) -> None:
@@ -786,7 +741,7 @@ def test_schedule_change_links_only_a_real_existing_schedule(
 
 
 def test_dictionary_tags_prompt_validation_and_retry(
-    tmp_path: Path, caplog, database
+    tmp_path: Path, caplog, monkeypatch, database
 ) -> None:
     import json
     import unicodedata
@@ -850,21 +805,7 @@ def test_dictionary_tags_prompt_validation_and_retry(
             ]
             return fixture_response(schema, data)
 
-    class InterruptedSink:
-        failed = False
-
-        def entries(self, query):
-            return fabric.entries(query)
-
-        def append(self, drafts):
-            assert context.resolve("새사람") is not None
-            result = fabric.append(drafts)
-            if not self.failed:
-                self.failed = True
-                raise RuntimeError("synthetic lost response")
-            return result
-
-    llm, sink = DictionaryLlm(), InterruptedSink()
+    llm = DictionaryLlm()
     verdict = Verdict(
         schema_version=2,
         package_id="pkg",
@@ -877,50 +818,39 @@ def test_dictionary_tags_prompt_validation_and_retry(
     review = SummaryReview(
         llm,
         context,
-        sink,
+        fabric,
         tmp_path / "archive",
         database=database,
         state_root=tmp_path / "state",
     )
+    append = FabricStore.append
+
+    def lost(self, drafts):
+        append(self, drafts)
+        raise RuntimeError("synthetic failure after the append")
+
+    monkeypatch.setattr(FabricStore, "append", lost)
     with pytest.raises(RuntimeError):
         review.approve(package(), "홍길돈 원문", verdict, now=NOW)
-    context.set_kind("새사람", "organization")
-    review = SummaryReview(
-        llm,
-        context,
-        sink,
-        tmp_path / "archive",
-        database=database,
-        state_root=tmp_path / "state",
-    )
+    monkeypatch.setattr(FabricStore, "append", append)
+    # Nothing of the failed approval was kept: no entry, no fact.
+    assert context.resolve("새사람") is None
+    assert [t.thread_id for t in fabric.entries(ThreadQuery())] == ["existing"]
     review.approve(package(), "홍길돈 원문", verdict, now=NOW)
     review.approve(package(), "홍길돈 원문", verdict, now=NOW)
-    assert llm.calls == 1
+    assert llm.calls == 2  # asked again after the failure, never after applying
     assert fabric.entries(ThreadQuery())[-1].tags == ["표준", "새사람", "업무 운영"]
     assert len(context.list_entries()) == 3
-    assert context.resolve("NewAlias").human_edited
-    assert context.kind_of("새사람") == "organization"
+    assert not context.resolve("NewAlias").human_edited
+    assert context.kind_of("새사람") == "person"
     assert "dropped unresolved approval tag" in caplog.text
     assert "비공개미확인태그" not in caplog.text
 
 
 def test_apply_racing_alias_collision_never_wedges_append(
-    tmp_path: Path, monkeypatch, caplog, database
+    tmp_path: Path, caplog, database
 ) -> None:
-    from weaver.loom.summary_state import SummaryJournal
-
     context = ContextDictionary(database, archive=None)
-    add = context.add_entry
-    calls = []
-
-    def racing_add(name, kind, aliases=(), **kwargs):
-        assert [r.stage for r in SummaryJournal(database).reviews("PREPARED")] == [
-            "PREPARED"
-        ]
-        if not calls:
-            add("개인항목", "person", ("경쟁별칭",))
-        calls.append(name)
-        return add(name, kind, aliases, **kwargs)
 
     class Llm(FakeLlm):
         calls = 0
@@ -937,9 +867,10 @@ def test_apply_racing_alias_collision_never_wedges_append(
             ]
             data["corrections"] = []
             data["threads"][0]["tags"] = ["경쟁별칭"]
+            # A person names the same alias while the model answers.
+            context.add_entry("개인항목", "person", ("경쟁별칭",))
             return fixture_response(schema, data)
 
-    monkeypatch.setattr(context, "add_entry", racing_add)
     sink, llm = FakeSink(), Llm()
     review = SummaryReview(
         llm,

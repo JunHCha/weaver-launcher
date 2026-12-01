@@ -16,11 +16,10 @@ world.restart()
 world.run_until(lambda: bool(world.read_threads()))
 ```
 
-`step()` runs one scheduler tick, the worker until no job is ready and one
-`LegacyTick` pass, on the test thread and without sleeping (`harness/loop.py`).
-`advance(seconds)` moves the LegacyTick clock, and `run_until(predicate, passes=5)`
-bounds progress by an explicit observable outcome. Job backoffs follow the
-database clock. `restart()` reconstructs the worker process, scheduler and HTTP
+`step()` runs one scheduler tick and the worker until no job is ready, on the
+test thread and without sleeping (`harness/loop.py`). `run_until(predicate,
+passes=5)` bounds progress by an explicit observable outcome. Job backoffs and
+schedules follow the database clock. `restart()` reconstructs the worker process, scheduler and HTTP
 objects with the same config/data,
 provider sink, and device credentials. It simulates ordinary restart, not SIGKILL
 or power loss. Capture IDs are deterministic within a world, survive its restart,

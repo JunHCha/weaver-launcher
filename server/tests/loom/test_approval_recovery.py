@@ -1,11 +1,15 @@
-"""An approval interrupted at any commit boundary converges on the next apply.
+"""An approval interrupted at any boundary converges without a duplicate fact.
 
-An approval writes, in order and each in its own transaction: the review
-decision (PREPARED), the summary archive file, new dictionary entries, the
-Fabric Threads, learned corrections, location proposals, and the APPLIED
-stage. A process that dies after any of them leaves a PREPARED review;
-applying the same Verdict again finishes it without another model call, appends each fact exactly once and ends in the same state as an
-uninterrupted approval.
+Applying an approval has three boundaries: the Verdict is recorded
+(``RECEIVED``); the model's extraction is written in one transaction (new
+dictionary entries, Fabric Threads, learned corrections, location proposals
+and the review ``APPLIED``); then the summary's archive file is written. A
+process that dies after the Verdict was recorded, or anywhere inside the one
+transaction, leaves no part of the approval: applying it again asks the model
+again and ends in the same state as an uninterrupted approval, every fact
+appended once. One that dies after the commit, before the file, keeps the
+approval and the repair writes the file; an applied approval is never applied
+again.
 """
 
 from pathlib import Path
@@ -17,7 +21,7 @@ from weaver.context import ContextDictionary
 from weaver.context.proposals import LocationProposals
 from weaver.context.tree import expand
 from weaver.fabric import FabricStore, ThreadQuery
-from weaver.loom.summary_review import SummaryReview
+from weaver.loom.summary_review import Prepared, SummaryReview, restore_summaries
 from weaver.loom.summary_state import SummaryJournal
 from weaver.schema import Verdict
 
@@ -58,7 +62,6 @@ def review(database, root: Path) -> SummaryReview:
         FabricStore(database),
         root / "archive",
         database=database,
-        state_root=root / "state",
         location_proposals=LocationProposals(database),
     )
 
@@ -89,46 +92,60 @@ def outcome(database, root: Path) -> dict[str, object]:
     }
 
 
+def expected(databases, tmp_path) -> dict[str, object]:
+    database = databases(tmp_path / "uninterrupted")
+    prepare(database)
+    approve(database, tmp_path / "uninterrupted")
+    result = outcome(database, tmp_path / "uninterrupted")
+    assert result["stage"] == "APPLIED" and len(result["threads"]) == 1
+    assert len(result["proposals"]) == 1 and len(result["archive"]) == 1
+    return result
+
+
 def crash_after(monkeypatch, owner: object, name: str) -> None:
     original = getattr(owner, name)
 
-    def committed_then_died(*args, **kwargs):
+    def written_then_died(*args, **kwargs):
         original(*args, **kwargs)
         monkeypatch.setattr(owner, name, original)
         raise Crash
 
-    monkeypatch.setattr(owner, name, committed_then_died)
+    monkeypatch.setattr(owner, name, written_then_died)
+
+
+def test_a_received_verdict_is_applied_once_after_a_crash(databases, tmp_path):
+    reference = expected(databases, tmp_path)
+    CountingLlm.calls = 0
+    root = tmp_path / "interrupted"
+    database = databases(root)
+    prepare(database)
+    journal = SummaryJournal(database)
+    journal.save_package(package(), "홍길돈 원문")
+    # The request recorded the Verdict; the process died before applying it.
+    journal.receive_review(
+        "pkg", 1, VERDICT.model_dump_json(), Prepared(received_at=NOW).model_dump_json()
+    )
+    assert outcome(database, root)["stage"] == "RECEIVED"
+    approve(database, root)
+    assert CountingLlm.calls == 1
+    assert outcome(database, root) == reference
 
 
 @pytest.mark.parametrize(
     ("owner", "name"),
     [
-        (SummaryJournal, "prepare_review"),
-        (summary_review, "write_json_atomic"),
         (ContextDictionary, "add_entry"),
         (FabricStore, "append"),
         (ContextDictionary, "learn"),
         (LocationProposals, "propose"),
-        (SummaryJournal, "finish_review"),
+        (SummaryJournal, "record_applied"),
     ],
-    ids=[
-        "prepared",
-        "archive",
-        "dictionary",
-        "fabric",
-        "corrections",
-        "proposals",
-        "applied",
-    ],
+    ids=["dictionary", "fabric", "corrections", "proposals", "applied"],
 )
-def test_an_interrupted_approval_finishes_once_on_the_next_apply(
+def test_a_crash_inside_the_approval_leaves_nothing_and_the_retry_converges(
     databases, tmp_path, monkeypatch, owner, name
 ):
-    expected_db = databases(tmp_path / "uninterrupted")
-    prepare(expected_db)
-    approve(expected_db, tmp_path / "uninterrupted")
-    expected = outcome(expected_db, tmp_path / "uninterrupted")
-
+    reference = expected(databases, tmp_path)
     CountingLlm.calls = 0
     root = tmp_path / "interrupted"
     database = databases(root)
@@ -136,14 +153,40 @@ def test_an_interrupted_approval_finishes_once_on_the_next_apply(
     crash_after(monkeypatch, owner, name)
     with pytest.raises(Crash):
         approve(database, root)
+    left = outcome(database, root)
+    assert left["threads"] == [] and left["entry"] is None
+    assert left["stage"] is None and left["proposals"] == []
+    assert left["archive"] == []  # a rolled-back approval has no summary file
     approve(database, root)
+    assert CountingLlm.calls == 2  # the model is asked again
+    assert outcome(database, root) == reference
+
+
+def test_a_crash_after_the_commit_keeps_the_approval_and_repairs_the_file(
+    databases, tmp_path, monkeypatch
+):
+    reference = expected(databases, tmp_path)
+    CountingLlm.calls = 0
+    root = tmp_path / "interrupted"
+    database = databases(root)
+    prepare(database)
+
+    def died(*args, **kwargs):
+        raise OSError("the process died before the file")
+
+    monkeypatch.setattr(summary_review, "write_summary", died)
+    approve(database, root)
+    monkeypatch.undo()
+    left = outcome(database, root)
+    assert left["stage"] == "APPLIED" and left["archive"] == []
+    assert restore_summaries(SummaryJournal(database), root / "archive") == 1
+    approve(database, root)  # already applied: nothing is asked or written
     assert CountingLlm.calls == 1
-    assert outcome(database, root) == expected
-    assert expected["stage"] == "APPLIED" and len(expected["threads"]) == 1
-    assert len(expected["proposals"]) == 1
+    assert outcome(database, root) == reference
+    assert restore_summaries(SummaryJournal(database), root / "archive") == 0
 
 
-def test_a_replay_after_the_applied_stage_changes_nothing(databases, tmp_path):
+def test_a_replay_after_the_approval_changes_nothing(databases, tmp_path):
     database = databases(tmp_path)
     prepare(database)
     approve(database, tmp_path)

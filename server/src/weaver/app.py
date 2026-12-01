@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 
 from weaver.db.cli import db_cli
+from weaver.jobs.cli import jobs_cli
 from weaver.mobile.cli import mobile_cli
 from weaver.reference.cli import reference_cli
 from weaver.shepherd.cli import shepherd_cli
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 cli = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 cli.add_typer(db_cli, name="db")
+cli.add_typer(jobs_cli, name="jobs", help="Operator commands over the job queue.")
 cli.add_typer(mobile_cli, name="mobile")
 cli.add_typer(reference_cli, name="reference")
 cli.add_typer(shepherd_cli, name="shepherd")
@@ -316,10 +318,24 @@ def wiki_migrate(
         raise typer.BadParameter(
             "--apply requires --backup and --yes after reviewing the preview"
         )
+    from contextlib import nullcontext
+
+    from weaver.instance_lock import AlreadyRunning, server_stopped
+
     settings = _load(config)
     _check_wiki_home(settings)
-    with open_database(settings) as database:
-        _wiki_migrate(settings, database, preview, apply, backup, yes)
+    try:
+        # Applying writes the Wiki, whose only other writer is the worker.
+        with (
+            server_stopped(settings.state_root, settings.database.url)
+            if apply is not None
+            else nullcontext(),
+            open_database(settings) as database,
+        ):
+            _wiki_migrate(settings, database, preview, apply, backup, yes)
+    except AlreadyRunning:
+        typer.echo("Error: a weaver worker (or old server) is running", err=True)
+        raise typer.Exit(code=1) from None
 
 
 def _wiki_migrate(
@@ -455,10 +471,9 @@ def worker(
 ) -> None:
     """Run queued jobs until SIGTERM; one worker per database (ADR-054).
 
-    The worker processes captured Sources (interpret, summarize), probes the
-    LLM gate and repairs the pipeline. Until approvals become jobs it also
-    runs the old loop's maintenance (verdicts, Wiki, Actions, alerts) on a
-    thread of its own (``LegacyTick``).
+    The worker processes captured Sources (interpret, summarize), applies
+    approvals, compiles the Wiki, derives Actions and alerts, probes the LLM
+    gate and repairs the pipeline (``weaver.work.assemble``).
     """
     settings = _load(config, llm=llm)
     _require_database(settings)
@@ -534,13 +549,8 @@ def worker(
                 raise typer.Exit(code=1) from None
             runner = process.worker
             runner.install_signal_handlers()
-            legacy = process.services.legacy
-            # A dead LegacyTick stops the worker like a dead lane does.
-            runner.supervise(legacy.start(runner.stop_event))
             logger.info("worker %s started", runner.worker_id)
             runner.run()
-            if not legacy.join(runner.shutdown_grace):
-                logger.warning("legacy tick still running at exit")
             logger.info("worker %s stopped", runner.worker_id)
         finally:
             lock.release()

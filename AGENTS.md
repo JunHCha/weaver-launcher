@@ -137,11 +137,20 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   Sources neither final in `runtime_source` nor queued; the scheduler's gate
   watcher registers `llm.gate_probe`. Every LLM call of the worker goes through
   one `weaver.work.gate.GatedLlm` (policy, then the `llm_gate` row, then the
-  process LLM mutex); the old loop's maintenance (verdicts, Wiki, Actions,
-  alerts) runs on the worker's temporary `LegacyTick` thread
-  (`weaver.work.legacy`, removed by PR-6). Offline commands that change worker
-  data hold `weaver.instance_lock.server_stopped` (refused while a worker or an
-  old `run` is up). Handlers raise `Defer(run_after)` (no attempt spent),
+  process LLM mutex, so the `llm` and `wiki` lanes never call at once). A phone
+  Verdict is recorded in its request (`weaver.work.reviews`): a rejection is
+  finished there, an approval or edit becomes `RECEIVED` plus a `review.apply`
+  job (`llm` lane) that writes the dictionary, Fabric, review `APPLIED`,
+  operation, stages and progress item in one UoW (`APPLY_LOCKS`) and writes
+  the summary file after the commit (`uow.after_commit`; repaired by
+  `restore_summaries`). A stopped approval is retried only by `weaver jobs
+  retry <id>`. Every UoW that writes the Fabric registers `wiki.compile`
+  (`wiki` lane; also every `[wiki] interval_seconds` and daily 00:01) and
+  `action.derive` (`Database.on_write` hook installed by `install_followups`);
+  an approval also registers `alert.detect`; `alert.retention` runs hourly.
+  Offline commands that change worker data (including `wiki-rebind` and
+  `wiki-migrate --apply`) hold `weaver.instance_lock.server_stopped` (refused
+  while a worker or an old `run` is up). Handlers raise `Defer(run_after)` (no attempt spent),
   `HoldJob(detail, reason="gate"|"policy"|"manual")` (`LlmGateClosed` is the
   gate hold; reopening the gate releases only gate holds) or
   `PermanentJobError`; `register(kind, handler, on_exhausted=...)` runs a

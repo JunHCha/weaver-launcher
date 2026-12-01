@@ -9,12 +9,22 @@ from weaver.alert import AlertHistory
 from weaver.alert.history import AlertBodyExpired
 from weaver.api.app import build_api
 from weaver.config import ConfigError, MobileSettings
-from weaver.mobile.maintenance import MobileRuntime
 from weaver.work.assemble import build_services
+from weaver.work.followups import alert_retention
 
 from .helpers import Harness
 
 BASE = "/mobile/v1/alerts"
+
+
+def retain(h, now=None):
+    """One ``alert.retention`` job, as the worker runs it every hour."""
+    handler = alert_retention(
+        h.database, h.config.mobile.alert_body_days, (lambda: now) if now else None
+    )
+    commit = handler(None)
+    with h.database.uow() as uow:
+        commit(uow)
 
 
 def seed(h):
@@ -44,7 +54,7 @@ def test_leftover_alert_files_of_the_removed_files_transport_are_ignored(
     api = build_api(h.config, h.database)
     api.tailnet(h.whois)
     api.collector(("127.0.0.1", 8788))
-    MobileRuntime(h.config, h.store, h.applier, AlertHistory(h.database)).run()
+    retain(h)
     assert {path: path.read_text() for path in folder.iterdir()} == files
     headers = h.pair("review")
     assert h.client.get(BASE, headers=headers).json()["items"] == []
@@ -217,7 +227,7 @@ def test_expired_body_and_ack_are_gone_for_existing_and_new_devices(
         assert db.execute("SELECT count(*) AS n FROM alert_ack").fetchone() == {"n": 1}
 
 
-def test_maintenance_collects_only_bodies_received_by_active_reviewers(
+def test_alert_retention_collects_only_bodies_received_by_active_reviewers(
     databases, tmp_path
 ):
     h = Harness(databases, tmp_path)
@@ -229,13 +239,10 @@ def test_maintenance_collects_only_bodies_received_by_active_reviewers(
     revoked = h.device.device_id
     h.store.revoke(revoked)
     now = body.created_at + timedelta(days=100)
-    runtime = MobileRuntime(
-        h.config, h.store, h.applier, AlertHistory(h.database), clock=lambda: now
-    )
-    runtime.run()
+    retain(h, now)
     assert history.body(body.alert_id) == body  # no receipt, however old
     history.ack(recipient, body.alert_id, now - timedelta(days=31))
-    runtime.run()
+    retain(h, now)
     with pytest.raises(AlertBodyExpired):
         history.body(body.alert_id)
     assert history.issued(body.alert_id)
