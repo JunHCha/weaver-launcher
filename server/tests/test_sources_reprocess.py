@@ -104,7 +104,7 @@ def finish(database, sid, state="failed", code="RateLimited"):
     """Close the Source's open interpret/summarize attempt (or a new summarize
     attempt) as the worker finally does: failed with ``code``, or done."""
     with database.uow() as uow:
-        stages = StageRuns(uow.conn, uow.clock)
+        stages = StageRuns(uow)
         open_runs = [
             run
             for run in stages.for_source(sid)

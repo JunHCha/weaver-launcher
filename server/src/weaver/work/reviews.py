@@ -23,8 +23,8 @@ Applying (``ReviewWork.apply``, job ``review.apply``):
 2. one Unit of Work holding ``APPLY_LOCKS`` checks the review is still
    ``RECEIVED`` with the same Verdict, then writes the dictionary entries, the
    Fabric Threads, the learned corrections, the location proposals (a
-   savepoint whose failure is only logged), the review ``APPLIED``, the
-   operation ``applied``, the stages (``approve``/``fabric`` done, ``wiki``
+   savepoint whose failure is only logged), the review ``APPLIED`` with the
+   job and its extraction call (the lineage), the operation ``applied``, the stages (``approve``/``fabric`` done, ``wiki``
    waiting when the Wiki is enabled), the progress item ``done``, the jobs ``wiki.compile``,
    ``action.derive`` and ``alert.detect``, the event ``review.applied`` and the
    job's completion;
@@ -66,6 +66,8 @@ from functools import partial
 
 from weaver.config import ReviewRetrySettings
 from weaver.db.database import Database, UnitOfWork
+from weaver.events.topics import REVIEW_APPLIED as REVIEW_APPLIED
+from weaver.events.topics import REVIEW_DECIDED as REVIEW_DECIDED
 from weaver.fabric import FabricStore
 from weaver.jobs.queue import Job, JobQueue
 from weaver.jobs.worker import (
@@ -100,8 +102,6 @@ from .sources import GATE_CLOSING, POLICY_RECHECK_SECONDS, close_stage
 logger = logging.getLogger("weaver.runtime")
 
 APPLY = "review.apply"
-REVIEW_DECIDED = "review.decided"
-REVIEW_APPLIED = "review.applied"
 #: Store locks of recording an approval or edit, and of a rejection.
 RECEIVE_LOCKS = ("mobile", "pipeline", "summary")
 REJECT_LOCKS = ("fabric", "mobile", "pipeline", "summary")
@@ -146,7 +146,7 @@ def record_verdict(
     sid = package.source_id
     record = journal.review(pid, rev)
     now = uow.clock()
-    stages = StageRuns(uow.conn, uow.clock)
+    stages = StageRuns(uow)
     progress = publisher_in(uow, failure_limit=failure_limit)
     if record is not None and record.stage == "APPLIED":
         store.update_operation(operation.operation_id, "applied", drop_payload=True)
@@ -295,7 +295,15 @@ class ReviewWork:
         except BaseException as error:
             raise self._classify(job, package, error) from error
         prepared = prepared.model_copy(update={"received_at": received})
-        return partial(self._commit, package, script, verdict, record.verdict, prepared)
+        return partial(
+            self._commit,
+            package,
+            script,
+            verdict,
+            record.verdict,
+            prepared,
+            job_id=job.id,
+        )
 
     def _commit(
         self,
@@ -305,6 +313,8 @@ class ReviewWork:
         raw: str,
         prepared: Prepared,
         uow: UnitOfWork,
+        *,
+        job_id: int | None = None,
     ) -> None:
         uow.lock_stores(*APPLY_LOCKS)
         pid, rev, sid = package.package_id, package.revision, package.source_id
@@ -319,11 +329,14 @@ class ReviewWork:
             self._stale(package, raw, uow)  # a new revision arrived meanwhile
             return
         self.review.commit(uow, package, script, verdict, prepared)
+        if job_id is not None:
+            # The lineage: this job and its extraction call applied the review.
+            journal.link_apply(pid, rev, job_id)
         store = MobileStore(uow)
         operation = store.find_operation("verdict", verdict_key(pid, rev))
         if operation is not None:
             store.update_operation(operation.operation_id, "applied", drop_payload=True)
-        stages = StageRuns(uow.conn, uow.clock)
+        stages = StageRuns(uow)
         close_stage(stages, sid, "approve", "done")
         close_stage(stages, sid, "fabric", "done")
         if self.wiki:
@@ -357,7 +370,7 @@ class ReviewWork:
                 operation.operation_id, "stale", error="stale_rev", drop_payload=True
             )
         close_stage(
-            StageRuns(uow.conn, uow.clock),
+            StageRuns(uow),
             package.source_id,
             "approve",
             "failed",
@@ -381,7 +394,7 @@ class ReviewWork:
             store.update_operation(operation.operation_id, "failed", error=STOPPED)
         publisher_in(uow, failure_limit=self.failure_limit).stopped(verdict)
         close_stage(
-            StageRuns(uow.conn, uow.clock),
+            StageRuns(uow),
             package.source_id,
             "approve",
             "failed",
@@ -506,7 +519,7 @@ def reopen(uow: UnitOfWork, job: Job) -> None:
     if operation is not None and operation.status == "failed":
         store.update_operation(operation.operation_id, "queued")
     if job.source_id is not None:
-        StageRuns(uow.conn, uow.clock).waiting(job.source_id, "approve", job_id=job.id)
+        StageRuns(uow).waiting(job.source_id, "approve", job_id=job.id)
         journal = PipelineJournal(uow)
         try:
             item = journal.get(job.source_id)

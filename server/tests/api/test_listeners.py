@@ -1,8 +1,8 @@
 """Each listener of ``weaver api`` reaches only what it is for.
 
 The tailnet listener serves only ``/mobile/v1`` to authenticated phones: the
-web UI, its ``/api`` routes, the event stream and static files do not exist
-there. The web UI listener serves ``/api`` and the UI to loopback peers only;
+web UI, its ``/api`` routes (the pipeline dashboard included), the event
+stream and static files do not exist there. The web UI listener serves ``/api`` and the UI to loopback peers only;
 the phone routes (the phone's change stream included) do not exist there. The
 collector listener accepts only capture uploads with a registered capture
 credential. What a listener reaches
@@ -128,7 +128,16 @@ def setup(databases, tmp_path) -> tuple[Harness, Api, str, str]:
 
 # ---- what each entry point reaches ---------------------------------------------
 
-WEB_PATHS = ["/api/threads", "/api/events", "/api/session", "/", "/index.html"]
+WEB_PATHS = [
+    "/api/threads",
+    "/api/events",
+    "/api/session",
+    "/api/pipeline/summary",
+    "/api/pipeline/sources",
+    "/api/pipeline/sources/src_01ARZ3NDEKTSV4RRFFQ69G5FAV/content",
+    "/",
+    "/index.html",
+]
 FORGED_PHONE_PATHS = [
     "/mobile/v1/../index.html",
     "/mobile/v1/../api/threads",

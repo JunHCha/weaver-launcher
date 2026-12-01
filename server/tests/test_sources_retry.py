@@ -53,7 +53,7 @@ def set_source_json(database, source_id, source_json):
 def record(database, source_id, state, error="RateLimited"):
     """The stage rows and job the worker leaves for a Source in ``state``."""
     with database.uow() as uow:
-        stages = StageRuns(uow.conn, uow.clock)
+        stages = StageRuns(uow)
         stages.start(source_id, "summarize")
         if state == "done":
             stages.done(source_id, "summarize")
@@ -79,7 +79,7 @@ def record(database, source_id, state, error="RateLimited"):
 
 def runs(database, source_id):
     with database.uow() as uow:
-        found = StageRuns(uow.conn, uow.clock).for_source(source_id)
+        found = StageRuns(uow).for_source(source_id)
     return [(run.stage, run.attempt, run.state) for run in found]
 
 

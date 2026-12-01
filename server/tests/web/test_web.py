@@ -199,8 +199,8 @@ def test_sources_and_status(database, setup):
     # A failed attempt whose job is queued again is a retry; once no job is
     # left, the failure is final.
     with database.uow() as uow:
-        StageRuns(uow.conn, uow.clock).start(SID, "summarize")
-        StageRuns(uow.conn, uow.clock).failed(SID, "summarize", code="TransientError")
+        StageRuns(uow).start(SID, "summarize")
+        StageRuns(uow).failed(SID, "summarize", code="TransientError")
         job = uow.jobs.enqueue("source.summarize", source_id=SID)
     assert client.get("/api/sources?stage=loom").json()[0]["status"] == "재시도 대기"
     with database.uow() as uow:

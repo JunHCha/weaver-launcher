@@ -314,7 +314,7 @@ def test_a_job_held_for_a_closed_gate_stays_held_while_it_is_closed(results):
 
     def hits_the_limit(job):
         with results.uow() as uow:
-            LlmGate(uow.conn, uow.clock).close("usage limit")
+            LlmGate(uow).close("usage limit")
         raise LlmGateClosed("usage limit")
 
     Worker(results, {"interpret": hits_the_limit}, worker_id="w1").run_once()

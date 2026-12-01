@@ -83,6 +83,7 @@ import psycopg
 
 from weaver.db import locks
 from weaver.db.database import Database, UnitOfWork
+from weaver.events.topics import JOB_EXHAUSTION_UNHANDLED
 from weaver.jobs.queue import GATED_LANES, HoldReason, Job, JobQueue, LostJob
 from weaver.tracking.llm import call_context
 
@@ -98,7 +99,8 @@ LANES: Mapping[str, int] = {"llm": 1, "wiki": 1, "default": 1}
 MAX_EXHAUST_FAILURES = 3
 #: Deferrals in a row before a job counts as failed once.
 MAX_DEFERS = 1000
-EXHAUSTION_UNHANDLED = "job.exhaustion_unhandled"
+#: The topic announcing it (``weaver.events.topics``).
+EXHAUSTION_UNHANDLED = JOB_EXHAUSTION_UNHANDLED
 #: How often the supervising loop runs ``watchers`` (the scheduler's
 #: conditions, so a dead scheduler cannot leave the LLM gate closed forever).
 WATCH_SECONDS = 30.0
@@ -539,7 +541,7 @@ class Worker:
                 failures=failures,
             )
             uow.publish(
-                EXHAUSTION_UNHANDLED,
+                JOB_EXHAUSTION_UNHANDLED,
                 subject_id=str(job.id),
                 payload={"kind": job.kind, "error": message},
             )

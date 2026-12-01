@@ -440,7 +440,7 @@ def test_the_backoff_stops_growing_at_its_cap(database, db_clock):
 
 def close_gate(database):
     with database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).close("usage limit")
+        LlmGate(uow).close("usage limit")
 
 
 def test_a_job_is_held_for_the_gate_only_while_the_gate_is_closed(database):
@@ -478,7 +478,7 @@ def test_a_gate_hold_racing_a_reopen_never_leaves_the_job_held(database):
             )
 
     with database.uow() as reopening:
-        LlmGate(reopening.conn, reopening.clock).reopen()
+        LlmGate(reopening).reopen()
         holder = threading.Thread(target=hold)
         holder.start()
         holder.join(timeout=0.3)
@@ -497,7 +497,7 @@ def test_a_reopen_racing_a_gate_hold_requeues_the_held_job(database):
 
     def reopen() -> None:
         with database.uow() as uow:
-            resumed.append(LlmGate(uow.conn, uow.clock).reopen())
+            resumed.append(LlmGate(uow).reopen())
 
     with database.uow() as holding:
         holding.jobs.hold_for_gate(registered.id, "w1", "usage limit")

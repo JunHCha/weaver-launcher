@@ -10,6 +10,7 @@ without waiting for any tick. The unit must hold ``COLLECT_LOCKS``.
 
 from weaver.archive import ArchiveIndex
 from weaver.db.database import UnitOfWork
+from weaver.events.topics import SOURCE_COLLECTED as SOURCE_COLLECTED
 from weaver.fabric import FabricStore
 from weaver.loom.summary_state import SummaryJournal
 from weaver.runtime.progress import PipelineJournal, PipelinePublisher
@@ -19,7 +20,6 @@ from weaver.tracking.stages import StageRuns
 from .sources import enqueue_interpret, needs_processing
 
 COLLECT_LOCKS = ("pipeline",)
-SOURCE_COLLECTED = "source.collected"
 
 
 def record_collected(
@@ -36,7 +36,7 @@ def record_collected(
     sid = source.source_id
     if not needs_processing(uow, sid):
         return None
-    stages = StageRuns(uow.conn, uow.clock)
+    stages = StageRuns(uow)
     stages.start(sid, "collect")
     stages.done(sid, "collect")
     job_id = enqueue_interpret(uow, sid, source.channel)

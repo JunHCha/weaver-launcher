@@ -78,11 +78,30 @@ def test_the_chain_interprets_summarizes_and_waits_for_the_person(database, tmp_
     item = PipelineJournal(database).get(sid)
     assert (item.location, item.status, item.package_revision) == ("user", "review", 1)
     with database.connection() as conn:
-        topics = [
-            row["topic"]
-            for row in conn.execute("SELECT topic FROM outbox_event ORDER BY seq")
-        ]
-    assert topics == ["source.collected", "source.interpreted", "review.created"]
+        events = conn.execute(
+            "SELECT topic, subject_id, payload FROM outbox_event ORDER BY seq"
+        ).fetchall()
+    assert [e["topic"] for e in events if e["topic"] != "stage.changed"] == [
+        "source.collected",
+        "source.interpreted",
+        "review.created",
+    ]
+    # Every stage transition is announced once, in the unit that made it.
+    assert [
+        (e["subject_id"], e["payload"]["stage"], e["payload"]["state"])
+        for e in events
+        if e["topic"] == "stage.changed"
+    ] == [
+        (sid, "collect", "running"),
+        (sid, "collect", "done"),
+        (sid, "interpret", "waiting"),
+        (sid, "interpret", "running"),
+        (sid, "interpret", "done"),
+        (sid, "summarize", "waiting"),
+        (sid, "summarize", "running"),
+        (sid, "summarize", "done"),
+        (sid, "review", "waiting"),
+    ]
 
 
 def test_the_same_capture_sent_again_registers_no_second_job(database, tmp_path):
@@ -194,7 +213,7 @@ def test_text_interpretation_runs_while_the_llm_lane_is_busy(database, tmp_path)
 
 def runs(database, source_id, stage):
     with database.uow() as uow:
-        found = StageRuns(uow.conn, uow.clock).for_source(source_id)
+        found = StageRuns(uow).for_source(source_id)
     return [run for run in found if run.stage == stage]
 
 
@@ -233,7 +252,7 @@ def test_a_rerun_of_the_same_job_keeps_its_attempt_and_another_job_starts_one(
     one = queued_job(database, INTERPRET, sid).id
     other = queued_job(database, INTERPRET, sid).id
     with database.uow() as uow:
-        stages_of = StageRuns(uow.conn, uow.clock)
+        stages_of = StageRuns(uow)
         first = stages_of.begin(sid, "interpret", job_id=one)
         advance(database, 5)
         # A reclaimed or deferred job runs again: same attempt, same start.
@@ -257,7 +276,7 @@ def test_reconcile_queues_only_sources_neither_final_nor_queued(database, tmp_pa
         uow.conn.execute("DELETE FROM pipeline_stage_run")
         imported_final(uow, done, "done")
         imported_final(uow, failed, "failed", "ValueError")
-        stages_of = StageRuns(uow.conn, uow.clock)
+        stages_of = StageRuns(uow)
         stages_of.waiting(waiting, "summarize")
         stages_of.held(waiting, "summarize", code="llm_unavailable")
         uow.jobs.enqueue(

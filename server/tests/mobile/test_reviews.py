@@ -264,15 +264,13 @@ def test_an_approval_waits_without_any_call_while_the_gate_is_closed(
     h.add_package()
     first = submit(h, headers)
     with h.database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).close(
-            "usage_limited", resume_at=uow.clock() + timedelta(hours=1)
-        )
+        LlmGate(uow).close("usage_limited", resume_at=uow.clock() + timedelta(hours=1))
     h.tick()
     waiting = operation(h, headers, first)
     assert (waiting["state"], waiting["code"]) == ("queued", "apply_waiting")
     assert h.llm.calls == 0
     with h.database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).reopen()
+        LlmGate(uow).reopen()
     h.tick()
     assert operation(h, headers, first)["state"] == "applied"
 

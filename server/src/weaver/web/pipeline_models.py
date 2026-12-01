@@ -440,14 +440,14 @@ class BatchRef(PipelineModel):
 class VerdictRef(PipelineModel):
     action: VerdictAction
     state: VerdictState
-    #: When the server took the verdict in. ``summary_review`` has no time
-    #: column: this is the ``mobile_operation(kind='verdict')`` row's time for
-    #: a phone verdict and ``None`` otherwise (web verdicts, imported rows),
-    #: unless a later migration adds the column.
+    #: When the server took the verdict in: the reception time the review row
+    #: keeps (``summary_review.prepared``'s ``received_at``), else the phone's
+    #: ``mobile_operation(kind='verdict')`` time; ``None`` when neither is
+    #: kept (imported rows).
     received_at: datetime | None
     #: The ``review.apply`` job's ``finished_at`` once applied; for a reject
-    #: (applied inside its request, no job) ``received_at``; ``None`` when
-    #: neither is known.
+    #: (applied inside its request, no job) ``received_at``; otherwise the
+    #: application time the review row keeps; ``None`` when none is known.
     applied_at: datetime | None
     #: The phone's ``mobile_operation`` id; ``None`` for a web verdict.
     operation_id: str | None
@@ -458,10 +458,11 @@ class VerdictRef(PipelineModel):
 
 class ReviewRevision(PipelineModel):
     revision: int
-    #: ``summary_package`` has no time column: the finish of the job that
-    #: wrote the revision when it is linked (the ``summarize`` attempt for
-    #: revision 1, the edit's ``review.apply`` job for later ones), a column a
-    #: later migration adds, or ``None`` (imported rows).
+    #: ``summary_package.created_at`` (migration 0012); for a row stored
+    #: before it, the finish of the job that wrote the revision when it is
+    #: linked (the ``summarize`` attempt for revision 1, the previous
+    #: revision's ``review.apply`` job for later ones), else ``None``
+    #: (imported rows).
     created_at: datetime | None
     verdict: VerdictRef | None
 

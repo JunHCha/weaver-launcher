@@ -157,9 +157,7 @@ def test_status_reports_the_worker_gate_and_jobs_from_the_database(
     with database.uow() as uow:
         from weaver.tracking.llm import LlmGate
 
-        LlmGate(uow.conn, uow.clock).close(
-            "usage_limited", resume_at=uow.clock() + timedelta(hours=1)
-        )
+        LlmGate(uow).close("usage_limited", resume_at=uow.clock() + timedelta(hours=1))
     server.drain()
     report = status_report(database)
     assert report["worker"] == "not running"
@@ -275,9 +273,7 @@ def test_status_warns_when_the_gate_is_overdue_or_the_scheduler_is_quiet(
     assert report["scheduler_last_run"] is not None
     assert report["warnings"] == []
     with database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).close(
-            "rate_limited", resume_at=uow.clock() + timedelta(minutes=5)
-        )
+        LlmGate(uow).close("rate_limited", resume_at=uow.clock() + timedelta(minutes=5))
     assert status_report(database)["llm_gate"]["resume_due"] is False
     advance(database, timedelta(minutes=20).total_seconds())
     report = status_report(database)

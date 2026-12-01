@@ -176,7 +176,7 @@ def test_the_first_worker_start_after_the_import_registers_and_calls_nothing(
     states = SourceStates(database)
     assert states.counts() == {"done": 93, "failed": 1}
     with database.uow() as uow:
-        summary = StageRuns(uow.conn, uow.clock).summary()
+        summary = StageRuns(uow).summary()
     assert {stage: summary[stage]["done"] for stage in summary} == {
         "collect": 0,
         "interpret": 0,

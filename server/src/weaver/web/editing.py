@@ -465,17 +465,10 @@ UNDO_LOCKS = ("fabric",)
 DICTIONARY_LOCKS = ("context",)
 
 
-def editing_router(database: Database, *, archive: bool = True) -> APIRouter:
-    """``archive=False`` gives dictionary writes no archive binding (unknown
-    lineage is then treated as possibly Webex, fail-closed)."""
-    router = APIRouter(route_class=EditRoute)
-    token = secrets.token_urlsafe(32)
-
-    @contextmanager
-    def unit(*locks: str) -> Iterator[tuple[UnitOfWork, WebexPresence | None]]:
-        with database.uow() as uow:
-            uow.lock_stores(*locks)
-            yield uow, ArchiveIndex(uow) if archive else None
+def session_check(token: str) -> Callable[[Request], None]:
+    """The dependency of routes that need the page's session token: the
+    ``x-weaver-token`` header must be ``token`` and the request must come
+    from this loopback origin (``loopback_source``); 403 otherwise."""
 
     def authorize(request: Request) -> None:
         supplied = request.headers.get("x-weaver-token", "")
@@ -488,7 +481,26 @@ def editing_router(database: Database, *, archive: bool = True) -> APIRouter:
                 403, "유효한 세션 토큰과 같은 loopback 출처가 필요합니다."
             )
 
-    writes = [Depends(authorize)]
+    return authorize
+
+
+def editing_router(
+    database: Database, *, archive: bool = True, token: str | None = None
+) -> APIRouter:
+    """``archive=False`` gives dictionary writes no archive binding (unknown
+    lineage is then treated as possibly Webex, fail-closed). ``token`` is the
+    session token ``/api/session`` hands out (a new one when omitted); other
+    routers that need it share it through ``session_check``."""
+    router = APIRouter(route_class=EditRoute)
+    token = token or secrets.token_urlsafe(32)
+
+    @contextmanager
+    def unit(*locks: str) -> Iterator[tuple[UnitOfWork, WebexPresence | None]]:
+        with database.uow() as uow:
+            uow.lock_stores(*locks)
+            yield uow, ArchiveIndex(uow) if archive else None
+
+    writes = [Depends(session_check(token))]
 
     @router.get("/api/session")
     def session() -> JSONResponse:

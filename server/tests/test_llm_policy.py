@@ -565,7 +565,7 @@ def test_closed_source_hold_is_recorded_even_without_backend_credentials(
         config, database=database, plugins=Plugins(policy=policy), environ={}
     )
     with database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).close("authentication_error")
+        LlmGate(uow).close("authentication_error")
         job_id = uow.jobs.enqueue("source.summarize", source_id=source.source_id).id
         job = uow.jobs.get(job_id)
     assert job is not None

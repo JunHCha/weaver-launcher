@@ -137,3 +137,13 @@ context DB, so dismissed pairs stay suppressed after reload/restart. Merge has
 one action and a confirmation dialog stating the remaining name, source alias
 and resulting kind; manual cross-kind merges require a direct kind choice.
 All new writes retain loopback, Origin and CSRF authorization and body limits.
+
+## Pipeline dashboard
+
+`GET /api/pipeline/*` (`weaver.web.pipeline`, read model `weaver.tracking.dashboard`)
+serves the `/pipeline` view; its JSON is `weaver.web.pipeline_models`. Each view
+is one read-only REPEATABLE READ snapshot. Only `GET /api/pipeline/sources/{id}/content`
+carries bodies; it requires the same `X-Weaver-Token` and loopback origin as the
+writes and answers with `Cache-Control: no-store`. Lists page by cursor
+(`limit` 1..200, default 50); unknown filters or cursors are 422. The routes exist
+only on the loopback web app, never on the phone listener.

@@ -84,6 +84,8 @@ from typing import Literal
 
 from weaver.archive import ArchiveIndex, ArchiveStore, SourceNotFound
 from weaver.db.database import Database, UnitOfWork
+from weaver.events.topics import REVIEW_CREATED as REVIEW_CREATED
+from weaver.events.topics import SOURCE_INTERPRETED as SOURCE_INTERPRETED
 from weaver.fabric import FabricStore
 from weaver.jobs.queue import Job, adopted_owner
 from weaver.jobs.worker import (
@@ -150,13 +152,11 @@ RETRY_BASE_SECONDS = 5.0
 MAX_RETRY_SECONDS = 3600.0
 POLICY_RECHECK_SECONDS = 60.0
 SKIP_RECHECK_SECONDS = 60.0
-REVIEW_CREATED = "review.created"
 #: Payload flag of a ``source.summarize`` job left over from a batched backlog.
 BATCH_BACKLOG = "batch_backlog"
 #: Ready siblings one ``source.summarize`` job looks at for a batch.
 BATCH_SCAN_LIMIT = 200
 BATCH_PURPOSE = "loom.summary_batch"
-SOURCE_INTERPRETED = "source.interpreted"
 
 CONTRACT = (InvalidJson, SchemaMismatch, MissingOutput, Refusal)
 CONTRACT_CODES = tuple(error.code for error in CONTRACT)
@@ -209,7 +209,7 @@ def enqueue_interpret(uow: UnitOfWork, source_id: str, channel: str | None) -> i
         max_attempts=MAX_ATTEMPTS,
         dedupe_key=f"interpret:{source_id}",
     )
-    StageRuns(uow.conn, uow.clock).waiting(source_id, "interpret", job_id=queued.id)
+    StageRuns(uow).waiting(source_id, "interpret", job_id=queued.id)
     return queued.id
 
 
@@ -331,7 +331,7 @@ class SourceWork:
             progress = self._progress(uow)
             progress.begin(source)
             progress.organized(source)
-            stages = StageRuns(uow.conn, uow.clock)
+            stages = StageRuns(uow)
             close_stage(stages, sid, "interpret", "done", job_id=job.id)
             queued = uow.jobs.enqueue(
                 SUMMARIZE,
@@ -412,7 +412,12 @@ class SourceWork:
         package: ReviewPackage,
         draft: Draft | None,
         uow: UnitOfWork,
+        *,
+        call_job_id: int | None = None,
     ) -> None:
+        """Store the package (see the module docstring). Revision 1 records
+        the summary call that drafted it: one of this job's calls, or of
+        ``call_job_id`` (the batch job, for an adopted member)."""
         sid = source.source_id
         uow.lock_stores("pipeline", "runtime", "spinner", "summary")
         journal = SummaryJournal(uow)
@@ -425,6 +430,9 @@ class SourceWork:
                         source, draft.corrected, results=SpinnerResults(uow)
                     )
                 draft.save_to(journal)
+                journal.link_summary_call(
+                    package.package_id, package.revision, call_job_id or job.id
+                )
                 created = True
             else:
                 package = existing  # a rerun after a commit: keep the first one
@@ -454,7 +462,7 @@ class SourceWork:
     def _finish(
         self, uow: UnitOfWork, job: Job, sid: str, *, review: bool = True
     ) -> None:
-        stages = StageRuns(uow.conn, uow.clock)
+        stages = StageRuns(uow)
         close_stage(stages, sid, "summarize", "done", job_id=job.id)
         if review:
             stages.waiting(sid, "review")
@@ -528,7 +536,7 @@ class SourceWork:
             }
             if adopted and rest:
                 uow.jobs.annotate(rest, {BATCH_BACKLOG: True})
-            stages = StageRuns(uow.conn, uow.clock)
+            stages = StageRuns(uow)
             for m in chosen:
                 if m.job.id not in adopted or m.job.source_id is None:
                     continue
@@ -655,7 +663,13 @@ class SourceWork:
                 with uow.savepoint():
                     uow.jobs.complete(m.job.id, owner)
                     self._commit_package(
-                        m.job, m.source, m.decision, draft.package, draft, uow
+                        m.job,
+                        m.source,
+                        m.decision,
+                        draft.package,
+                        draft,
+                        uow,
+                        call_job_id=job.id,
                     )
                     BatchState(uow).clear_batch_fallback(frozenset({sid}))
             except Exception as error:
@@ -774,7 +788,7 @@ class SourceWork:
         stage: Stage = "interpret" if job.kind == INTERPRET else "summarize"
         uow.lock_stores("runtime")
         code = exhausted_code(job)
-        stages = StageRuns(uow.conn, uow.clock)
+        stages = StageRuns(uow)
         current = [run for run in stages.for_source(sid) if run.stage == stage]
         if not current or current[-1].state in ("waiting", "running", "held"):
             close_stage(stages, sid, stage, "failed", code=code, job_id=job.id)
@@ -841,7 +855,7 @@ class SourceWork:
         try:
             with self.database.uow() as uow:
                 uow.lock_stores("runtime")
-                stages = StageRuns(uow.conn, uow.clock)
+                stages = StageRuns(uow)
                 if status == "retry":
                     close_stage(stages, sid, stage, "failed", code=code, job_id=job.id)
                 else:
@@ -878,7 +892,7 @@ class SourceWork:
         observation, as ``_observe``: the commit closes the stage either way)."""
         try:
             with self.database.uow() as uow:
-                StageRuns(uow.conn, uow.clock).begin(sid, stage, job_id=job.id)
+                StageRuns(uow).begin(sid, stage, job_id=job.id)
         except Exception as failure:
             logger.warning("source stage start failed: %s", type(failure).__name__)
 

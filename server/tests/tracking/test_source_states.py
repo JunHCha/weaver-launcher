@@ -36,7 +36,7 @@ def archived(database, *source_ids):
 def summarize(database, state, *, job=None, code="TransientError"):
     """One summarize attempt ending in ``state``; ``job``: its job's state."""
     with database.uow() as uow:
-        stages = StageRuns(uow.conn, uow.clock)
+        stages = StageRuns(uow)
         stages.start(SID, "summarize")
         if state == "done":
             stages.done(SID, "summarize")
@@ -108,11 +108,11 @@ def test_a_new_interpret_attempt_makes_a_failed_source_unfinished(database):
     archived(database, SID)
     summarize(database, "failed")
     with database.uow() as uow:
-        StageRuns(uow.conn, uow.clock).waiting(SID, "interpret")
+        StageRuns(uow).waiting(SID, "interpret")
     assert state(database) == "processing"
     assert unfinished(database) == [SID]
     with database.uow() as uow:
-        runs = StageRuns(uow.conn, uow.clock).for_source(SID)
+        runs = StageRuns(uow).for_source(SID)
     assert [(r.stage, r.state) for r in runs] == [
         ("interpret", "waiting"),
         ("summarize", "failed"),

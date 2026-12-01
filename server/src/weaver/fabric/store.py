@@ -91,6 +91,27 @@ def _canonical(item: ThreadDraft) -> str:
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def effective_tags(rows: list[Thread]) -> dict[str, list[str]]:
+    """Each Thread's tags after the tag corrections among ``rows`` (sorted by
+    occurrence, recording, sequence) that no Thread in ``rows`` retracts. A
+    subset gives a Thread its full answer when it holds the Thread, every
+    correction of it and every Thread retracting one of those."""
+    retracted = {t.retracts for t in rows if t.retracts is not None}
+    effective = {t.thread_id: list(dict.fromkeys(t.tags)) for t in rows}
+    for t in rows:
+        if (
+            t.correction is not None
+            and t.thread_id not in retracted
+            and t.retracts is None
+        ):
+            tags = effective.get(t.correction.target)
+            if tags is None:
+                continue
+            tags[:] = [tag for tag in tags if tag not in t.correction.remove]
+            tags.extend(tag for tag in t.correction.add if tag not in tags)
+    return effective
+
+
 class FabricStore(Store):
     """The Thread log in PostgreSQL (``fabric_thread``).
 
@@ -291,17 +312,7 @@ class FabricStore(Store):
             for row in rows
         ]
         result.sort(key=lambda t: (t.occurred_at, t.recorded_at, t.seq))
-        retracted = {t.retracts for t in result if t.retracts is not None}
-        effective = {t.thread_id: list(dict.fromkeys(t.tags)) for t in result}
-        for t in result:
-            if (
-                t.correction is not None
-                and t.thread_id not in retracted
-                and t.retracts is None
-            ):
-                tags = effective[t.correction.target]
-                tags[:] = [tag for tag in tags if tag not in t.correction.remove]
-                tags.extend(tag for tag in t.correction.add if tag not in tags)
+        effective = effective_tags(result)
         result = [t.model_copy(update={"tags": effective[t.thread_id]}) for t in result]
         result = [
             t
