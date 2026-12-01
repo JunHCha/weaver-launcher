@@ -27,9 +27,12 @@ class ContractFixturesTest {
 
     @Test fun capabilitiesCarryTheTransportsAndFeaturesThePhoneFollows() {
         val caps = Fx.json("capabilities.capabilities")
-        assertEquals(setOf("capture", "review", "action"), (caps["transports"] as JsonObject).keys)
-        assertEquals(false, (caps["features"] as JsonObject)["alerts"].toString().toBoolean())
-        assertEquals(TransportFeature.entries.filter { it != TransportFeature.ALERT }.map { it.wire }.toSet(), (caps["transports"] as JsonObject).keys)
+        val transports = caps["transports"] as JsonObject
+        // The server answers every feature over http; pipeline is a server feature, not a phone route.
+        assertEquals(TransportFeature.entries.map { it.wire }.toSet() + "pipeline", transports.keys)
+        assertTrue(transports.values.all { it.jsonPrimitive.content == "http" })
+        val features = caps["features"] as JsonObject
+        ServerFeature.entries.forEach { assertEquals(true, features[it.wire]!!.jsonPrimitive.content.toBoolean()) }
     }
 
     @Test fun feedFixturesMatchTheHandWrittenEnvelopeAndNegotiateKinds() {
