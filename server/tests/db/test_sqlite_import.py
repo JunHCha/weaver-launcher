@@ -35,11 +35,11 @@ from weaver.llm.ledger import Ledger
 from weaver.loom.summary_state import SummaryJournal
 from weaver.mobile.store import FeedItem, MobileStore
 from weaver.reference.index import find_references
-from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.progress import PipelineJournal
 from weaver.schema import Source
 from weaver.spinner.pipeline import SpinnerResults
 from weaver.spinner.webex import WebexProvenanceStore
+from weaver.tracking.sources import SourceStates
 from weaver.wiki.compiler import CompilerState
 from weaver.wiki.store import WikiPages, WikiStore
 
@@ -99,7 +99,8 @@ def test_cli_imports_every_area_and_leaves_the_old_files_untouched(
     assert "Imported and verified; committed." in result.output
     assert "mobile.sqlite3:feed -> mobile_feed: 2 / 2" in result.output
     assert (
-        "runtime.sqlite3:sources -> runtime_source: 3 / 2 (1 skipped" in result.output
+        "runtime.sqlite3:sources -> pipeline_stage_run[summarize]: 3 / 2 (1 skipped"
+        in result.output
     )
     assert "1 payload file(s) missing (rowid 2)" in result.output
     # Files-transport state has rows but is left behind on purpose.
@@ -244,7 +245,12 @@ def test_finished_sources_stay_finished_and_progress_revisions_continue(
     database, database_url, legacy
 ):
     assert run(database_url, legacy)[0] == 0
-    assert RuntimeLedger(database).final_ids() == {"src_done", "src_failed"}
+    states = SourceStates(database).all()
+    assert {sid: s.state for sid, s in states.items()} == {
+        "src_done": "done",
+        "src_failed": "failed",
+    }
+    assert states["src_failed"].error_code == "contract"
     journal = PipelineJournal(database)
     source = Source.model_validate_json(ArchiveIndex(database).source_rows()[0][1])
     assert source.source_id == SHARE_SOURCE
@@ -461,8 +467,9 @@ def test_report_names_times_whose_spelling_changes(database, database_url, legac
         "runtime.sqlite3:sources.updated_at: 1 time(s) will read back in canonical"
         " UTC spelling" in output
     )
-    [(source_id, status, _, updated)] = RuntimeLedger(database).statuses()
-    assert (source_id, status, updated) == (
+    [status] = SourceStates(database).all().values()
+    updated = status.updated_at.astimezone(UTC).isoformat()
+    assert (status.source_id, status.state, updated) == (
         "src_done",
         "done",
         "2026-11-01T00:00:00+00:00",

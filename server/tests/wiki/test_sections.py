@@ -12,9 +12,8 @@ from weaver.schema import ThreadDraft
 from weaver.wiki.batch import BatchCompiler, WikiValidationError
 from weaver.wiki.compiler import Summary
 from weaver.wiki.document import HUMAN_KEYS, MEMO, NOTICE, sections
-from weaver.wiki.migration import WikiMigration
 from weaver.wiki.selection import EvidenceIndex
-from weaver.wiki.store import WikiStore, _render
+from weaver.wiki.store import WikiStore
 
 SOURCE = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
 PATH = "pages/운영.md"
@@ -368,62 +367,6 @@ def test_sql_counterpart_and_fts_are_supplementary_selectors(tmp_path, database)
     assert index.related(["네트워크"], [], "unique_search_word") == {"one"}
 
 
-def test_migration_preview_backup_apply_and_idempotency(database, tmp_path):
-    store = WikiStore(
-        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
-    )
-    legacy = _render(
-        {
-            "state_tag": "네트워크",
-            "page_role": "operation",
-            "thread_ids": ["one"],
-            "deadline": None,
-            "status": "진행",
-        },
-        "# 운영\n\n## 네트워크\n원래 문장\n\n## 내 메모\n사람 메모\n",
-    )
-    file = store._path(PATH)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_bytes(legacy)
-    migration = WikiMigration(store, [])
-    head = store._git("rev-parse", "HEAD")
-    plan = migration.preview()
-    assert file.read_bytes() == legacy and store._git("rev-parse", "HEAD") == head
-    backup = tmp_path / "backup"
-    with pytest.raises(ValueError, match="confirm"):
-        migration.apply(plan, backup, confirmed=False)
-    assert not backup.exists()
-    assert migration.apply(plan, backup, confirmed=True) == 1
-    assert (backup / "files" / PATH).read_bytes() == legacy
-    assert (backup / "wiki.git/HEAD").exists()
-    assert (backup / "postgres" / "wiki_page.copy").exists()
-    assert "Weaver" in (backup / "postgres" / "wiki_binding.copy").read_text()
-    assert "사람 메모" in file.read_text()
-    assert store.metadata(PATH)["sections"]["## 네트워크"]["thread_ids"] == []
-    assert migration.preview()["changes"] == []
-    assert (
-        migration.apply(migration.preview(), tmp_path / "unused-backup", confirmed=True)
-        == 0
-    )
-    assert not (tmp_path / "unused-backup").exists()
-
-
-def test_stale_migration_plan_fails_before_backup_or_write(database, tmp_path):
-    store = WikiStore(
-        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
-    )
-    file = store._path(PATH)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text("# 운영\n이전\n")
-    migration = WikiMigration(store, [])
-    plan = migration.preview()
-    file.write_text("# 운영\n사람이 방금 수정\n")
-    with pytest.raises(ValueError, match="stale"):
-        migration.apply(plan, tmp_path / "backup", confirmed=True)
-    assert not (tmp_path / "backup").exists()
-    assert file.read_text().endswith("사람이 방금 수정\n")
-
-
 def test_memo_subheadings_and_fenced_headings_never_enter_the_prompt(
     database, tmp_path
 ):
@@ -515,23 +458,6 @@ def test_initial_compilation_uses_a_bounded_sequence_window(database, tmp_path):
     assert compiler.bookmark() == MAX_NEW_THREADS
 
 
-def test_migration_with_legacy_links_is_idempotent(database, tmp_path):
-    store = WikiStore(
-        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
-    )
-    file = store._path(PATH)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_bytes(
-        _render(
-            {"thread_ids": ["one"], "state_tag": "네트워크"},
-            "# 운영\n\n## 현황\n[[summaries/합성 통화 src_01ARZ3NDEKTSV4RRFFQ69G5FAV]]\n",
-        )
-    )
-    migration = WikiMigration(store, [])
-    migration.apply(migration.preview(), tmp_path / "backup", confirmed=True)
-    assert migration.preview()["changes"] == []
-
-
 def test_missing_hunk_verdict_is_retried_without_fact_or_acknowledgement(
     database, tmp_path
 ):
@@ -544,16 +470,6 @@ def test_missing_hunk_verdict_is_retried_without_fact_or_acknowledgement(
     )
     assert store.scan(store.clock() + 2)[0].new_rev == edit.new_rev
     assert records(compiler, edit.new_rev) == []
-
-
-def test_migration_preserves_precise_maps_of_already_converted_pages(
-    database, tmp_path
-):
-    store, fabric, _, _ = setup(database, tmp_path)
-    before = store.metadata(PATH)
-    migration = WikiMigration(store, fabric.entries(ThreadQuery()))
-    assert migration.preview()["changes"] == []
-    assert store.metadata(PATH) == before
 
 
 def test_section_assignments_survive_strict_provider_wire_schema():

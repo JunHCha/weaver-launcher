@@ -5,8 +5,8 @@ followups``), every ``[wiki] interval_seconds`` and daily at 00:01 in the Wiki's
 timezone (date-dependent pages change with the date alone); all share the
 dedupe key ``wiki.compile``, so at most one is queued or running. The lane runs
 one job at a time and the worker is single, which replaces the compiler's
-``wiki-*.lock`` file locks; offline commands that write the Wiki
-(``wiki-rebind``, ``wiki-migrate --apply``) require the worker to be stopped.
+``wiki-*.lock`` file locks; the offline command that writes the Wiki
+(``wiki-rebind``) requires the worker to be stopped.
 
 A pass first writes the summary files of applied reviews that lack one (a
 process that died between an approval's commit and its file), then runs

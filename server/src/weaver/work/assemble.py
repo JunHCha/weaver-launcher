@@ -173,7 +173,7 @@ class Services:
         self._close_abandoned(None)
         # Requests an older server journaled for its resident loop.
         adopt_journaled(
-            self.database, failure_limit=self.config.courier_settings.max_attempts
+            self.database, failure_limit=self.config.review_settings.max_attempts
         )
         status = self.probe()
         if not status.available:
@@ -297,7 +297,7 @@ def build_services(
         location_proposals=location_proposals,
         spinner=SpinnerResults(database),
     )
-    failure_limit = config.courier_settings.max_attempts
+    failure_limit = config.review_settings.max_attempts
     journal = PipelineJournal(database, failure_limit=failure_limit)
     progress = PipelinePublisher(
         journal, archive, review.state, fabric, context=context
@@ -334,7 +334,7 @@ def build_services(
         lookup=summaries,
         backend=config.llm.backend,
         policy=policy,
-        retry=config.courier_settings,
+        retry=config.review_settings,
         failure_limit=failure_limit,
         stop=stop,
         wiki=config.wiki.enabled,

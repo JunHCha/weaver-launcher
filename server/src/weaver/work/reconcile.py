@@ -1,12 +1,15 @@
 """``pipeline.reconcile``: give every unfinished Source a job (repair).
 
 Every five minutes and once at each worker start. A Source in the archive
-that is not final (its ``runtime_source`` row is not ``done`` or ``failed``)
-and has no unfinished ``source.*`` job gets ``source.interpret``: Sources
-indexed before captures started their own job, after ``sources retry`` or
-``sources reprocess``, or whose job registration was lost. A Source whose
-final state the import brought over (``done``/``failed``) is never queued
-again, so no review is drafted twice.
+that is not final (``weaver.tracking.sources``: its newest interpret/summarize
+stage row is neither ``summarize`` done nor ``failed``), has no unfinished
+``source.*`` job and has no revision 1 review package gets
+``source.interpret``: Sources indexed before captures started their own job,
+after ``sources retry`` or ``sources reprocess``, or whose job registration
+was lost. A Source whose final state the import brought over (its
+``summarize`` row) is never queued again, so no review is drafted twice; the
+package check is a second guard for the same promise (``sources retry``
+protects such a Source the same way).
 
 It brings every Source's progress item in line with the journals and the
 published Wiki (``PipelinePublisher.reconcile``, one short unit per Source
@@ -16,12 +19,15 @@ step's unit swallowed, and links Wiki pages written later.
 
 It also settles Source jobs that failed without their ``on_exhausted``
 callback (``JobQueue.unhandled_exhaustions``): unless a newer job of the same
-Source exists, the Source is final already or its ``runtime_source`` row was
-reset after the job ended (``sources retry``), the failure is recorded as the
-callback would have. An approval's ``review.apply`` that failed so is recorded
+Source exists, the Source is final already or its newest stage row changed
+after the job ended (``sources retry``), the failure is recorded as the
+callback would have. A Source final only through the job's own retry row (its
+last attempt never marked its start) is settled too, so that row names the
+final error type instead of the retry's code. An approval's ``review.apply`` that failed so is recorded
 as stopped (``weaver.work.reviews.settle_stopped``) in a unit of its own.
 """
 
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,11 +39,12 @@ from weaver.jobs.queue import Job, JobQueue
 from weaver.jobs.worker import Commit, Handler
 from weaver.runtime.progress import publisher_in
 from weaver.schema import Source
-from weaver.tracking.stages import StageRuns
+from weaver.tracking.sources import final_row, unfinished_job
+from weaver.tracking.stages import StageRun, StageRuns
 from weaver.wiki.store import WikiStore
 
 from .reviews import ReviewWork, settle_stopped
-from .sources import SOURCE_KINDS, SourceWork, enqueue_interpret
+from .sources import SOURCE_KINDS, SourceWork, enqueue_interpret, mislabeled
 
 logger = logging.getLogger("weaver.runtime")
 
@@ -48,14 +55,32 @@ def orphans(uow: UnitOfWork) -> list[tuple[str, str | None]]:
     """(source_id, channel) of archived Sources that need a job, in arrival order."""
     rows = uow.conn.execute(
         "SELECT s.source_id, s.channel FROM archive_source s"
-        " WHERE NOT EXISTS (SELECT 1 FROM runtime_source r"
-        "   WHERE r.source_id = s.source_id AND r.status IN ('done', 'failed'))"
-        " AND NOT EXISTS (SELECT 1 FROM job j WHERE j.source_id = s.source_id"
-        "   AND j.kind = ANY(%s) AND j.state IN ('queued', 'running', 'held'))"
+        f" WHERE NOT {unfinished_job('s.source_id', '%(kinds)s')}"
+        f" AND NOT {final_row('s.source_id')}"
         " ORDER BY s.row_id",
-        (list(SOURCE_KINDS),),
+        {"kinds": list(SOURCE_KINDS)},
     ).fetchall()
-    return [(str(row["source_id"]), row["channel"]) for row in rows]
+    found = [(str(row["source_id"]), row["channel"]) for row in rows]
+    if not found:
+        return found
+    summarized = _summarized(uow)
+    return [(sid, channel) for sid, channel in found if sid not in summarized]
+
+
+def _summarized(uow: UnitOfWork) -> set[str]:
+    """Sources with a revision 1 review package (an unreadable row is skipped:
+    it cannot name its Source)."""
+    found = set()
+    for row in uow.conn.execute(
+        "SELECT package FROM summary_package WHERE revision = 1"
+    ).fetchall():
+        try:
+            sid = json.loads(row["package"])["source_id"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if isinstance(sid, str):
+            found.add(sid)
+    return found
 
 
 def unsettled_failures(uow: UnitOfWork) -> list[Job]:
@@ -68,9 +93,11 @@ def unsettled_failures(uow: UnitOfWork) -> list[Job]:
             "SELECT"
             " EXISTS (SELECT 1 FROM job WHERE source_id = %(sid)s"
             "   AND kind = ANY(%(kinds)s) AND id > %(id)s) AS newer,"
-            " EXISTS (SELECT 1 FROM runtime_source WHERE source_id = %(sid)s"
-            "   AND (status IN ('done', 'failed') OR updated_at > %(ended)s))"
-            "   AS final",
+            f" ({final_row('%(sid)s')}"
+            f"   AND NOT {unfinished_job('%(sid)s', '%(kinds)s')}) AS final,"
+            " EXISTS (SELECT 1 FROM pipeline_stage_run"
+            "   WHERE source_id = %(sid)s AND stage IN ('interpret', 'summarize')"
+            "   AND updated_at > %(ended)s) AS changed",
             {
                 "sid": job.source_id,
                 "kinds": list(SOURCE_KINDS),
@@ -79,9 +106,24 @@ def unsettled_failures(uow: UnitOfWork) -> list[Job]:
             },
         ).fetchone()
         assert row is not None
-        if not row["newer"] and not row["final"]:
+        if row["newer"] or row["changed"]:
+            continue
+        if not row["final"] or _mislabeled(uow, job):
             found.append(job)
     return found
+
+
+def _mislabeled(uow: UnitOfWork, job: Job) -> bool:
+    """The Source is final only through the job's own retry row, which still
+    names the retry's code instead of the final error type."""
+    latest = uow.conn.execute(
+        "SELECT source_id, stage, attempt, state, started_at, finished_at,"
+        " updated_at, error_code, error_detail, job_id FROM pipeline_stage_run"
+        " WHERE source_id = %s AND stage IN ('interpret', 'summarize')"
+        " ORDER BY id DESC LIMIT 1",
+        (job.source_id,),
+    ).fetchone()
+    return latest is not None and mislabeled(StageRun(**latest), job)
 
 
 @dataclass

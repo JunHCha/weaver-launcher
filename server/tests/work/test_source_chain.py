@@ -16,18 +16,20 @@ import pytest
 from server.tests.harness.loop import Server, start
 from server.tests.work.helpers import (
     advance,
+    imported_final,
     jobs,
     open_policy,
     packages,
+    queued_job,
     rig,
-    runtime_row,
     send,
+    source_row,
     stages,
 )
 
 from weaver.jobs.worker import Worker
-from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.progress import PipelineJournal
+from weaver.tracking.stages import StageRuns
 from weaver.work.assemble import Plugins
 from weaver.work.reconcile import RECONCILE
 from weaver.work.sources import INTERPRET, SUMMARIZE
@@ -72,7 +74,7 @@ def test_the_chain_interprets_summarizes_and_waits_for_the_person(database, tmp_
         ("review", "waiting"),
         ("summarize", "done"),
     ]
-    assert runtime_row(database, sid)["status"] == "done"
+    assert source_row(database, sid)["status"] == "done"
     item = PipelineJournal(database).get(sid)
     assert (item.location, item.status, item.package_revision) == ("user", "review", 1)
     with database.connection() as conn:
@@ -152,7 +154,7 @@ def test_a_worker_dying_after_the_llm_before_the_commit_converges(database, tmp_
         pass
     assert packages(database, source.source_id) == 1
     assert llm.calls == ["loom.summary", "loom.summary"]
-    assert runtime_row(database, source.source_id)["status"] == "done"
+    assert source_row(database, source.source_id)["status"] == "done"
 
 
 def test_text_interpretation_runs_while_the_llm_lane_is_busy(database, tmp_path):
@@ -190,17 +192,74 @@ def test_text_interpretation_runs_while_the_llm_lane_is_busy(database, tmp_path)
         runner.join(10)
 
 
+def runs(database, source_id, stage):
+    with database.uow() as uow:
+        found = StageRuns(uow.conn, uow.clock).for_source(source_id)
+    return [run for run in found if run.stage == stage]
+
+
+def test_each_step_is_running_while_it_works_and_records_its_duration(
+    database, tmp_path
+):
+    config, server, llm = rig(database, tmp_path)
+    source = send(config, database)
+    sid = source.source_id
+    seen = []
+
+    def during_the_call():
+        [run] = runs(database, sid, "summarize")
+        seen.append((run.state, run.started_at, run.job_id))
+        advance(database, 7)  # the call takes seven seconds
+
+    llm.during = during_the_call
+    server.drain()
+    [summarize] = jobs(database, SUMMARIZE)
+    [(state, started, job_id)] = seen
+    assert (state, job_id) == ("running", summarize["id"])
+    [run] = runs(database, sid, "summarize")
+    assert (run.state, run.attempt, run.started_at) == ("done", 1, started)
+    assert run.finished_at - run.started_at >= timedelta(seconds=7)
+    [interpret] = runs(database, sid, "interpret")
+    assert interpret.started_at is not None and interpret.finished_at is not None
+    assert interpret.job_id == jobs(database, INTERPRET)[0]["id"]
+
+
+def test_a_rerun_of_the_same_job_keeps_its_attempt_and_another_job_starts_one(
+    database, tmp_path
+):
+    config, server, llm = rig(database, tmp_path)
+    source = send(config, database)
+    sid = source.source_id
+    one = queued_job(database, INTERPRET, sid).id
+    other = queued_job(database, INTERPRET, sid).id
+    with database.uow() as uow:
+        stages_of = StageRuns(uow.conn, uow.clock)
+        first = stages_of.begin(sid, "interpret", job_id=one)
+        advance(database, 5)
+        # A reclaimed or deferred job runs again: same attempt, same start.
+        assert stages_of.begin(sid, "interpret", job_id=one) == first
+        # Another job finds it running: the dead attempt is closed.
+        second = stages_of.begin(sid, "interpret", job_id=other)
+    assert (first.attempt, second.attempt) == (1, 2)
+    [dead, current] = runs(database, sid, "interpret")
+    assert (dead.state, dead.error_code) == ("failed", "interrupted")
+    assert (current.state, current.job_id) == ("running", other)
+
+
 def test_reconcile_queues_only_sources_neither_final_nor_queued(database, tmp_path):
     config, server, llm = rig(database, tmp_path)
     sources = [send(config, database, f"합성 메모 {n}", n=n) for n in range(4)]
     done, failed, waiting, queued = (s.source_id for s in sources)
     with database.uow() as uow:
-        # What the import of an old server leaves: final rows, no jobs.
+        # What the import of an old server leaves: final rows, no jobs; a
+        # Source whose newest row is not final (held) is not finished.
         uow.conn.execute("DELETE FROM job")
-        ledger = RuntimeLedger(uow)
-        ledger.record(done, "done")
-        ledger.record(failed, "failed", error_class="ValueError")
-        ledger.record(waiting, "waiting_llm")
+        uow.conn.execute("DELETE FROM pipeline_stage_run")
+        imported_final(uow, done, "done")
+        imported_final(uow, failed, "failed", "ValueError")
+        stages_of = StageRuns(uow.conn, uow.clock)
+        stages_of.waiting(waiting, "summarize")
+        stages_of.held(waiting, "summarize", code="llm_unavailable")
         uow.jobs.enqueue(
             INTERPRET,
             source_id=queued,
@@ -221,9 +280,10 @@ def test_after_the_import_of_final_sources_reconcile_registers_nothing(
     sources = [send(config, database, f"합성 메모 {n}", n=n) for n in range(5)]
     with database.uow() as uow:
         uow.conn.execute("DELETE FROM job")
+        uow.conn.execute("DELETE FROM pipeline_stage_run")
         for index, source in enumerate(sources):
-            RuntimeLedger(uow).record(
-                source.source_id, "failed" if index == 0 else "done"
+            imported_final(
+                uow, source.source_id, "failed" if index == 0 else "done", "x"
             )
     # A worker starts on the imported database: start-up repair and the
     # five-minute schedule both find nothing to do.
@@ -242,13 +302,13 @@ def test_a_failed_source_reset_by_sources_retry_is_queued_again(database, tmp_pa
     llm.fail(ValueError("합성 비밀"))
     source = send(config, database)
     server.drain()
-    assert runtime_row(database, source.source_id)["status"] == "failed"
+    assert source_row(database, source.source_id)["status"] == "failed"
     reset_targets(database, [RetryTarget(source.source_id, "ValueError", None)])  # type: ignore[arg-type]
     restarted: Server = start(
         config, database, Plugins(client=llm, policy=open_policy())
     )
     restarted.drain()
-    assert runtime_row(database, source.source_id)["status"] == "done"
+    assert source_row(database, source.source_id)["status"] == "done"
     assert packages(database, source.source_id) == 1
 
 
@@ -295,8 +355,8 @@ def test_the_first_start_after_a_real_sized_import_drafts_nothing(database, tmp_
         for table in ("job", "pipeline_stage_run", "pipeline_item"):
             uow.conn.execute(f"DELETE FROM {table}")
         for index, source in enumerate(sources):
-            RuntimeLedger(uow).record(
-                source.source_id, "failed" if index == 0 else "done"
+            imported_final(
+                uow, source.source_id, "failed" if index == 0 else "done", "x"
             )
             uow.conn.execute(
                 "INSERT INTO pipeline_revision_floor VALUES (%s, %s)",

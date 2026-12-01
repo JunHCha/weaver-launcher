@@ -2,7 +2,8 @@
 
 Whether a worker holds the database's worker lock, the LLM gate, job counts
 by state (held jobs by reason), the latest failed jobs (kind, Source and
-error type only, never a message) and the legacy per-Source counts.
+error type only, never a message) and the Sources per state
+(``weaver.tracking.sources``: done, failed, retry, waiting_llm, processing).
 
 ``warnings`` names what needs a look: a gate still closed after its
 ``resume_at`` (its probe is overdue), and a scheduler that registered no
@@ -15,8 +16,8 @@ from typing import Any
 
 from weaver.db import locks
 from weaver.db.database import Database
-from weaver.runtime.ledger import RuntimeLedger
 from weaver.tracking.llm import LlmGate
+from weaver.tracking.sources import SourceStates
 
 RECENT_FAILURES = 10
 #: Three reconcile intervals without any scheduled registration.
@@ -26,19 +27,19 @@ GATE_OVERDUE = timedelta(minutes=2)
 
 
 def worker_running(database: Database) -> bool:
-    """Whether a worker holds the worker lock (tried and released at once)."""
+    """Whether a worker holds the worker lock, read from ``pg_locks``: never
+    taken here, so a worker starting meanwhile is not refused."""
     with database.connection() as conn:
         row = conn.execute(
-            "SELECT pg_try_advisory_lock(%s, %s) AS free",
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'"
+            " AND granted AND objsubid = 2"
+            " AND database = (SELECT oid FROM pg_database"
+            "   WHERE datname = current_database())"
+            " AND classid::bigint = %s AND objid::bigint = %s) AS held",
             (locks.NAMESPACE, locks.WORKER),
         ).fetchone()
-        assert row is not None
-        if row["free"]:
-            conn.execute(
-                "SELECT pg_advisory_unlock(%s, %s)", (locks.NAMESPACE, locks.WORKER)
-            )
-            return False
-    return True
+    assert row is not None
+    return bool(row["held"])
 
 
 def status_report(database: Database) -> dict[str, Any]:
@@ -110,6 +111,6 @@ def status_report(database: Database) -> dict[str, Any]:
             }
             for row in failed
         ],
-        "sources": RuntimeLedger(database).counts(),
+        "sources": SourceStates(database).counts(),
         "warnings": warnings,
     }

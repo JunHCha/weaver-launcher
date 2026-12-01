@@ -24,8 +24,8 @@ from server.tests.work.helpers import (
     open_policy,
     packages,
     rig,
-    runtime_row,
     send,
+    source_row,
     stages,
 )
 from typer.testing import CliRunner
@@ -113,7 +113,7 @@ def test_the_probe_reopens_the_gate_and_releases_gate_holds_only(database, tmp_p
     ran = server.tick()
     assert GATE_PROBE in [job.kind for job in ran]
     assert gate(database)["state"] == "open"
-    assert runtime_row(database, first.source_id)["status"] == "done"
+    assert source_row(database, first.source_id)["status"] == "done"
     assert [j["state"] for j in jobs(database, "held.policy")] == ["held"]
 
 
@@ -209,7 +209,7 @@ def test_a_policy_hold_outlives_the_gate_reopening(database, tmp_path):
     server.drain()
     [job] = jobs(database, SUMMARIZE)
     assert (job["state"], job["hold_reason"]) == ("held", "policy")
-    assert runtime_row(database, source.source_id)["status"] == "waiting_llm"
+    assert source_row(database, source.source_id)["status"] == "waiting_llm"
     close(database, seconds=0)
     advance(database, 1)
     server.tick()  # probe: gate reopens, the policy hold stays
@@ -440,7 +440,7 @@ def test_at_the_daily_cap_each_hourly_probe_ends_without_a_provider_call(
     assert llm.sent == ["loom.summary"]  # the provider saw the first call only
     [_, held] = jobs(database, SUMMARIZE)
     assert (held["state"], held["hold_reason"], held["attempts"]) == ("held", "gate", 0)
-    assert runtime_row(database, second.source_id)["status"] == "waiting_llm"
+    assert source_row(database, second.source_id)["status"] == "waiting_llm"
 
 
 def test_the_worker_reopens_a_due_gate_while_the_scheduler_is_down(database, tmp_path):
@@ -457,3 +457,44 @@ def test_the_worker_reopens_a_due_gate_while_the_scheduler_is_down(database, tmp
     server.drain()
     assert gate(database)["state"] == "open"
     assert packages(database, source.source_id) == 1
+
+
+def test_a_summary_the_gate_released_resumes_its_attempt_and_its_start(
+    database, tmp_path
+):
+    """Each reopening runs the held job again: the same attempt runs on, its
+    start stays the first one, and its duration covers the whole wait."""
+    from weaver.tracking.stages import StageRuns
+
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    llm.fail(RateLimited(), RateLimited())
+    sid = send(config, database).source_id
+
+    def summarize_runs():
+        with database.uow() as uow:
+            found = StageRuns(uow.conn, uow.clock).for_source(sid)
+        return [run for run in found if run.stage == "summarize"]
+
+    server.drain()
+    [first] = summarize_runs()
+    assert (first.attempt, first.state, first.error_code) == (1, "held", "rate_limited")
+    assert first.started_at is not None
+    advance(database, 300)
+    server.tick()  # the probe reopens; the held job is rate limited again
+    [again] = summarize_runs()
+    assert (again.attempt, again.state, again.started_at) == (
+        1,
+        "held",
+        first.started_at,
+    )
+    advance(database, 600)
+    server.tick()  # succeeds now
+    [run] = summarize_runs()
+    assert (run.attempt, run.state, run.started_at, run.error_code) == (
+        1,
+        "done",
+        first.started_at,
+        None,
+    )
+    assert run.finished_at - run.started_at >= timedelta(seconds=900)
+    assert llm.calls == ["loom.summary"] * 3

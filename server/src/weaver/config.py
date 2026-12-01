@@ -209,8 +209,10 @@ class SpinnerSettings:
 
 
 @dataclass(frozen=True)
-class CourierSettings:
-    """Bounded, process-local retries of the same Verdict and error."""
+class ReviewRetrySettings:
+    """``[review]``: retries of applying a Verdict (``review.apply``) and the
+    progress item's failure limit. The old name ``[courier]`` is still read,
+    with a warning."""
 
     max_attempts: int = 5
     backoff_seconds: float = 30
@@ -218,7 +220,7 @@ class CourierSettings:
 
     def __post_init__(self) -> None:
         if type(self.max_attempts) is not int or self.max_attempts < 1:
-            raise ConfigError("courier.max_attempts: expected positive integer")
+            raise ConfigError("review.max_attempts: expected positive integer")
         for name in ("backoff_seconds", "max_backoff_seconds"):
             value = getattr(self, name)
             if (
@@ -226,9 +228,9 @@ class CourierSettings:
                 or not math.isfinite(value)
                 or value <= 0
             ):
-                raise ConfigError(f"courier.{name}: expected finite positive number")
+                raise ConfigError(f"review.{name}: expected finite positive number")
         if self.backoff_seconds > self.max_backoff_seconds:
-            raise ConfigError("courier: backoff exceeds maximum")
+            raise ConfigError("review: backoff exceeds maximum")
 
 
 TRANSPORT_FEATURES = ("capture", "review", "action", "alert", "pipeline")
@@ -526,7 +528,7 @@ class ServerConfig:
     time: TimeConfig = TimeConfig()
     spinner_settings: SpinnerSettings = SpinnerSettings()
     wiki: WikiSettings = dataclass_field(default_factory=WikiSettings)
-    courier_settings: CourierSettings = CourierSettings()
+    review_settings: ReviewRetrySettings = ReviewRetrySettings()
     mobile: MobileSettings = dataclass_field(default_factory=MobileSettings)
     shepherds: ShepherdSettings = dataclass_field(default_factory=ShepherdSettings)
     privacy: PrivacySettings = PrivacySettings()
@@ -745,6 +747,7 @@ def load_config(
         "llm",
         "time",
         "spinner",
+        "review",
         "courier",
         "wiki",
         "mobile",
@@ -794,14 +797,26 @@ def load_config(
     }:
         raise ConfigError("spinner: expected retry settings table")
     spinner_settings = SpinnerSettings(**spinner_raw)
-    courier_raw = raw.get("courier", {})
-    if not isinstance(courier_raw, dict) or courier_raw.keys() - {
+    if "courier" in raw:
+        if "review" in raw:
+            raise ConfigError("review: also set as [courier]; keep only [review]")
+        logging.getLogger(__name__).warning(
+            "[courier] is the old name of [review]; rename the table"
+        )
+    review_name = "courier" if "courier" in raw else "review"
+    review_raw = raw.get(review_name, {})
+    if not isinstance(review_raw, dict) or review_raw.keys() - {
         "max_attempts",
         "backoff_seconds",
         "max_backoff_seconds",
     }:
-        raise ConfigError("courier: expected retry settings table")
-    courier_settings = CourierSettings(**courier_raw)
+        raise ConfigError(f"{review_name}: expected retry settings table")
+    try:
+        review_settings = ReviewRetrySettings(**review_raw)
+    except ConfigError as error:
+        if review_name == "review":
+            raise
+        raise ConfigError(str(error).replace("review", "courier", 1)) from None
     wiki_raw = raw.get("wiki", {})
     if not isinstance(wiki_raw, dict) or wiki_raw.keys() - {
         "enabled",
@@ -932,7 +947,7 @@ def load_config(
         llm=llm,
         time=time_config,
         spinner_settings=spinner_settings,
-        courier_settings=courier_settings,
+        review_settings=review_settings,
         wiki=wiki,
         mobile=mobile,
         shepherds=shepherds,
