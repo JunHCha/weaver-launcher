@@ -292,6 +292,40 @@ def test_cli_whois_uses_the_binary_and_separates_unknown_from_unavailable(tmp_pa
         CliWhois(tmp_path / "absent").lookup("100.1.1.1", 5)
 
 
+def app_bundle_like(tmp_path):
+    """Answers as the CLI only with TERM set; otherwise GUI noise and exit 0."""
+    # printenv, not $TERM: macOS /bin/sh fills in an unexported TERM=dumb itself.
+    return script(
+        tmp_path,
+        "Tailscale",
+        "term=$(printenv TERM) || { echo 'The Tailscale GUI failed'; exit 0; }\n"
+        f"printf '%s' \"$term\" > {tmp_path / 'term'}\n"
+        f"printf '%s' '{WHOIS_JSON.decode()}'\n",
+    )
+
+
+def test_cli_whois_runs_the_binary_as_a_cli_even_without_term(monkeypatch, tmp_path):
+    monkeypatch.delenv("TERM", raising=False)
+    identity = CliWhois(app_bundle_like(tmp_path)).lookup("100.108.10.0", 5)
+    assert identity == PeerIdentity(NODE, LOGIN)
+    assert (tmp_path / "term").read_text() == "dumb"
+
+
+def test_cli_whois_keeps_an_existing_term(monkeypatch, tmp_path):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    CliWhois(app_bundle_like(tmp_path)).lookup("100.108.10.0", 5)
+    assert (tmp_path / "term").read_text() == "xterm-256color"
+
+
+def test_cli_whois_non_json_success_is_refused_and_logged(tmp_path, caplog):
+    gui = script(tmp_path, "gui", 'echo "The Tailscale GUI failed to start"\n')
+    with caplog.at_level("WARNING", logger="weaver.mobile"):
+        with pytest.raises(WhoisUnavailable):
+            CliWhois(gui).lookup("100.1.1.1", 5)
+    assert "whois unavailable: cli output" in caplog.messages
+    assert "GUI" not in caplog.text
+
+
 def test_cli_whois_defaults_to_the_app_bundle_binary_when_present(
     monkeypatch, tmp_path
 ):
