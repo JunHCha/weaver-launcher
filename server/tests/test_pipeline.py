@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 
 import pytest
 from server.tests.fake_responses import fixture_response
+from server.tests.harness.loop import capture, decide
 
 from weaver.mobile.pipeline import pipeline_payload
 from weaver.runtime.progress import PipelineJournal, package_title
@@ -95,33 +96,6 @@ def open_package(runtime):
     return package
 
 
-def decide(database, package, action="approve"):
-    """The phone's verdict, journaled as the HTTP API does."""
-    from weaver.mobile.store import MobileStore, canonical, content_hash
-    from weaver.schema import Verdict
-
-    store = MobileStore(database)
-    device, _ = store.create_device("phone", "nPHONE", frozenset({"review"}))
-    verdict = Verdict(
-        schema_version=2,
-        package_id=package.package_id,
-        revision=package.revision,
-        action=action,
-        answers=[],
-        edited_body=None,
-        feedback=None,
-    )
-    store.enqueue(
-        "verdict",
-        device.device_id,
-        f"{package.package_id}:{package.revision}",
-        content_hash(canonical(verdict.model_dump(mode="json"))),
-        package.package_id,
-        package.revision,
-        verdict.model_dump_json(),
-    )
-
-
 def wire(runtime, source_id):
     """The observation as the phone receives it over HTTP."""
     item = runtime.publisher.progress.journal.get(source_id)
@@ -131,7 +105,6 @@ def wire(runtime, source_id):
 def runtime_capture(database, tmp_path, failure_limit=5, counterpart=None):
     import hashlib
 
-    from weaver.archive import ArchiveStore
     from weaver.config import load_config
     from weaver.schema import Manifest
 
@@ -206,12 +179,7 @@ def runtime_capture(database, tmp_path, failure_limit=5, counterpart=None):
         "size": len(data),
         "hints": {"counterpart": counterpart},
     }
-    staged = tmp_path / manifest["payload"]
-    staged.write_bytes(data)
-    # What the phone API's manifest PUT commits.
-    ArchiveStore.from_config(database, config).commit(
-        Manifest.model_validate(manifest), staged
-    )
+    capture(config, database, Manifest.model_validate(manifest), data)
     return runtime, config, llm
 
 
@@ -227,7 +195,7 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(database, tmp_path, ca
     assert observed.location == "user" and observed.status == "review"
     assert observed.history == ["spinner", "loom", "user"]
     assert set(observed.stage_times) == {"수집", "전송", "정리", "질문", "검토"}
-    decide(database, package)
+    decide(config, database, package)
     for attempt in range(5):
         step(runtime)
         observed, _ = wire(runtime, package.source_id)
@@ -387,7 +355,7 @@ def test_capture_card_legacy_title_and_thread_content_reach_the_phone(
     progress.journal.update(package.source_id, title="수확한 데이터")
     progress.publish()
     assert wire(runtime, package.source_id)[0].title == expected_title
-    decide(database, package, action)
+    decide(config, database, package, action)
     llm.failing = False
     step(runtime)
     step(runtime)  # the pass after the verdict observes the committed review
@@ -479,7 +447,7 @@ def test_custom_failure_limit_is_published_without_claiming_five(database, tmp_p
     runtime, config, _ = runtime_capture(database, tmp_path, failure_limit=1)
     step(runtime)
     package = open_package(runtime)
-    decide(database, package)
+    decide(config, database, package)
     step(runtime)
     observed, _ = wire(runtime, package.source_id)
     assert observed.status == "apply_stopped"
@@ -529,7 +497,7 @@ def test_card_metadata_uses_approved_summary_explicit_contact_and_recovers_legac
     llm.thread_content = "검색 시안 검토를 합의했다."
     step(runtime)
     package = open_package(runtime)
-    decide(database, package)
+    decide(config, database, package)
     llm.failing = False
     step(runtime)
     step(runtime)  # the pass after the verdict observes the committed review

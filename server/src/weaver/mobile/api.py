@@ -30,10 +30,10 @@ from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
 from weaver.db.database import Database
 from weaver.loom.summary_state import SummaryState
-from weaver.schema import ActionResult
 from weaver.spinner.pipeline import SpinnerResults
 from weaver.wiki.feedback import FeedbackStore
 
+from .actions import submit_result
 from .auth import PREFIX, AuthMiddleware, Principal
 from .captures import CaptureService
 from .crashes import CrashStore
@@ -475,27 +475,7 @@ def create_app(
         if actions is None:
             raise ApiError(503, "actions_unavailable", retryable=True)
         raw = await _body(request, MAX_JSON_BYTES)
-        try:
-            result = ActionResult.model_validate_json(raw)
-        except ValidationError:
-            raise ApiError(422, "invalid_result") from None
-        if result.action_id != action_id:
-            raise ApiError(422, "id_mismatch")
-        record = actions.outbox.get(action_id)
-        if record is None:
-            raise ApiError(404, "unknown_action")
-        digest = content_hash(canonical(result.model_dump(mode="json")))
-        operation, _created = store.enqueue(
-            "action_result",
-            who.device.device_id,
-            action_id,
-            digest,
-            action_id,
-            None,
-            result.model_dump_json(),
-        )
-        if operation.content_hash != digest:
-            raise ApiError(409, "result_conflict")
+        operation = submit_result(store, actions, who.device.device_id, action_id, raw)
         return json_response(
             operation_body(operation),
             202,

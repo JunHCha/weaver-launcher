@@ -210,7 +210,7 @@ def test_capture_approval_and_restart(database, tmp_path):
     capture(config, database, received, data)
     step(runtime)
     (package,) = open_packages(config, database)
-    operation = decide(database, package)
+    operation = decide(config, database, package)
     runtime = start(config, database, plugins)
     step(runtime)
     assert operation_state(database, operation) == "applied"
@@ -239,7 +239,7 @@ def test_review_budget_gate_stops_repeat_calls(database, tmp_path):
     package, _ = runtime.processor.drafts.create(
         "src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "원문"
     )
-    operation = decide(database, package)
+    operation = decide(config, database, package)
     step(runtime, 10)
     assert not runtime.gate.available and client.calls == 1
     for _ in range(10):  # within the gate's one-minute recheck
@@ -260,12 +260,12 @@ def test_a_replacement_review_replaces_the_earlier_summary(database, tmp_path):
     capture(config, database, manifest("cap_01ARZ3NDEKTSV4RRFFQ69G5FAV", data), data)
     step(runtime)
     (first,) = open_packages(config, database)
-    decide(database, first)
+    decide(config, database, first)
     step(runtime)
     summaries = list((config.archive_root / "summaries").glob("*/*.json"))
     original = EventSummary.model_validate_json(summaries[0].read_bytes())
     second, _ = runtime.processor.drafts.create(first.source_id, "수정된 원문")
-    decide(database, second)
+    decide(config, database, second)
     runtime = start(config, database, plugins)
     step(runtime)
     summaries = [
@@ -403,7 +403,7 @@ def test_capture_to_wiki_and_human_feedback(database, tmp_path, monkeypatch):
     capture(config, database, received, data)
     step(runtime)
     (package,) = open_packages(config, database)
-    operation = decide(database, package)
+    operation = decide(config, database, package)
     runtime = start(config, database, plugins)
     step(runtime)  # the verdict is applied after this pass's Wiki task...
     assert operation_state(database, operation) == "applied"
@@ -525,7 +525,7 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(
         "원문",
         source_occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
-    decide(database, package)
+    decide(config, database, package)
     step(runtime)  # the verdict is applied at the end of the pass
     step(runtime)
     fabric = FabricStore(database)
@@ -671,7 +671,7 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(
             "원문",
             source_occurred_at=datetime(2026, 1, 1, tzinfo=ZoneInfo("UTC")),
         )
-        decide(database, package)
+        decide(config, database, package)
         step(runtime)  # the verdict is applied at the end of the pass...
         step(runtime)  # ...and the next pass detects the moved schedule
         return package
