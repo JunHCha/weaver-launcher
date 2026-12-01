@@ -292,7 +292,7 @@ class HttpExchange(
                     }
                     val bytes = spool.read("decisions", name).use { it.readBytes() }
                     CourierClient.decoded<Verdict>(bytes.decodeToString())
-                    val operation = try { api.putVerdict(match.groupValues[1], match.groupValues[2].toLong(), bytes, etag) }
+                    val submitted = try { api.submitVerdict(match.groupValues[1], match.groupValues[2].toLong(), bytes, etag) }
                     catch (error: ApiException) {
                         // A newer revision or a different verdict for this revision: the decision is final and the
                         // ReviewStore keeps the person's text, so the spooled copy is dropped and nothing retries.
@@ -303,8 +303,9 @@ class HttpExchange(
                         summary.fail(error.code, false)
                         return@item
                     }
-                    state.update { it.copy(verdictOps = it.verdictOps + (name to operation)) }
-                    verdictProgress(name, operation)
+                    state.update { it.copy(verdictOps = it.verdictOps + (name to submitted.operationId)) }
+                    // A 200 already carries the final state: no `/operations` read. A 202 is read as before.
+                    submitted.final?.let { verdictOutcome(name, it) } ?: verdictProgress(name, submitted.operationId)
                 }
             }
         }
@@ -316,6 +317,10 @@ class HttpExchange(
             if (error.status == 404) { state.update { it.copy(verdictOps = it.verdictOps - name) }; return }
             throw error
         }
+        verdictOutcome(name, operation)
+    }
+
+    private fun verdictOutcome(name: String, operation: Operation) {
         when (operation.state) {
             "applied" -> {
                 state.update { it.copy(verdictOps = it.verdictOps - name, verdictOutcomes = it.verdictOutcomes + (name to "APPLIED")) }
@@ -339,10 +344,12 @@ class HttpExchange(
         spool.list(CourierRules.ACTION_RESULTS).filter { it.regular && !CourierRules.ignored(it.name) }.forEach { entry ->
             val id = entry.name.removeSuffix(".json")
             item(TransportFeature.ACTION_RESULT, "result:$id") {
-                val operation = state.load().resultOps[id] ?: api.putActionResult(
+                val known = state.load().resultOps[id]
+                val submitted = if (known != null) null else api.submitActionResult(
                     id, spool.read(CourierRules.ACTION_RESULTS, entry.name).use { it.readBytes() },
-                ).also { op -> state.update { it.copy(resultOps = it.resultOps + (id to op)) } }
-                val current = try { api.operation(operation) } catch (error: ApiException) {
+                ).also { sent -> state.update { it.copy(resultOps = it.resultOps + (id to sent.operationId)) } }
+                // A 200 already carries the final state: no `/operations` read. A 202 is read as before.
+                val current = submitted?.final ?: try { api.operation(known ?: submitted!!.operationId) } catch (error: ApiException) {
                     if (error.status == 404) { state.update { it.copy(resultOps = it.resultOps - id) }; return@item }
                     throw error
                 }

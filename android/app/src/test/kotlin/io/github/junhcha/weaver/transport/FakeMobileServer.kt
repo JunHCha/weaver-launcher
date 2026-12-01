@@ -28,6 +28,11 @@ class FixtureCase(val key: String, private val raw: JsonObject) {
         val req = raw.getValue("request").jsonObject
         return FixtureCase(key, JsonObject(raw + ("request" to JsonObject(req - "body" - "body_text"))))
     }
+    /** The same case answered with another [status] and the same body (e.g. a server from before final writes answered 200). */
+    fun withStatus(status: Int): FixtureCase {
+        val res = raw.getValue("response").jsonObject
+        return FixtureCase(key, JsonObject(raw + ("response" to JsonObject(res + ("status" to JsonPrimitive(status))))))
+    }
     fun derived(request: ((JsonElement) -> JsonElement)? = null, response: (JsonElement) -> JsonElement): FixtureCase {
         val req = raw.getValue("request").jsonObject
         val res = raw.getValue("response").jsonObject
@@ -47,6 +52,8 @@ class FixtureCase(val key: String, private val raw: JsonObject) {
     val responseHeaders: Map<String, String> = (raw["response"]!!.jsonObject["headers"] as? JsonObject)
         ?.mapValues { (it.value as JsonPrimitive).content }.orEmpty()
     val responseBody: JsonElement? = raw["response"]!!.jsonObject["body"]
+    /** A text response (the `/events` stream), sent as recorded. */
+    val responseText: String? = (raw["response"]!!.jsonObject["body_text"] as? JsonPrimitive)?.content
 }
 
 /** The contract fixtures the server tests generate and validate; byte-identical copies live under schema/mobile/fixtures. */
@@ -195,9 +202,9 @@ class FakeMobileServer(
     }
 
     private fun reply(x: HttpExchange, case: FixtureCase) {
-        val body = case.responseBody?.toString()?.toByteArray()
+        val body = case.responseBody?.toString()?.toByteArray() ?: case.responseText?.toByteArray()
         case.responseHeaders.forEach { (k, v) -> x.responseHeaders.add(k, v) }
-        if (body != null) x.responseHeaders.add("Content-Type", "application/json")
+        if (case.responseBody != null) x.responseHeaders.add("Content-Type", "application/json")
         if (body == null) { x.sendResponseHeaders(case.status, -1); x.close() }
         else { x.sendResponseHeaders(case.status, body.size.toLong()); x.responseBody.use { it.write(body) } }
     }
