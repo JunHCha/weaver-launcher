@@ -105,7 +105,7 @@ class ScheduleAlertDetector:
         return cls(
             AlertHistory(database),
             timezone=config.time.zone,
-            structured=config.mobile.transport_for("alert") == "http",
+            structured=True,
         )
 
     def detect(

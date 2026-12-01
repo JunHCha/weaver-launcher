@@ -2,7 +2,7 @@
 
 Records which archived Sources the resident loop finished (``done``), which
 wait for an LLM (``waiting_llm``), which failed permanently (``failed``) and
-which retry after a backoff (``retry``). Spinner, Loom and Courier keep their
+which retry after a backoff (``retry``). Spinner, Loom and the archive keep their
 own durable completion state; this ledger only avoids re-handing finished work
 to them. Tables: ``runtime_source``, ``runtime_batch_fallback`` and
 ``runtime_batch_day``.

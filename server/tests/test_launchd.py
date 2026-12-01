@@ -14,18 +14,20 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from server.tests.harness.loop import capture
 from typer.testing import CliRunner
 
 from weaver.app import cli
+from weaver.archive import ArchiveIndex
 from weaver.config import load_config
 from weaver.instance_lock import InstanceLock
 from weaver.llm.errors import RateLimited
 from weaver.runtime import LlmStatus, MaintenanceTask, launchd
 from weaver.runtime.assemble import build_runtime
+from weaver.schema import Manifest
 
 ROOT = Path(__file__).resolve().parents[2]
-ROOTS = ("sync_root", "archive_root", "vault_root", "state_root", "log_root")
-CHANNELS = ("outbox", "receipts", "proposals", "decisions")
+ROOTS = ("archive_root", "vault_root", "state_root", "log_root")
 CAP = "cap_01ARZ3NDEKTSV4RRFFQ69G5FA0"
 
 
@@ -34,8 +36,6 @@ def write_config(tmp_path: Path, extra: str = "") -> Path:
     config.write_text("\n".join(f'{k} = "{k}"' for k in ROOTS) + "\n" + extra)
     for key in ROOTS:
         (tmp_path / key).mkdir(exist_ok=True)
-    for channel in CHANNELS:
-        (tmp_path / "sync_root" / channel).mkdir(exist_ok=True)
     return config
 
 
@@ -243,8 +243,7 @@ def test_offline_tick_archives_and_reports_llm_skipped(database, tmp_path, caplo
     raw = json.loads((ROOT / "schema" / "examples" / "Manifest.json").read_text())
     raw |= {"sha256": hashlib.sha256(body).hexdigest(), "size": len(body)}
     config = load_config(write_config(tmp_path), environ={})
-    (config.courier.outbox / f"{CAP}.txt").write_bytes(body)
-    (config.courier.outbox / f"{CAP}.json").write_text(json.dumps(raw))
+    capture(config, database, Manifest.model_validate(raw), body)
 
     runtime = build_runtime(config, database=database, environ={})
     stop = threading.Event()
@@ -252,7 +251,7 @@ def test_offline_tick_archives_and_reports_llm_skipped(database, tmp_path, caplo
     runtime._wait = lambda _timeout: next(waits)  # two ticks, no real sleep
     with caplog.at_level(logging.DEBUG):
         runtime.run(stop)
-    assert (config.courier.receipts / f"{CAP}.json").exists()
+    assert ArchiveIndex(database).stored_capture(CAP) is not None
     status = json.loads((config.state_root / "runtime-status.json").read_text())
     assert {k: status["llm"][k] for k in ("available", "reason")} == {
         "available": False,
@@ -311,7 +310,7 @@ def test_cli_install_with_private_key_file_has_no_llm_warning(
 
 
 def test_install_refuses_invalid_config_with_ex_config(tmp_path, fake_launchctl):
-    (tmp_path / "config.toml").write_text('sync_root = "x"\n')
+    (tmp_path / "config.toml").write_text('archive_root = "x"\n')
     result = CliRunner().invoke(
         cli, ["install-agent", "--config", str(tmp_path / "config.toml")]
     )
@@ -372,10 +371,8 @@ def test_damaged_archive_row_does_not_block_others(database, tmp_path):
             "sha256": hashlib.sha256(body).hexdigest(),
             "size": len(body),
         }
-        (config.courier.outbox / f"{cap}.txt").write_bytes(body)
-        (config.courier.outbox / f"{cap}.json").write_text(json.dumps(raw))
+        capture(config, database, Manifest.model_validate(raw), body)
     runtime = build_runtime(config, database=database, environ={})
-    runtime.scanner.scan_once()
     rows = runtime.feed.source_rows()
     assert len(rows) == 2
     with database.connection() as conn:

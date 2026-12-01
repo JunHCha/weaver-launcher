@@ -68,7 +68,6 @@ def _evaluate(
         package, script = SummaryDrafts(
             traced,
             context,
-            root / "proposals",
             database=uow,
             state_root=root / "state",
         ).create(

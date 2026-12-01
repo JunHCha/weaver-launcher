@@ -15,7 +15,6 @@ from weaver.context import ContextDictionary
 from weaver.db.database import Database, UnitOfWork
 from weaver.llm.policy import ScopedClient
 from weaver.llm.types import LlmClient
-from weaver.loom.projection import ReviewProjection
 from weaver.loom.summary_state import SummaryState
 from weaver.schema import Question, ReviewPackage, Script
 from weaver.spinner.reviser import (
@@ -66,26 +65,22 @@ class CallDraftResponse(DraftResponse):
 
 
 class SummaryDrafts:
-    """Durably generate a review package, with an optional file projection."""
+    """Durably generate a review package."""
 
     def __init__(
         self,
         llm: LlmClient,
         context: ContextDictionary,
-        proposals: Path,
         *,
         database: Database | UnitOfWork,
         state_root: Path,
         revision_threshold: int = REVISION_THRESHOLD,
-        publish_files: bool = True,
     ) -> None:
         if revision_threshold < 1:
             raise ValueError("revision_threshold must be positive")
         self.revision_threshold = revision_threshold
         self.llm = llm
         self.context = context
-        self.proposals = proposals
-        self.projection = ReviewProjection(proposals, enabled=publish_files)
         # Drafts never read the legacy contact/source-time fallback.
         self.state = SummaryState(database, state_root, spinner=None)
 
@@ -229,7 +224,6 @@ class SummaryDrafts:
                 source_occurred_at=source_occurred_at,
                 source_time_is_fallback=source_time_is_fallback,
             )
-        self.projection.publish(package)
         return package, response.script
 
     @staticmethod

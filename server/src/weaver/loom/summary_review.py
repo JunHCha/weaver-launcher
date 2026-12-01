@@ -23,7 +23,6 @@ from weaver.fabric import ThreadQuery
 from weaver.fsio import write_json_atomic
 from weaver.llm.policy import ScopedClient
 from weaver.llm.types import LlmClient
-from weaver.loom.projection import ReviewProjection
 from weaver.loom.schedules import schedule_title, valid_title
 from weaver.loom.summary_state import SpinnerSources, SummaryState
 from weaver.loom.tagging import (
@@ -695,8 +694,6 @@ class SummaryReview(ApprovalExtractor):
         *,
         database: Database | UnitOfWork,
         state_root: Path,
-        proposals: Path | None = None,
-        publish_files: bool = True,
         timezone: str = "Asia/Seoul",
         default_sphere: str = "회사",
         location_proposals: LocationProposals | None = None,
@@ -705,13 +702,10 @@ class SummaryReview(ApprovalExtractor):
         super().__init__(
             llm, context, sink, timezone=timezone, default_sphere=default_sphere
         )
-        # ``proposals`` is already the review-file projection directory.
         self.location_proposals = location_proposals
         self.context: ContextDictionary = context
         self.archive = archive
         self.state = SummaryState(database, state_root, spinner=spinner)
-        self.proposals = proposals or state_root / "proposals"
-        self.projection = ReviewProjection(self.proposals, enabled=publish_files)
 
     def approve(
         self,
@@ -824,25 +818,8 @@ class SummaryReview(ApprovalExtractor):
                     logger.exception("location proposal write failed; continuing")
             if prepared.package is not None:
                 self.state.save_package(prepared.package, script)
-            finished = (
-                package.model_copy(
-                    update={
-                        "stage": "반영",
-                        "stage_times": package.stage_times
-                        | {"반영": prepared.applied_at or datetime.now(UTC)},
-                    }
-                )
-                if self.projection.enabled
-                else None
-            )
-            self.state.finish_review(package.package_id, package.revision, finished)
-        # Recover takes the journal lock itself; shared I/O must follow its release.
-        self.projection.recover(self.state)
+            self.state.finish_review(package.package_id, package.revision)
         return prepared.summary or prepared.package
-
-    def republish(self) -> None:
-        """Recover unfinished file projections from the durable journal."""
-        self.projection.recover(self.state)
 
     def _prepare_action(
         self,

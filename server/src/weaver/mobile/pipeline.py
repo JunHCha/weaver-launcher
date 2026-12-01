@@ -1,7 +1,6 @@
-"""Read-only pipeline journal access; outside Courier (ADR-049).
+"""Read-only pipeline journal access for the phone (ADR-049).
 
-The ``pipeline_item`` table is the source. The Courier file projection is a separate,
-rollback-only copy, so this model never reads or depends on it.
+The ``pipeline_item`` table is the source.
 """
 
 import logging
@@ -12,7 +11,6 @@ import psycopg
 from pydantic import ValidationError
 
 from weaver.db.database import Database
-from weaver.runtime.pipeline_projection import pipeline_payload
 from weaver.runtime.progress import PipelineJournal
 from weaver.schema import PipelineItem
 
@@ -20,6 +18,22 @@ from .errors import ApiError
 from .store import canonical, content_hash
 
 logger = logging.getLogger("weaver.mobile")
+
+
+def pipeline_payload(item: PipelineItem) -> dict[str, object]:
+    """The v2 wire form: default-valued optional keys are omitted."""
+    payload = item.model_dump(mode="json")
+    if not item.capture_hosts or set(item.capture_hosts) == {"unknown"}:
+        payload.pop("capture_hosts", None)
+    for key, empty in (
+        ("summary", not item.summary),
+        ("counterpart", item.counterpart is None),
+        ("related_tags", not item.related_tags),
+        ("wiki_edit", item.wiki_edit is None),
+    ):
+        if empty:
+            payload.pop(key, None)
+    return payload
 
 
 @dataclass(frozen=True)
@@ -44,7 +58,7 @@ class PipelineSnapshot:
 
 class PipelineReadModel:
     def __init__(self, database: Database) -> None:
-        self.journal = PipelineJournal(database, publish_files=False)
+        self.journal = PipelineJournal(database)
         self._lock = threading.Lock()
         self._cache: tuple[tuple[int, int], PipelineSnapshot] | None = None
 

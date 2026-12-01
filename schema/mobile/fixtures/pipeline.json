@@ -24,12 +24,14 @@
             "verdict": 2,
             "action": 2,
             "action_result": 2,
+            "alert": 2,
             "pipeline": 2
           },
           "transports": {
-            "capture": "files",
-            "review": "files",
-            "action": "files",
+            "capture": "http",
+            "review": "http",
+            "action": "http",
+            "alert": "http",
             "pipeline": "http"
           },
           "limits": {
@@ -48,12 +50,15 @@
             "thread_handling": true,
             "results": true,
             "feedback": true,
-            "alerts": false,
+            "alerts": true,
             "pipeline": true
           },
           "feed_kinds": [
+            "action",
+            "alert",
             "fabric",
             "pipeline",
+            "review",
             "wiki"
           ],
           "feed_epoch": "ep_00000000000000000000000000000001",
@@ -265,24 +270,6 @@
           "retryable": false
         }
       }
-    },
-    {
-      "name": "files_route",
-      "request": {
-        "method": "GET",
-        "path": "/mobile/v1/read/pipeline",
-        "headers": {
-          "authorization": "Bearer <token>"
-        }
-      },
-      "response": {
-        "status": 409,
-        "body": {
-          "code": "transport_files",
-          "retryable": false
-        }
-      },
-      "note": "While pipeline is on files the HTTP body is closed; keep reading proposals/pipeline."
     }
   ]
 }

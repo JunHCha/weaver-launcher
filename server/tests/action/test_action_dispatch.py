@@ -1,13 +1,21 @@
-"""Actions go out through Courier files; results come back as 실행 Threads."""
+"""Dispatchable Actions go to the executor; its results come back as 실행 Threads.
+
+Only Actions the executor may run now are offered, as schema-valid wire
+Actions carrying the calendar event they act on. A reported result becomes
+exactly one 실행 Thread and finishes the outbox entry: replaying it, or
+retrying after a crash between the two writes, changes nothing more. A result
+for an unknown Action, or one that contradicts the recorded outcome, is
+refused.
+"""
 
 import json
-import os
 
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 
+from weaver.action import ActionResultRejected
 from weaver.fabric import ThreadQuery
-from weaver.schema import Action, Thread
+from weaver.schema import Thread
 
 from .action_helpers import ROOT, Rig, retraction, schedule
 
@@ -26,19 +34,22 @@ def executions(rig: Rig) -> list[Thread]:
     return rig.fabric.entries(ThreadQuery(kind="실행"))
 
 
-def test_dispatchable_actions_are_published_as_schema_valid_files(rig):
+def rejected(rig: Rig, result) -> str:
+    with pytest.raises(ActionResultRejected) as caught:
+        rig.dispatch.apply_result(result)
+    return caught.value.code
+
+
+def test_dispatchable_actions_are_schema_valid_wire_actions(rig):
     rig.add(schedule("s1"))
     rig.job.run()
     (action,) = rig.actions()
-    path = rig.root / "actions" / f"{action.action_id}.json"
-    payload = json.loads(path.read_text())
-    validate("Action", payload)
-    wire = Action.model_validate(payload)
+    (wire,) = rig.dispatch.dispatchable()
+    validate("Action", wire.model_dump(mode="json"))
+    assert wire.action_id == action.action_id
     assert wire.kind == "calendar.register" and wire.external_id is None
-    assert [p.name for p in (rig.root / "actions").iterdir()] == [path.name]
-    stamp = path.stat().st_mtime_ns
-    rig.job.run()  # unchanged content is not rewritten
-    assert path.stat().st_mtime_ns == stamp
+    assert rig.dispatch.dispatchable_one(action.action_id) == wire
+    assert rig.dispatch.dispatchable_one("act_" + "0" * 32) is None
 
 
 def test_result_is_recorded_as_one_execution_thread(rig):
@@ -46,7 +57,6 @@ def test_result_is_recorded_as_one_execution_thread(rig):
     rig.job.run()
     (action,) = rig.actions()
     result = rig.report(action)
-    rig.job.run()
     (thread,) = executions(rig)
     assert thread.kind == "실행" and thread.actor == "system"
     assert thread.executes == "s1" and thread.tags == []
@@ -63,8 +73,7 @@ def test_result_is_recorded_as_one_execution_thread(rig):
     done = rig.outbox.get(action.action_id)
     assert done.status == "completed" and done.attempts == 1
     assert done.external_id == "content://calendar/events/7"
-    assert not (rig.courier.results / f"{action.action_id}.json").exists()
-    assert not (rig.root / "actions" / f"{action.action_id}.json").exists()
+    assert rig.dispatch.dispatchable() == []
 
 
 def test_replaying_a_result_is_idempotent(rig):
@@ -72,14 +81,11 @@ def test_replaying_a_result_is_idempotent(rig):
     rig.job.run()
     (action,) = rig.actions()
     rig.report(action)
-    rig.job.run()
     seq = executions(rig)[0].seq
-    rig.report(action)  # the phone reports again after a resync
-    assert rig.courier.ingest() == {}
+    rig.report(action)  # the phone reports again after a lost response
     assert [t.seq for t in executions(rig)] == [seq]
-    assert not (rig.courier.results / f"{action.action_id}.json").exists()
-    rig.report(action)
     rig.open()
+    rig.report(action)
     rig.job.run()
     assert len(executions(rig)) == 1
     assert rig.outbox.get(action.action_id).status == "completed"
@@ -91,7 +97,7 @@ def test_crash_between_the_fabric_append_and_the_outbox_update_recovers(
     rig.add(schedule("s1"))
     rig.job.run()
     (action,) = rig.actions()
-    rig.report(action)
+    result = rig.result(action)
 
     def crash(*args, **kwargs):
         raise RuntimeError("process died")
@@ -99,12 +105,11 @@ def test_crash_between_the_fabric_append_and_the_outbox_update_recovers(
     with monkeypatch.context() as patch:
         patch.setattr(rig.outbox, "finish", crash)
         with pytest.raises(RuntimeError):
-            rig.courier.ingest()
+            rig.dispatch.apply_result(result)
     assert len(executions(rig)) == 1
     assert rig.outbox.get(action.action_id).status == "pending"
-    assert (rig.courier.results / f"{action.action_id}.json").exists()
     rig.open()
-    rig.job.run()
+    rig.dispatch.apply_result(result)
     assert len(executions(rig)) == 1
     assert rig.outbox.get(action.action_id).status == "completed"
 
@@ -116,7 +121,6 @@ def test_failed_result_is_recorded_and_followers_are_skipped(rig):
     rig.job.run()
     register, update = rig.actions()
     rig.report(register, "failed", error="manual_review")
-    rig.courier.ingest()
     (thread,) = executions(rig)
     assert (
         thread.value["outcome"] == "failed" and thread.value["error"] == "manual_review"
@@ -134,9 +138,8 @@ def test_update_and_remove_are_offered_with_the_created_event(rig):
     rig.add(schedule("s2", start="2026-12-03T10:00:00+09:00", updates="s1"))
     rig.job.run()
     update = rig.actions()[1]
-    wire = Action.model_validate_json(
-        (rig.root / "actions" / f"{update.action_id}.json").read_text()
-    )
+    (wire,) = rig.dispatch.dispatchable()
+    assert wire.action_id == update.action_id
     assert wire.kind == "calendar.update"
     assert wire.external_id == "content://calendar/events/7"
     rig.report(update, external_id="content://calendar/events/7")
@@ -144,9 +147,7 @@ def test_update_and_remove_are_offered_with_the_created_event(rig):
     rig.job.run()
     remove = rig.actions()[2]
     assert remove.kind == "calendar.remove"
-    wire = Action.model_validate_json(
-        (rig.root / "actions" / f"{remove.action_id}.json").read_text()
-    )
+    (wire,) = rig.dispatch.dispatchable()
     assert wire.external_id == "content://calendar/events/7"
     assert [t.value["action"] for t in executions(rig)] == [
         "calendar.register",
@@ -154,52 +155,16 @@ def test_update_and_remove_are_offered_with_the_created_event(rig):
     ]
 
 
-def test_unknown_conflicting_and_malformed_results_are_left_for_a_human(rig, caplog):
+def test_unknown_and_conflicting_results_are_refused(rig):
     rig.add(schedule("s1"))
     rig.job.run()
     (action,) = rig.actions()
     rig.report(action)
-    rig.job.run()
     # A different outcome for an already recorded Action.
-    rig.report(action, "failed", error="provider_error")
-    assert rig.courier.ingest() == {f"{action.action_id}.json": "result_conflict"}
+    other = rig.result(action, "failed", error="provider_error")
+    assert rejected(rig, other) == "result_conflict"
     assert len(executions(rig)) == 1
-    (rig.courier.results / f"{action.action_id}.json").unlink()
     # An Action this outbox never issued.
     ghost = action.__class__(**{**action.__dict__, "action_id": "act_" + "e" * 32})
-    rig.report(ghost)
-    assert rig.courier.ingest() == {f"{ghost.action_id}.json": "unknown_action"}
-    (rig.courier.results / f"{ghost.action_id}.json").write_text("{not json")
-    assert rig.courier.ingest() == {f"{ghost.action_id}.json": "invalid_json"}
-    other = "act_" + "d" * 32
-    (rig.courier.results / f"{other}.json").write_text(
-        (rig.courier.results / f"{ghost.action_id}.json").read_text()
-    )
-    (rig.courier.results / f"{ghost.action_id}.json").unlink()
-    (rig.courier.results / ".act_x.json.0123456789abcdef.tmp").write_text("{")
-    assert rig.courier.ingest() == {f"{other}.json": "invalid_json"}
-    assert "content" not in caplog.text
-
-
-def test_finished_action_files_are_removed_and_legacy_files_retired(rig):
-    rig.add(schedule("s1"))
-    rig.job.run()
-    (action,) = rig.actions()
-    stale = rig.root / "actions" / f"{action.action_id}.json"
-    rig.report(action)
-    rig.courier.ingest()
-    assert stale.exists()
-    rig.courier.publish()
-    assert not stale.exists()
-    leftover = rig.root / "actions" / f".{action.action_id}.json.0123456789abcdef.tmp"
-    leftover.write_text("{")
-    rig.courier.publish()
-    assert leftover.exists()  # may still be in flight
-    os.utime(leftover, (0, 0))
-    rig.courier.publish()
-    assert not leftover.exists()
-    legacy = rig.root / "proposals" / "schedules"
-    legacy.mkdir(parents=True)
-    (legacy / "old.json").write_text("{}")
-    rig.courier.retire_legacy()
-    assert not legacy.exists()
+    assert rejected(rig, rig.result(ghost)) == "unknown_action"
+    assert len(executions(rig)) == 1

@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
-from weaver.action import ActionCourier, ActionJob, ActionOutbox
+from weaver.action import ActionDispatch, ActionJob, ActionOutbox
 from weaver.alert import ScheduleAlertDetector
 from weaver.alert.delivery import AlertDelivery
 from weaver.alert.history import AlertBodyExpired
@@ -13,10 +13,8 @@ from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
 from weaver.context.proposals import LocationProposals
-from weaver.courier import SCAN_INTERVAL_SECONDS, Courier
 from weaver.db.database import Database
 from weaver.fabric import FabricStore
-from weaver.ingest import VerdictIngest
 from weaver.llm import create_client
 from weaver.llm.cli import ClaudeCliClient
 from weaver.llm.ledger import Ledger
@@ -25,6 +23,7 @@ from weaver.llm.policy_archive import configured_policy
 from weaver.llm.types import LlmClient
 from weaver.loom.summary import SummaryDrafts
 from weaver.loom.summary_review import SummaryReview
+from weaver.mobile.verdicts import VerdictIngest
 from weaver.schema import Alert, Source
 from weaver.spinner import Spinner
 from weaver.spinner.pipeline import SpinnerResults
@@ -48,6 +47,7 @@ from .wiki import WikiJob
 
 # Part of Spinner's cache key: bump when runtime wiring changes Script output.
 CONFIGURATION_VERSION = "weaver.runtime.v3"
+TICK_SECONDS = 5.0
 
 
 @dataclass
@@ -64,10 +64,7 @@ def staged_alert_publisher(delivery: AlertDelivery) -> Callable[[Alert], None]:
     """Stage once, then publish the staged body so retries never conflict."""
 
     def publish(alert: Alert) -> None:
-        if (
-            alert.thread_id == "wiki-overwrite"
-            and delivery.config.mobile.transport_for("alert") == "http"
-        ):
+        if alert.thread_id == "wiki-overwrite":
             try:
                 merged = delivery.history.stage_wiki(alert)
             except AlertBodyExpired:
@@ -76,10 +73,6 @@ def staged_alert_publisher(delivery: AlertDelivery) -> Callable[[Alert], None]:
             delivery.publish_alert(merged)
             delivery.history.projected(merged.alert_id)
             return
-        if alert.thread_id == "wiki-overwrite":
-            alert = alert.model_copy(
-                update={"subject_title": None, "subject_kind": None, "wiki_path": None}
-            )
         try:
             staged = delivery.history.body(alert.alert_id)
         except AlertBodyExpired:
@@ -99,7 +92,7 @@ def build_runtime(
     database: Database,
     plugins: Plugins | None = None,
     environ: Mapping[str, str] | None = None,
-    interval: float = SCAN_INTERVAL_SECONDS,
+    interval: float = TICK_SECONDS,
 ) -> Runtime[Source]:
     plugins = plugins or Plugins()
     env = os.environ if environ is None else environ
@@ -139,24 +132,16 @@ def build_runtime(
         summaries.archive,
         database=database,
         state_root=config.state_root,
-        proposals=config.courier.proposals,
-        publish_files=config.mobile.transport_for("review") == "files",
         timezone=config.time.timezone,
         default_sphere=config.reference.default_sphere,
         location_proposals=location_proposals,
         spinner=spinner_results,
     )
     progress = PipelinePublisher(
-        PipelineJournal(
-            database,
-            config.courier.proposals,
-            failure_limit=config.courier_settings.max_attempts,
-            publish_files=config.mobile.publishes_pipeline_files(),
-        ),
+        PipelineJournal(database, failure_limit=config.courier_settings.max_attempts),
         archive,
         review.state,
         fabric,
-        config.courier.proposals,
         context=context,
     )
     adapter = ReviewAdapter(review, summaries, progress)
@@ -167,15 +152,9 @@ def build_runtime(
         can_apply=lambda: gate.available,
         on_apply_stopped=progress.stopped,
     )
-    courier = Courier(config.courier, archive, adapter, adapter, ingest=ingest)
     ledger = RuntimeLedger(database)
     drafts = SummaryDrafts(
-        client,
-        context,
-        config.courier.proposals,
-        database=database,
-        state_root=config.state_root,
-        publish_files=config.mobile.transport_for("review") == "files",
+        client, context, database=database, state_root=config.state_root
     )
     spinner = Spinner.from_config(
         archive,
@@ -190,7 +169,6 @@ def build_runtime(
     )
 
     maintenance = list(plugins.maintenance)
-    maintenance.append(MaintenanceTask("review-projection", interval, review.republish))
     if config.wiki.enabled:
         # Before WikiStore, whose constructor creates the folder.
         check_vault_ignored(
@@ -205,7 +183,7 @@ def build_runtime(
         )
         progress.wiki = store
         progress.vault = config.wiki.vault_root or config.vault_root
-        publish_wiki_alert = staged_alert_publisher(AlertDelivery(config, database))
+        publish_wiki_alert = staged_alert_publisher(AlertDelivery(database))
 
         job = WikiJob(
             store,
@@ -232,41 +210,30 @@ def build_runtime(
         )
 
     # Calendar commands: derived from Fabric, run by the phone, results come
-    # back as 실행 Threads. Not LLM-gated; it only reads and writes local files.
+    # back as 실행 Threads. Not LLM-gated.
     outbox = ActionOutbox(database)
-    action_courier = ActionCourier(
-        config.sync_root,
-        outbox,
-        fabric,
-        # While HTTP owns dispatch, no Action file is offered to a second executor.
-        publish_files=lambda: config.mobile.transport_for("action") == "files",
-    )
-    actions = ActionJob(fabric, outbox, action_courier)
+    actions = ActionJob(fabric, outbox)
     maintenance.append(MaintenanceTask("actions", interval, actions.run))
 
     if config.mobile.bind is not None:
         # Phone HTTP API operations are journaled by `weaver mobile serve` and
-        # finished here, through the same decision/action journals as files.
+        # finished here, through the decision and action journals.
+        from weaver.alert.history import AlertHistory
         from weaver.mobile.applier import MobileApplier
-        from weaver.mobile.reviews import ReviewService
+        from weaver.mobile.maintenance import MobileRuntime
         from weaver.mobile.store import MobileStore
-        from weaver.mobile.transport import MobileRuntime
 
         mobile_store = MobileStore(database)
         mobile = MobileRuntime(
             config,
             mobile_store,
-            MobileApplier(mobile_store, ingest, action_courier),
-            ReviewService(review.state, mobile_store),
-            action_courier,
-            AlertDelivery(config, database),
-            database=database,
+            MobileApplier(mobile_store, ingest, ActionDispatch(outbox, fabric)),
+            AlertHistory(database),
         )
         maintenance.append(MaintenanceTask("mobile", interval, mobile.run))
 
     return Runtime(
         state_root=config.state_root,
-        scanner=courier,
         sources=archive,
         decode=Source.model_validate_json,
         processor=processor,
@@ -284,7 +251,7 @@ def build_runtime(
             review.state,
             (
                 ScheduleAlertDetector.from_config(config, database),
-                AlertDelivery(config, database),
+                AlertDelivery(database),
             ),
             progress,
         ),

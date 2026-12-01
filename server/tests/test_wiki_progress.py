@@ -7,6 +7,7 @@ from server.tests.fake_responses import edit_response
 
 from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore, ThreadQuery
+from weaver.mobile.pipeline import pipeline_payload
 from weaver.runtime.progress import PipelineJournal
 from weaver.runtime.wiki_progress import WikiEditPublisher
 from weaver.wiki.batch import BatchCompiler
@@ -83,27 +84,16 @@ def setup(tmp_path, database):
         database,
         no_summary,
     )
-    journal = PipelineJournal(database, tmp_path / "proposals")
+    journal = PipelineJournal(database)
     publisher = WikiEditPublisher(journal, store, compiler, fabric, tmp_path / "vault")
     compiler.on_progress = publisher.publish
     return clock, store, fabric, client, compiler, journal, publisher
 
 
-@pytest.mark.parametrize("projection_failure", [False, True])
-def test_wait_record_publish_and_restart_preserve_reverse_history(
-    database, tmp_path, monkeypatch, projection_failure
-):
+def test_wait_record_publish_and_restart_preserve_reverse_history(database, tmp_path):
     clock, store, fabric, client, compiler, journal, publisher = setup(
         tmp_path, database
     )
-    if projection_failure:
-
-        def fail(*args):
-            raise OSError("synthetic projection failure")
-
-        monkeypatch.setattr(
-            "weaver.runtime.pipeline_projection.write_bytes_atomic", fail
-        )
     page = store.root / "pages/운영.md"
     page.write_text(
         page.read_text()
@@ -146,9 +136,8 @@ def test_wait_record_publish_and_restart_preserve_reverse_history(
     assert complete.counterpart is None
     assert all(t.content for t in complete.threads)
     assert len(fabric.entries(ThreadQuery())) == 2
-    monkeypatch.undo()
     restarted = WikiEditPublisher(
-        PipelineJournal(database, tmp_path / "proposals"),
+        PipelineJournal(database),
         store,
         compiler,
         fabric,
@@ -156,7 +145,7 @@ def test_wait_record_publish_and_restart_preserve_reverse_history(
     )
     restarted.publish()
     assert journal.get(waiting.source_id).revision == complete.revision
-    raw = json.loads(next((tmp_path / "proposals/pipeline").glob("*.json")).read_text())
+    raw = json.loads(json.dumps(pipeline_payload(journal.get(waiting.source_id))))
     assert raw["capture_id"] is None and raw["wiki_edit"]["state"] == "published"
 
 

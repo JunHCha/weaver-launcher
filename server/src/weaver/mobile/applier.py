@@ -1,23 +1,22 @@
 """Finish journaled phone operations inside the resident runtime.
 
 HTTP only commits the durable inbox row and answers 202. This worker applies
-each row through the same domain journals the file transport uses
-(``VerdictIngest`` decision application, ``ActionCourier`` results), so a request
-delivered twice, or over both transports, changes the domain once.
-``applied`` is recorded only after the domain confirms it.
+each row through the domain journals (``VerdictIngest`` decision application,
+``ActionDispatch`` results), so a request delivered twice changes the domain
+once. ``applied`` is recorded only after the domain confirms it.
 """
 
 import logging
 
-from weaver.action.courier import ActionCourier
+from weaver.action import ActionDispatch, ActionResultRejected
 from weaver.fabric import FabricError
-from weaver.ingest import CourierFileError, VerdictIngest
 from weaver.schema import ActionResult, Verdict
 
 from .store import MobileStore, Operation
+from .verdicts import VerdictIngest, VerdictNotApplied
 
 logger = logging.getLogger("weaver.mobile")
-# Courier codes that normally clear on their own; the operation stays applying.
+# Codes that normally clear on their own; the operation stays applying.
 _RETRYABLE = {
     "apply_waiting",
     "apply_backoff",
@@ -30,16 +29,16 @@ _STALE = {"stale_rev"}
 
 class MobileApplier:
     def __init__(
-        self, store: MobileStore, ingest: VerdictIngest, actions: ActionCourier
+        self, store: MobileStore, ingest: VerdictIngest, actions: ActionDispatch
     ) -> None:
         self.store = store
         self.ingest = ingest
         self.actions = actions
 
     def recover(self) -> int:
-        """A restart retries stopped verdicts, like the file path does."""
+        """A restart retries stopped verdicts."""
         count = 0
-        self.ingest.forget_external_failures()
+        self.ingest.forget_failures()
         for op in self.store.stopped():
             self.store.update_operation(op.operation_id, "queued")
             count += 1
@@ -56,10 +55,8 @@ class MobileApplier:
             self.store.update_operation(op.operation_id, "failed", error="payload_lost")
             return
         try:
-            self.ingest.apply_external(
-                op.operation_id, Verdict.model_validate_json(op.payload)
-            )
-        except CourierFileError as error:
+            self.ingest.apply(op.operation_id, Verdict.model_validate_json(op.payload))
+        except VerdictNotApplied as error:
             code = error.code
             if code in _RETRYABLE:
                 self.store.update_operation(op.operation_id, "applying", error=code)
@@ -79,7 +76,7 @@ class MobileApplier:
             return
         try:
             self.actions.apply_result(ActionResult.model_validate_json(op.payload))
-        except CourierFileError as error:
+        except ActionResultRejected as error:
             if error.code == "apply_backoff":
                 self.store.update_operation(
                     op.operation_id, "applying", error=error.code

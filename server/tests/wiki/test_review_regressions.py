@@ -531,8 +531,7 @@ def test_wiki_measure_cli_does_not_initialize_stores_or_call_models(
     config = tmp_path / "server.toml"
     config.write_text(
         "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
+            f'{key}_root = "{key}"' for key in ("archive", "vault", "state", "log")
         )
         + "\n[wiki]\nenabled = true\n"
     )

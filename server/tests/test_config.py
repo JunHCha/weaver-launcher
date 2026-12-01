@@ -12,8 +12,7 @@ from weaver.config import (
     reference_clone_dir,
 )
 
-ROOTS = ("sync_root", "archive_root", "vault_root", "state_root", "log_root")
-CHANNELS = ("outbox", "receipts", "proposals", "decisions")
+ROOTS = ("archive_root", "vault_root", "state_root", "log_root")
 
 
 def write_config(tmp_path: Path, extra: str = "", *, create: bool = True) -> Path:
@@ -22,19 +21,14 @@ def write_config(tmp_path: Path, extra: str = "", *, create: bool = True) -> Pat
     if create:
         for key in ROOTS:
             (tmp_path / key).mkdir(exist_ok=True)
-        for channel in CHANNELS:
-            (tmp_path / "sync_root" / channel).mkdir(exist_ok=True)
     return config
 
 
 def test_normalized_shared_settings(tmp_path: Path) -> None:
     path = write_config(tmp_path)
     config = load_config(path, environ={})
-    assert config.sync_root == (tmp_path / "sync_root").resolve()
-    assert config.courier.outbox == config.sync_root / "outbox"
-    assert config.courier.receipts == config.sync_root / "receipts"
-    assert config.courier.proposals == config.sync_root / "proposals"
-    assert config.courier.decisions == config.sync_root / "decisions"
+    assert config.archive_root == (tmp_path / "archive_root").resolve()
+    assert config.vault_root == (tmp_path / "vault_root").resolve()
     assert config.llm.backend == "anthropic"
     assert config.spinner.llm is config.llm
 
@@ -55,17 +49,19 @@ def test_backends_do_not_read_credentials(tmp_path: Path, backend: str) -> None:
 @pytest.mark.parametrize(
     "replacement",
     [
-        "sync_root = 1",
-        "sync_root = true",
-        "sync_root = []",
-        'sync_root = ""',
-        'sync_root = "$HOME/data"',
+        "archive_root = 1",
+        "archive_root = true",
+        "archive_root = []",
+        'archive_root = ""',
+        'archive_root = "$HOME/data"',
     ],
 )
 def test_bad_path_types(tmp_path: Path, replacement: str) -> None:
     path = write_config(tmp_path)
-    path.write_text(path.read_text().replace('sync_root = "sync_root"', replacement))
-    with pytest.raises(ConfigError, match="sync_root"):
+    path.write_text(
+        path.read_text().replace('archive_root = "archive_root"', replacement)
+    )
+    with pytest.raises(ConfigError, match="archive_root"):
         load_config(path, environ={})
 
 
@@ -91,7 +87,7 @@ def test_reject_invalid_settings_without_values(tmp_path: Path, extra: str) -> N
 
 def test_missing_field_and_parse_errors_are_safe(tmp_path: Path) -> None:
     path = write_config(tmp_path)
-    path.write_text('sync_root = "secret-value"\n')
+    path.write_text('archive_root = "secret-value"\n')
     with pytest.raises(ConfigError, match="missing"):
         load_config(path, environ={})
     path.write_text('api_key = "secret-value" invalid')
@@ -127,23 +123,21 @@ def test_default_location_and_home_expansion(tmp_path: Path) -> None:
     assert config.config_file == path
 
 
-@pytest.mark.parametrize(
-    "private", ["archive_root", "state_root", "log_root", "vault_root"]
-)
+@pytest.mark.parametrize("private", ["archive_root", "state_root", "log_root"])
 @pytest.mark.parametrize("kind", ["nested", "ancestor", "alias", "home"])
 def test_reject_overlap(tmp_path: Path, private: str, kind: str) -> None:
     path = write_config(tmp_path)
     if kind == "nested":
-        target = tmp_path / "sync_root" / "nested"
+        target = tmp_path / "vault_root" / "nested"
         target.mkdir()
     elif kind == "ancestor":
         target = tmp_path
     elif kind == "alias":
         target = tmp_path / "alias"
-        target.symlink_to(tmp_path / "sync_root", target_is_directory=True)
+        target.symlink_to(tmp_path / "vault_root", target_is_directory=True)
     else:
-        target = tmp_path / "sync_root"
-    value = "~/sync_root" if kind == "home" else str(target)
+        target = tmp_path / "vault_root"
+    value = "~/vault_root" if kind == "home" else str(target)
     path.write_text(
         path.read_text().replace(f'{private} = "{private}"', f'{private} = "{value}"')
     )
@@ -163,22 +157,13 @@ def test_private_roots_cannot_overlap_vault(tmp_path: Path, private: str) -> Non
         load_config(path, environ={})
 
 
-def test_reject_courier_symlink_escape(tmp_path: Path) -> None:
-    path = write_config(tmp_path)
-    outbox = tmp_path / "sync_root" / "outbox"
-    outbox.rmdir()
-    outbox.symlink_to(tmp_path / "archive_root", target_is_directory=True)
-    with pytest.raises(ConfigError, match="courier"):
-        load_config(path, environ={})
-
-
 def test_missing_directories_require_explicit_initialization(tmp_path: Path) -> None:
     path = write_config(tmp_path, create=False)
     with pytest.raises(ConfigError, match="exist"):
         load_config(path, environ={})
-    assert not (tmp_path / "sync_root").exists()
+    assert not (tmp_path / "archive_root").exists()
     config = load_config(path, environ={}, init_directories=True)
-    marker = config.courier.outbox / "existing.txt"
+    marker = config.archive_root / "existing.txt"
     marker.write_text("preserve")
     load_config(path, environ={}, init_directories=True)
     assert marker.read_text() == "preserve"
@@ -188,12 +173,12 @@ def test_all_validation_precedes_creation(tmp_path: Path) -> None:
     path = write_config(tmp_path, create=False)
     path.write_text(
         path.read_text().replace(
-            'archive_root = "archive_root"', 'archive_root = "sync_root/nested"'
+            'archive_root = "archive_root"', 'archive_root = "vault_root/nested"'
         )
     )
     with pytest.raises(ConfigError, match="overlap"):
         load_config(path, environ={}, init_directories=True)
-    assert not (tmp_path / "sync_root").exists()
+    assert not (tmp_path / "vault_root").exists()
 
 
 def test_file_instead_of_directory(tmp_path: Path) -> None:
@@ -201,7 +186,7 @@ def test_file_instead_of_directory(tmp_path: Path) -> None:
     (tmp_path / "log_root").write_text("existing")
     with pytest.raises(ConfigError, match="directory"):
         load_config(path, environ={}, init_directories=True)
-    assert not (tmp_path / "sync_root").exists()
+    assert not (tmp_path / "archive_root").exists()
 
 
 def test_unwritable_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -223,8 +208,8 @@ def test_cwd_and_field_environment_do_not_change_paths(
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
-    config = load_config(path, environ={"WEAVER_SYNC_ROOT": "/ignored"})
-    assert config.sync_root == tmp_path / "sync_root"
+    config = load_config(path, environ={"WEAVER_ARCHIVE_ROOT": "/ignored"})
+    assert config.archive_root == tmp_path / "archive_root"
 
 
 def test_cli_check_and_explicit_initialization(
@@ -237,7 +222,7 @@ def test_cli_check_and_explicit_initialization(
     with pytest.raises(SystemExit) as error:
         main(["run", "--config", str(path), "--check-config"])
     assert error.value.code == 78  # EX_CONFIG
-    assert not (tmp_path / "sync_root").exists()
+    assert not (tmp_path / "archive_root").exists()
     assert main(["run", "--config", str(path), "--init-directories"]) == 0
     assert main(["run", "--config", str(path), "--check-config"]) == 0
     assert "valid" in capsys.readouterr().out
@@ -249,16 +234,7 @@ def test_example_configuration(tmp_path: Path) -> None:
     path.write_bytes(example.read_bytes())
     config = load_config(path, environ={}, init_directories=True)
     assert config.llm.backend == "anthropic"
-    assert config.courier.decisions.is_dir()
-
-
-def test_missing_courier_child_is_not_created_during_check(tmp_path: Path) -> None:
-    path = write_config(tmp_path)
-    child = tmp_path / "sync_root" / "receipts"
-    child.rmdir()
-    with pytest.raises(ConfigError, match="exist"):
-        load_config(path, environ={})
-    assert not child.exists()
+    assert config.archive_root.is_dir()
 
 
 def test_unwritable_initialization_ancestor(
@@ -268,7 +244,7 @@ def test_unwritable_initialization_ancestor(
     monkeypatch.setattr(os, "access", lambda *_args: False)
     with pytest.raises(ConfigError, match="writable"):
         load_config(path, environ={}, init_directories=True)
-    assert not (tmp_path / "sync_root").exists()
+    assert not (tmp_path / "archive_root").exists()
 
 
 def test_invalid_encoding_is_redacted(tmp_path: Path) -> None:
@@ -322,10 +298,7 @@ def test_relative_xdg_root_is_rejected(tmp_path: Path) -> None:
 
 
 _BOUNDARY_PAIRS = [
-    (public, other)
-    for public in ("sync_root", "vault_root")
-    for other in ROOTS
-    if other != public
+    (public, other) for public in ("vault_root",) for other in ROOTS if other != public
 ]
 
 
@@ -735,74 +708,56 @@ def test_cli_overall_runtime_rejects_invalid_toml(tmp_path, value):
 
 
 @pytest.mark.parametrize("initialize", [False, True])
-def test_http_config_does_not_require_or_initialize_shared_folders(
-    tmp_path, initialize
-):
-    import shutil
+def test_an_old_sync_root_is_ignored_with_a_warning(tmp_path, initialize, caplog):
+    path = write_config(tmp_path, '[mobile]\ntransport = "http"\n')
+    path.write_text('sync_root = "sync_root"\n' + path.read_text())
+    with caplog.at_level("WARNING", logger="weaver.config"):
+        config = load_config(path, environ={}, init_directories=initialize)
+    assert not hasattr(config, "sync_root")
+    assert not (tmp_path / "sync_root").exists()
+    assert caplog.text.count("sync_root is ignored") == 1
 
-    path = write_config(
-        tmp_path, '[mobile]\ntransport = "http"\n[mobile.features]\nalert = "http"\n'
+
+@pytest.mark.parametrize(
+    "mobile",
+    [
+        'transport = "http"',
+        '[mobile.features]\ncapture = "http"\npipeline = "http"',
+        'transport = "http"\n[mobile.features]\nalert = "http"\npipeline = "http"',
+    ],
+)
+def test_http_transport_settings_are_still_accepted(tmp_path, mobile):
+    mobile = mobile if mobile.startswith("[") else "[mobile]\n" + mobile
+    load_config(write_config(tmp_path, mobile), environ={})
+
+
+@pytest.mark.parametrize(
+    "mobile, field",
+    [
+        ('[mobile]\ntransport = "files"', "mobile.transport"),
+        ('[mobile.features]\nreview = "files"', "mobile.features.review"),
+        ('[mobile.features]\npipeline = "files"', "mobile.features.pipeline"),
+    ],
+)
+def test_the_removed_files_transport_is_a_clear_config_error(tmp_path, mobile, field):
+    with pytest.raises(ConfigError) as error:
+        load_config(write_config(tmp_path, mobile), environ={})
+    assert str(error.value) == (
+        f'{field}: the files transport was removed; set transport = "http"'
     )
-    shutil.rmtree(tmp_path / "sync_root")
-    config = load_config(path, environ={}, init_directories=initialize)
-    assert not config.sync_root.exists()
 
 
-def test_http_config_accepts_unwritable_shared_folder(tmp_path, monkeypatch):
-    path = write_config(
-        tmp_path, '[mobile]\ntransport = "http"\n[mobile.features]\nalert = "http"\n'
-    )
-    access = os.access
-    sync = tmp_path / "sync_root"
-    monkeypatch.setattr(
-        os,
-        "access",
-        lambda p, mode: False if p == sync or sync in p.parents else access(p, mode),
-    )
-    assert load_config(path, environ={}).sync_root == sync.resolve()
-
-
-def test_unset_pipeline_does_not_turn_all_http_back_into_files(tmp_path):
-    path = write_config(
-        tmp_path, '[mobile]\ntransport = "http"\n[mobile.features]\nalert = "http"\n'
-    )
-    mobile = load_config(path, environ={}).mobile
-    assert not mobile.pipeline_explicit()
-    assert mobile.transport_for("pipeline") == "files"  # feed stays off
-    assert not mobile.uses_files()
-    assert not mobile.publishes_pipeline_files()
-
-
-def test_unset_pipeline_keeps_the_projection_rule_while_a_feature_uses_files(
-    tmp_path,
-):
-    path = write_config(tmp_path, '[mobile.features]\ncapture = "http"\n')
-    mobile = load_config(path, environ={}).mobile
-    assert mobile.uses_files()
-    assert mobile.publishes_pipeline_files()
-
-
-@pytest.mark.parametrize("choice, files", [("http", False), ("files", True)])
-def test_explicit_pipeline_overrides_the_projection_rule(tmp_path, choice, files):
-    path = write_config(
-        tmp_path,
-        '[mobile]\ntransport = "http"\n[mobile.features]\n'
-        f'alert = "http"\npipeline = "{choice}"\n',
-    )
-    mobile = load_config(path, environ={}).mobile
-    assert mobile.pipeline_explicit()
-    assert mobile.publishes_pipeline_files() is files
-    assert mobile.uses_files() is files
-    assert (
-        load_config(
-            write_config(
-                tmp_path,
-                '[mobile]\ntransport = "files"\n[mobile.features]\npipeline = "http"\n',
-            ),
-            environ={},
-        ).mobile.publishes_pipeline_files()
-        is False
-    )
+@pytest.mark.parametrize(
+    "mobile",
+    [
+        '[mobile]\ntransport = "tcp"',
+        '[mobile.features]\nreview = "tcp"',
+        '[mobile.features]\nmaps = "http"',
+    ],
+)
+def test_unknown_transport_values_and_features_are_rejected(tmp_path, mobile):
+    with pytest.raises(ConfigError, match="mobile"):
+        load_config(write_config(tmp_path, mobile), environ={})
 
 
 REFERENCE_TOML = """

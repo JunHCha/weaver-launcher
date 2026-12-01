@@ -1,6 +1,5 @@
 """Archive fixtures. Bodies live in pytest's temporary directory and the index
-in a fresh PostgreSQL database: no Syncthing, vault, LLM or speech model is
-touched."""
+in a fresh PostgreSQL database: no vault, LLM or speech model is touched."""
 
 import hashlib
 import json
@@ -32,8 +31,9 @@ def manifest(capture_id=CAP, body=TEXT, ext="txt", **overrides) -> Manifest:
     return Manifest.model_validate(raw)
 
 
-def outbox_file(outbox: Path, m: Manifest, body: bytes) -> Path:
-    path = outbox / m.payload
+def staged_file(staging: Path, m: Manifest, body: bytes) -> Path:
+    """A received body waiting to be archived, as the phone API stages it."""
+    path = staging / m.payload
     path.write_bytes(body)
     return path
 
@@ -42,8 +42,7 @@ def outbox_file(outbox: Path, m: Manifest, body: bytes) -> Path:
 def dirs(tmp_path):
     layout = {
         "archive": tmp_path / "archive",
-        "receipts": tmp_path / "sync" / "receipts",
-        "outbox": tmp_path / "sync" / "outbox",
+        "staging": tmp_path / "staging",
     }
     for path in layout.values():
         path.mkdir(parents=True)
@@ -53,7 +52,7 @@ def dirs(tmp_path):
 @pytest.fixture
 def open_store(dirs, database):
     def factory(**kwargs):
-        return ArchiveStore(database, dirs["archive"], dirs["receipts"], **kwargs)
+        return ArchiveStore(database, dirs["archive"], **kwargs)
 
     return factory
 

@@ -333,7 +333,6 @@ def test_summary_polish_and_resummary_keep_source_lineage(tmp_path, database):
     drafts = SummaryDrafts(
         checked,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=state,
         revision_threshold=1,
@@ -474,16 +473,16 @@ def test_archive_adapter_checks_all_deduplicated_capture_origins(database, tmp_p
     from weaver.llm.policy_archive import ArchiveProvenanceResolver
     from weaver.spinner.webex import WebexProvenanceStore
 
-    from .archive.conftest import CAP2, TEXT, manifest, outbox_file
+    from .archive.conftest import CAP2, TEXT, manifest, staged_file
 
     config = load_config(write_config(tmp_path), environ={})
     store = ArchiveStore.from_config(database, config)
     first = manifest(kind="text", channel="share_text")
-    source = store.put(first, outbox_file(config.courier.outbox, first, TEXT))
+    source = store.commit(first, staged_file(config.state_root, first, TEXT))
     resolver = ArchiveProvenanceResolver(store, WebexProvenanceStore(database))
     assert resolver.resolve(source.source_id) == ("share_text", None)
     second = manifest(CAP2, kind="text", channel="kakao")
-    assert store.put(second, outbox_file(config.courier.outbox, second, TEXT)) == source
+    assert store.commit(second, staged_file(config.state_root, second, TEXT)) == source
     assert resolver.resolve(source.source_id) is None
     assert resolver.resolve("missing") is None
     assert resolver.source_ids() == (source.source_id,)
@@ -492,13 +491,13 @@ def test_archive_adapter_checks_all_deduplicated_capture_origins(database, tmp_p
 def test_backlog_cli_resumes_only_reviewed_known_sources(database, tmp_path):
     from weaver.archive import ArchiveStore
 
-    from .archive.conftest import TEXT, manifest, outbox_file
+    from .archive.conftest import TEXT, manifest, staged_file
 
     path = write_config(tmp_path)
     config = load_config(path, environ={})
     capture = manifest(kind="text", channel="share_text")
-    source = ArchiveStore.from_config(database, config).put(
-        capture, outbox_file(config.courier.outbox, capture, TEXT)
+    source = ArchiveStore.from_config(database, config).commit(
+        capture, staged_file(config.state_root, capture, TEXT)
     )
     ledger = Ledger(database)
     ledger.policy_block(frozenset({source.source_id, "unknown"}))
@@ -584,16 +583,16 @@ def test_unprocessed_denied_capture_does_not_taint_unrelated_shared_input(
     from weaver.archive import ArchiveStore
     from weaver.llm.policy_archive import configured_policy
 
-    from .archive.conftest import CAP2, TEXT, manifest, outbox_file
+    from .archive.conftest import CAP2, TEXT, manifest, staged_file
 
     config = load_config(write_config(tmp_path), environ={})
     archive = ArchiveStore.from_config(database, config)
     first = manifest(kind="text", channel="share_text")
-    source = archive.put(first, outbox_file(config.courier.outbox, first, TEXT))
+    source = archive.commit(first, staged_file(config.state_root, first, TEXT))
     second_body = TEXT + b" other"
     second = manifest(CAP2, body=second_body, kind="text", channel="share_text")
-    excluded = archive.put(
-        second, outbox_file(config.courier.outbox, second, second_body)
+    excluded = archive.commit(
+        second, staged_file(config.state_root, second, second_body)
     )
     resolver = Resolver()
     resolver.origins[source.source_id] = ("call", None)

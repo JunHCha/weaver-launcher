@@ -51,8 +51,7 @@ def serve(config: ConfigOption = None) -> None:
     os.umask(0o077)
     import uvicorn
 
-    from weaver.action import ActionOutbox
-    from weaver.action.courier import ActionCourier
+    from weaver.action import ActionDispatch, ActionOutbox
     from weaver.db.cli import open_database
     from weaver.fabric import FabricStore
     from weaver.mobile.api import create_app
@@ -64,12 +63,7 @@ def serve(config: ConfigOption = None) -> None:
     files = ensure_certificates(settings.state_root / "mobile" / "tls", mobile.bind)
     whois = build_whois(settings)
     with open_database(settings) as database:
-        actions = ActionCourier(
-            settings.sync_root,
-            ActionOutbox(database),
-            FabricStore(database),
-            publish_files=lambda: mobile.transport_for("action") == "files",
-        )
+        actions = ActionDispatch(ActionOutbox(database), FabricStore(database))
         app = create_app(settings, whois, database=database, actions=actions)
         uvicorn.run(
             app,
@@ -218,63 +212,16 @@ def cert(config: ConfigOption = None) -> None:
 
 @mobile_cli.command()
 def status(config: ConfigOption = None) -> None:
-    """Show per-feature transports and unfinished phone operations."""
-    from weaver.config import TRANSPORT_FEATURES
+    """Show unfinished phone operations."""
     from weaver.db.cli import open_database
     from weaver.mobile.store import MobileStore
 
     settings = _settings(config, need_bind=False)
     with open_database(settings) as database:
         store = MobileStore(database)
-        for feature in TRANSPORT_FEATURES:
-            typer.echo(
-                f"{feature}: configured={settings.mobile.transport_for(feature)} "
-                f"recorded={store.recorded_transport(feature) or '-'}"
-            )
         for kind in ("verdict", "action_result"):
             typer.echo(f"pending {kind}: {len(store.pending(kind))}")
         typer.echo(f"server_id: {store.server_id}")
-
-
-@mobile_cli.command()
-def reconcile(config: ConfigOption = None) -> None:
-    """Apply a transport change now: republish unfinished items when back on files."""
-    from weaver.action import ActionOutbox
-    from weaver.action.courier import ActionCourier
-    from weaver.alert.delivery import AlertDelivery
-    from weaver.db.cli import open_database
-    from weaver.fabric import FabricStore
-    from weaver.loom.summary_state import SummaryState
-    from weaver.mobile.reviews import ReviewService
-    from weaver.mobile.store import MobileStore
-    from weaver.mobile.transport import reconcile_transports
-    from weaver.spinner.pipeline import SpinnerResults
-
-    settings = _settings(config, need_bind=False)
-    with open_database(settings) as database:
-        store = MobileStore(database)
-        actions = ActionCourier(
-            settings.sync_root,
-            ActionOutbox(database),
-            FabricStore(database),
-            publish_files=lambda: settings.mobile.transport_for("action") == "files",
-        )
-        reviews = ReviewService(
-            SummaryState(
-                database, settings.state_root, spinner=SpinnerResults(database)
-            ),
-            store,
-        )
-        changed = reconcile_transports(
-            settings.mobile,
-            store,
-            reviews,
-            actions,
-            settings,
-            AlertDelivery(settings, database),
-            database=database,
-        )
-    typer.echo("republished: " + (", ".join(changed) if changed else "nothing"))
 
 
 @mobile_cli.command()

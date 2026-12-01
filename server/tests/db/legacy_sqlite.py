@@ -136,7 +136,8 @@ class LegacyServer:
             + '\n[mobile]\nbind = "127.0.0.1"\nport = 8787\n'
             + f'[database]\nurl = "{database_url}"\n'
         )
-        load_config(path, init_directories=True)  # sync channel folders
+        # An old install config: its sync_root is accepted and ignored.
+        load_config(path, init_directories=True)
         return path
 
     def write(self, name: str, rows: Rows = NO_ROWS, **options: Any) -> Path:

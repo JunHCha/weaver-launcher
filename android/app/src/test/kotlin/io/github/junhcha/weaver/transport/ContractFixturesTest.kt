@@ -48,11 +48,8 @@ class ContractFixturesTest {
         }
         assertEquals("tombstone", feed("changes_kinds.alert_body_expired").items.single().op)
         val offered = (Fx.json("pipeline.enabled_capabilities")["feed_kinds"] as JsonArray).map { it.jsonPrimitive.content }
-        // Review runs over files in that scenario, so the review kind is not offered (and never tombstoned).
-        assertEquals(listOf("fabric", "pipeline", "wiki"), offered)
-        val onFiles = feed("changes_kinds.review_on_files")
-        assertEquals(listOf("fabric"), onFiles.items.map { it.kind })
-        assertTrue(onFiles.items.none { it.removed })
+        // Every feature is served over HTTP, so every kind is offered.
+        assertEquals(listOf("action", "alert", "fabric", "pipeline", "review", "wiki"), offered)
         // A cursor cut for one kind set is refused (410) for another: restart with a new snapshot.
         assertEquals(410, ContractFixtures["changes_kinds.kinds_changed_cursor"].status)
         assertEquals("cursor_expired", Fx.json("changes_kinds.kinds_changed_cursor")["code"]!!.jsonPrimitive.content)
@@ -69,7 +66,6 @@ class ContractFixturesTest {
         assertFalse(list[0].jsonObject.containsKey("summary"))
         assertEquals(item, CourierClient.decoded<PipelineItem>(Fx.json("pipeline.item").toString()))
         assertEquals(304, ContractFixtures["pipeline.item_not_modified"].status)
-        assertEquals("transport_files", Fx.json("pipeline.files_route")["code"]!!.jsonPrimitive.content)
         assertEquals("cursor_expired", Fx.json("pipeline.stale_cursor")["code"]!!.jsonPrimitive.content)
     }
 

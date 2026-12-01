@@ -1,8 +1,7 @@
 """Discard a failed Source's derived artifacts so it is processed from scratch.
 
-Only four places are touched: the ``runtime_source`` row, ``spinner_result``
-rows, the ``pipeline_item`` row and its shared-folder projection file. The
-discarded item's revision is kept in ``pipeline_revision_floor``. The
+Only three places are touched: the ``runtime_source`` row, ``spinner_result``
+rows and the ``pipeline_item`` row. The discarded item's revision is kept in ``pipeline_revision_floor``. The
 archive, Spinner attempts, reviews, Fabric, Wiki and everything else stay.
 Call :func:`back_up` and :func:`apply` only while holding the resident
 server's InstanceLock.
@@ -10,7 +9,6 @@ server's InstanceLock.
 
 import json
 import os
-import re
 import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -43,7 +41,6 @@ class Plan:
     runtime: list[Row]
     spinner: list[Row]
     pipeline: list[Row]
-    projections: list[Path]
 
 
 def approved_sources(
@@ -72,27 +69,14 @@ def _ordered(rows: list[Row], source_ids: list[str]) -> list[Row]:
     return sorted(rows, key=lambda row: source_ids.index(row["source_id"]))
 
 
-def build_plan(database: Database, proposals: Path, targets: list[RetryTarget]) -> Plan:
+def build_plan(database: Database, targets: list[RetryTarget]) -> Plan:
     """Collect everything apply would change, without writing anything."""
     ids = [target.source_id for target in targets]
-    directory = proposals / "pipeline"
-    if directory.is_symlink():
-        raise ValueError("pipeline projection directory is a symlink")
-    projections = []
-    for sid in ids:
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
-            raise ValueError("unsafe source id")
-        path = directory / f"{sid}.json"
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise ValueError(f"pipeline projection is not a regular file: {sid}")
-        if path.exists():
-            projections.append(path)
     return Plan(
         targets,
         _ordered(RuntimeLedger(database).rows(ids), ids),
         _ordered(SpinnerResults(database).rows(ids), ids),
-        _ordered(PipelineJournal(database, publish_files=False).rows(ids), ids),
-        projections,
+        _ordered(PipelineJournal(database).rows(ids), ids),
     )
 
 
@@ -135,7 +119,7 @@ def _sync_directory(path: Path) -> None:
 
 
 def back_up(state_root: Path, plan: Plan) -> Path:
-    """Durably copy every row and file apply would change.
+    """Durably copy every row apply would change.
 
     The directory gets its final name only once complete; a failed copy is
     removed.
@@ -164,9 +148,6 @@ def discard_backup(path: Path) -> None:
 
 
 def _copy(plan: Plan, partial: Path) -> None:
-    (partial / "projections").mkdir(mode=0o700)
-    for path in plan.projections:
-        _write_private(partial / "projections" / path.name, path.read_bytes())
     tables = {
         "runtime_sources.json": plan.runtime,
         "spinner_results.json": plan.spinner,
@@ -183,24 +164,12 @@ def _copy(plan: Plan, partial: Path) -> None:
             for t in plan.targets
         ],
         "counts": {name: len(rows) for name, rows in tables.items()},
-        "projections": [str(path) for path in plan.projections],
     }
     for filename, value in {**tables, "manifest.json": manifest}.items():
         _write_private(
             partial / filename, json.dumps(value, ensure_ascii=False).encode()
         )
-    _sync_directory(partial / "projections")
     _sync_directory(partial)
-
-
-def _remove(paths: Sequence[Path], done: list[str]) -> None:
-    removed = 0
-    try:
-        for path in paths:
-            path.unlink(missing_ok=True)
-            removed += 1
-    finally:
-        done.append(f"projection files removed: {removed}/{len(paths)}")
 
 
 def _ids(rows: Sequence[Row]) -> list[str]:
@@ -215,9 +184,8 @@ def apply(database: Database, plan: Plan) -> list[str]:
     """
     done: list[str] = []
     try:
-        _remove(plan.projections, done)
         count = (
-            PipelineJournal(database, publish_files=False).discard(_ids(plan.pipeline))
+            PipelineJournal(database).discard(_ids(plan.pipeline))
             if plan.pipeline
             else 0
         )

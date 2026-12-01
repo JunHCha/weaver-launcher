@@ -101,6 +101,11 @@ def test_cli_imports_every_area_and_leaves_the_old_files_untouched(
         "runtime.sqlite3:sources -> runtime_source: 3 / 2 (1 skipped" in result.output
     )
     assert "1 payload file(s) missing (rowid 2)" in result.output
+    # Files-transport state has rows but is left behind on purpose.
+    assert "not imported: mobile.sqlite3:transports - files transport removed" in (
+        result.output
+    )
+    assert "not imported: summary.sqlite3:pending_projections" in result.output
     assert {path: digest(path) for path in legacy.files()} == before
     assert database_url.split("@")[-1] not in result.output
 
@@ -220,7 +225,7 @@ def test_finished_sources_stay_finished_and_progress_revisions_continue(
 ):
     assert run(database_url, legacy)[0] == 0
     assert RuntimeLedger(database).final_ids() == {"src_done", "src_failed"}
-    journal = PipelineJournal(database, publish_files=False)
+    journal = PipelineJournal(database)
     source = Source.model_validate_json(ArchiveIndex(database).source_rows()[0][1])
     assert source.source_id == SHARE_SOURCE
     # The old live item was at revision 4 (its floor said 2): phones keep it.

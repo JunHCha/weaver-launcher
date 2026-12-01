@@ -196,8 +196,7 @@ def test_wiki_rebind_command(database, tmp_path, monkeypatch):
     config = tmp_path / "server.toml"
     config.write_text(
         "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
+            f'{key}_root = "{key}"' for key in ("archive", "vault", "state", "log")
         )
     )
     from weaver.config import load_config
@@ -243,8 +242,7 @@ def test_wiki_rebind_refuses_backup_inside_vault(database, tmp_path, monkeypatch
     config = tmp_path / "server.toml"
     config.write_text(
         "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
+            f'{key}_root = "{key}"' for key in ("archive", "vault", "state", "log")
         )
     )
     settings = load_config(config, init_directories=True)

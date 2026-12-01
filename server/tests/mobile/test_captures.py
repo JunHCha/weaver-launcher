@@ -185,29 +185,6 @@ def test_manifest_validation(databases, tmp_path):
     assert h.client.put(url, content=b" " * 70000, headers=headers).status_code == 413
 
 
-def test_http_and_files_share_one_capture_journal(databases, tmp_path):
-    h = Harness(databases, tmp_path)
-    headers = h.pair()
-    # The file path stores the capture first (late Syncthing arrival)...
-    outbox = h.config.courier.outbox
-    (outbox / manifest().payload).write_bytes(BODY)
-    (outbox / f"{CAP}.json").write_text(manifest().model_dump_json())
-    assert h.courier.scan_once().accepted == [CAP]
-    # ...and a later HTTP retry of the same capture gets the same receipt.
-    stored = h.archive.stored_capture(CAP)
-    assert stored is not None
-    upload(h, headers)
-    replay = put_manifest(h, headers)
-    assert replay.status_code == 200
-    assert Receipt.model_validate_json(replay.text) == stored[1]
-    # In the other direction the file scan sees the HTTP-stored capture as done.
-    upload(h, headers, CAP2)
-    put_manifest(h, headers, manifest(CAP2))
-    (outbox / manifest(CAP2).payload).write_bytes(BODY)
-    (outbox / f"{CAP2}.json").write_text(manifest(CAP2).model_dump_json())
-    assert sorted(h.courier.scan_once().duplicates) == [CAP, CAP2]
-
-
 def test_unfinished_staging_expires_but_committed_archives_do_not(databases, tmp_path):
     h = Harness(databases, tmp_path)
     headers = h.pair()
@@ -277,46 +254,10 @@ def test_legacy_call_without_occurrence_replays_its_original_receipt(
     legacy = manifest(channel="call", occurred_at=None)
     payload = tmp_path / "legacy.txt"
     payload.write_bytes(BODY)
-    h.archive.put(legacy, payload)  # A capture stored before the HTTP policy.
+    h.archive.commit(legacy, payload)  # A capture stored before the call policy.
     original = h.archive.stored_capture(CAP)
     assert original is not None
     replay = put_manifest(h, headers, legacy)
     assert replay.status_code == 200
     assert Receipt.model_validate_json(replay.text) == original[1]
     assert len(h.archive.sources()) == 1
-
-
-@pytest.mark.parametrize("failure", ["missing", "not_directory", "io_error"])
-def test_http_receipt_never_requires_file_publication(
-    databases, tmp_path, monkeypatch, failure
-):
-    import shutil
-
-    h = Harness(databases, tmp_path)
-    headers = h.pair()
-    receipts = h.config.courier.receipts
-    shutil.rmtree(h.config.sync_root)
-    if failure == "not_directory":
-        receipts.parent.mkdir()
-        receipts.write_bytes(b"unavailable shared folder")
-    elif failure == "io_error":
-
-        def fail(*args):
-            raise OSError("synthetic shared-folder write failure")
-
-        monkeypatch.setattr(h.archive.receipt_publisher, "publish", fail)
-    assert upload(h, headers).status_code == 201
-    first = put_manifest(h, headers)
-    assert first.status_code == 201
-    assert receipt_of(h, headers).json() == first.json()
-    assert put_manifest(h, headers).json() == first.json()
-    assert not receipts.is_dir()
-    # The file adapter can later publish the same committed Receipt for rollback.
-    if failure == "not_directory":
-        receipts.unlink()
-    receipts.mkdir(parents=True)
-    monkeypatch.undo()
-    h.archive.confirm(CAP)
-    assert Receipt.model_validate_json(
-        (receipts / f"{CAP}.json").read_bytes()
-    ) == Receipt.model_validate(first.json())

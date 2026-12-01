@@ -29,7 +29,7 @@ class FeedApiContractTest {
     @After fun stop() { server.close(); assertEquals(emptyList<String>(), server.mismatches.toList()) }
 
     @Test fun pipelineListItemNotModifiedAndNotFound() {
-        server.serve("pipeline.list", "pipeline.item", "pipeline.item_not_modified", "pipeline.item_not_found", "pipeline.files_route")
+        server.serve("pipeline.list", "pipeline.item", "pipeline.item_not_modified", "pipeline.item_not_found")
         val rows = api.readPipeline(null, 500)
         assertEquals(1, rows.items.size)
         CourierClient.decoded<PipelineItem>(rows.items.single().toString())

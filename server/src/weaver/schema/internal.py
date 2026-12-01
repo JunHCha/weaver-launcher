@@ -1,4 +1,4 @@
-"""Server-only boundary. Never export this as a Courier file or phone schema.
+"""Server-only boundary. Never export this in a phone schema.
 
 ArchivedSource keeps the local filesystem path outside the Source JSON.
 """

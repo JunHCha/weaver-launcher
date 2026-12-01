@@ -23,12 +23,16 @@
             "review_package": 2,
             "verdict": 2,
             "action": 2,
-            "action_result": 2
+            "action_result": 2,
+            "alert": 2,
+            "pipeline": 2
           },
           "transports": {
             "capture": "http",
-            "review": "files",
-            "action": "files"
+            "review": "http",
+            "action": "http",
+            "alert": "http",
+            "pipeline": "http"
           },
           "limits": {
             "max_payload_bytes": 67108864,
@@ -46,11 +50,15 @@
             "thread_handling": true,
             "results": true,
             "feedback": true,
-            "alerts": false,
-            "pipeline": false
+            "alerts": true,
+            "pipeline": true
           },
           "feed_kinds": [
+            "action",
+            "alert",
             "fabric",
+            "pipeline",
+            "review",
             "wiki"
           ],
           "feed_epoch": "ep_00000000000000000000000000000001",
@@ -66,7 +74,7 @@
           }
         }
       },
-      "note": "transports is the single source of truth for which path each feature uses; features.alerts/pipeline=false means keep reading those folders through files."
+      "note": "transports is the single source of truth for which path each feature uses; every feature is http."
     }
   ]
 }

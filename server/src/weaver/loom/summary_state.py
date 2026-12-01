@@ -257,22 +257,13 @@ class SummaryJournal(Store):
                 (package_id, revision, verdict, prepared),
             )
 
-    def finish_review(
-        self, package_id: str, revision: int, projection: ReviewPackage | None
-    ) -> None:
-        """Mark a review APPLIED, with its pending file projection if any."""
+    def finish_review(self, package_id: str, revision: int) -> None:
+        """Mark a review APPLIED."""
         with self._write() as conn:
             conn.execute(
                 "UPDATE summary_review SET stage='APPLIED' WHERE id=%s AND revision=%s",
                 (package_id, revision),
             )
-            if projection is not None:
-                conn.execute(
-                    "INSERT INTO summary_pending_projection (id, revision, package)"
-                    " VALUES (%s, %s, %s) ON CONFLICT (id, revision)"
-                    " DO UPDATE SET package=excluded.package",
-                    (package_id, revision, projection.model_dump_json()),
-                )
 
     def review_received(self, source_id: str) -> bool:
         """True once a Verdict was accepted for any package of this Source."""
@@ -315,7 +306,7 @@ class SummaryJournal(Store):
             for row in rows
         ]
 
-    # ---- supersession and projections -------------------------------------------
+    # ---- supersession -------------------------------------------------------------
 
     def superseded_sources(self) -> dict[str, str]:
         """Source ID -> the Source that replaced its pending review (persistent)."""
@@ -337,40 +328,6 @@ class SummaryJournal(Store):
             )
         return True
 
-    def unpublished(self) -> tuple[list[tuple[str, str | None]], list[str]]:
-        """Review files still to write, read at one point in time.
-
-        Returns each latest undecided package (with the prepared payload of
-        its applied previous revision, if any) and the finished packages
-        whose projection is pending.
-        """
-        with self._snapshot() as conn:
-            rows = conn.execute(
-                "SELECT p.package, previous.prepared FROM summary_package p"
-                " JOIN (SELECT id, max(revision) AS r FROM summary_package"
-                "  GROUP BY id) m ON p.id=m.id AND p.revision=m.r"
-                " LEFT JOIN summary_review v ON v.id=p.id AND v.revision=p.revision"
-                " LEFT JOIN summary_review previous ON previous.id=p.id"
-                "  AND previous.revision=p.revision-1 AND previous.stage='APPLIED'"
-                ' WHERE v.verdict IS NULL ORDER BY p.id COLLATE "C"'
-            ).fetchall()
-            completed = conn.execute(
-                "SELECT package FROM summary_pending_projection"
-                ' ORDER BY id COLLATE "C", revision'
-            ).fetchall()
-        return (
-            [(str(row["package"]), row["prepared"]) for row in rows],
-            [str(row["package"]) for row in completed],
-        )
-
-    def projected(self, package_id: str, revision: int) -> None:
-        """The finished package's file was written; forget the marker."""
-        with self._write() as conn:
-            conn.execute(
-                "DELETE FROM summary_pending_projection WHERE id=%s AND revision=%s",
-                (package_id, revision),
-            )
-
     def fingerprint_rows(self) -> list[tuple[object, ...]]:
         """Every journal row at one point in time."""
         tables = (
@@ -383,7 +340,6 @@ class SummaryJournal(Store):
                 "id, revision",
             ),
             ("summary_superseded_source", "source_id, by_source_id", "source_id"),
-            ("summary_pending_projection", "id, revision, package", "id, revision"),
         )
         result: list[tuple[object, ...]] = []
         with self._snapshot() as conn:

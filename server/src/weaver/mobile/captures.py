@@ -1,8 +1,8 @@
 """capture upload: payload, then manifest, then a durable Receipt.
 
 A payload PUT only stages bytes in private storage; it is not a Receipt. The
-manifest PUT hands the staged body to the same ``ArchiveStore`` the file path
-uses, so its capture/sha rules (and its Receipt) are the shared journal.
+manifest PUT hands the staged body to ``ArchiveStore.commit``, whose
+capture/sha rules (and its Receipt) are the journal.
 """
 
 import hashlib
@@ -15,8 +15,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from weaver.archive import ArchiveStore, PayloadMismatch
-from weaver.courier.ports import CaptureConflict
+from weaver.archive import ArchiveStore, CaptureConflict, PayloadMismatch
 from weaver.fsio import fsync_directory
 from weaver.schema import Manifest, Receipt
 from weaver.schema.models import ULID

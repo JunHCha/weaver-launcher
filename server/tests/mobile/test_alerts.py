@@ -1,6 +1,5 @@
 """Alert HTTP envelope/receipt contract; dismiss lives only in the phone DB."""
 
-import json
 from datetime import timedelta
 
 import pytest
@@ -10,12 +9,11 @@ from weaver.alert import AlertHistory
 from weaver.alert.history import AlertBodyExpired
 from weaver.config import ConfigError, MobileSettings
 from weaver.mobile.api import create_app
-from weaver.mobile.transport import MobileRuntime, reconcile_transports
+from weaver.mobile.maintenance import MobileRuntime
 from weaver.runtime.assemble import build_runtime
 
 from .helpers import Harness
 
-HTTP = '[mobile.features]\nalert = "http"\n'
 BASE = "/mobile/v1/alerts"
 
 
@@ -27,36 +25,32 @@ def seed(h):
     return history, body
 
 
-@pytest.mark.parametrize("settings", ["", HTTP])
-def test_invalid_file_does_not_block_startup_or_reconciliation(
-    databases, tmp_path, settings, caplog
+def test_leftover_alert_files_of_the_removed_files_transport_are_ignored(
+    databases, tmp_path
 ):
-    h = Harness(databases, tmp_path, settings)
-    path = h.config.courier.proposals / "alert_invalid.json"
-    path.write_text("invalid JSON")
+    h = Harness(databases, tmp_path)
+    folder = tmp_path / "sync" / "proposals"
+    folder.mkdir(parents=True)
+    leftover = alert()
+    files = {
+        folder / "alert_invalid.json": "invalid JSON",
+        folder / f"alert_{leftover.alert_id}.json": leftover.model_dump_json(),
+    }
+    for path, text in files.items():
+        path.write_text(text)
     build_runtime(
         h.config, database=h.database, environ={}
     )  # construct only; never invoke an LLM
     create_app(h.config, h.whois, database=h.database)
     create_app(h.config, None, database=h.database, local_bind=("127.0.0.1", 8788))
-    assert (
-        reconcile_transports(
-            h.config.mobile,
-            h.store,
-            h.reviews,
-            h.actions,
-            h.config,
-            h.alerts,
-            database=h.database,
-        )
-        == []
-    )
-    assert path.read_text() == "invalid JSON"
-    assert "alert migration skipped: alert_invalid.json" in caplog.text
+    MobileRuntime(h.config, h.store, h.applier, AlertHistory(h.database)).run()
+    assert {path: path.read_text() for path in folder.iterdir()} == files
+    headers = h.pair("review")
+    assert h.client.get(BASE, headers=headers).json()["items"] == []
 
 
 def test_receipt_is_device_specific_durable_and_not_dismiss(databases, tmp_path):
-    h = Harness(databases, tmp_path, HTTP)
+    h = Harness(databases, tmp_path)
     one, two = h.pair("review"), h.pair("review")
     history, body = seed(h)
     listed = h.client.get(BASE, headers=one)
@@ -86,7 +80,7 @@ def test_receipt_is_device_specific_durable_and_not_dismiss(databases, tmp_path)
     repaired = h.pair("review")
     assert len(h.client.get(BASE, headers=repaired).json()["items"]) == 1
     # Another server's DB never inherits a receipt with the same alert ID.
-    other = Harness(databases, tmp_path / "other", HTTP)
+    other = Harness(databases, tmp_path / "other")
     other_headers = other.pair("review")
     seed(other)
     assert other.store.server_id != h.store.server_id
@@ -96,7 +90,7 @@ def test_receipt_is_device_specific_durable_and_not_dismiss(databases, tmp_path)
 def test_changed_wiki_alert_is_redelivered_and_old_receipt_cannot_hide_it(
     databases, tmp_path
 ):
-    h = Harness(databases, tmp_path, HTTP)
+    h = Harness(databases, tmp_path)
     headers = h.pair("review")
     history = AlertHistory(h.database)
     first = alert().model_copy(
@@ -141,7 +135,7 @@ def test_purging_alert_history_removes_its_wiki_event_mappings(database):
 
 
 def test_unseen_wiki_alert_survives_receipt_retention(databases, tmp_path):
-    h = Harness(databases, tmp_path, HTTP)
+    h = Harness(databases, tmp_path)
     h.pair("review")
     history = AlertHistory(h.database)
     item = alert().model_copy(
@@ -158,7 +152,7 @@ def test_unseen_wiki_alert_survives_receipt_retention(databases, tmp_path):
 
 
 def test_scope_route_and_unknown_alert(databases, tmp_path):
-    h = Harness(databases, tmp_path, HTTP)
+    h = Harness(databases, tmp_path)
     for scopes in (("capture",), ("read",), ("action",)):
         headers = h.pair(*scopes)
         for method, suffix in (
@@ -173,53 +167,16 @@ def test_scope_route_and_unknown_alert(databases, tmp_path):
     headers = h.pair("review")
     assert h.client.get(BASE + "/unknown", headers=headers).status_code == 404
     assert h.client.put(BASE + "/unknown/ack", headers=headers).status_code == 404
-    files = Harness(databases, tmp_path / "files")
-    headers = files.pair("review")
-    assert files.client.get(BASE, headers=headers).json()["code"] == "transport_files"
 
 
-def test_alert_transport_requires_explicit_apk_rollout_opt_in(databases, tmp_path):
-    h = Harness(databases, tmp_path, 'transport = "http"\n')
-    assert h.config.mobile.transport_for("alert") == "files"
+def test_alerts_are_served_over_http_without_an_opt_in(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("review")
-    assert not h.client.get("/mobile/v1/capabilities", headers=headers).json()[
-        "features"
-    ]["alerts"]
-    enabled = Harness(databases, tmp_path / "enabled", HTTP)
-    headers = enabled.pair("review")
-    assert enabled.config.mobile.transport_for("review") == "files"
-    caps = enabled.client.get("/mobile/v1/capabilities", headers=headers).json()
+    caps = h.client.get("/mobile/v1/capabilities", headers=headers).json()
     assert caps["transports"]["alert"] == "http"
     assert caps["schema_versions"]["alert"] == 2
-    assert enabled.client.get("/mobile/v1/capabilities", headers=headers).json()[
-        "features"
-    ]["alerts"]
-
-
-def test_transport_reconciliation_replays_acks_only_once(databases, tmp_path):
-    h = Harness(databases, tmp_path, HTTP)
-    history, body = seed(h)
-    history.ack("phone", body.alert_id, body.created_at)
-
-    def reconcile(h):
-        return reconcile_transports(
-            h.config.mobile,
-            h.store,
-            h.reviews,
-            h.actions,
-            h.config,
-            h.alerts,
-            database=h.database,
-        )
-
-    assert reconcile(h) == []
-    back = Harness(databases, tmp_path)
-    assert reconcile(back) == ["alert"]
-    path = back.config.courier.proposals / f"alert_{body.alert_id}.json"
-    assert json.loads(path.read_text()) == body.model_dump(mode="json")
-    path.unlink()
-    assert reconcile(back) == []
-    assert not path.exists()
+    assert caps["features"]["alerts"] is True
+    assert h.client.get(BASE, headers=headers).status_code == 200
 
 
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "30"])
@@ -237,7 +194,7 @@ def test_retention_toml(databases, tmp_path):
 def test_expired_body_and_ack_are_gone_for_existing_and_new_devices(
     databases, tmp_path
 ):
-    h = Harness(databases, tmp_path, HTTP)
+    h = Harness(databases, tmp_path)
     headers = h.pair("review")
     device = h.device.device_id
     history, body = seed(h)
@@ -259,38 +216,25 @@ def test_expired_body_and_ack_are_gone_for_existing_and_new_devices(
         assert db.execute("SELECT count(*) AS n FROM alert_ack").fetchone() == {"n": 1}
 
 
-def test_maintenance_collects_only_http_bodies_received_by_active_reviewers(
+def test_maintenance_collects_only_bodies_received_by_active_reviewers(
     databases, tmp_path
 ):
-    for route in ("http", "files"):
-        h = Harness(
-            databases, tmp_path / route, f'[mobile.features]\nalert = "{route}"\n'
-        )
-        history, body = seed(h)
-        h.pair("review")
-        recipient = h.device.device_id
-        h.pair("read")  # read-only devices are not Alert recipients
-        h.pair("review")
-        revoked = h.device.device_id
-        h.store.revoke(revoked)
-        now = body.created_at + timedelta(days=100)
-        runtime = MobileRuntime(
-            h.config,
-            h.store,
-            h.applier,
-            h.reviews,
-            h.actions,
-            h.alerts,
-            clock=lambda now=now: now,
-            database=h.database,
-        )
-        runtime.run()
-        assert history.body(body.alert_id) == body  # no receipt, however old
-        history.ack(recipient, body.alert_id, now - timedelta(days=31))
-        runtime.run()
-        if route == "http":
-            with pytest.raises(AlertBodyExpired):
-                history.body(body.alert_id)
-        else:
-            assert history.body(body.alert_id) == body
-        assert history.issued(body.alert_id)
+    h = Harness(databases, tmp_path)
+    history, body = seed(h)
+    h.pair("review")
+    recipient = h.device.device_id
+    h.pair("read")  # read-only devices are not Alert recipients
+    h.pair("review")
+    revoked = h.device.device_id
+    h.store.revoke(revoked)
+    now = body.created_at + timedelta(days=100)
+    runtime = MobileRuntime(
+        h.config, h.store, h.applier, AlertHistory(h.database), clock=lambda: now
+    )
+    runtime.run()
+    assert history.body(body.alert_id) == body  # no receipt, however old
+    history.ack(recipient, body.alert_id, now - timedelta(days=31))
+    runtime.run()
+    with pytest.raises(AlertBodyExpired):
+        history.body(body.alert_id)
+    assert history.issued(body.alert_id)

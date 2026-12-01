@@ -7,24 +7,20 @@ Bodies stay files under ``archive_root`` (never synced, never in the vault):
 The index (capture_id -> source_id, Source, manifests) is ``archive_source``
 and ``archive_capture`` in PostgreSQL.
 
-Commit order, each step durable before the next:
+``commit`` order, each step durable before the next:
 
-1. Stream the outbox body into a dot temporary next to its final name, checking
-   size and sha256 again (the synced file may have changed since Courier
-   verified it), fsync, then hard-link to the final name, which never replaces
-   an existing file, and fsync the directory.
+1. Stream the staged body into a dot temporary next to its final name, checking
+   size and sha256 again, fsync, then hard-link to the final name, which never
+   replaces an existing file, and fsync the directory.
 2. One transaction under the archive store lock inserts the Source (first
    manifest only) and the capture row (manifest verbatim and the exact receipt
    bytes). The body is never written inside that transaction.
-``commit`` stops here: HTTP returns the Receipt stored in the index.
-The legacy file adapter (``put``/``accept``/``confirm``) then optionally:
 
-3. Publishes ``receipts/<capture_id>.json`` via ``ReceiptPublisher``.
-
-A crash after 1 leaves an unindexed body that the retry reuses after hashing
-it; a crash after 2 leaves an indexed capture whose receipt ``confirm``
-re-publishes byte-identically. An indexed Source whose body file is missing is
-refused (``ArchiveIntegrityError``), never re-linked to other bytes. A receipt therefore only ever means "the body,
+The phone API returns the Receipt stored in the index. A crash after 1 leaves
+an unindexed body that the retry reuses after hashing it; a crash after 2
+leaves an indexed capture whose retry returns the same Receipt. An indexed
+Source whose body file is missing is refused (``ArchiveIntegrityError``), never
+re-linked to other bytes. A receipt therefore only ever means "the body,
 metadata and index are durable here", never that Spinner or Loom are done.
 """
 
@@ -39,18 +35,12 @@ import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 from weaver.config import ServerConfig
-from weaver.courier.ports import (
-    CaptureConflict,
-    CaptureStatus,
-    CaptureStore,
-    VerifiedCapture,
-)
 from weaver.db.database import Database, UnitOfWork
 from weaver.db.store import Store, storable
-from weaver.fsio import fsync_directory, full_fsync, write_bytes_atomic
+from weaver.fsio import fsync_directory, full_fsync
 from weaver.schema import Manifest, Receipt, Source
 from weaver.schema.internal import ArchivedSource
 
@@ -65,7 +55,7 @@ _OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
 class SourceStore(Protocol):
-    def put(self, manifest: Manifest, payload: Path) -> Source:
+    def commit(self, manifest: Manifest, payload: Path) -> Source:
         """Persist once, returning the existing Source for a duplicate."""
         ...
 
@@ -86,6 +76,13 @@ class PayloadMismatch(ArchiveError):
 
 class ArchiveIntegrityError(ArchiveError):
     """A file already at an archive path does not hold the expected bytes."""
+
+
+class CaptureConflict(ArchiveError):
+    """This capture_id is already stored with a different sha256.
+
+    The stored original and its receipt are never replaced.
+    """
 
 
 @dataclass(frozen=True)
@@ -121,20 +118,6 @@ def _hash_file(path: Path) -> tuple[str, int]:
             digest.update(chunk)
             size += len(chunk)
     return digest.hexdigest(), size
-
-
-class ReceiptPublisher:
-    """File transport adapter for already committed, byte-identical Receipts."""
-
-    def __init__(self, directory: Path) -> None:
-        self.directory = directory
-
-    def publish(self, capture_id: str, data: bytes) -> None:
-        final = self.directory / f"{capture_id}.json"
-        with contextlib.suppress(OSError):
-            if not final.is_symlink() and final.read_bytes() == data:
-                return
-        write_bytes_atomic(final, data)
 
 
 class ArchiveIndex(Store):
@@ -256,21 +239,9 @@ class ArchiveIndex(Store):
             ).fetchall()
         return [(str(row["source_id"]), str(row["source_json"])) for row in rows]
 
-    # ---- Courier CaptureStore ------------------------------------------------
-
-    def status(self, capture_id: str, sha256: str) -> CaptureStatus:
-        with self._read() as conn:
-            row = conn.execute(
-                "SELECT sha256 FROM archive_capture WHERE capture_id = %s",
-                (capture_id,),
-            ).fetchone()
-        if row is None:
-            return "new"
-        return "stored" if row["sha256"] == sha256 else "conflict"
-
 
 class ArchiveStore(ArchiveIndex):
-    """SourceStore and Courier CaptureStore over one ``archive_root``.
+    """SourceStore over one ``archive_root``.
 
     Safe for several threads and processes: index writes hold the archive
     store lock (``weaver.db.store``) and bodies are linked, never replaced.
@@ -280,14 +251,11 @@ class ArchiveStore(ArchiveIndex):
         self,
         source: Database | UnitOfWork,
         archive_root: Path,
-        receipts: Path | None = None,
         *,
         new_id: Callable[[], str] = new_source_id,
     ) -> None:
         super().__init__(source)
         self.root = archive_root
-        self.receipts = receipts
-        self.receipt_publisher = ReceiptPublisher(receipts) if receipts else None
         self._new_id = new_id
         os.chmod(archive_root, 0o700)
         payloads = archive_root / PAYLOADS
@@ -302,26 +270,16 @@ class ArchiveStore(ArchiveIndex):
         *,
         new_id: Callable[[], str] = new_source_id,
     ) -> "ArchiveStore":
-        return cls(source, config.archive_root, config.courier.receipts, new_id=new_id)
+        return cls(source, config.archive_root, new_id=new_id)
 
     # ---- SourceStore ---------------------------------------------------------
 
-    def put(self, manifest: Manifest, payload: Path) -> Source:
-        """Archive once per body hash, index the capture, then publish its receipt.
+    def commit(self, manifest: Manifest, payload: Path) -> Source:
+        """Archive once per body hash and index the capture.
 
         Same capture_id and sha256 returns the existing Source. A new capture_id
         with a stored body links to the existing Source. The same capture_id
         with another sha256 raises ``CaptureConflict`` and changes nothing.
-        """
-        source = self.commit(manifest, payload)
-        self.confirm(manifest.capture_id)
-        return source
-
-    def commit(self, manifest: Manifest, payload: Path) -> Source:
-        """Durably archive a capture without publishing a shared-folder Receipt.
-
-        HTTP uses this boundary; ``put``/``accept``/``confirm`` are the legacy
-        file adapter and may fail publication after this commit succeeds.
         """
         source, _ = self._persist(manifest, payload)
         return source
@@ -332,36 +290,6 @@ class ArchiveStore(ArchiveIndex):
         return ArchivedSource(
             source=source, payload_path=self.root / source.payload_ref
         )
-
-    # ---- Courier CaptureStore ------------------------------------------------
-
-    def confirm(self, capture_id: str) -> None:
-        with self._read() as conn:
-            row = conn.execute(
-                "SELECT receipt_json FROM archive_capture WHERE capture_id = %s",
-                (capture_id,),
-            ).fetchone()
-        if row is None:
-            raise SourceNotFound("unknown capture_id")
-        self._publish_receipt(capture_id, row["receipt_json"].encode("utf-8"))
-
-    def republish_receipts(self) -> None:
-        """Explicit HTTP-to-files rollback, including captures whose response was lost."""
-        if self.receipt_publisher is None:
-            raise ValueError("file Receipt publisher is not configured")
-        directory = self.receipt_publisher.directory
-        if directory.is_symlink():
-            raise OSError("Receipt directory is a symlink")
-        directory.mkdir(parents=True, exist_ok=True)
-        with self._read() as conn:
-            captures = conn.execute(
-                "SELECT capture_id FROM archive_capture ORDER BY seq"
-            ).fetchall()
-        for row in captures:
-            self.confirm(row["capture_id"])
-
-    def accept(self, capture: VerifiedCapture) -> None:
-        self.put(capture.manifest, capture.payload_path)
 
     # ---- maintenance ---------------------------------------------------------
 
@@ -549,14 +477,3 @@ class ArchiveStore(ArchiveIndex):
                 ),
             )
         return source, receipt.encode("utf-8")
-
-    def _publish_receipt(self, capture_id: str, data: bytes) -> None:
-        if self.receipt_publisher is None:
-            raise ValueError("file Receipt publisher is not configured")
-        self.receipt_publisher.publish(capture_id, data)
-
-
-if TYPE_CHECKING:
-
-    def _conforms(store: ArchiveStore) -> tuple[SourceStore, CaptureStore]:
-        return store, store

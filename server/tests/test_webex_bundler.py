@@ -4,7 +4,6 @@ Synthetic Webex fixtures only (assumed REST shape, see test_webex_poller); no re
 token, API, LLM or user vault. Time is KST (the default settings time zone).
 """
 
-import json
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -479,7 +478,6 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     drafts = SummaryDrafts(
         llm,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=state_root,
     )
@@ -501,15 +499,18 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
 
     for source in sources():
         assert processor.process(source, threading.Event()) == "done"
-    packages = sorted(drafts.proposals.glob("*.r1.json"))
+
+    def pages():
+        return sorted(drafts.state.first_revisions(), key=lambda p: p.package_id)
+
+    packages = pages()
     assert len(packages) == len(original)  # one page per part Source
-    approved = packages[0].read_bytes()
-    first_package = json.loads(approved)
+    approved = packages[0]
     with database.connection() as conn:
         conn.execute(
             "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
             " VALUES (%s, 1, '{}', '{}', 'APPLIED')",
-            (first_package["package_id"],),
+            (approved.package_id,),
         )
 
     # A late edit after approval: its own linked Source and its own review page.
@@ -532,19 +533,17 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     # Wiki titles (and paths) carry only the date; the suffix is Loom-review only.
     for source in (*new, *sources()):
         assert lookup.title(source.source_id).endswith("Webex 대화")
-    review_titles = [
-        json.loads(p.read_bytes())["title"] for p in drafts.proposals.glob("*.r1.json")
-    ]
+    review_titles = [p.title for p in pages()]
     assert any("정정 1" in t for t in review_titles)
     assert any(" (1/" in t for t in review_titles)
     # One page per Source; the approved page and its review state are untouched.
-    after = sorted(drafts.proposals.glob("*.r1.json"))
+    after = pages()
     assert len(after) == len(original) + len(corrections)
-    assert packages[0].read_bytes() == approved
-    assert drafts.state.review(first_package["package_id"], 1).stage == "APPLIED"
+    assert approved in after
+    assert drafts.state.review(approved.package_id, 1).stage == "APPLIED"
     # Processing the same Source again never makes a second page.
     assert processor.process(new[0], threading.Event()) == "done"
-    assert len(list(drafts.proposals.glob("*.r1.json"))) == len(after)
+    assert len(pages()) == len(after)
 
 
 def test_open_day_edits_merge_into_one_rev0_and_only_a_closed_day_gets_rev1(setup):  # noqa: F811

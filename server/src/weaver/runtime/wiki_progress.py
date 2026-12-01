@@ -241,4 +241,3 @@ class WikiEditPublisher:
                         update={"state": "unchanged", "ready_at": None, "changes": []}
                     ),
                 )
-        self.journal.publish()

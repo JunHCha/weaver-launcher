@@ -16,8 +16,7 @@ from typer.testing import CliRunner
 from weaver.app import cli
 from weaver.db.migrate import MigrationError, load_migrations, migrate, status
 
-ROOTS = ("sync_root", "archive_root", "vault_root", "state_root", "log_root")
-CHANNELS = ("outbox", "receipts", "proposals", "decisions")
+ROOTS = ("archive_root", "vault_root", "state_root", "log_root")
 
 
 def _write(directory: Path, name: str, body: str) -> None:
@@ -36,8 +35,6 @@ def _tables(url: str) -> set[str]:
 def _config(tmp_path: Path, database: str = "") -> Path:
     for key in ROOTS:
         (tmp_path / key).mkdir()
-    for channel in CHANNELS:
-        (tmp_path / "sync_root" / channel).mkdir()
     path = tmp_path / "config.toml"
     path.write_text(
         "\n".join(f'{key} = "{key}"' for key in ROOTS) + "\n" + database,

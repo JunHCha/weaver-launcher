@@ -29,14 +29,14 @@ def private_path(path: Path, settings: ServerConfig) -> Path:
     resolved = lexical.resolve()
     if lexical != resolved:
         raise ValueError("unsafe_private_path")
-    roots = [settings.sync_root, settings.vault_root]
+    roots = [settings.vault_root]
     if settings.wiki.vault_root is not None:
         roots.append(settings.wiki.vault_root)
     if any(
         resolved.parent.is_relative_to(root) or root.is_relative_to(resolved.parent)
         for root in roots
     ):
-        raise ValueError("private_path_overlaps_sync_or_vault")
+        raise ValueError("private_path_overlaps_vault")
     return resolved
 
 

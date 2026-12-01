@@ -8,7 +8,7 @@ A crash cannot lose a change: the next reconciliation finds it again.
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from weaver.action.courier import ActionCourier
+from weaver.action import ActionDispatch
 from weaver.alert.history import AlertBodyExpired, AlertHistory
 
 from .pipeline import PipelineReadModel, PipelineSnapshot, PipelineUnavailable
@@ -18,7 +18,7 @@ from .store import FeedItem, MobileStore, canonical, content_hash
 # What every phone before the feed grew new kinds understands. A client that does
 # not say which kinds it handles (``kinds`` query) only ever gets these.
 LEGACY_KINDS = frozenset({"review", "action", "fabric"})
-# kind -> scope that may see it. Alerts do not depend on review's transport.
+# kind -> scope that may see it.
 KIND_SCOPES = {
     "review": "review",
     "action": "action",
@@ -31,13 +31,10 @@ KIND_SCOPES = {
 
 @dataclass(frozen=True)
 class FeedSources:
-    """Optional producers; a source that is off or unreadable keeps its entries."""
+    """Optional producers; a source that is absent or unreadable keeps its entries."""
 
-    review_http: Callable[[], bool] = lambda: True
     alerts: AlertHistory | None = None
-    alerts_http: Callable[[], bool] = lambda: False
     pipeline: PipelineReadModel | None = None
-    pipeline_http: Callable[[], bool] = lambda: False
     wiki_hints: Callable[[], dict[str, str] | None] = lambda: None
 
 
@@ -46,34 +43,30 @@ class FeedProducer:
         self,
         store: MobileStore,
         reviews: ReviewService,
-        actions: ActionCourier | None,
+        actions: ActionDispatch | None,
         fabric_head: Callable[[], int],
-        action_dispatch: Callable[[], bool] = lambda: True,
         sources: FeedSources | None = None,
     ) -> None:
         self.store = store
         self.reviews = reviews
         self.actions = actions
         self.fabric_head = fabric_head
-        self.action_dispatch = action_dispatch
         self.sources = sources or FeedSources()
 
     def served_kinds(self) -> frozenset[str]:
         """Kinds this server currently offers.
 
-        A feature that returned to files drops its kind from here. Its recorded
-        entries stay untouched and hidden: leaving a route is not deleting the
-        resource, so no tombstone is ever written for it. When the kind is served
-        again, every current entry is announced anew (see ``reconcile``).
+        A kind without its producer is not served. Its recorded entries stay
+        untouched and hidden: an absent producer is not a deleted resource, so
+        no tombstone is ever written for it. When the kind is served again,
+        every current entry is announced anew (see ``reconcile``).
         """
-        kinds = {"fabric", "wiki"}
-        if self.sources.review_http():
-            kinds.add("review")
-        if self.actions is not None and self.action_dispatch():
+        kinds = {"fabric", "wiki", "review"}
+        if self.actions is not None:
             kinds.add("action")
-        if self.sources.alerts is not None and self.sources.alerts_http():
+        if self.sources.alerts is not None:
             kinds.add("alert")
-        if self.sources.pipeline is not None and self.sources.pipeline_http():
+        if self.sources.pipeline is not None:
             kinds.add("pipeline")
         return frozenset(kinds)
 
@@ -149,7 +142,7 @@ class FeedProducer:
             for page_id, sha in hints.items():
                 want("wiki", page_id, None, canonical({"etag": f'"{sha}"'}))
         # A kind that was hidden and is served again: a phone may have taken its
-        # snapshot while the feature ran over files, so announce everything anew.
+        # snapshot while the kind was not served, so announce everything anew.
         hidden = self.store.feed_hidden()
         returning = (hidden & served) & complete
         recorded = self.store.feed_current()

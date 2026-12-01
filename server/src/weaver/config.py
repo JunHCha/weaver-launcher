@@ -31,8 +31,10 @@ _BACKENDS = {
     "codex_cli",
     "openai_compatible",
 }
-_ROOTS = ("sync_root", "archive_root", "vault_root", "state_root", "log_root")
-_CHANNELS = ("outbox", "receipts", "proposals", "decisions")
+_ROOTS = ("archive_root", "vault_root", "state_root", "log_root")
+# Left from the removed files transport: accepted and ignored with a warning.
+_IGNORED_ROOTS = ("sync_root",)
+_FILES_REMOVED = 'the files transport was removed; set transport = "http"'
 _warned_cli_timeout_aliases = False
 
 
@@ -229,7 +231,6 @@ class CourierSettings:
             raise ConfigError("courier: backoff exceeds maximum")
 
 
-Transport = Literal["files", "http"]
 TRANSPORT_FEATURES = ("capture", "review", "action", "alert", "pipeline")
 _TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
 _TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -256,8 +257,9 @@ def _check_bind(address: str) -> str:
 class MobileSettings:
     """Phone-only HTTPS API (ADR-040). Disabled until ``bind`` is configured.
 
-    ``transport`` picks the write path per feature: ``files`` (Syncthing folders,
-    the default) or ``http``. ``features`` overrides it for single features.
+    Every feature uses HTTP. ``transport = "http"`` and ``[mobile.features]``
+    entries set to ``http`` are still accepted; ``files`` is a configuration
+    error.
     """
 
     bind: str | None = None
@@ -265,8 +267,6 @@ class MobileSettings:
     whois: Literal["localapi", "cli"] = "cli"
     whois_socket: Path = Path("/var/run/tailscaled.socket")
     tailscale_cli: Path | None = None
-    transport: Transport = "files"
-    features: tuple[tuple[str, Transport], ...] = ()
     max_payload_bytes: int = 64 * 1024 * 1024
     staging_days: int = 7
     # Count from the last receipt among all active review devices.
@@ -277,8 +277,6 @@ class MobileSettings:
             _check_bind(self.bind)
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ConfigError("mobile.port: expected 1-65535")
-        if self.transport not in ("files", "http"):
-            raise ConfigError("mobile.transport: expected files or http")
         if type(self.max_payload_bytes) is not int or self.max_payload_bytes < 1:
             raise ConfigError("mobile.max_payload_bytes: expected positive integer")
         if type(self.staging_days) is not int or self.staging_days < 1:
@@ -288,41 +286,6 @@ class MobileSettings:
             type(self.alert_body_days) is not int or self.alert_body_days < 1
         ):
             raise ConfigError("mobile.alert_body_days: expected positive integer")
-
-    def transport_for(self, feature: str) -> Transport:
-        # Alert and pipeline HTTP need the phone's new ledger/read client. Existing
-        # global HTTP installs keep their files until the APK rollout.
-        return dict(self.features).get(
-            feature,
-            "files" if feature in ("alert", "pipeline") else self.transport,
-        )
-
-    def pipeline_explicit(self) -> bool:
-        """Whether ``pipeline`` was chosen in ``[mobile.features]``."""
-        return "pipeline" in dict(self.features)
-
-    def uses_files(self) -> bool:
-        """Shared Courier projections are needed by any file transport user.
-
-        An unset ``pipeline`` is not counted: it only defaults to files so the
-        feed stays off, and must not turn an existing all-http install back into
-        a files install.
-        """
-        return any(
-            self.transport_for(feature) == "files"
-            for feature in TRANSPORT_FEATURES
-            if feature != "pipeline" or self.pipeline_explicit()
-        )
-
-    def publishes_pipeline_files(self) -> bool:
-        """Whether the rollback-only pipeline file projection is written.
-
-        An explicit ``pipeline`` decides alone. Unset keeps the #199 rule: the
-        projection is published while any other feature still uses files.
-        """
-        if self.pipeline_explicit():
-            return self.transport_for("pipeline") == "files"
-        return self.uses_files()
 
 
 def _mobile_settings(
@@ -348,7 +311,6 @@ def _mobile_settings(
         "bind",
         "port",
         "whois",
-        "transport",
         "max_payload_bytes",
         "staging_days",
         "alert_body_days",
@@ -365,12 +327,19 @@ def _mobile_settings(
             if not isinstance(raw, str):
                 raise ConfigError(f"mobile.{key}: expected path string")
             values[key] = _path(raw, base, env, f"mobile.{key}")
+    if "transport" in value:
+        if value["transport"] == "files":
+            raise ConfigError(f"mobile.transport: {_FILES_REMOVED}")
+        if value["transport"] != "http":
+            raise ConfigError("mobile.transport: expected http")
     features = value.get("features", {})
     if not isinstance(features, dict) or features.keys() - set(TRANSPORT_FEATURES):
         raise ConfigError("mobile.features: unknown feature")
-    if any(choice not in ("files", "http") for choice in features.values()):
-        raise ConfigError("mobile.features: expected files or http")
-    values["features"] = tuple(sorted(features.items()))
+    for feature, choice in sorted(features.items()):
+        if choice == "files":
+            raise ConfigError(f"mobile.features.{feature}: {_FILES_REMOVED}")
+        if choice != "http":
+            raise ConfigError(f"mobile.features.{feature}: expected http")
     return MobileSettings(**values)  # type: ignore[arg-type]
 
 
@@ -426,14 +395,6 @@ class ComponentConfig:
 
     llm: LlmConfig
     retry: SpinnerSettings = SpinnerSettings()
-
-
-@dataclass(frozen=True)
-class CourierPaths:
-    outbox: Path
-    receipts: Path
-    proposals: Path
-    decisions: Path
 
 
 @dataclass(frozen=True)
@@ -557,12 +518,10 @@ def _database_settings(value: object, env: Mapping[str, str]) -> DatabaseSetting
 @dataclass(frozen=True)
 class ServerConfig:
     config_file: Path
-    sync_root: Path
     archive_root: Path
     vault_root: Path
     state_root: Path
     log_root: Path
-    courier: CourierPaths
     llm: LlmConfig
     time: TimeConfig = TimeConfig()
     spinner_settings: SpinnerSettings = SpinnerSettings()
@@ -733,7 +692,7 @@ def _overlaps(left: Path, right: Path) -> bool:
 def _check_boundaries(roots: dict[str, Path]) -> None:
     # Public roots cannot contain each other, nor contain/be contained by private
     # storage. Private roots may share a parent or nest (e.g. logs inside state).
-    for public in ("sync_root", "vault_root"):
+    for public in ("vault_root",):
         for other in roots:
             if other != public and _overlaps(roots[public], roots[other]):
                 raise ConfigError(f"{public} and {other}: paths overlap")
@@ -767,8 +726,8 @@ def load_config(
     Selection: argument > WEAVER_CONFIG > XDG_CONFIG_HOME/weaver/config.toml >
     ~/.config/weaver/config.toml. No file merging; the only per-field env
     override is WEAVER_DATABASE_URL for ``[database] url``.
-    Private roots must exist unless init_directories is true. Courier shared
-    folders are optional when every transport uses HTTP.
+    Private roots must exist unless init_directories is true. ``sync_root``
+    (the removed files transport's folder) is ignored with a warning.
     Initialization creates directories only and never overwrites existing data.
     """
     env = os.environ if environ is None else environ
@@ -782,6 +741,7 @@ def load_config(
         raise ConfigError("config_file: cannot read configuration") from None
     if raw.keys() - {
         *_ROOTS,
+        *_IGNORED_ROOTS,
         "llm",
         "time",
         "spinner",
@@ -802,6 +762,11 @@ def load_config(
         if not isinstance(value, str):
             raise ConfigError(f"{field}: expected path string")
         roots[field] = _path(value, config_file.parent, env, field)
+    for field in _IGNORED_ROOTS:
+        if field in raw:
+            logging.getLogger(__name__).warning(
+                "%s is ignored: the files transport was removed", field
+            )
     time_raw = raw.get("time", {})
     if not isinstance(time_raw, dict) or time_raw.keys() - {"timezone"}:
         raise ConfigError("time: expected a table containing only timezone")
@@ -890,12 +855,11 @@ def load_config(
         if any(
             _overlaps(resolved.parent, root)
             for root in (
-                roots["sync_root"],
                 roots["vault_root"],
                 *([wiki.vault_root] if wiki.vault_root is not None else []),
             )
         ):
-            raise ConfigError(f"{field}: parent must be outside sync/vault")
+            raise ConfigError(f"{field}: parent must be outside vault")
         webex_values[name] = resolved
     if "exclude_space_ids" in webex_values:
         ids = webex_values["exclude_space_ids"]
@@ -936,40 +900,21 @@ def load_config(
     boundaries = dict(roots)
     _check_boundaries(boundaries)
     if wiki.vault_root is not None:
-        for field in ("sync_root", "archive_root", "state_root", "log_root"):
+        for field in ("archive_root", "state_root", "log_root"):
             if _overlaps(wiki.vault_root, roots[field]):
                 raise ConfigError(f"wiki.vault_root and {field}: paths overlap")
         _check_directory(wiki.vault_root, "wiki.vault_root", init_directories)
         if init_directories:
             wiki.vault_root.mkdir(parents=True, exist_ok=True)
-    if llm.api_key_file is not None and any(
-        _overlaps(llm.api_key_file, roots[public])
-        for public in ("sync_root", "vault_root")
+    if llm.api_key_file is not None and _overlaps(
+        llm.api_key_file, roots["vault_root"]
     ):
-        raise ConfigError("llm.api_key_file: must not be inside sync_root/vault_root")
-    channels: dict[str, Path] = {}
-    for name in _CHANNELS:
-        expected = roots["sync_root"] / name
-        resolved = _path(str(expected), config_file.parent, env, "courier")
-        if resolved != expected:
-            raise ConfigError("courier: child directory must not redirect elsewhere")
-        channels[name] = resolved
-    directories = {**roots, **channels}
-    # HTTP does not initialize or require the rollback-only shared folders.
-    shared_optional = not mobile.uses_files()
-    optional = {"sync_root", *channels} if shared_optional else set()
+        raise ConfigError("llm.api_key_file: must not be inside vault_root")
     # Check every path and nearest existing ancestor before the first mkdir.
-    for field, directory in directories.items():
-        _check_directory(
-            directory,
-            field,
-            init_directories or field in optional,
-            require_writable=field not in optional,
-        )
+    for field, directory in roots.items():
+        _check_directory(directory, field, init_directories)
     if init_directories:
-        for field, directory in directories.items():
-            if field in optional:
-                continue
+        for field, directory in roots.items():
             try:
                 directory.mkdir(parents=True, exist_ok=True)
             except OSError:
@@ -980,12 +925,10 @@ def load_config(
             _check_boundaries(boundaries)
     return ServerConfig(
         config_file=config_file,
-        sync_root=roots["sync_root"],
         archive_root=roots["archive_root"],
         vault_root=roots["vault_root"],
         state_root=roots["state_root"],
         log_root=roots["log_root"],
-        courier=CourierPaths(**channels),
         llm=llm,
         time=time_config,
         spinner_settings=spinner_settings,

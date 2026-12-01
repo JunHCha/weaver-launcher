@@ -1,13 +1,29 @@
-"""Runtime integration of review, summary lookup, schedules and alerts."""
+"""Runtime integration of review, summary lookup, schedules and alerts.
+
+Captures arrive committed in the archive and verdicts and Action results
+journaled, as the phone API leaves them; the resident loop turns them into
+reviews, Fabric facts, Actions and alerts. Nothing in a leftover shared folder
+of the removed files transport is read or changed.
+"""
 
 import threading
 from pathlib import Path
 
 import pytest
 from server.tests.fake_responses import edit_response, fixture_response
+from server.tests.harness.loop import (
+    capture,
+    decide,
+    manifest,
+    open_packages,
+    operation_state,
+    report,
+    start,
+    step,
+    write_config,
+)
 
 from weaver.config import load_config
-from weaver.courier import Courier
 from weaver.llm.policy import LlmPolicy
 from weaver.runtime.assemble import Plugins, build_runtime
 
@@ -36,7 +52,6 @@ def open_policy():
 def test_batch_backlog_creates_one_review_per_source(
     database, tmp_path, count, batch_calls, bad_item, save_failure, monkeypatch
 ):
-    import hashlib
     import json
 
     class BatchLlm(FakeLlm):
@@ -66,15 +81,7 @@ def test_batch_backlog_creates_one_review_per_source(
                 items[0]["evidence_quote"] = "다른 원문의 근거 문장입니다"
             return schema.model_validate({"items": items})
 
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-        + '\n[llm]\nbackend = "claude_cli"\n'
-    )
-    config = load_config(config_file, init_directories=True)
+    config = write_config(tmp_path, '[llm]\nbackend = "claude_cli"\n')
     llm = BatchLlm()
     runtime = build_runtime(
         config, database=database, plugins=Plugins(client=llm, policy=open_policy())
@@ -93,27 +100,10 @@ def test_batch_backlog_creates_one_review_per_source(
     for i in range(count):
         cap = "cap_" + str(i).zfill(26)
         data = f"합성 원문의 구별 가능한 내용 번호 {i:03d}입니다".encode()
-        manifest = {
-            "schema_version": 1,
-            "capture_id": cap,
-            "kind": "text",
-            "channel": "share_text",
-            "captured_at": "2026-01-01T00:00:00Z",
-            "occurred_at": None,
-            "payload": cap + ".txt",
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "size": len(data),
-            "hints": {"counterpart": "홍길동"},
-        }
-        (config.courier.outbox / manifest["payload"]).write_bytes(data)
-        (config.courier.outbox / (cap + ".json")).write_text(json.dumps(manifest))
+        received = manifest(cap, data, hints={"counterpart": "홍길동"})
+        capture(config, database, received, data)
     runtime._tick(threading.Event())
-    from weaver.schema import ReviewPackage
-
-    packages = [
-        ReviewPackage.model_validate_json(path.read_bytes())
-        for path in config.courier.proposals.glob("*.json")
-    ]
+    packages = open_packages(config, database)
     assert llm.tasks == ["loom.summary_batch"] * batch_calls + (
         ["loom.summary"] if bad_item or save_failure else []
     )
@@ -143,88 +133,93 @@ class FakeLlm:
         raise AssertionError(task)
 
 
-def test_runtime_uses_courier_review_transport(database, tmp_path):
+def test_runtime_processes_a_capture_without_any_shared_folder(database, tmp_path):
+    from weaver.runtime.progress import PipelineJournal
+
+    config = write_config(tmp_path)
+    plugins = Plugins(client=FakeLlm(), policy=open_policy())
+    runtime = start(config, database, plugins)
+    assert [task.name for task in runtime.maintenance] == ["actions", "mobile"]
+    data = b"synthetic text"
+    source = capture(
+        config, database, manifest("cap_01ARZ3NDEKTSV4RRFFQ69G5FAV", data), data
+    )
+    step(runtime)
+    assert len(open_packages(config, database)) == 1
+    item = PipelineJournal(database).get(source.source_id)
+    assert item.location == "user" and item.status == "review"
+    # A restart recovers the same journal without a second review.
+    step(start(config, database, plugins))
+    assert len(open_packages(config, database)) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "archive",
+        "log",
+        "server.toml",
+        "state",
+        "vault",
+    ]
+
+
+def test_leftover_files_of_the_removed_files_transport_are_left_alone(
+    database, tmp_path
+):
+    """An old config still names sync_root; its folders are neither read nor changed."""
     config_file = tmp_path / "server.toml"
     config_file.write_text(
         "\n".join(
             f'{key}_root = "{key}"'
             for key in ("sync", "archive", "vault", "state", "log")
         )
+        + '\n[mobile]\nbind = "127.0.0.1"\n'
     )
     config = load_config(config_file, init_directories=True)
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
-    )
-    assert isinstance(runtime.scanner, Courier)
-    assert runtime._tick(threading.Event()) == runtime.interval
+    data = b"synthetic text"
+    left = manifest("cap_01ARZ3NDEKTSV4RRFFQ69G5FAV", data)
+    sync = tmp_path / "sync"
+    files = {
+        sync / "outbox" / left.payload: data,
+        sync / "outbox" / f"{left.capture_id}.json": left.model_dump_json().encode(),
+        sync / "receipts" / "cap_old.json": b"{}",
+        sync / "proposals" / "pkg_old.r1.json": b"{}",
+        sync / "proposals" / "pipeline" / "src_old.json": b"{}",
+        sync / "decisions" / "pkg_old.r1.json": b"{}",
+        sync / "actions" / ("act_" + "0" * 32 + ".json"): b"{}",
+        sync / "action-results" / ("act_" + "0" * 32 + ".json"): b"{}",
+    }
+    for path, body in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+    runtime = start(config, database, Plugins(client=FakeLlm(), policy=open_policy()))
+    step(runtime)
+    step(runtime)
+    assert {p: p.read_bytes() for p in sync.rglob("*") if p.is_file()} == files
+    assert runtime.feed.sources() == []
+    assert open_packages(config, database) == []
 
 
 def test_capture_approval_and_restart(database, tmp_path):
-    import hashlib
-    import json
-
     from weaver.fabric import FabricStore, ThreadQuery
-    from weaver.schema import ReviewPackage
 
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-    )
-    config = load_config(config_file, init_directories=True)
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
-    )
-    cap = "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    config = write_config(tmp_path)
+    plugins = Plugins(client=FakeLlm(), policy=open_policy())
+    runtime = start(config, database, plugins)
     data = b"test text"
-    manifest = {
-        "schema_version": 1,
-        "capture_id": cap,
-        "kind": "text",
-        "channel": "share_text",
-        "captured_at": "2026-01-01T00:00:00Z",
-        "occurred_at": None,
-        "payload": cap + ".txt",
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "size": len(data),
-        "hints": {"counterpart": "홍길동"},
-    }
-    (config.courier.outbox / manifest["payload"]).write_bytes(data)
-    (config.courier.outbox / (cap + ".json")).write_text(json.dumps(manifest))
-    runtime._tick(threading.Event())
-    paths = list(config.courier.proposals.glob("*.json"))
-    assert len(paths) == 1
-    package = ReviewPackage.model_validate_json(paths[0].read_bytes())
-    verdict = {
-        "schema_version": 2,
-        "package_id": package.package_id,
-        "revision": 1,
-        "action": "approve",
-        "answers": [],
-        "edited_body": None,
-        "feedback": None,
-    }
-    (config.courier.decisions / paths[0].name).write_text(json.dumps(verdict))
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
+    received = manifest(
+        "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV", data, hints={"counterpart": "홍길동"}
     )
-    runtime._tick(threading.Event())
-    assert not list(config.courier.decisions.glob("*.json"))
+    capture(config, database, received, data)
+    step(runtime)
+    (package,) = open_packages(config, database)
+    operation = decide(database, package)
+    runtime = start(config, database, plugins)
+    step(runtime)
+    assert operation_state(database, operation) == "applied"
+    assert open_packages(config, database) == []
     assert len(list((config.archive_root / "summaries").glob("*/*.json"))) == 1
     assert FabricStore(database).entries(ThreadQuery()) == []
 
 
 def test_review_budget_gate_stops_repeat_calls(database, tmp_path):
-    import json
-
     from weaver.llm.errors import BudgetExceeded
 
     class BudgetClient(FakeLlm):
@@ -238,129 +233,41 @@ def test_review_budget_gate_stops_repeat_calls(database, tmp_path):
                     raise BudgetExceeded()
             return super().generate_json(task, system, user, schema)
 
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-    )
-    config = load_config(config_file, init_directories=True)
+    config = write_config(tmp_path)
     client = BudgetClient()
-    runtime = build_runtime(
-        config, database=database, plugins=Plugins(client=client, policy=open_policy())
-    )
-    now = [1000.0]
-    runtime.clock = lambda: now[0]
-    runtime.scanner.ingest._clock = lambda: now[0]
+    runtime = start(config, database, Plugins(client=client, policy=open_policy()))
     package, _ = runtime.processor.drafts.create(
         "src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "원문"
     )
-    decision = config.courier.decisions / f"{package.package_id}.r1.json"
-    decision.write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "package_id": package.package_id,
-                "revision": 1,
-                "action": "approve",
-                "answers": [],
-                "edited_body": None,
-                "feedback": None,
-            }
-        )
-    )
-    runtime._tick(threading.Event())
-    assert not runtime.gate.available and client.calls == 1 and decision.exists()
-    for _ in range(10):
-        runtime._tick(threading.Event())
-    assert client.calls == 1 and decision.exists()
+    operation = decide(database, package)
+    step(runtime, 10)
+    assert not runtime.gate.available and client.calls == 1
+    for _ in range(10):  # within the gate's one-minute recheck
+        step(runtime, 5.5)
+    assert client.calls == 1 and operation_state(database, operation) != "applied"
     client.exhausted = False
-    now[0] += 61
-    runtime._tick(threading.Event())
-    assert client.calls == 2 and not decision.exists()
+    step(runtime, 61)
+    assert client.calls == 2 and operation_state(database, operation) == "applied"
 
 
-def test_replacement_and_interrupted_review_replay(database, tmp_path, monkeypatch):
-    import hashlib
-    import json
+def test_a_replacement_review_replaces_the_earlier_summary(database, tmp_path):
+    from weaver.schema import EventSummary
 
-    import weaver.loom.projection as review_module
-    from weaver.schema import EventSummary, ReviewPackage
-
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-    )
-    config = load_config(config_file, init_directories=True)
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
-    )
-    cap = "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    config = write_config(tmp_path)
+    plugins = Plugins(client=FakeLlm(), policy=open_policy())
+    runtime = start(config, database, plugins)
     data = b"test text"
-    manifest = {
-        "schema_version": 1,
-        "capture_id": cap,
-        "kind": "text",
-        "channel": "share_text",
-        "captured_at": "2026-01-01T00:00:00Z",
-        "occurred_at": None,
-        "payload": cap + ".txt",
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "size": len(data),
-        "hints": {"counterpart": None},
-    }
-    (config.courier.outbox / manifest["payload"]).write_bytes(data)
-    (config.courier.outbox / (cap + ".json")).write_text(json.dumps(manifest))
-    runtime._tick(threading.Event())
-    path = next(config.courier.proposals.glob("*.json"))
-    first = ReviewPackage.model_validate_json(path.read_bytes())
-
-    def decide(package):
-        verdict = {
-            "schema_version": 2,
-            "package_id": package.package_id,
-            "revision": package.revision,
-            "action": "approve",
-            "answers": [],
-            "edited_body": None,
-            "feedback": None,
-        }
-        (
-            config.courier.decisions / f"{package.package_id}.r{package.revision}.json"
-        ).write_text(json.dumps(verdict))
-
-    decide(first)
-    runtime._tick(threading.Event())
+    capture(config, database, manifest("cap_01ARZ3NDEKTSV4RRFFQ69G5FAV", data), data)
+    step(runtime)
+    (first,) = open_packages(config, database)
+    decide(database, first)
+    step(runtime)
     summaries = list((config.archive_root / "summaries").glob("*/*.json"))
     original = EventSummary.model_validate_json(summaries[0].read_bytes())
     second, _ = runtime.processor.drafts.create(first.source_id, "수정된 원문")
-    decide(second)
-    write = review_module.write_json_atomic
-
-    def fail_publication(path, value):
-        if path.parent == config.courier.proposals:
-            raise OSError("interrupted")
-        return write(path, value)
-
-    monkeypatch.setattr(review_module, "write_json_atomic", fail_publication)
-    runtime._tick(threading.Event())
-    # A committed decision is cleaned even when its file projection fails.
-    assert not list(config.courier.decisions.glob("*.json"))
-    second_path = config.courier.proposals / f"{second.package_id}.r1.json"
-    assert not second_path.exists()  # Courier cleaned the committed review
-    monkeypatch.setattr(review_module, "write_json_atomic", write)
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
-    )
-    runtime._tick(threading.Event())
+    decide(database, second)
+    runtime = start(config, database, plugins)
+    step(runtime)
     summaries = [
         EventSummary.model_validate_json(p.read_bytes())
         for p in (config.archive_root / "summaries").glob("*/*.json")
@@ -370,23 +277,16 @@ def test_replacement_and_interrupted_review_replay(database, tmp_path, monkeypat
         item for item in summaries if item.summary_id != original.summary_id
     )
     assert replacement.replaces == original.summary_id
-    assert ReviewPackage.model_validate_json(second_path.read_bytes()).stage == "반영"
-    assert not list(config.courier.decisions.glob("*.json"))
-    runtime._tick(threading.Event())
+    assert open_packages(config, database) == []
+    step(runtime)
     assert len(list((config.archive_root / "summaries").glob("*/*.json"))) == 2
-    assert not second_path.exists()  # successful retry marker was consumed
 
 
 def test_wiki_configuration_and_runtime_wiring(database, tmp_path):
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-        + '\n[wiki]\nenabled = true\nfolder = "Notes/Wiki"\ntimezone = "UTC"\nsettle_seconds = 0\ninterval_seconds = 1\n'
+    config = write_config(
+        tmp_path,
+        '\n[wiki]\nenabled = true\nfolder = "Notes/Wiki"\ntimezone = "UTC"\nsettle_seconds = 0\ninterval_seconds = 1\n',
     )
-    config = load_config(config_file, init_directories=True)
     runtime = build_runtime(
         config,
         database=database,
@@ -400,14 +300,12 @@ def test_wiki_configuration_and_runtime_wiring(database, tmp_path):
 
 
 def test_capture_to_wiki_and_human_feedback(database, tmp_path, monkeypatch):
-    import hashlib
     import json
     import os
     import time
     from datetime import UTC, datetime
 
     from weaver.fabric import FabricStore, ThreadQuery
-    from weaver.schema import ReviewPackage
 
     now = [time.time()]
 
@@ -417,15 +315,6 @@ def test_capture_to_wiki_and_human_feedback(database, tmp_path, monkeypatch):
             return datetime.fromtimestamp(now[0], tz or UTC)
 
     monkeypatch.setattr("weaver.wiki.compiler.datetime", ClockDatetime)
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-    )
-    with config_file.open("a") as stream:
-        stream.write("\n[wiki]\nenabled = true\ninterval_seconds = 1\n")
 
     class WikiFake(FakeLlm):
         def __init__(self):
@@ -503,46 +392,22 @@ def test_capture_to_wiki_and_human_feedback(database, tmp_path, monkeypatch):
             self.compile_inputs.append(payload)
             return payload["page"] or "위키 본문"
 
-    config = load_config(config_file, init_directories=True)
+    config = write_config(tmp_path, "\n[wiki]\nenabled = true\ninterval_seconds = 1\n")
     client = WikiFake()
-    runtime = build_runtime(
-        config, database=database, plugins=Plugins(client=client, policy=open_policy())
-    )
-    cap = "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    plugins = Plugins(client=client, policy=open_policy())
+    runtime = start(config, database, plugins)
     data = b"test text"
-    manifest = {
-        "schema_version": 1,
-        "capture_id": cap,
-        "kind": "text",
-        "channel": "share_text",
-        "captured_at": "2026-01-01T00:00:00Z",
-        "occurred_at": None,
-        "payload": cap + ".txt",
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "size": len(data),
-        "hints": {"counterpart": "홍길동"},
-    }
-    (config.courier.outbox / manifest["payload"]).write_bytes(data)
-    (config.courier.outbox / (cap + ".json")).write_text(json.dumps(manifest))
-    runtime._tick(threading.Event())
-    paths = list(config.courier.proposals.glob("*.json"))
-    assert len(paths) == 1
-    package = ReviewPackage.model_validate_json(paths[0].read_bytes())
-    verdict = {
-        "schema_version": 2,
-        "package_id": package.package_id,
-        "revision": 1,
-        "action": "approve",
-        "answers": [],
-        "edited_body": None,
-        "feedback": None,
-    }
-    (config.courier.decisions / paths[0].name).write_text(json.dumps(verdict))
-    runtime = build_runtime(
-        config, database=database, plugins=Plugins(client=client, policy=open_policy())
+    received = manifest(
+        "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV", data, hints={"counterpart": "홍길동"}
     )
-    runtime._tick(threading.Event())
-    assert not list(config.courier.decisions.glob("*.json"))
+    capture(config, database, received, data)
+    step(runtime)
+    (package,) = open_packages(config, database)
+    operation = decide(database, package)
+    runtime = start(config, database, plugins)
+    step(runtime)  # the verdict is applied after this pass's Wiki task...
+    assert operation_state(database, operation) == "applied"
+    step(runtime)  # ...which copies its summary on the next pass
     assert len(list((config.archive_root / "summaries").glob("*/*.json"))) == 1
     fabric = FabricStore(database)
     assert len(fabric.entries(ThreadQuery())) == 1
@@ -581,7 +446,7 @@ def test_wiki_config_rejects_invalid_values(tmp_path):
 
     config_file = tmp_path / "server.toml"
     roots = "\n".join(
-        f'{key}_root = "{key}"' for key in ("sync", "archive", "vault", "state", "log")
+        f'{key}_root = "{key}"' for key in ("archive", "vault", "state", "log")
     )
     config_file.write_text(roots)
     assert not load_config(config_file, init_directories=True).wiki.enabled
@@ -604,8 +469,9 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(
     import json
     from datetime import UTC, datetime
 
+    from weaver.action import ActionDispatch, ActionOutbox
     from weaver.fabric import FabricStore, ThreadQuery
-    from weaver.schema import Action, ActionResult, ThreadDraft
+    from weaver.schema import ActionResult, ThreadDraft
 
     class ScheduleLlm(FakeLlm):
         def generate_json(self, task, system, user, schema):
@@ -650,50 +516,22 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(
                 )
             return super().generate_json(task, system, user, schema)
 
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-        + '\n[time]\ntimezone = "America/New_York"\n'
-    )
-    config = load_config(config_file, init_directories=True)
-
-    def tick(runtime):
-        runtime._last_run.clear()  # maintenance jobs are interval-gated
-        runtime._tick(threading.Event())
-
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=ScheduleLlm(), policy=open_policy()),
-    )
+    config = write_config(tmp_path, '\n[time]\ntimezone = "America/New_York"\n')
+    plugins = Plugins(client=ScheduleLlm(), policy=open_policy())
+    runtime = start(config, database, plugins)
+    dispatch = ActionDispatch(ActionOutbox(database), FabricStore(database))
     package, _ = runtime.processor.drafts.create(
         "src_01ARZ3NDEKTSV4RRFFQ69G5FAV",
         "원문",
         source_occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
-    (config.courier.decisions / f"{package.package_id}.r1.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "package_id": package.package_id,
-                "revision": 1,
-                "action": "approve",
-                "answers": [],
-                "edited_body": None,
-                "feedback": None,
-            }
-        )
-    )
-    tick(runtime)
+    decide(database, package)
+    step(runtime)  # the verdict is applied at the end of the pass
+    step(runtime)
     fabric = FabricStore(database)
     request, schedule = fabric.entries(ThreadQuery())
-    actions = config.sync_root / "actions"
-    # Blocked by an open request: nothing is published, and no legacy file either.
-    assert not actions.exists() or list(actions.iterdir()) == []
-    assert not (config.courier.proposals / "schedules").exists()
+    # Blocked by an open request: nothing is offered to the phone.
+    assert dispatch.dispatchable() == []
     now = datetime.now(UTC)
     fabric.append(
         [
@@ -715,9 +553,8 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(
             )
         ]
     )
-    tick(runtime)
-    (path,) = actions.iterdir()
-    action = Action.model_validate_json(path.read_text())
+    step(runtime)
+    (action,) = dispatch.dispatchable()
     assert (action.kind, action.thread_id, action.seq) == (
         "calendar.register",
         schedule.thread_id,
@@ -735,20 +572,15 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(
         finished_at=now,
         error=None,
     )
-    results = config.sync_root / "action-results"
-    results.mkdir()
-    (results / f"{action.action_id}.json").write_text(result.model_dump_json())
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=ScheduleLlm(), policy=open_policy()),
-    )
-    tick(runtime)
+    operation = report(database, result)
+    runtime = start(config, database, plugins)
+    step(runtime)
+    assert operation_state(database, operation) == "applied"
     (recorded,) = fabric.entries(ThreadQuery(kind="실행"))
     assert recorded.executes == schedule.thread_id and recorded.actor == "system"
-    assert list(actions.iterdir()) == [] and list(results.iterdir()) == []
-    (results / f"{action.action_id}.json").write_text(result.model_dump_json())
-    tick(runtime)
+    assert dispatch.dispatchable() == []
+    assert report(database, result) == operation  # resent after a lost response
+    step(runtime)
     assert len(fabric.entries(ThreadQuery(kind="실행"))) == 1
     withdrawal_time = datetime.now(UTC)
     fabric.append(
@@ -771,9 +603,8 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(
             )
         ]
     )
-    tick(runtime)
-    (path,) = actions.iterdir()
-    remove = Action.model_validate_json(path.read_text())
+    step(runtime)
+    (remove,) = dispatch.dispatchable()
     assert remove.kind == "calendar.remove"
     assert remove.external_id == "content://calendar/events/7"
 
@@ -822,18 +653,9 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(
                 },
             )
 
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-    )
-    config = load_config(config_file, init_directories=True)
+    config = write_config(tmp_path)
     llm = MovingLlm()
-    runtime = build_runtime(
-        config, database=database, plugins=Plugins(client=llm, policy=open_policy())
-    )
+    runtime = start(config, database, Plugins(client=llm, policy=open_policy()))
     zone = ZoneInfo("Asia/Seoul")
     detector = ScheduleAlertDetector(
         AlertHistory(database),
@@ -849,30 +671,19 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(
             "원문",
             source_occurred_at=datetime(2026, 1, 1, tzinfo=ZoneInfo("UTC")),
         )
-        (config.courier.decisions / f"{package.package_id}.r1.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": 2,
-                    "package_id": package.package_id,
-                    "revision": 1,
-                    "action": "approve",
-                    "answers": [],
-                    "edited_body": None,
-                    "feedback": None,
-                }
-            )
-        )
-        runtime._tick(threading.Event())
+        decide(database, package)
+        step(runtime)  # the verdict is applied at the end of the pass...
+        step(runtime)  # ...and the next pass detects the moved schedule
         return package
 
     def alerts():
-        return sorted(config.courier.proposals.glob("alert_*.json"))
+        return AlertHistory(database).bodies(device_id="phone")
 
     approve("src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "2026-01-02T09:00:00")
     assert alerts() == []
     package = approve("src_01ARZ3NDEKTSV4RRFFQ69G5FAW", "2026-01-02T11:00:00")
-    [path] = alerts()
-    payload = json.loads(path.read_text())
+    [alert] = alerts()
+    payload = json.loads(alert.model_dump_json())
     schema = json.loads(
         (
             Path(__file__).resolve().parents[2] / "schema" / "Alert.schema.json"
@@ -880,92 +691,11 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(
     )
     Draft202012Validator(schema, format_checker=FormatChecker()).validate(payload)
     assert Alert.model_validate(payload).package_id == package.package_id
-    assert path.name == f"alert_{payload['alert_id']}.json"
     assert "주간 회의" not in payload["message"] and "홍길동" not in payload["message"]
-    # The phone dismissed it: later ticks do not recreate the file.
-    path.unlink()
-    runtime._tick(threading.Event())
-    assert alerts() == []
-
-
-@pytest.mark.parametrize(
-    "mobile, files",
-    [
-        ('transport = "http"\n[mobile.features]\nalert = "http"', False),
-        (
-            'transport = "files"\n[mobile.features]\ncapture = "http"\nreview = "http"\naction = "http"\nalert = "http"',
-            False,
-        ),
-        *[
-            (f'transport = "http"\n[mobile.features]\n{feature} = "files"', True)
-            for feature in ("capture", "review", "action")
-        ],
-    ],
-)
-def test_http_runtime_processes_capture_without_shared_folders(
-    database, tmp_path, mobile, files
-):
-    import hashlib
-
-    from weaver.archive import ArchiveStore
-    from weaver.loom.summary_state import SummaryState
-    from weaver.runtime.progress import PipelineJournal
-    from weaver.schema import Manifest
-
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-        + "\n[mobile]\n"
-        + mobile
-        + "\n"
-    )
-    config = load_config(config_file, init_directories=True)
-    assert config.sync_root.exists() == files
-    data = b"synthetic text"
-    payload = tmp_path / "payload.txt"
-    payload.write_bytes(data)
-    manifest = Manifest.model_validate(
-        {
-            "schema_version": 1,
-            "capture_id": "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "kind": "text",
-            "channel": "share_text",
-            "captured_at": "2026-01-01T00:00:00Z",
-            "occurred_at": None,
-            "payload": "cap_01ARZ3NDEKTSV4RRFFQ69G5FAV.txt",
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "size": len(data),
-            "hints": {"counterpart": None},
-        }
-    )
-    source = ArchiveStore.from_config(database, config).commit(manifest, payload)
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
-    )
-    runtime._tick(threading.Event())
-    state = SummaryState(database, config.state_root, spinner=None)
-    assert len(state.package_rows()) == 1
-    item = PipelineJournal(database, config.courier.proposals, publish_files=False).get(
-        source.source_id
-    )
-    assert item.location == "user" and item.status == "review"
-    assert (
-        config.courier.proposals / "pipeline" / f"{source.source_id}.json"
-    ).exists() == files
-    assert config.sync_root.exists() == files
-    # A restart recovers the same journal, without publishing duplicate files.
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
-    )
-    runtime._tick(threading.Event())
-    assert config.sync_root.exists() == files
+    assert AlertHistory(database).bodies(pending=True) == []  # delivered
+    # Later passes do not issue it again.
+    step(runtime)
+    assert alerts() == [alert]
 
 
 def test_wiki_refuses_unignored_git_vault(database, tmp_path):
@@ -976,15 +706,10 @@ def test_wiki_refuses_unignored_git_vault(database, tmp_path):
     from weaver.app import cli
     from weaver.wiki.home import VaultNotIgnored
 
-    config_file = tmp_path / "server.toml"
-    config_file.write_text(
-        "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
-        )
-        + '\n[wiki]\nenabled = true\nfolder = "Weaver"\ntimezone = "UTC"\n'
+    config = write_config(
+        tmp_path, '\n[wiki]\nenabled = true\nfolder = "Weaver"\ntimezone = "UTC"\n'
     )
-    config = load_config(config_file, init_directories=True)
+    config_file = config.config_file
     subprocess.run(["git", "init", "-q", str(config.vault_root)], check=True)
     with pytest.raises(VaultNotIgnored):
         build_runtime(

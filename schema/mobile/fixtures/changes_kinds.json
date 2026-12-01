@@ -177,39 +177,7 @@
           "has_more": false
         }
       },
-      "note": "Expiry of a retained body tombstones the alert hint. Leaving a route back to files never writes a tombstone: the kind just disappears from the feed."
-    },
-    {
-      "name": "review_on_files",
-      "request": {
-        "method": "GET",
-        "path": "/mobile/v1/changes",
-        "query": {
-          "kinds": "review,fabric"
-        },
-        "headers": {
-          "authorization": "Bearer <token>"
-        }
-      },
-      "response": {
-        "status": 200,
-        "body": {
-          "feed_epoch": "ep_00000000000000000000000000000002",
-          "items": [
-            {
-              "seq": 1,
-              "kind": "fabric",
-              "id": "threads",
-              "revision": 0,
-              "op": "upsert",
-              "body": null
-            }
-          ],
-          "next_cursor": "ep_00000000000000000000000000000002.1.6cbecb6e",
-          "has_more": false
-        }
-      },
-      "note": "While review runs over files the review kind leaves the feed (and capabilities.feed_kinds) without a tombstone; read proposals/ instead. When it returns to http every current review entry is announced again under new seq values."
+      "note": "Expiry of a retained body tombstones the alert hint."
     }
   ]
 }

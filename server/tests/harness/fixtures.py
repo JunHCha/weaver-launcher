@@ -56,9 +56,9 @@ def world_factory(tmp_path, monkeypatch, databases):
     monkeypatch.setattr(subprocess, "Popen", local_git_only)
     worlds = []
 
-    def create(*, transport="files"):
+    def create():
         root = tmp_path / f"world-{len(worlds)}"
-        world = World(root, databases(root), transport=transport)
+        world = World(root, databases(root))
         worlds.append(world)
         return world
 

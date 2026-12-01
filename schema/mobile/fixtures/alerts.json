@@ -24,13 +24,15 @@
             "verdict": 2,
             "action": 2,
             "action_result": 2,
-            "alert": 2
+            "alert": 2,
+            "pipeline": 2
           },
           "transports": {
-            "capture": "files",
-            "review": "files",
-            "action": "files",
-            "alert": "http"
+            "capture": "http",
+            "review": "http",
+            "action": "http",
+            "alert": "http",
+            "pipeline": "http"
           },
           "limits": {
             "max_payload_bytes": 67108864,
@@ -49,11 +51,14 @@
             "results": true,
             "feedback": true,
             "alerts": true,
-            "pipeline": false
+            "pipeline": true
           },
           "feed_kinds": [
+            "action",
             "alert",
             "fabric",
+            "pipeline",
+            "review",
             "wiki"
           ],
           "feed_epoch": "ep_00000000000000000000000000000001",
