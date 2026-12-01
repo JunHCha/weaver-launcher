@@ -51,7 +51,8 @@
             "results": true,
             "feedback": true,
             "alerts": true,
-            "pipeline": true
+            "pipeline": true,
+            "events": true
           },
           "feed_kinds": [
             "action",

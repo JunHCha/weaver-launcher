@@ -2,7 +2,7 @@
 
 One Unit of Work (store locks ``action_outbox``, ``fabric``, ``mobile``)
 journals the result, appends its ``실행`` Thread, finishes the outbox entry and
-marks the operation ``applied``; the 202 answer then already says ``applied``.
+marks the operation ``applied``; the answer is then 200 with ``applied``.
 The same result sent again returns the same operation and changes nothing; a
 different result for the same Action is a conflict. A result the outbox refuses
 (the Action already finished differently) is recorded as a failed operation. If

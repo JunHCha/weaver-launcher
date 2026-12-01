@@ -104,7 +104,12 @@ class Harness:
     """One phone API server; ``databases(tmp_path)`` gives its PostgreSQL state."""
 
     def __init__(
-        self, databases: Any, tmp_path: Path, mobile: str = "", clock: Any = None
+        self,
+        databases: Any,
+        tmp_path: Path,
+        mobile: str = "",
+        clock: Any = None,
+        phone_streams: Any = None,
     ) -> None:
         self.config = write_config(tmp_path, mobile)
         self.database = databases(tmp_path)
@@ -146,6 +151,7 @@ class Harness:
             archive=self.archive,
             summary=self.summary,
             clock=clock,
+            phone_streams=phone_streams,
         )
         self.app = self.api.tailnet(self.whois)
         self.client = TestClient(

@@ -47,7 +47,7 @@ class ReviewService:
 
     ``submit`` records a Verdict in one Unit of Work (``weaver.work.reviews``):
     an approval or edit is queued for the worker's ``review.apply`` (202,
-    ``queued``), a rejection is finished in the request (202, ``applied``).
+    ``queued``), a rejection is finished in the request (200, ``applied``).
     """
 
     def __init__(
@@ -99,7 +99,7 @@ class ReviewService:
         """Record one Verdict; return its operation and whether it is new.
 
         Same ``(package_id, revision)`` and content returns the same operation
-        (retry after a lost 202, adopted by a re-paired phone); other content
+        (retry after a lost answer, adopted by a re-paired phone); other content
         is a conflict.
         """
         if len(raw) > 1 << 20:
