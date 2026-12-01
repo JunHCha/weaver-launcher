@@ -92,7 +92,7 @@ def run(
     import typer
 
     from weaver.db.cli import open_database
-    from weaver.mobile.actions import retry_pending_results
+    from weaver.mobile.actions import finish_pending_results
     from weaver.mobile.cli import build_whois
     from weaver.mobile.tls import ensure_certificates
 
@@ -111,7 +111,12 @@ def run(
         max_size=POOL_SIZE,
         idle_in_transaction_timeout=IDLE_IN_TRANSACTION_SECONDS,
     ) as database:
-        retrying = retry_pending_results(database, stopping)
+        # One pass now; whatever stays queued is retried by the worker's
+        # LegacyTick every minute.
+        try:
+            finish_pending_results(database)
+        except Exception as error:
+            logger.warning("pending action results: %s", type(error).__name__)
         api = build_api(settings, database, static_dir=static_dir, stopping=stopping)
         listeners = plan_listeners(
             settings,
@@ -129,7 +134,5 @@ def run(
             return 1
         finally:
             stopping.set()
-            if retrying is not None:
-                retrying.join(10)
     logger.info("api stopped")
     return 0 if healthy else 1

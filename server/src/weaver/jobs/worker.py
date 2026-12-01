@@ -23,6 +23,9 @@ may raise:
   spent. ``LlmGateClosed`` is the ``gate`` hold, released when the gate
   reopens (or requeued at once if it already reopened); ``policy`` and
   ``manual`` holds stay until resumed explicitly.
+- ``RetryAt(run_after)``: a failed attempt (it is spent) that runs again at
+  ``run_after`` instead of after the queue's own backoff; once the attempts
+  are used up it fails like any other error.
 - ``PermanentJobError``: fail now without retry.
 - anything else (any ``BaseException`` from the handler, such as a stray
   ``CancelledError``): retried with backoff up to ``max_attempts``. A
@@ -75,6 +78,7 @@ import psycopg
 from weaver.db import locks
 from weaver.db.database import Database, UnitOfWork
 from weaver.jobs.queue import GATED_LANES, HoldReason, Job, JobQueue, LostJob
+from weaver.tracking.llm import call_context
 
 Commit = Callable[[UnitOfWork], None]
 Handler = Callable[[Job], Commit | None]
@@ -114,6 +118,15 @@ class Defer(Exception):
 
     def __init__(self, run_after: datetime, detail: str = "") -> None:
         super().__init__(detail or f"deferred until {run_after.isoformat()}")
+        self.run_after = run_after
+        self.detail = detail
+
+
+class RetryAt(Exception):
+    """This attempt failed; run again at ``run_after`` (spends the attempt)."""
+
+    def __init__(self, run_after: datetime, detail: str) -> None:
+        super().__init__(detail)
         self.run_after = run_after
         self.detail = detail
 
@@ -206,6 +219,11 @@ class Worker:
     @property
     def stopping(self) -> bool:
         return self._stopping.is_set()
+
+    @property
+    def stop_event(self) -> threading.Event:
+        """Set once the worker stops claiming (for handlers that cancel work)."""
+        return self._stopping
 
     @property
     def lost_ownership(self) -> bool:
@@ -345,7 +363,9 @@ class Worker:
     def _execute(self, job: Job) -> None:
         registration = self.registrations[job.kind]
         try:
-            commit = registration.handler(job)
+            # LLM calls made by the handler are recorded against this job.
+            with call_context(job_id=job.id, source_id=job.source_id):
+                commit = registration.handler(job)
             with self.database.uow() as uow:
                 if commit is not None:
                     commit(uow)
@@ -356,6 +376,8 @@ class Worker:
             self._settle(job, partial(self._defer, job, deferred))
         except HoldJob as hold:
             self._settle(job, partial(self._hold, job, hold))
+        except RetryAt as retry:
+            self._fail(job, retry, retry=True, run_after=retry.run_after)
         except PermanentJobError as error:
             self._fail(job, error, retry=False)
         except (KeyboardInterrupt, SystemExit) as error:
@@ -380,7 +402,14 @@ class Worker:
             job.id, self.worker_id, reason=hold.reason, detail=hold.detail
         )
 
-    def _fail(self, job: Job, error: BaseException, *, retry: bool) -> None:
+    def _fail(
+        self,
+        job: Job,
+        error: BaseException,
+        *,
+        retry: bool,
+        run_after: datetime | None = None,
+    ) -> None:
         logger.warning("job %d (%s) failed: %s", job.id, job.kind, type(error).__name__)
         message = f"{type(error).__name__}: {error}"
         registration = self.registrations[job.kind]
@@ -391,7 +420,7 @@ class Worker:
         self._settle(
             job,
             lambda uow: self._queue(uow).fail(
-                job.id, self.worker_id, message, retry=retry
+                job.id, self.worker_id, message, retry=retry, run_after=run_after
             ),
         )
 

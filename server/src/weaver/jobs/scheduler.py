@@ -18,18 +18,26 @@ each date: a time skipped by a daylight-saving jump runs at the instant the
 wall clock would have shown without the jump (02:30 becomes 03:30), and a time
 repeated when clocks go back runs at its first occurrence only, so every local
 date gets exactly one run.
+
+``watchers`` are conditions rather than times: each runs inside the same tick
+Unit of Work (under the same lock) and registers whatever jobs it finds due,
+returning their IDs. The LLM gate's ``llm.gate_probe`` is one (see
+``weaver.work.gate.gate_watcher``).
 """
 
 import logging
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from weaver.db import locks
-from weaver.db.database import Database
+from weaver.db.database import Database, UnitOfWork
 from weaver.jobs.queue import DEFAULT_LANE
+
+#: Registers the jobs a condition makes due; returns their IDs.
+Watcher = Callable[[UnitOfWork], list[int]]
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +132,7 @@ class Scheduler:
         schedules: Sequence[Schedule],
         *,
         poll_interval: float = 5.0,
+        watchers: Sequence[Watcher] = (),
     ) -> None:
         names = [schedule.name for schedule in schedules]
         if len(set(names)) != len(names):
@@ -131,6 +140,7 @@ class Scheduler:
         self.database = database
         self.schedules = {schedule.name: schedule for schedule in schedules}
         self.poll_interval = poll_interval
+        self.watchers = list(watchers)
         self._stopping = threading.Event()
 
     def register(self) -> None:
@@ -205,6 +215,8 @@ class Scheduler:
                         schedule.name,
                     ),
                 )
+            for watcher in self.watchers:
+                job_ids.extend(watcher(uow))
             return job_ids
 
     def stop(self) -> None:

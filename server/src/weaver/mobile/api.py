@@ -172,6 +172,7 @@ def create_phone_app(
         config.state_root / "mobile" / "staging",
         max_payload_bytes=mobile.max_payload_bytes,
         staging_days=mobile.staging_days,
+        failure_limit=config.courier_settings.max_attempts,
     )
     # One injected clock for "now" reads and acks: the stores' clock unless overridden.
     clock = clock or database.clock

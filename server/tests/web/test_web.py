@@ -221,14 +221,18 @@ def test_source_statuses(database, setup, status, expected):
 
 
 def test_rotated_logs_and_filters(setup):
+    """Spinner and Loom log from the worker process: its file is the one read."""
     config, client = setup
-    (config.log_root / "weaver.log.5").write_text(
+    (config.log_root / "weaver-api.log").write_text(
+        f"2026-11-15 13:00:00,123 INFO weaver.spinner: not the worker {SID}\n"
+    )
+    (config.log_root / "weaver-worker.log.5").write_text(
         f"2026-11-14 09:00:00,123 INFO weaver.spinner.pipeline: queued {SID}\ntraceback junk\n"
     )
-    (config.log_root / "weaver.log.1").write_text(
+    (config.log_root / "weaver-worker.log.1").write_text(
         f"2026-11-15 09:00:00,123 WARNING weaver.spinner: retry {OTHER}\n"
     )
-    (config.log_root / "weaver.log").write_text(
+    (config.log_root / "weaver-worker.log").write_text(
         f"2026-11-15 10:00:00,123 INFO weaver.loom.call: complete {SID}\n2026-11-15 11:00:00,123 INFO weaver.spinner: done {SID}\n2026-11-15 12:00:00,123 INFO weaver.spinner_fake: excluded\n"
     )
     assert len(client.get("/api/logs?component=spinner").json()) == 3
@@ -316,7 +320,7 @@ def test_cli_loopback_and_static_env(tmp_path, host, monkeypatch, database):
 def test_log_chunks_preserve_utf8_and_skip_unused_rotations(setup):
     config, client = setup
     message = "합성" * 22000
-    (config.log_root / "weaver.log").write_text(
+    (config.log_root / "weaver-worker.log").write_text(
         f"2026-11-15 10:00:00,123 INFO weaver.spinner: {message}\n"
         f"2026-11-15 11:00:00,123 INFO weaver.spinner: latest {SID}"
     )
@@ -410,7 +414,7 @@ def test_status_interprets_log_time_in_system_local_zone(setup, monkeypatch):
     import time
 
     config, client = setup
-    (config.log_root / "weaver.log").write_text(
+    (config.log_root / "weaver-worker.log").write_text(
         "2026-01-15 10:00:00,123 INFO weaver.spinner: synthetic\n"
     )
     try:

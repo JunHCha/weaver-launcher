@@ -244,21 +244,32 @@ class JobQueue:
         )
 
     def fail(
-        self, job_id: int, worker_id: str, error: str, *, retry: bool = True
+        self,
+        job_id: int,
+        worker_id: str,
+        error: str,
+        *,
+        retry: bool = True,
+        run_after: datetime | None = None,
     ) -> Job:
-        """Requeue after backoff while attempts remain; otherwise mark failed."""
+        """Requeue after backoff while attempts remain; otherwise mark failed.
+
+        ``run_after`` replaces the queue's own backoff for this retry (a
+        handler that keeps its own retry schedule, see ``RetryAt``).
+        """
         current = self._owned(job_id, worker_id)
         now = self.clock()
         message = error[:_MAX_ERROR]
         if retry and current.attempts < current.max_attempts:
-            doublings = min(current.attempts - 1, _MAX_BACKOFF_DOUBLINGS)
-            delay = min(self.backoff * (2**doublings), self.max_backoff)
+            if run_after is None:
+                doublings = min(current.attempts - 1, _MAX_BACKOFF_DOUBLINGS)
+                run_after = now + min(self.backoff * (2**doublings), self.max_backoff)
             return self._finish_owned(
                 job_id,
                 worker_id,
                 "state = 'queued', run_after = %(run_after)s, last_error = %(error)s,"
                 " defers = 0",
-                {"run_after": now + delay, "error": message},
+                {"run_after": run_after, "error": message},
             )
         return self._finish_owned(
             job_id,
@@ -423,13 +434,28 @@ class JobQueue:
         ).fetchone()
         return row is not None
 
-    def resume_held(self, reason: HoldReason, *, lane: str | None = None) -> int:
-        """Requeue every job held for ``reason`` (in ``lane``); return how many."""
+    def resume_held(
+        self,
+        reason: HoldReason,
+        *,
+        lane: str | None = None,
+        source_ids: Collection[str] | None = None,
+    ) -> int:
+        """Requeue every job held for ``reason`` (in ``lane``, for
+        ``source_ids``); return how many."""
         cursor = self.conn.execute(
             "UPDATE job SET state = 'queued', hold_reason = NULL, run_after = %s"
             " WHERE state = 'held' AND hold_reason = %s"
-            " AND (%s::text IS NULL OR lane = %s)",
-            (self.clock(), reason, lane, lane),
+            " AND (%s::text IS NULL OR lane = %s)"
+            " AND (%s::text[] IS NULL OR source_id = ANY(%s))",
+            (
+                self.clock(),
+                reason,
+                lane,
+                lane,
+                _list(source_ids),
+                _list(source_ids),
+            ),
         )
         return cursor.rowcount
 

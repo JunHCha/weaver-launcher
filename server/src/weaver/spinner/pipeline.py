@@ -1,19 +1,21 @@
 """One-shot text pipeline with private, durable checkpoints and atomic results.
 
 Cache keys combine caller versions with built-in and optional adapter versions.
-Results and attempts live in ``spinner_result`` and ``spinner_attempt``; a
-file lock under ``state_root`` serializes whole spin operations, which may
-call an LLM and so never hold a database transaction.
+Results and attempts live in ``spinner_result`` and ``spinner_attempt``. Spins
+run only in the one worker process (ADR-054): its Source jobs never spin the
+same Source twice at once (one job per Source at a time) and its LLM calls are
+serialized by the worker's LLM mutex, so no file lock is taken; offline
+commands that change Spinner rows refuse to run while a worker is up. A spin
+may call an LLM and so never holds a database transaction. Attempts a dead
+worker left ``running`` are closed by ``recover`` when the next worker starts.
 """
 
-import fcntl
 import hashlib
 import json
 import logging
 import os
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Mapping
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -42,7 +44,6 @@ _LOG = logging.getLogger(__name__)
 
 #: Columns of a ``spinner_result`` row, in the order backups record them.
 RESULT_COLUMNS = ("source_id", "version", "source", "parsed", "thread")
-LOCK_NAME = "spinner.lock"
 
 
 class SpinnerResults(Store):
@@ -53,8 +54,8 @@ class SpinnerResults(Store):
     def recover(self) -> None:
         """Mark attempts left running by a dead owner as interrupted.
 
-        Call only while holding the Spinner file lock: no live owner can be
-        interrupted.
+        Call only when no spin can be running: at worker start, before any
+        job is claimed (one worker per database).
         """
         with self._tx() as conn:
             conn.execute(
@@ -242,7 +243,6 @@ class Spinner:
         if revision_threshold < 0:
             raise ValueError("revision_threshold must not be negative")
         state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.lock_path = (state_root / LOCK_NAME).resolve()
         self.results = SpinnerResults(database)
         self._store = store
         self._timezone = timezone or ZoneInfo("Asia/Seoul")
@@ -301,15 +301,10 @@ class Spinner:
             revision_threshold=revision_threshold,
         )
 
-    @contextmanager
-    def _lock(self) -> Iterator[None]:
-        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
+    @property
+    def version(self) -> str:
+        """The cache key under which this configuration stores its results."""
+        return self._version
 
     def _start(self, source: Source, attempt: int, stage: str) -> int:
         _LOG.info(
@@ -433,11 +428,15 @@ class Spinner:
 
     def was_revised(self, source: Source) -> bool:
         """Whether this version's revision step committed for the source."""
-        with self._lock():
-            return self.results.revised(source.source_id, self._version)
+        return self.results.revised(source.source_id, self._version)
 
-    def save_revised(self, source: Source, script: Script) -> None:
-        """Replace the stored result with a Script corrected elsewhere (by Loom)."""
+    def save_revised(
+        self, source: Source, script: Script, *, results: SpinnerResults | None = None
+    ) -> None:
+        """Replace the stored result with a Script corrected elsewhere (by Loom).
+
+        ``results`` bound to a Unit of Work stores it in that unit.
+        """
         script = Script.model_validate(script.model_dump())
         if (script.source_id, script.channel, script.occurred_at) != (
             source.source_id,
@@ -445,24 +444,19 @@ class Spinner:
             source.occurred_at,
         ):
             raise SpinnerError("thread_provenance_mismatch")
-        with self._lock():
-            self.results.save(
-                source.source_id, self._version, "thread", script.model_dump_json()
-            )
+        (results or self.results).save(
+            source.source_id, self._version, "thread", script.model_dump_json()
+        )
 
     def spin(self, source: Source, *, reprocess: bool = False) -> Script:
         """Return only a committed complete Script, preserving failed checkpoints."""
-        with self._lock():
-            self.results.recover()
-            return self._run(
-                source, 0, "spin", partial(self._spin_locked, source, reprocess)
-            )
+        return self._run(source, 0, "spin", partial(self._spin, source, reprocess))
 
     def parse_for_batch(self, source: Source) -> Script:
         """Read and parse locally without invoking a long-call reviser."""
         return self._parse(source)
 
-    def _spin_locked(self, source: Source, reprocess: bool) -> Script:
+    def _spin(self, source: Source, reprocess: bool) -> Script:
         if source.channel == "call":
             if "call" not in self._parsers:
                 raise SpinnerError("call_parser_not_configured")

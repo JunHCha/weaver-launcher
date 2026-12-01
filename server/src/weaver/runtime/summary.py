@@ -1,37 +1,24 @@
-"""Runtime adapters for the durable summary review workflow."""
+"""Adapters for the durable summary review workflow.
+
+``ReviewAdapter`` and ``ObservationPublisher`` run in the worker's temporary
+``LegacyTick`` (``weaver.work.legacy``) until approvals become jobs (PR-6).
+"""
 
 import json
 import logging
-import threading
-from collections.abc import Callable, Sequence
-from functools import partial
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
 from weaver.archive import ArchiveStore
 from weaver.fabric import Fabric, ThreadQuery
-from weaver.llm.policy import LlmPolicy, PolicyBlocked, Provenance, provenance_scope
-from weaver.loom.summary import SummaryDrafts
-from weaver.loom.summary_batch import BatchResult, BatchSource, generate_batch
 from weaver.loom.summary_review import Prepared, SummaryReview
 from weaver.loom.summary_state import SummaryState
-from weaver.schema import Alert, EventSummary, Source, Thread, Verdict
-from weaver.spinner import Spinner
+from weaver.schema import Alert, EventSummary, Thread, Verdict
 from weaver.spinner.webex import WebexProvenanceStore
-from weaver.tracking.llm import call_context
-from weaver.webex.review_rule import (
-    REVIEW,
-    CorrectionCase,
-    CorrectionReviewRule,
-    CorrectionStatus,
-    ReviewDecision,
-    ReviewEveryCorrection,
-    SupersedeUnreviewedCorrections,
-)
+from weaver.webex.review_rule import CorrectionStatus
 from weaver.wiki.compiler import Summary
 
-from .gate import Interrupted, LlmGate
-from .loop import Outcome
 from .progress import PipelinePublisher
 
 logger = logging.getLogger(__name__)
@@ -149,246 +136,6 @@ class SummaryCorrectionLedger:
             for value in self.webex.siblings(space_id, day)
             if value.revision > 0
         ]
-
-
-class SummaryProcessor:
-    """Produce a single durable review package for each archived source."""
-
-    def __init__(
-        self,
-        spinner: Spinner,
-        drafts: SummaryDrafts,
-        gate: LlmGate,
-        progress: PipelinePublisher | None = None,
-        *,
-        policy: LlmPolicy | None = None,
-        webex: WebexProvenanceStore | None = None,
-        correction_rule: CorrectionReviewRule | None = None,
-    ) -> None:
-        self.policy = policy
-        self.webex = webex
-        if correction_rule is None:
-            # Option A (user decision 2026-11-22) is the default whenever the
-            # review journal is available; otherwise the document baseline.
-            correction_rule = (
-                SupersedeUnreviewedCorrections(
-                    SummaryCorrectionLedger(webex, drafts.state)
-                )
-                if webex is not None and drafts is not None
-                else ReviewEveryCorrection()
-            )
-        self.correction_rule = correction_rule
-        self.spinner, self.drafts, self.gate = spinner, drafts, gate
-        self.progress = progress
-
-    def _correction_decision(self, source: Source) -> ReviewDecision:
-        value = self.webex.get(source.source_id) if self.webex is not None else None
-        if value is None or value.revision == 0:
-            return REVIEW
-        return self.correction_rule.decide(
-            CorrectionCase(
-                source_id=source.source_id,
-                space_id=value.space_id,
-                day=value.day,
-                part=value.part,
-                revision=value.revision,
-                corrects_capture_id=value.corrects_capture_id,
-            )
-        )
-
-    def _review_suffix(self, source: Source) -> str:
-        value = self.webex.get(source.source_id) if self.webex is not None else None
-        if value is None:
-            return ""
-        suffix = ""
-        if value.part_count > 1:
-            suffix += f" ({value.part + 1}/{value.part_count})"
-        if value.revision > 0:
-            suffix += f" 정정 {value.revision}"
-        return suffix
-
-    def prepare_batch(self, source: Source) -> BatchSource | None:
-        """Check eligibility locally without consuming an LLM call."""
-        if self.policy is None:
-            return None
-        try:
-            # Webex parsing records the private Space provenance used by policy.
-            script = self.spinner.parse_for_batch(source)
-            if len(script.text) > self.drafts.revision_threshold:
-                return None
-            if (
-                source.channel == "webex"
-                and self._correction_decision(source).action != "review"
-            ):
-                return None
-            if any(
-                package.source_id == source.source_id
-                for package in self.drafts.state.first_revisions()
-            ):
-                return None
-            candidates = self.drafts.context.candidates(
-                script.text, source.hints.counterpart
-            )
-            with provenance_scope(
-                [source.source_id],
-                shared=any(entry.source != "contact" for entry in candidates),
-                requester=source.source_id,
-            ):
-                self.policy.prepare("", "")
-            return BatchSource(
-                source.source_id,
-                script.text,
-                source.hints.counterpart,
-                script if source.channel == "call" else None,
-            )
-        except (PolicyBlocked, ValueError, OSError) as error:
-            logger.warning(
-                "batch ineligible source=%s reason=%s",
-                source.source_id,
-                type(error).__name__,
-            )
-            return None
-
-    def process_batch(
-        self,
-        sources: list[Source],
-        prepared: list[BatchSource],
-        stop: threading.Event,
-        on_result: Callable[[BatchResult], None],
-        on_save_failure: Callable[[str], None],
-    ) -> BatchResult:
-        if stop.is_set():
-            raise Interrupted()
-        if self.progress is not None:
-            for source in sources:
-                self.progress.begin(source)
-                self.progress.organized(source)
-        result = generate_batch(self.drafts.llm, self.drafts.context, prepared)
-        on_result(result)
-        if stop.is_set():
-            raise Interrupted()
-        saved = {}
-        failed = set(result.failed)
-        for source, item in zip(sources, prepared, strict=True):
-            response = result.accepted.get(source.source_id)
-            if response is None:
-                continue
-            try:
-                script = self.spinner.spin(source)
-                source_text = script.text
-                if item.call is not None:
-                    source_text = self.drafts._apply_revision(
-                        script,
-                        response,
-                        partial(self.spinner.save_revised, source),
-                        source_text,
-                    )
-                package, _ = self.drafts.save_response(
-                    source.source_id,
-                    source_text,
-                    response,
-                    source.hints.counterpart,
-                    source_type=source.channel,
-                    source_occurred_at=source.occurred_at or source.captured_at,
-                    source_time_is_fallback=source.occurred_at is None,
-                    title_suffix=self._review_suffix(source),
-                )
-                if self.progress is not None:
-                    self.progress.observe_package(package)
-                if source.channel == "webex":
-                    self._supersede(self._correction_decision(source), source)
-            except Exception as error:
-                on_save_failure(source.source_id)
-                failed.add(source.source_id)
-                logger.warning(
-                    "batch save failed source=%s reason=%s",
-                    source.source_id,
-                    type(error).__name__,
-                )
-                continue
-            saved[source.source_id] = response
-        return BatchResult(saved, frozenset(failed), result.whole_failure)
-
-    def process(self, source: Source, stop: threading.Event) -> Outcome:
-        if self.progress is not None:
-            self.progress.begin(source)
-        if source.channel == "webex":
-            # Parse locally first: the private Space ID is saved by the parser
-            # and is what the policy resolves. No Loom package is created here.
-            with call_context(source_id=source.source_id, stage="interpret"):
-                self.spinner.spin(source)
-            if self.progress is not None:
-                self.progress.organized(source)
-            if self.policy is None:
-                return "waiting_llm"  # fail closed without a policy gate
-        # Observe holds even while credentials/backend availability are off,
-        # so enabling them later cannot silently release a denied backlog.
-        if self.policy is not None:
-            self.policy.check(Provenance(frozenset({source.source_id})))
-        decision = (
-            self._correction_decision(source) if source.channel == "webex" else REVIEW
-        )
-        if decision.action == "skip":
-            # No page now, but never a final "done": the rule is asked again.
-            return "waiting_llm"
-        if decision.action == "supersede":
-            if self.drafts.state.supersede(
-                source.source_id, decision.superseded_by or source.source_id
-            ):
-                return "done"
-            # A Verdict already arrived for it: it stays a normal review.
-        for package in self.drafts.state.first_revisions():
-            if package.source_id == source.source_id:
-                review = self.drafts.state.review(package.package_id, 1)
-                if review is None or review.stage != "APPLIED":
-                    if self.progress is not None:
-                        self.progress.observe_package(package)
-                self._supersede(decision, source)
-                return "done"
-        if not self.gate.available:
-            return "waiting_llm"
-        if stop.is_set():
-            raise Interrupted()
-        with call_context(source_id=source.source_id, stage="interpret"):
-            script = self.spinner.spin(source)
-        if stop.is_set():
-            raise Interrupted()
-        if self.progress is not None:
-            self.progress.organized(source)
-        # Short calls are corrected inside the summary call; long ones already
-        # were (spinner.revise), so only the former passes its Script to Loom.
-        revised = source.channel == "call" and self.spinner.was_revised(source)
-        with call_context(source_id=source.source_id, stage="summarize"):
-            package, _ = self.drafts.create(
-                source.source_id,
-                script.text,
-                source.hints.counterpart,
-                source_type=source.channel,
-                source_occurred_at=source.occurred_at or source.captured_at,
-                source_time_is_fallback=source.occurred_at is None,
-                call=script if source.channel == "call" and not revised else None,
-                revised=revised,
-                on_revised=lambda corrected: self.spinner.save_revised(
-                    source, corrected
-                ),
-                title_suffix=self._review_suffix(source),
-            )
-        if self.progress is not None:
-            self.progress.observe_package(package)
-        self._supersede(decision, source)
-        return "done"
-
-    def _supersede(self, decision: ReviewDecision, source: Source) -> bool:
-        """After this correction's page exists, retire every older undecided one.
-
-        Returns whether any review was retired. Each one is tried: one that
-        already received a Verdict is kept without stopping the rest.
-        """
-        retired = [
-            self.drafts.state.supersede(old, source.source_id)
-            for old in decision.supersedes
-        ]
-        return any(retired)
 
 
 class AlertSink(Protocol):

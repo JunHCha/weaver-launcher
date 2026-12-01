@@ -54,7 +54,7 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   another pooled connection (can deadlock the pool) and does not see the unit's
   uncommitted writes. Tests raise `NestedUnitOfWork` for both
   (`NESTED_UOW_POLICY`, `NESTED_READ_POLICY` in `weaver.db.database`); the
-  server processes (`run`, `api`, `worker`, `scheduler`) log it once per calling
+  server processes (`api`, `worker`, `scheduler`) log it once per calling
   line (`warn_nested_units`); other CLIs allow it. The guard cannot see other threads or another
   `Database` object; a test that deliberately reads from outside an open unit
   wraps that read in `allow_nested_uow()`.
@@ -101,7 +101,8 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   `weaver api` starts nothing at all), then `weaver db migrate`, then
   `weaver db import-sqlite --dry-run` (verifies in a transaction and rolls back),
   then `weaver db import-sqlite`. It reads `state_root`/`archive_root` read-only
-  and refuses: leftover `-wal`/`-journal` files, a held `weaver.lock`, an old
+  and refuses: leftover `-wal`/`-journal` files, a held `weaver.lock` (an old
+  `run`) or a running `weaver worker` (its database lock), an old
   listener still answering (`[mobile]` port, web `--web-port`, default 8765),
   missing core files (fabric, context, summary, mobile, archive index), a
   dictionary bound to another archive, non-empty targets, an earlier import,
@@ -125,9 +126,22 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   worker per database (session advisory lock; a second exits 3), with a thread
   per lane (`llm` 1, `wiki` 1, `default` 1). `weaver scheduler` turns schedules
   (interval or `daily_at` in `[time] timezone`) into jobs. Both stop on
-  SIGTERM/SIGINT and log to `log_root/weaver-<process>.log` (`run` keeps
-  `weaver.log`). Job kinds and schedules are registered in
-  `weaver.jobs.service`. Handlers raise `Defer(run_after)` (no attempt spent),
+  SIGTERM/SIGINT and log to `log_root/weaver-<process>.log` (commands without
+  a process name write `weaver.log`). Start a server with `weaver api`,
+  `weaver worker` and `weaver scheduler` (`install-agent` installs one
+  LaunchAgent each; `weaver status` reads the worker, the LLM gate and the jobs
+  from the database). There is no `weaver run`. Job kinds and schedules are
+  registered in `weaver.jobs.service` and `weaver.work.assemble`: a stored
+  capture registers `source.interpret` in its own unit, which registers
+  `source.summarize`; `pipeline.reconcile` (5 minutes, each worker start) queues
+  Sources neither final in `runtime_source` nor queued; the scheduler's gate
+  watcher registers `llm.gate_probe`. Every LLM call of the worker goes through
+  one `weaver.work.gate.GatedLlm` (policy, then the `llm_gate` row, then the
+  process LLM mutex); the old loop's maintenance (verdicts, Wiki, Actions,
+  alerts) runs on the worker's temporary `LegacyTick` thread
+  (`weaver.work.legacy`, removed by PR-6). Offline commands that change worker
+  data hold `weaver.instance_lock.server_stopped` (refused while a worker or an
+  old `run` is up). Handlers raise `Defer(run_after)` (no attempt spent),
   `HoldJob(detail, reason="gate"|"policy"|"manual")` (`LlmGateClosed` is the
   gate hold; reopening the gate releases only gate holds) or
   `PermanentJobError`; `register(kind, handler, on_exhausted=...)` runs a
@@ -142,9 +156,9 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   then `succeeded` or the error code. Limits are computed from the rows
   (`weaver.tracking.llm.LlmCalls`): the UTC month's `charged_nano`, the CLI
   day cap from `cli_day` rows except `rate_limited`/`usage_limited`, the day's
-  `timeout` rows for the Wiki pause. `weaver run` marks `pending` rows older
-  than `longest_call(cli_max_runtime_seconds)` `abandoned` (they keep their
-  reservation and slot). A call record cannot start inside an open UoW
+  `timeout` rows for the Wiki pause. Each worker start (and an hourly job)
+  marks `pending` rows older than `longest_call(cli_max_runtime_seconds)`
+  `abandoned` (they keep their reservation and slot). A call record cannot start inside an open UoW
   (`CallInsideTransaction`, in production too, whatever the nested guard says):
   call the LLM before opening the unit that stores the result. If the outcome
   cannot be written (`Ledger.settle` retries briefly) the caller still gets the
@@ -185,7 +199,9 @@ pnpm --dir web build
 
 Run the UI with `pnpm --dir web build && uv run --project server python -m weaver.app api`
 (one process: phone API on `[mobile] bind`, web UI on 127.0.0.1:8765, collector
-capture listener on `[shepherds.courier]`). For development, start the server and
+capture listener on `[shepherds.courier]`); captures are processed by
+`python -m weaver.app worker`, and `python -m weaver.app scheduler` registers
+the periodic jobs. For development, start the server and
 `pnpm --dir web dev` (API proxy to the loopback UI listener).
 
 ## Android

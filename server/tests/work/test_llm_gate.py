@@ -1,0 +1,344 @@
+"""The LLM gate lives in the database and is decided just before each call.
+
+While the gate is closed no LLM call is made at all: the ``llm`` lane is not
+claimed, a job claimed just before it closed is held instead of calling, and
+the old loop's maintenance skips the Wiki. A rate limit of the subscription
+CLI closes it for 5 minutes, doubling per rate limit since the last
+successful call as ``llm_call`` records them (a restart keeps the step, a
+success resets it). Reopening the gate releases only jobs held for the gate:
+a Source the policy holds stays held until ``policy-backlog --resume``, and
+its job then checks the policy again. One process mutex keeps the ``llm``
+lane and ``LegacyTick`` from calling at the same time.
+"""
+
+import threading
+from datetime import timedelta
+
+from server.tests.harness.loop import start
+from server.tests.work.helpers import (
+    advance,
+    gate,
+    jobs,
+    open_policy,
+    packages,
+    rig,
+    runtime_row,
+    send,
+    stages,
+)
+from typer.testing import CliRunner
+
+from weaver.app import _policy_backlog, cli
+from weaver.jobs.worker import Worker
+from weaver.llm.errors import RateLimited, UsageLimited
+from weaver.llm.ledger import Ledger
+from weaver.llm.policy import LedgerBacklog, LlmPolicy, provenance_scope
+from weaver.tracking.llm import LlmGate
+from weaver.work.assemble import Plugins
+from weaver.work.gate import GATE_PROBE, LlmStatus, gate_watcher, settle_probe
+from weaver.work.legacy import MaintenanceTask
+from weaver.work.sources import SUMMARIZE
+
+
+def close(database, reason="usage_limited", seconds=3600):
+    with database.uow() as uow:
+        LlmGate(uow.conn, uow.clock).close(
+            reason, resume_at=uow.clock() + timedelta(seconds=seconds)
+        )
+
+
+def test_while_the_gate_is_closed_no_llm_call_is_made(database, tmp_path):
+    config, server, llm = rig(database, tmp_path)
+    wiki = []
+    server.legacy.tasks.append(MaintenanceTask("wiki", 0, lambda: wiki.append(1)))
+    close(database)
+    source = send(config, database)
+    for _ in range(3):
+        advance(database, 60)
+        server.tick()
+    # Text is still interpreted locally; the summary waits for the gate.
+    assert ("interpret", "done") in stages(database, source.source_id)
+    [job] = jobs(database, SUMMARIZE)
+    assert job["state"] == "queued" and job["attempts"] == 0
+    assert llm.calls == [] and wiki == []
+
+
+def test_a_job_claimed_just_before_the_gate_closed_is_held_without_calling(
+    database, tmp_path
+):
+    config, server, llm = rig(database, tmp_path)
+    send(config, database)
+    while not jobs(database, SUMMARIZE):
+        server.worker.run_once()
+    with database.uow() as uow:
+        job = uow.jobs.claim(server.worker.worker_id, kinds=[SUMMARIZE])
+    assert job is not None
+    close(database)  # another lane hit the limit meanwhile
+    server.worker._execute(job)
+    [held] = jobs(database, SUMMARIZE)
+    assert (held["state"], held["hold_reason"], held["attempts"]) == ("held", "gate", 0)
+    assert llm.calls == []
+
+
+def test_the_probe_reopens_the_gate_and_releases_gate_holds_only(database, tmp_path):
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    llm.fail(UsageLimited())
+    first = send(config, database, "첫째 합성", n=1)
+    server.drain()
+    assert jobs(database, SUMMARIZE)[0]["hold_reason"] == "gate"
+    with database.uow() as uow:
+        uow.jobs.enqueue("held.policy", source_id="other")
+        uow.conn.execute(
+            "UPDATE job SET state = 'held', hold_reason = 'policy'"
+            " WHERE kind = 'held.policy'"
+        )
+    advance(database, 3599)
+    server.tick()
+    assert gate(database)["state"] == "closed"  # not due: no probe yet
+    advance(database, 1)
+    ran = server.tick()
+    assert GATE_PROBE in [job.kind for job in ran]
+    assert gate(database)["state"] == "open"
+    assert runtime_row(database, first.source_id)["status"] == "done"
+    assert [j["state"] for j in jobs(database, "held.policy")] == ["held"]
+
+
+def test_a_probe_that_fails_closes_the_gate_for_another_minute(database):
+    close(database, "rate_limited", 300)
+    database.clock.advance(seconds=300)
+    with database.uow() as uow:
+        assert gate_watcher(uow)  # due: a probe is registered
+    with database.uow() as uow:
+        settle_probe(uow, LlmStatus(False, "claude_not_logged_in"))
+    current = gate(database)
+    assert (current["state"], current["reason"]) == ("closed", "claude_not_logged_in")
+    assert current["resume_at"] - database.clock() == timedelta(seconds=60)
+    with database.uow() as uow:
+        assert gate_watcher(uow) == []
+
+
+def test_a_worker_start_applies_the_probe_at_once(database, tmp_path):
+    close(database, "usage_limited", 3600)
+    config, server, llm = rig(database, tmp_path)  # injected: available
+    assert gate(database)["state"] == "open"  # a restart retries at once
+    from server.tests.harness.loop import write_config
+
+    (tmp_path / "other").mkdir()
+    other = write_config(tmp_path / "other", '\n[llm]\nbackend = "anthropic"\n')
+    start(other, database, Plugins(policy=open_policy()), environ={})
+    current = gate(database)
+    assert (current["state"], current["reason"]) == ("closed", "api_key_env_unset")
+
+
+def test_rate_limit_backoff_continues_across_restarts_and_resets_on_success(
+    database, tmp_path
+):
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    llm.fail(RateLimited(), RateLimited(), RateLimited())
+
+    def wait():
+        return (gate(database)["resume_at"] - database.clock()).total_seconds()
+
+    send(config, database)
+    server.drain()
+    assert wait() == 300
+    advance(database, 300)
+    server.tick()  # the probe reopens; the held job is rate limited again
+    assert wait() == 600
+    # A restart (a new worker, no memory) continues from llm_call.
+    restarted = start(config, database, Plugins(client=llm, policy=open_policy()))
+    assert gate(database)["state"] == "open"  # the start-up probe retries at once
+    restarted.drain()
+    assert wait() == 1200
+    advance(database, 1200)
+    restarted.tick()  # succeeds now
+    assert gate(database)["state"] == "open"
+    llm.fail(RateLimited())
+    send(config, database, "둘째 합성", n=2)
+    restarted.drain()
+    assert wait() == 300  # the success reset the step
+
+
+def test_an_api_rate_limit_does_not_close_the_gate(database, tmp_path):
+    config, server, llm = rig(database, tmp_path, backend="anthropic")
+    llm.fail(RateLimited())
+    send(config, database)
+    server.drain()
+    assert gate(database)["state"] == "open"
+
+
+class ClosedOrigin:
+    """A Source whose origin is closed (e.g. an excluded Webex Space)."""
+
+    def __init__(self):
+        self.closed = True
+
+    def resolve(self, source_id):
+        return ("webex", None) if self.closed else ("share_text", None)
+
+
+def policy_rig(database, tmp_path):
+    origin = ClosedOrigin()
+    policy = LlmPolicy(
+        origin,
+        shared_sources=lambda: (),
+        webex_present=lambda: False,
+        backlog=LedgerBacklog(Ledger(database)),
+    )
+    config, server, llm = rig(database, tmp_path, policy=policy)
+    return config, server, llm, origin
+
+
+def test_a_policy_hold_outlives_the_gate_reopening(database, tmp_path):
+    config, server, llm, origin = policy_rig(database, tmp_path)
+    source = send(config, database)
+    server.drain()
+    [job] = jobs(database, SUMMARIZE)
+    assert (job["state"], job["hold_reason"]) == ("held", "policy")
+    assert runtime_row(database, source.source_id)["status"] == "waiting_llm"
+    close(database, seconds=0)
+    advance(database, 1)
+    server.tick()  # probe: gate reopens, the policy hold stays
+    assert gate(database)["state"] == "open"
+    assert jobs(database, SUMMARIZE)[0]["state"] == "held"
+    assert llm.calls == []
+
+
+def test_resuming_the_policy_backlog_checks_the_policy_again(database, tmp_path):
+    config, server, llm, origin = policy_rig(database, tmp_path)
+    source = send(config, database)
+    server.drain()
+    ledger = Ledger(database)
+    reviewed = ledger.policy_backlog()
+    # Resumed while the origin is still closed: the job runs, checks the
+    # policy again and is held again; nothing is sent.
+    ledger.policy_resume(reviewed)
+    with database.uow() as uow:
+        assert uow.jobs.resume_held("policy", source_ids=[source.source_id]) == 1
+    server.drain()
+    assert jobs(database, SUMMARIZE)[0]["state"] == "held" and llm.calls == []
+    # Opened now (the Space is no longer excluded): resuming sends it.
+    origin.closed = False
+    ledger.policy_resume(ledger.policy_backlog())
+    with database.uow() as uow:
+        uow.jobs.resume_held("policy", source_ids=[source.source_id])
+    server.drain()
+    assert packages(database, source.source_id) == 1
+    assert llm.calls == ["loom.summary"]
+
+
+def test_policy_backlog_resume_releases_the_selected_jobs(database, tmp_path, capsys):
+    config, server, llm, origin = policy_rig(database, tmp_path)
+    source = send(config, database)
+    server.drain()
+    origin.closed = False
+    import weaver.llm.policy_archive as archive
+
+    original = archive.configured_policy
+    archive.configured_policy = lambda *_: open_policy()  # type: ignore[assignment]
+    try:
+        _policy_backlog(
+            config, database, Ledger(database), [source.source_id], True, True
+        )
+    finally:
+        archive.configured_policy = original  # type: ignore[assignment]
+    assert '"jobs": 1' in capsys.readouterr().out
+    server.drain()
+    assert packages(database, source.source_id) == 1
+
+
+def test_a_transient_policy_refusal_is_evaluated_again(database, tmp_path):
+    class Flaky:
+        def __init__(self):
+            self.failures = 1
+
+        def resolve(self, source_id):
+            if self.failures:
+                self.failures -= 1
+                raise OSError("resolver unavailable")
+            return ("share_text", None)
+
+    policy = LlmPolicy(Flaky(), shared_sources=lambda: (), webex_present=lambda: False)
+    config, server, llm = rig(database, tmp_path, policy=policy)
+    source = send(config, database)
+    server.drain()
+    [job] = jobs(database, SUMMARIZE)
+    assert (job["state"], job["attempts"]) == ("queued", 0)  # deferred, not held
+    advance(database, 60)
+    server.tick()
+    assert packages(database, source.source_id) == 1
+
+
+def test_the_llm_lane_and_legacy_tick_never_call_at_once(database, tmp_path):
+    config, server, llm = rig(database, tmp_path)
+    send(config, database)
+    while not jobs(database, SUMMARIZE):
+        server.worker.run_once()
+    entered, release = threading.Event(), threading.Event()
+
+    def block():
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+
+    llm.during = block
+
+    def wiki():
+        with provenance_scope(["synthetic"]):
+            server.services.llm.generate_text(
+                "wiki.compile_batch", "s", '{"script": "x"}'
+            )
+
+    server.legacy.tasks = [MaintenanceTask("wiki", 0, wiki)]
+    worker = Worker(database, poll_interval=0.05, worker_id="lane")
+    server.services.register(worker)
+    lane = threading.Thread(target=worker.run, daemon=True)
+    lane.start()
+    try:
+        assert entered.wait(10)  # the llm lane is inside its call
+        legacy = threading.Thread(target=server.legacy.tick, daemon=True)
+        legacy.start()
+        legacy.join(0.5)
+        assert legacy.is_alive()  # the Wiki waits for the mutex
+        release.set()
+        legacy.join(10)
+        assert not legacy.is_alive()
+    finally:
+        release.set()
+        worker.stop()
+        lane.join(10)
+    assert not llm.overlapped
+    assert llm.calls == ["loom.summary", "wiki.compile_batch"]
+
+
+def test_cli_policy_backlog_without_selection_resumes_nothing(database, tmp_path):
+    config, server, llm, origin = policy_rig(database, tmp_path)
+    send(config, database)
+    server.drain()
+    result = CliRunner().invoke(
+        cli,
+        ["policy-backlog", "--config", str(config.config_file), "--resume", "--yes"],
+        env={"WEAVER_DATABASE_URL": database.url},
+    )
+    assert result.exit_code == 2
+    assert jobs(database, SUMMARIZE)[0]["state"] == "held"
+
+
+def test_a_limit_a_caller_swallows_still_closes_the_gate_for_an_hour(
+    database, tmp_path
+):
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    llm.fail(UsageLimited())
+
+    def approval_that_swallows():
+        try:
+            with provenance_scope(["synthetic"]):
+                server.services.llm.generate_text("loom.approve", "s", "{}")
+        except UsageLimited:
+            pass  # e.g. the verdict applier records apply_waiting itself
+
+    server.legacy.tasks = [MaintenanceTask("mobile", 0, approval_that_swallows)]
+    server.legacy.tick()
+    current = gate(database)
+    assert (current["state"], current["reason"]) == ("closed", "usage_limited")
+    assert current["resume_at"] - database.clock() == timedelta(hours=1)

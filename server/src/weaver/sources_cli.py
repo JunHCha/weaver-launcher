@@ -140,7 +140,7 @@ def _errors(action: str) -> Iterator[None]:
     try:
         yield
     except AlreadyRunning:
-        typer.echo(f"Error: stop the Weaver server before applying {action}.", err=True)
+        typer.echo(f"Error: stop the Weaver worker before applying {action}.", err=True)
         raise typer.Exit(EXIT_ALREADY_RUNNING) from None
     except (ValueError, OSError, psycopg.Error) as error:
         typer.echo(f"Error: {error}", err=True)
@@ -168,7 +168,7 @@ def retry(
     """
     from weaver.app import _load
     from weaver.db.cli import open_database
-    from weaver.instance_lock import InstanceLock
+    from weaver.instance_lock import server_stopped
     from weaver.runtime.source_retry import reset_targets
 
     settings = _load(config)
@@ -190,7 +190,7 @@ def retry(
                 _preview(select(), limit)
                 typer.echo("Preview only. Use --apply to reset runtime progress.")
                 return
-            with InstanceLock(settings.state_root / "weaver.lock"):
+            with server_stopped(settings.state_root, database.url):
                 targets = select()
                 _preview(targets, limit)
                 if unreadable_packages and not allow_unreadable_packages:
@@ -203,7 +203,7 @@ def retry(
                     return
                 typer.confirm("Reset these Sources for retry?", abort=True)
                 count = reset_targets(database, targets)
-                typer.echo(f"Reset {count} Sources. Start the server to process them.")
+                typer.echo(f"Reset {count} Sources. Start the worker to process them.")
 
 
 def _preview_plan(plan: "Plan", limit: int | None) -> None:
@@ -244,7 +244,7 @@ def reprocess(
     """
     from weaver.app import _load
     from weaver.db.cli import open_database
-    from weaver.instance_lock import InstanceLock
+    from weaver.instance_lock import server_stopped
     from weaver.runtime import source_reprocess as service
 
     settings = _load(config)
@@ -278,7 +278,7 @@ def reprocess(
                 _preview_plan(plan_now(), limit)
                 typer.echo("Preview only. Use --apply to back up, delete and reset.")
                 return
-            with InstanceLock(settings.state_root / "weaver.lock"):
+            with server_stopped(settings.state_root, database.url):
                 plan = plan_now()
                 _preview_plan(plan, limit)
                 if unreadable_packages and not allow_unreadable_packages:
@@ -313,4 +313,4 @@ def reprocess(
                     raise typer.Exit(1) from None
                 for line in done:
                     typer.echo(line)
-                typer.echo("Start the server to process these Sources again.")
+                typer.echo("Start the worker to process these Sources again.")

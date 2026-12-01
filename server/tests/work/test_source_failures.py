@@ -1,0 +1,291 @@
+"""A Source job's failure is classified exactly as the old loop classified it.
+
+One row per kind of failure at the summary call: what happens to the job
+(state, attempts spent), to the LLM gate (closed, and until when), to the
+Source's ``runtime_source`` row and stages, and to the phone's progress item.
+Unsupported input fails at once; contract violations fail at the third; the
+gate and its causes park the job without spending an attempt; everything
+else retries with a growing delay and fails at the twentieth attempt.
+"""
+
+from datetime import timedelta
+
+import pytest
+from server.tests.work.helpers import (
+    TEXT,
+    advance,
+    gate,
+    jobs,
+    packages,
+    rig,
+    runtime_row,
+    send,
+    stages,
+    until_due,
+)
+
+from weaver.llm.errors import (
+    AuthenticationError,
+    BudgetExceeded,
+    InsufficientCredit,
+    InvalidJson,
+    LlmTimeout,
+    MissingOutput,
+    RateLimited,
+    Refusal,
+    SchemaMismatch,
+    TransientError,
+    UsageLimited,
+)
+from weaver.runtime.progress import PipelineJournal
+from weaver.work.sources import MAX_ATTEMPTS, SUMMARIZE, retry_delay
+
+H = 3600
+# error, backend -> job state, attempts spent, gate, gate reopens after (s),
+# runtime_source status, summarize stage, next run after (s)
+TABLE = [
+    (
+        ValueError("합성 비밀"),
+        "anthropic",
+        "failed",
+        1,
+        "open",
+        None,
+        "failed",
+        "failed",
+        None,
+    ),
+    (InvalidJson(), "anthropic", "queued", 1, "open", None, "retry", "failed", 10),
+    (SchemaMismatch(), "anthropic", "queued", 1, "open", None, "retry", "failed", 10),
+    (
+        AuthenticationError(),
+        "anthropic",
+        "held",
+        0,
+        "closed",
+        60,
+        "waiting_llm",
+        "held",
+        None,
+    ),
+    (
+        BudgetExceeded(),
+        "anthropic",
+        "held",
+        0,
+        "closed",
+        60,
+        "waiting_llm",
+        "held",
+        None,
+    ),
+    (
+        InsufficientCredit(),
+        "anthropic",
+        "held",
+        0,
+        "closed",
+        H,
+        "waiting_llm",
+        "held",
+        None,
+    ),
+    (UsageLimited(), "claude_cli", "held", 0, "closed", H, "waiting_llm", "held", None),
+    (
+        RateLimited(),
+        "claude_cli",
+        "held",
+        0,
+        "closed",
+        300,
+        "waiting_llm",
+        "held",
+        None,
+    ),
+    (RateLimited(), "codex_cli", "held", 0, "closed", 300, "waiting_llm", "held", None),
+    (RateLimited(), "anthropic", "queued", 1, "open", None, "retry", "failed", 10),
+    (LlmTimeout(), "claude_cli", "queued", 1, "open", None, "retry", "failed", 10),
+    (TransientError(), "anthropic", "queued", 1, "open", None, "retry", "failed", 10),
+    (
+        OSError("합성 비밀"),
+        "anthropic",
+        "queued",
+        1,
+        "open",
+        None,
+        "retry",
+        "failed",
+        10,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    (
+        "error",
+        "backend",
+        "state",
+        "spent",
+        "gate_state",
+        "reopen",
+        "status",
+        "stage",
+        "retry",
+    ),
+    TABLE,
+    ids=[f"{type(row[0]).__name__}-{row[1]}" for row in TABLE],
+)
+def test_each_failure_kind_has_its_old_outcome(
+    database,
+    tmp_path,
+    caplog,
+    error,
+    backend,
+    state,
+    spent,
+    gate_state,
+    reopen,
+    status,
+    stage,
+    retry,
+):
+    config, server, llm = rig(database, tmp_path, backend=backend)
+    llm.fail(error)
+    source = send(config, database)
+    now = database.clock()
+    server.drain()
+    [job] = jobs(database, SUMMARIZE)
+    held = "gate" if state == "held" else None
+    assert (job["state"], job["hold_reason"], job["attempts"]) == (state, held, spent)
+    current = gate(database)
+    assert current["state"] == gate_state
+    if reopen is not None:
+        assert current["reason"] == error.code
+        assert current["resume_at"] - now == timedelta(seconds=reopen)
+    row = runtime_row(database, source.source_id)
+    assert row["status"] == status
+    assert row["error_class"] == type(error).__name__
+    assert dict(stages(database, source.source_id))["summarize"] == stage
+    if retry is not None:
+        assert job["run_after"] - now == timedelta(seconds=retry)
+        assert row["next_attempt_at"] == (now + timedelta(seconds=retry)).timestamp()
+    # The phone keeps seeing the Source as being worked on; no package exists.
+    item = PipelineJournal(database).get(source.source_id)
+    assert (item.location, item.status) == ("loom", "working")
+    assert packages(database, source.source_id) == 0
+    assert llm.calls == ["loom.summary"]
+    assert "합성 비밀" not in caplog.text and TEXT not in caplog.text
+
+
+@pytest.mark.parametrize("error", [InvalidJson, SchemaMismatch, MissingOutput, Refusal])
+def test_a_contract_violation_fails_at_the_third(database, tmp_path, error):
+    config, server, llm = rig(database, tmp_path)
+    llm.fail(error(), error(), error())
+    source = send(config, database)
+    server.drain()
+    for _ in range(2):
+        until_due(database, SUMMARIZE)
+        server.drain()
+    [job] = jobs(database, SUMMARIZE)
+    assert (job["state"], job["attempts"]) == ("failed", 3)
+    assert llm.calls == ["loom.summary"] * 3
+    row = runtime_row(database, source.source_id)
+    assert (row["status"], row["error_class"]) == ("failed", error.__name__)
+
+
+def test_a_contract_violation_between_others_counts_only_violations(database, tmp_path):
+    config, server, llm = rig(database, tmp_path)
+    llm.fail(InvalidJson(), LlmTimeout(), InvalidJson(), None)
+    source = send(config, database)
+    server.drain()
+    for _ in range(3):
+        until_due(database, SUMMARIZE)
+        server.drain()
+    assert runtime_row(database, source.source_id)["status"] == "done"
+    assert packages(database, source.source_id) == 1
+
+
+def test_other_errors_retry_with_a_growing_delay_and_fail_at_the_twentieth(
+    database, tmp_path
+):
+    config, server, llm = rig(database, tmp_path)
+    llm.fail(*[TransientError() for _ in range(MAX_ATTEMPTS + 2)])
+    source = send(config, database)
+    server.drain()
+    delays = []
+    for _ in range(MAX_ATTEMPTS - 1):
+        [job] = jobs(database, SUMMARIZE)
+        delays.append((job["run_after"] - database.clock()).total_seconds())
+        until_due(database, SUMMARIZE)
+        server.drain()
+    [job] = jobs(database, SUMMARIZE)
+    assert (job["state"], job["attempts"]) == ("failed", MAX_ATTEMPTS)
+    assert len(llm.calls) == MAX_ATTEMPTS
+    assert delays[:4] == [10, 20, 40, 80]
+    assert max(delays) == 3600  # capped at an hour
+    assert delays == [retry_delay(n) for n in range(1, MAX_ATTEMPTS)]
+    assert runtime_row(database, source.source_id)["status"] == "failed"
+    assert dict(stages(database, source.source_id))["summarize"] == "failed"
+
+
+def test_unsupported_input_fails_at_interpretation_without_any_call(database, tmp_path):
+    from server.tests.harness.loop import capture, manifest
+
+    config, server, llm = rig(database, tmp_path)
+    body = b"synthetic audio bytes"
+    source = capture(
+        config,
+        database,
+        manifest("cap_01ARZ3NDEKTSV4RRFFQ69G5FA9", body, kind="fleece"),
+        body,
+    )
+    server.drain()
+    row = runtime_row(database, source.source_id)
+    assert (row["status"], row["error_class"]) == ("failed", "SpinnerError")
+    assert dict(stages(database, source.source_id))["interpret"] == "failed"
+    assert jobs(database, SUMMARIZE) == [] and llm.calls == []
+
+
+def test_a_damaged_archive_row_fails_alone(database, tmp_path):
+    config, server, llm = rig(database, tmp_path)
+    bad = send(config, database, "첫째 합성", n=1)
+    good = send(config, database, "둘째 합성", n=2)
+    with database.uow() as uow:
+        uow.conn.execute(
+            "UPDATE archive_source SET source_json = '{broken' WHERE source_id = %s",
+            (bad.source_id,),
+        )
+    server.drain()
+    row = runtime_row(database, bad.source_id)
+    assert (row["status"], row["error_class"]) == ("failed", "ValidationError")
+    assert runtime_row(database, good.source_id)["status"] == "done"
+
+
+def test_a_held_job_never_spends_attempts_while_the_gate_stays_closed(
+    database, tmp_path
+):
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    llm.fail(UsageLimited())
+    send(config, database)
+    server.drain()
+    for _ in range(5):
+        advance(database, 600)
+        server.tick()
+    [job] = jobs(database, SUMMARIZE)
+    assert (job["state"], job["attempts"]) == ("held", 0)
+    assert llm.calls == ["loom.summary"]
+
+
+def test_a_call_cancelled_by_the_stopping_worker_is_not_a_failure(database, tmp_path):
+    from weaver.llm.errors import LlmInterrupted
+
+    config, server, llm = rig(database, tmp_path)
+    llm.fail(LlmInterrupted())
+    source = send(config, database)
+    server.drain()
+    [job] = jobs(database, SUMMARIZE)
+    assert (job["state"], job["attempts"]) == ("queued", 0)
+    assert runtime_row(database, source.source_id) is None
+    advance(database, 1)
+    server.drain()  # the next start picks it up where it was
+    assert packages(database, source.source_id) == 1

@@ -516,7 +516,8 @@ def test_backlog_cli_resumes_only_reviewed_known_sources(database, tmp_path):
     )
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout.splitlines()[0])["count"] == 1
-    assert json.loads(result.stdout.splitlines()[1]) == {"resumed": 1}
+    # No job was held for it here; held ones are released and re-check the policy.
+    assert json.loads(result.stdout.splitlines()[1]) == {"resumed": 1, "jobs": 0}
     assert [sid for sid, _ in ledger.policy_backlog()] == ["unknown"]
 
 
@@ -544,36 +545,49 @@ def test_unknown_wiki_page_provenance_is_denied_before_external_call(
 def test_closed_source_hold_is_recorded_even_without_backend_credentials(
     database, tmp_path
 ):
-    from types import SimpleNamespace
+    from weaver.archive import ArchiveStore
+    from weaver.jobs.worker import HoldJob
+    from weaver.tracking.llm import LlmGate
+    from weaver.work.assemble import Plugins, build_services
 
-    from weaver.runtime.gate import LlmGate, LlmStatus
-    from weaver.runtime.summary import SummaryProcessor
-
-    ledger = Ledger(database)
-    policy = policy_for(backlog=LedgerBacklog(ledger))
-    processor = SummaryProcessor(
-        None,
-        None,
-        LlmGate(lambda: LlmStatus(False, "authentication_error")),
-        policy=policy,
-    )
-    with pytest.raises(PolicyBlocked):
-        processor.process(
-            SimpleNamespace(source_id="excluded", channel="share_text"), None
-        )
-    assert [sid for sid, _ in ledger.policy_backlog()] == ["excluded"]
-
-
-def test_runtime_uses_one_policy_for_source_preflight_and_outbound_calls(
-    database, tmp_path
-):
-    from weaver.runtime.assemble import build_runtime
+    from .archive.conftest import TEXT, manifest, staged_file
 
     config = load_config(write_config(tmp_path), environ={})
-    runtime = build_runtime(config, database=database, environ={})
-    policy = runtime.processor.policy
+    capture = manifest(kind="text", channel="share_text")
+    source = ArchiveStore.from_config(database, config).commit(
+        capture, staged_file(config.state_root, capture, TEXT)
+    )
+    resolver = Resolver()
+    resolver.origins[source.source_id] = ("webex", "private-space")
+    ledger = Ledger(database)
+    policy = policy_for(resolver, backlog=LedgerBacklog(ledger))
+    services = build_services(
+        config, database=database, plugins=Plugins(policy=policy), environ={}
+    )
+    with database.uow() as uow:
+        LlmGate(uow.conn, uow.clock).close("authentication_error")
+        job_id = uow.jobs.enqueue("source.summarize", source_id=source.source_id).id
+        job = uow.jobs.get(job_id)
+    assert job is not None
+    # The policy is checked before the gate: the hold is for the policy.
+    with pytest.raises(HoldJob) as held:
+        services.sources.summarize(job)
+    assert held.value.reason == "policy"
+    assert [sid for sid, _ in ledger.policy_backlog()] == [source.source_id]
+
+
+def test_the_worker_uses_one_policy_for_source_checks_and_outbound_calls(
+    database, tmp_path
+):
+    from weaver.work.assemble import build_services
+
+    config = load_config(write_config(tmp_path), environ={})
+    services = build_services(config, database=database, environ={})
+    policy = services.sources.policy
     assert policy is not None
-    assert runtime.processor.drafts.llm.client.policy is policy
+    assert services.llm.policy is policy
+    assert services.llm.client.policy is policy  # type: ignore[union-attr]
+    assert services.sources.drafts.llm is services.llm
     assert isinstance(policy.backlog, LedgerBacklog)
 
 

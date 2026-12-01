@@ -1,4 +1,11 @@
-"""LaunchAgent plist, fake launchctl, CLI wiring and an offline end-to-end tick."""
+"""LaunchAgent plists (one per server process), fake launchctl and CLI wiring.
+
+Each of ``api``, ``worker`` and ``scheduler`` is its own agent with absolute
+paths, a restart limit and a configuration-error hold. Installing removes the
+agent of the old ``weaver run``. Offline, the worker archives and parses but
+closes the LLM gate with the reason, and ``weaver status`` shows it from the
+database.
+"""
 
 import hashlib
 import json
@@ -9,22 +16,24 @@ import shutil
 import stat
 import subprocess
 import sys
-import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 from server.tests.harness.loop import capture
+from server.tests.harness.loop import start as start_worker
 from typer.testing import CliRunner
 
 from weaver.app import cli
 from weaver.archive import ArchiveIndex
 from weaver.config import load_config
-from weaver.instance_lock import InstanceLock
+from weaver.jobs.worker import WorkerLock
 from weaver.llm.errors import RateLimited
-from weaver.runtime import LlmStatus, MaintenanceTask, launchd
-from weaver.runtime.assemble import build_runtime
+from weaver.runtime import launchd
 from weaver.schema import Manifest
+from weaver.work.assemble import Plugins
+from weaver.work.gate import LlmStatus
+from weaver.work.legacy import MaintenanceTask
 
 ROOT = Path(__file__).resolve().parents[2]
 ROOTS = ("archive_root", "vault_root", "state_root", "log_root")
@@ -95,22 +104,25 @@ def restore_logging():
     sys.excepthook = hook
 
 
-def render(tmp_path: Path) -> bytes:
+def render(tmp_path: Path, process: str = "worker") -> bytes:
     return launchd.render_plist(
         python=tmp_path / ".venv" / "bin" / "python",
         config_file=tmp_path / "config.toml",
         log_root=tmp_path / "logs",
         working_directory=tmp_path / "state",
+        process=process,
     )
 
 
-def test_plist_uses_absolute_paths_and_restart_limits(tmp_path):
-    job = plistlib.loads(render(tmp_path))
+@pytest.mark.parametrize("process", launchd.PROCESSES)
+def test_plist_uses_absolute_paths_and_restart_limits(tmp_path, process):
+    job = plistlib.loads(render(tmp_path, process))
+    assert job["Label"] == f"io.github.junhcha.weaver.{process}"
     assert job["ProgramArguments"] == [
         str(tmp_path / ".venv" / "bin" / "python"),
         "-m",
         "weaver.app",
-        "run",
+        process,
         "--config",
         str(tmp_path / "config.toml"),
     ]
@@ -119,8 +131,12 @@ def test_plist_uses_absolute_paths_and_restart_limits(tmp_path):
     assert job["ExitTimeOut"] == 300  # above the 120 s LLM deadline
     assert job["EnvironmentVariables"]["WEAVER_SUPERVISED"] == "1"
     assert job["RunAtLoad"] is True
-    assert job["StandardOutPath"] == str(tmp_path / "logs" / "launchd.out.log")
-    assert job["StandardErrorPath"] == str(tmp_path / "logs" / "launchd.err.log")
+    assert job["StandardOutPath"] == str(
+        tmp_path / "logs" / f"launchd-{process}.out.log"
+    )
+    assert job["StandardErrorPath"] == str(
+        tmp_path / "logs" / f"launchd-{process}.err.log"
+    )
     assert "PATH" not in job["EnvironmentVariables"]
     assert not any("KEY" in name for name in job["EnvironmentVariables"])
     with pytest.raises(ValueError):
@@ -145,11 +161,16 @@ def test_plist_passes_plutil_lint(tmp_path):
 def test_install_and_uninstall_with_fake_launchctl(tmp_path, monkeypatch):
     fake = FakeLaunchctl(loaded=True)
     monkeypatch.setattr(launchd.os, "getuid", lambda: 501)
-    job = "gui/501/io.github.junhcha.weaver"
+    label = launchd.label_of("worker")
+    job = f"gui/501/{label}"
     target = launchd.install(
-        render(tmp_path), home=tmp_path, launchctl=fake, sleep=lambda s: None
+        render(tmp_path),
+        home=tmp_path,
+        launchctl=fake,
+        sleep=lambda s: None,
+        label=label,
     )
-    assert target == tmp_path / "Library/LaunchAgents/io.github.junhcha.weaver.plist"
+    assert target == tmp_path / f"Library/LaunchAgents/{label}.plist"
     assert stat.S_IMODE(target.stat().st_mode) == 0o644
     assert fake.calls == [
         ["print", job],
@@ -157,9 +178,9 @@ def test_install_and_uninstall_with_fake_launchctl(tmp_path, monkeypatch):
         ["print", job],
         ["bootstrap", "gui/501", str(target)],
     ]
-    assert launchd.uninstall(home=tmp_path, launchctl=fake) is True
+    assert launchd.uninstall(home=tmp_path, launchctl=fake, label=label) is True
     assert not target.exists() and not fake.loaded
-    assert launchd.uninstall(home=tmp_path, launchctl=fake) is False
+    assert launchd.uninstall(home=tmp_path, launchctl=fake, label=label) is False
 
 
 def test_uninstall_keeps_plist_when_bootout_fails(tmp_path):
@@ -202,96 +223,123 @@ def test_status_extracts_state_lines_only():
 def test_cli_install_print_and_uninstall(tmp_path, monkeypatch, fake_launchctl):
     monkeypatch.setenv("HOME", str(tmp_path))
     config = write_config(tmp_path)
+    legacy = launchd.plist_path(tmp_path)  # the old `weaver run` agent
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"old")
     runner = CliRunner()
     printed = runner.invoke(cli, ["install-agent", "--config", str(config), "--print"])
     assert printed.exit_code == 0, printed.output
-    job = plistlib.loads(printed.stdout.encode())
-    assert job["ProgramArguments"][0] == str(Path(sys.executable).absolute())
-    assert job["ProgramArguments"][-1] == str(config.resolve())
+    jobs = [
+        plistlib.loads(part.encode() + b"</plist>\n")
+        for part in printed.stdout.split("</plist>\n")
+        if part.strip()
+    ]
+    assert [job["ProgramArguments"][3] for job in jobs] == list(launchd.PROCESSES)
+    for job in jobs:
+        assert job["ProgramArguments"][0] == str(Path(sys.executable).absolute())
+        assert job["ProgramArguments"][-1] == str(config.resolve())
     assert fake_launchctl.calls == []
 
     # No key file: launchd has no shell environment, so the LLM is skipped.
     assert "LLM stage will be skipped (api_key_env_unset)" in printed.stderr
     installed = runner.invoke(cli, ["install-agent", "--config", str(config)])
     assert installed.exit_code == 0, installed.output
-    assert [c[0] for c in fake_launchctl.calls] == ["print", "bootstrap"]
-    removed = runner.invoke(cli, ["uninstall-agent"])
-    assert removed.exit_code == 0 and "Removed" in removed.output
-
-
-def test_cli_run_refuses_duplicate_instance(tmp_path, restore_logging):
-    config = write_config(tmp_path)
-    with InstanceLock(tmp_path / "state_root" / "weaver.lock"):
-        # The lock is checked before the database is ever contacted.
-        result = CliRunner().invoke(
-            cli,
-            ["run", "--config", str(config)],
-            env={"WEAVER_DATABASE_URL": "postgresql://unused@127.0.0.1:9/none"},
-        )
-    assert result.exit_code == 3
-    # The duplicate never opened stores under state_root.
-    assert not (tmp_path / "state_root" / "spinner.lock").exists()
-    log = (tmp_path / "log_root" / "weaver.log").read_text()
-    assert "another weaver instance" in log
-    assert stat.S_IMODE((tmp_path / "log_root" / "weaver.log").stat().st_mode) == (
-        0o600
+    assert not legacy.exists()
+    for process in launchd.PROCESSES:
+        assert launchd.plist_path(tmp_path, launchd.label_of(process)).is_file()
+    only = runner.invoke(
+        cli, ["install-agent", "--config", str(config), "--process", "scheduler"]
     )
+    assert only.exit_code == 0 and only.output.count("Installed") == 1
+    removed = runner.invoke(cli, ["uninstall-agent"])
+    assert removed.exit_code == 0 and "Removed 3 LaunchAgents" in removed.output
 
 
-def test_offline_tick_archives_and_reports_llm_skipped(database, tmp_path, caplog):
+def test_the_worker_refuses_a_second_instance(database, tmp_path, restore_logging):
+    config = write_config(tmp_path, f'[database]\nurl = "{database.url}"\n')
+    with WorkerLock(database.url):
+        result = CliRunner().invoke(cli, ["worker", "--config", str(config)])
+    assert result.exit_code == 3
+    log = (tmp_path / "log_root" / "weaver-worker.log").read_text()
+    assert "another worker" in log
+    assert stat.S_IMODE(
+        (tmp_path / "log_root" / "weaver-worker.log").stat().st_mode
+    ) == (0o600)
+
+
+def test_an_offline_worker_archives_and_parses_and_reports_the_gate(
+    database, tmp_path, caplog, fake_launchctl
+):
     body = "합성 공유 텍스트: 아무 일정도 없는 인사".encode()
     raw = json.loads((ROOT / "schema" / "examples" / "Manifest.json").read_text())
     raw |= {"sha256": hashlib.sha256(body).hexdigest(), "size": len(body)}
-    config = load_config(write_config(tmp_path), environ={})
-    capture(config, database, Manifest.model_validate(raw), body)
-
-    runtime = build_runtime(config, database=database, environ={})
-    stop = threading.Event()
-    waits = iter([False, True])
-    runtime._wait = lambda _timeout: next(waits)  # two ticks, no real sleep
+    path = write_config(tmp_path, f'[database]\nurl = "{database.url}"\n')
+    config = load_config(path, environ={})
     with caplog.at_level(logging.DEBUG):
-        runtime.run(stop)
+        capture(config, database, Manifest.model_validate(raw), body)
+        server = start_worker(config, database, Plugins(), environ={})
+        server.tick()
     assert ArchiveIndex(database).stored_capture(CAP) is not None
-    status = json.loads((config.state_root / "runtime-status.json").read_text())
-    assert {k: status["llm"][k] for k in ("available", "reason")} == {
-        "available": False,
-        "reason": "api_key_env_unset",
-    }
-    assert sum(status["sources"].values()) == 1
-    assert set(status["sources"]) <= {"done", "waiting_llm"}
+    with database.connection() as conn:
+        stages = dict(
+            (row["stage"], row["state"])
+            for row in conn.execute(
+                "SELECT DISTINCT ON (stage) stage, state FROM pipeline_stage_run"
+                " ORDER BY stage, attempt DESC"
+            )
+        )
+    assert stages["interpret"] == "done" and stages["summarize"] == "waiting"
+    result = CliRunner().invoke(cli, ["status", "--config", str(path)])
+    assert result.exit_code == 0, result.output
+    assert '"reason": "api_key_env_unset"' in result.output
+    assert '"state": "closed"' in result.output
     text = body.decode()
     assert all(text not in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize(
-    "backend,delay", [("claude_cli", 300), ("codex_cli", 300), ("anthropic", 300)]
+    "backend,wiki_call",
+    [("claude_cli", True), ("codex_cli", True), ("anthropic", False)],
 )
-def test_configured_backend_limit_schedule_is_visible_in_cli_status(
-    database, tmp_path, monkeypatch, fake_launchctl, backend, delay
+def test_a_backend_limit_schedule_is_visible_in_cli_status(
+    database, tmp_path, monkeypatch, fake_launchctl, backend, wiki_call
 ):
-    path = write_config(tmp_path, f'[llm]\nbackend = "{backend}"\n')
+    """A rate limit closes the gate for five minutes (the CLI's own client, or
+    the Wiki task for an API backend) and ``weaver status`` shows until when."""
+    path = write_config(
+        tmp_path, f'[llm]\nbackend = "{backend}"\n[database]\nurl = "{database.url}"\n'
+    )
     config = load_config(path, environ={})
     monkeypatch.setattr(
-        "weaver.runtime.assemble.llm_status",
-        lambda *_: LlmStatus(True, "configured"),
+        "weaver.work.assemble.llm_status", lambda *_: LlmStatus(True, "configured")
     )
-    runtime = build_runtime(config, database=database, environ={})
-    runtime.clock = lambda: 1_000_000.0
+    server = start_worker(config, database, Plugins(), environ={})
 
     def limited():
+        if wiki_call:
+            # The subscription client's own limit, through the gated client.
+            server.services.llm.client = Limited()  # type: ignore[assignment]
+            from weaver.llm.policy import provenance_scope
+
+            with provenance_scope(["synthetic"]):
+                server.services.llm.generate_text("wiki.compile_batch", "s", "u")
         raise RateLimited()
 
-    runtime.maintenance = [MaintenanceTask("wiki", 0, limited)]
-    runtime._run_maintenance()
-    runtime._write_status("running")
+    class Limited:
+        def generate_text(self, task, system, user):
+            raise RateLimited()
+
+    server.services.llm.policy = None
+    server.legacy.tasks = [MaintenanceTask("wiki", 0, limited)]
+    server.legacy.tick()
     result = CliRunner().invoke(cli, ["status", "--config", str(path)])
     assert result.exit_code == 0, result.output
-    report = json.loads((config.state_root / "runtime-status.json").read_text())
-    next_check = report["llm"]["next_recheck_at"]
-    assert datetime.fromisoformat(next_check).timestamp() == 1_000_000 + delay
-    assert report["llm"]["last_limit_reason"] == RateLimited.code
-    assert '"last_limit_reason": "rate_limited"' in result.output
-    assert next_check in result.output
+    report = json.loads(
+        result.output[result.output.index("{") : result.output.rindex("}") + 1]
+    )
+    assert report["llm_gate"]["reason"] == RateLimited.code
+    resume = datetime.fromisoformat(report["llm_gate"]["resume_at"])
+    assert resume == database.clock() + timedelta(seconds=300)
 
 
 def test_cli_install_with_private_key_file_has_no_llm_warning(
@@ -318,14 +366,17 @@ def test_install_refuses_invalid_config_with_ex_config(tmp_path, fake_launchctl)
     assert fake_launchctl.calls == []
 
 
-def test_config_error_under_launchd_waits_before_exit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("process", launchd.PROCESSES)
+def test_config_error_under_launchd_waits_before_exit(tmp_path, monkeypatch, process):
     import time
 
     slept = []
     monkeypatch.setattr(time, "sleep", slept.append)
     monkeypatch.setenv("WEAVER_SUPERVISED", "1")
     (tmp_path / "config.toml").write_text("not toml [")
-    result = CliRunner().invoke(cli, ["run", "--config", str(tmp_path / "config.toml")])
+    result = CliRunner().invoke(
+        cli, [process, "--config", str(tmp_path / "config.toml")]
+    )
     assert result.exit_code == 78
     assert slept == [launchd.CONFIG_ERROR_HOLD_SECONDS]
     assert "invalid TOML" in result.stderr
@@ -359,37 +410,6 @@ def test_logging_attaches_only_to_weaver_loggers(tmp_path):
         sys.excepthook = hook
 
 
-def test_damaged_archive_row_does_not_block_others(database, tmp_path):
-    config = load_config(write_config(tmp_path), environ={})
-    for index, text in enumerate(("첫째", "둘째")):
-        body = f"합성 텍스트 {text}".encode()
-        cap = f"cap_01ARZ3NDEKTSV4RRFFQ69G5FA{index}"
-        raw = json.loads((ROOT / "schema" / "examples" / "Manifest.json").read_text())
-        raw |= {
-            "capture_id": cap,
-            "payload": f"{cap}.txt",
-            "sha256": hashlib.sha256(body).hexdigest(),
-            "size": len(body),
-        }
-        capture(config, database, Manifest.model_validate(raw), body)
-    runtime = build_runtime(config, database=database, environ={})
-    rows = runtime.feed.source_rows()
-    assert len(rows) == 2
-    with database.connection() as conn:
-        conn.execute(
-            "UPDATE archive_source SET source_json = '{broken' WHERE source_id = %s",
-            (rows[0][0],),
-        )
-    runtime._tick(threading.Event())
-    status = json.loads((config.state_root / "runtime-status.json").read_text())
-    assert status["failed"] == [
-        {"source_id": rows[0][0], "error_class": "ValidationError"}
-    ]
-    assert sum(status["sources"].values()) == 2
-    assert len(runtime.feed.source_rows(exclude=runtime.ledger.final_ids())) == 1
-    assert status["sources"]["waiting_llm"] == 1
-
-
 def test_plist_persists_backend_override(tmp_path):
     plist = launchd.render_plist(
         python=tmp_path / "python",
@@ -399,3 +419,12 @@ def test_plist_persists_backend_override(tmp_path):
         llm_backend="codex_cli",
     )
     assert plistlib.loads(plist)["ProgramArguments"][-2:] == ["--llm", "codex_cli"]
+    with pytest.raises(ValueError):  # only the worker calls the LLM
+        launchd.render_plist(
+            python=tmp_path / "python",
+            config_file=tmp_path / "config.toml",
+            log_root=tmp_path,
+            working_directory=tmp_path,
+            process="api",
+            llm_backend="codex_cli",
+        )

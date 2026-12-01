@@ -4,7 +4,6 @@ Synthetic provenance/packages only; no LLM, Webex or user vault.
 """
 
 import json
-import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,11 +11,13 @@ from types import SimpleNamespace
 import pytest
 
 from weaver.db.database import Database
+from weaver.jobs.worker import Defer
+from weaver.loom.summary import Draft
 from weaver.loom.summary_state import SummaryState
 from weaver.mobile.feed import FeedProducer
 from weaver.mobile.reviews import ReviewService
 from weaver.mobile.store import MobileStore
-from weaver.runtime.summary import SummaryCorrectionLedger, SummaryProcessor
+from weaver.runtime.summary import SummaryCorrectionLedger
 from weaver.schema import ReviewPackage
 from weaver.spinner.webex import WebexMessageRef, WebexProvenance, WebexProvenanceStore
 from weaver.webex.review_rule import (
@@ -24,8 +25,10 @@ from weaver.webex.review_rule import (
     ReviewEveryCorrection,
     SupersedeUnreviewedCorrections,
 )
+from weaver.work.sources import SUMMARIZE, SourceWork
 
 from .mobile.helpers import verdict
+from .work.helpers import queued_job
 
 NOW = datetime(2026, 11, 20, tzinfo=UTC).isoformat()
 DAY = "2026-11-19"
@@ -72,6 +75,7 @@ def package(source_id: str) -> ReviewPackage:
 class World:
     def __init__(self, root: Path, database: Database) -> None:
         self.root = root
+        self.database = database
         self.state = SummaryState(database, root / "state", spinner=None)
         self.webex = WebexProvenanceStore(database)
         self.store = MobileStore(database)
@@ -110,49 +114,61 @@ def world(tmp_path: Path, database: Database) -> World:
     return World(tmp_path, database)
 
 
-def run(world: World, value: WebexProvenance):
-    """Process one correction Source through the real processor with fake Loom."""
-    created: list[str] = []
-
-    class Drafts:
-        state = world.state
-
-        def create(self, source_id, *args, **kwargs):
-            created.append(source_id)
-            package_ = package(source_id)
-            world.state.save_package(package_, "script")
-            return package_, "script"
-
-    processor = SummaryProcessor(
-        SimpleNamespace(spin=lambda source: SimpleNamespace(text="t")),  # type: ignore[arg-type]
-        Drafts(),  # type: ignore[arg-type]
-        SimpleNamespace(available=True),  # type: ignore[arg-type]
-        policy=SimpleNamespace(check=lambda _: None),  # type: ignore[arg-type]
-        webex=world.webex,
-    )
+def work(world: World, drafts: object = None) -> SourceWork:
     source = SimpleNamespace(
-        source_id=value.source_id,
         channel="webex",
         hints=SimpleNamespace(counterpart=None),
         occurred_at=None,
         captured_at=datetime(2026, 11, 20, tzinfo=UTC),
     )
-    outcome = processor.process(source, threading.Event())  # type: ignore[arg-type]
-    return outcome, created
+    return SourceWork(
+        world.database,
+        SimpleNamespace(  # type: ignore[arg-type]
+            get=lambda sid: SimpleNamespace(source_id=sid, **vars(source))
+        ),
+        SimpleNamespace(spin=lambda source: SimpleNamespace(text="t")),  # type: ignore[arg-type]
+        drafts or SimpleNamespace(state=world.state),  # type: ignore[arg-type]
+        world.root,
+        "anthropic",
+        policy=SimpleNamespace(check=lambda _: None),  # type: ignore[arg-type]
+        webex=world.webex,
+    )
+
+
+def run(world: World, value: WebexProvenance):
+    """Summarize one correction Source through the real job handler, fake Loom."""
+    created: list[str] = []
+
+    class Drafts:
+        state = world.state
+
+        def draft(self, source_id, *args, **kwargs):
+            created.append(source_id)
+            return Draft(package(source_id), "script", None, None, False)
+
+    handler = work(world, Drafts())
+    try:
+        commit = handler.summarize(
+            queued_job(world.database, SUMMARIZE, value.source_id)
+        )
+    except Defer:
+        return "waiting_llm", created
+    with world.database.uow() as uow:
+        commit(uow)
+    return "done", created
 
 
 def test_default_rule_with_a_journal_is_option_a(world: World) -> None:
-    processor = SummaryProcessor(
+    assert isinstance(work(world).correction_rule, SupersedeUnreviewedCorrections)
+    baseline = SourceWork(
         None,  # type: ignore[arg-type]
-        SimpleNamespace(state=world.state),  # type: ignore[arg-type]
         None,  # type: ignore[arg-type]
-        webex=world.webex,
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        world.root,
+        "anthropic",
     )
-    assert isinstance(processor.correction_rule, SupersedeUnreviewedCorrections)
-    assert isinstance(
-        SummaryProcessor(None, None, None).correction_rule,  # type: ignore[arg-type]
-        ReviewEveryCorrection,
-    )
+    assert isinstance(baseline.correction_rule, ReviewEveryCorrection)
 
 
 def test_two_unreviewed_corrections_leave_only_the_newest_waiting(world: World) -> None:

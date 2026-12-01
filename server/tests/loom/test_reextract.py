@@ -381,7 +381,7 @@ def test_cli_noninteractive_apply_requires_yes_and_daemon_lock(
     assert hashes(tmp_path, database) == before
     with InstanceLock(tmp_path / "weaver.lock"):
         result = runner.invoke(cli, ["reextract", "--apply", "--yes"])
-    assert result.exit_code == 3 and "daemon holds" in result.output
+    assert result.exit_code == 3 and "worker (or old server)" in result.output
 
 
 def test_cli_json_preview_uses_fake_client(database, tmp_path, monkeypatch):

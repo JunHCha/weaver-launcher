@@ -1,4 +1,4 @@
-"""HTTP capture smoke through the same assembly used by ``weaver run``.
+"""HTTP capture smoke through the same assembly used by ``weaver worker``.
 
 Only the LlmClient and the Tailscale peer lookup are replaced. Captures arrive
 through the phone API; all stores, parsers, drafting and review journals are
@@ -9,20 +9,20 @@ Galaxy call scripts are text.
 
 import hashlib
 import json
-import threading
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
+from server.tests.harness.loop import start
 
 from weaver.api.app import build_api
 from weaver.config import load_config
 from weaver.mobile.store import MobileStore
 from weaver.mobile.whois import PeerIdentity
-from weaver.runtime.assemble import Plugins, build_runtime
 from weaver.schema import Manifest, Receipt, ReviewPackage
+from weaver.work.assemble import Plugins
 
 ROOT = Path(__file__).resolve().parents[3]
 AT = "2026-11-07T15:32:00+09:00"
@@ -103,17 +103,10 @@ class World:
     def restart(self):
         if self.http is not None:
             self.http.close()
-        self.runtime = build_runtime(
-            self.config,
-            database=self.database,
-            plugins=Plugins(client=self.client),
-            environ={},
-        )
-        self.runtime.clock = lambda: self.now
-        # One complete run-loop pass, then a completion condition instead of sleep.
-        self.runtime._wait = lambda delay: True
+        self.runtime = start(self.config, self.database, Plugins(client=self.client))
+        self.runtime.now[0] = self.now
         self.http = TestClient(
-            build_api(self.config, self.database, archive=self.runtime.feed).tailnet(
+            build_api(self.config, self.database, archive=self.runtime.archive).tailnet(
                 SyntheticWhois()
             ),
             base_url="https://127.0.0.1:8787",
@@ -121,8 +114,9 @@ class World:
         )
 
     def tick(self):
-        self.runtime.run(threading.Event())
-        assert self.runtime.consecutive_failures == 0
+        # One scheduler tick, the worker until idle and one LegacyTick pass.
+        self.runtime.tick()
+        assert self.runtime.legacy.consecutive_failures == 0
         assert self.human.read_text() == "사람이 쓴 합성 메모\n"
 
     def manifest(self, n=1, *, text=TEXT, channel="share_text", kind="text"):
@@ -175,8 +169,8 @@ class World:
         assert result.capture_id == manifest["capture_id"]
         assert result.sha256 == manifest["sha256"]
         assert result.received_at.utcoffset() is not None
-        source = self.runtime.feed.get(result.source_id)
-        archived = self.runtime.feed.locate(result.source_id).payload_path
+        source = self.runtime.archive.get(result.source_id)
+        archived = self.runtime.archive.locate(result.source_id).payload_path
         assert not archived.is_relative_to(self.config.vault_root)
         assert archived.read_bytes() == self.bodies[manifest["capture_id"]]
         assert source.sha256 == result.sha256
@@ -246,7 +240,7 @@ def test_incomplete_or_invalid_capture_normalizes_once(world, invalid):
         assert world.send_manifest(broken).status_code in (409, 422)
     world.tick()
     assert not world.proposals() and not world.client.calls
-    assert not world.runtime.feed.sources()
+    assert not world.runtime.archive.sources()
     missing = world.http.get(
         f"{PREFIX}/captures/{manifest['capture_id']}/receipt", headers=world.headers
     )
@@ -259,5 +253,5 @@ def test_incomplete_or_invalid_capture_normalizes_once(world, invalid):
     assert world.send_manifest(manifest).status_code == 200  # a lost response, resent
     world.tick()
     assert world.proposals() == first
-    assert len(world.runtime.feed.sources()) == len(world.client.calls) == 1
+    assert len(world.runtime.archive.sources()) == len(world.client.calls) == 1
     world.untouched()

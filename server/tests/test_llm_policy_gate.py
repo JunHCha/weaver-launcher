@@ -150,7 +150,7 @@ def test_check_without_requester_records_only_closed_origin(database, tmp_path):
 
 
 def test_injected_client_still_goes_through_the_policy(database, tmp_path):
-    from weaver.runtime.assemble import Plugins, build_runtime
+    from weaver.work.assemble import Plugins, build_services
 
     class Fake:
         def generate_json(self, task, system, user, schema):
@@ -160,11 +160,11 @@ def test_injected_client_still_goes_through_the_policy(database, tmp_path):
             raise AssertionError("must not be reached")
 
     config = load_config(write_config(tmp_path), environ={})
-    runtime = build_runtime(
+    services = build_services(
         config, database=database, plugins=Plugins(client=Fake()), environ={}
     )
     with pytest.raises(PolicyBlocked):  # unknown Source: not in the archive
-        runtime.processor.drafts.create("src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "text")
+        services.sources.drafts.create("src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "text")
     client = PolicyClient(Fake(), LlmPolicy())  # type: ignore[arg-type]
     with pytest.raises(PolicyBlocked):
         client.generate_text("t", "s", "u")
@@ -232,14 +232,19 @@ def test_missing_section_means_no_exclusions_but_still_fails_closed(database, tm
         policy.prepare("s", "u")
 
 
-def test_processor_resolves_webex_after_local_parse_and_holds_until_wired(
+def test_webex_is_resolved_after_its_local_parse_and_held_for_the_policy(
     database, tmp_path
 ):
-    import threading
-    from types import SimpleNamespace
+    from weaver.jobs.worker import Worker
+    from weaver.work.assemble import Plugins, build_services
+    from weaver.work.collect import record_collected
 
-    from weaver.llm.policy_archive import configured_policy
-    from weaver.runtime.summary import SummaryProcessor
+    class Fake:
+        def generate_json(self, task, system, user, schema):
+            raise AssertionError("must not be reached")
+
+        def generate_text(self, task, system, user):
+            raise AssertionError("must not be reached")
 
     config = load_config(
         write_config(tmp_path, '[shepherds.webex]\nexclude_space_ids = ["X"]\n'),
@@ -249,6 +254,7 @@ def test_processor_resolves_webex_after_local_parse_and_holds_until_wired(
     spun = []
 
     def spin(source):
+        # The Webex parser records the private Space while parsing locally.
         spun.append(source.source_id)
         from weaver.spinner.webex import WebexProvenance, WebexProvenanceStore
 
@@ -262,23 +268,25 @@ def test_processor_resolves_webex_after_local_parse_and_holds_until_wired(
             )
         )
 
-    from weaver.archive import ArchiveStore
-
-    source = ArchiveStore.from_config(database, config).get(source_id)
-    ledger = Ledger(database)
-    policy = configured_policy(config, database)
-    policy.backlog = LedgerBacklog(ledger)
-    processor = SummaryProcessor(
-        SimpleNamespace(spin=spin),
-        None,
-        None,
-        None,
-        policy=policy,  # type: ignore[arg-type]
+    services = build_services(
+        config, database=database, plugins=Plugins(client=Fake()), environ={}
     )
-    with pytest.raises(PolicyBlocked):
-        processor.process(source, threading.Event())
+    services.spinner.spin = spin  # type: ignore[method-assign]
+    worker = Worker(database)
+    services.register(worker)
+    source = services.archive.get(source_id)
+    with database.uow() as uow:
+        uow.lock_stores("pipeline")
+        record_collected(uow, source)
+    while worker.run_once() is not None:
+        pass
     assert spun == [source_id]
-    assert [sid for sid, _ in ledger.policy_backlog()] == [source_id]
+    assert [sid for sid, _ in Ledger(database).policy_backlog()] == [source_id]
+    with database.connection() as conn:
+        row = conn.execute(
+            "SELECT state, hold_reason FROM job WHERE kind = 'source.summarize'"
+        ).fetchone()
+    assert (row["state"], row["hold_reason"]) == ("held", "policy")
 
 
 # ---- Wiki / dictionary lineage ------------------------------------------------

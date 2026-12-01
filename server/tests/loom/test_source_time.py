@@ -525,17 +525,17 @@ def test_past_schedule_drops_its_existing_update_link(tmp_path, database):
 
 
 @pytest.mark.parametrize("has_occurrence", [True, False])
-def test_summary_processor_stores_occurrence_or_capture_with_provenance(
+def test_the_summary_job_stores_occurrence_or_capture_with_provenance(
     database, tmp_path, has_occurrence
 ):
-    import threading
+    from types import SimpleNamespace
 
     from server.tests.test_call_single_pass import Llm, Store, source
+    from server.tests.work.helpers import chain, process
 
     from weaver.loom.summary_state import read_source_reference
-    from weaver.runtime.gate import LlmGate, LlmStatus
-    from weaver.runtime.summary import SummaryProcessor
     from weaver.spinner import Spinner
+    from weaver.work.sources import SourceWork
 
     src = source("share_text", "합성 메모").model_copy(
         update={
@@ -556,10 +556,15 @@ def test_summary_processor_stores_occurrence_or_capture_with_provenance(
         database=database,
         state_root=tmp_path / "state",
     )
-    processor = SummaryProcessor(
-        spinner, drafts, LlmGate(lambda: LlmStatus(True, "ok"))
+    work = SourceWork(
+        database,
+        SimpleNamespace(get=lambda sid: src),  # type: ignore[arg-type]
+        spinner,
+        drafts,
+        tmp_path / "state",
+        "anthropic",
     )
-    assert processor.process(src, threading.Event()) == "done"
+    assert process(database, chain(database, work), src) == "done"
     (saved,) = drafts.state.first_revisions()
     reference = read_source_reference(database, saved)
     assert reference.occurred_at == (SOURCE_TIME if has_occurrence else PROCESS_TIME)

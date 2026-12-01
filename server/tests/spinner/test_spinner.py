@@ -9,10 +9,8 @@ text only; no live LLM, speech runtime or user vault.
 import hashlib
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import Event
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -146,7 +144,6 @@ def test_share_text_exact_bytes_and_cached_result(tmp_path, database):
     assert result.source_id == src.source_id and result.occurred_at == src.occurred_at
     assert spin.spin(src) == result
     assert store.calls == 1 and reviser.calls == 0
-    assert spin.lock_path.stat().st_mode & 0o777 == 0o600
 
 
 def test_kakao_uses_existing_parser_without_revision(tmp_path, database):
@@ -302,39 +299,10 @@ def test_interrupted_attempt_is_not_success(tmp_path, database):
         database=database,
         configuration_version="parser1:model1:prompt1",
     )
+    recovered.results.recover()  # what a worker start does before any job
     assert recovered.spin(src).text == TEXT
     assert records(database)[0]["status"] == "interrupted"
     assert records(database)[0]["elapsed_seconds"] is None
-
-
-def test_parallel_spins_serialize_and_publish_once(tmp_path, database):
-    entered, release = Event(), Event()
-
-    class Blocking(Parser):
-        def parse(self, src, text):
-            entered.set()
-            assert release.wait(5)
-            return super().parse(src, text)
-
-    parser = Blocking()
-    spin, store, src = pipeline(tmp_path, database, parsers={"share_text": parser})
-    other = Spinner(
-        store,
-        tmp_path,
-        database=database,
-        configuration_version="parser1:model1:prompt1",
-        parsers={"share_text": parser},
-    )
-    with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(spin.spin, src)
-        assert entered.wait(5)
-        second = pool.submit(other.spin, src)
-        assert query(database, "SELECT thread FROM spinner_result") == [
-            {"thread": None}
-        ]
-        release.set()
-        assert first.result() == second.result()
-    assert parser.calls == store.calls == 1
 
 
 def test_provenance_contract_rejected(tmp_path, database):
@@ -400,6 +368,7 @@ Spinner(Store(root, src), root, database=Database(sys.argv[2]),
         parsers={"call": parser},
         reviser=Reviser(),
     )
+    spin.results.recover()  # what a worker start does before any job
     assert spin.spin(src).text == TEXT + "!"
     assert parser.calls == 0
     # The killed run's spin, total and revise attempts were recovered.
@@ -550,9 +519,10 @@ def test_control_flow_exceptions_are_interrupted(tmp_path, database, stage, erro
     assert all(r["status"] == r["error_class"] == "interrupted" for r in interrupted)
 
 
-def test_existing_instance_recovers_dead_owners_at_spin(tmp_path, database):
+def test_a_worker_start_recovers_dead_owners_before_spinning(tmp_path, database):
     spin, _, src = pipeline(tmp_path, database)
     left_running(database, src.source_id, "old-owner")
+    spin.results.recover()  # the worker's start-up repair, before any job
     spin.spin(src)
     assert records(database)[0]["status"] == "interrupted"
 
@@ -637,7 +607,8 @@ def test_revision_success_and_result_commit_atomically_across_crash(
     import subprocess
     import sys
 
-    # A pre-existing instance must also recover attempts left by the child.
+    # A pre-existing instance recovers attempts left by the child (as the
+    # next worker start does) and reuses what the child committed.
     src = source("call")
     reviser = Reviser()
     spin = Spinner(
@@ -697,6 +668,7 @@ CrashSpinner(Store(root, src), root, database=Database(sys.argv[3]),
     )
     assert result["parsed"]
     assert bool(result["thread"]) == bool(succeeded["n"]) == (phase == "after_commit")
+    spin.results.recover()
     assert spin.spin(src).text == TEXT + "!"
     assert reviser.calls == (0 if phase == "after_commit" else 1)
     assert not any(r["status"] == "running" for r in records(database))
