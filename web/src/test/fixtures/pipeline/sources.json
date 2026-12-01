@@ -1,0 +1,266 @@
+{
+  "items": [
+    {
+      "source_id": "src_01JF0000000000000000000003",
+      "channel": "share_text",
+      "captured_at": "2026-11-30T14:50:00+09:00",
+      "title": null,
+      "current": {
+        "stage": "interpret",
+        "state": "waiting",
+        "since": "2026-11-30T14:50:01+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "waiting",
+        "summarize": null,
+        "review": null,
+        "approve": null,
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": null,
+      "package_id": null,
+      "thread_count": 0,
+      "llm_calls": 0,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000002",
+      "channel": "voice_memo",
+      "captured_at": "2026-11-30T14:40:00+09:00",
+      "title": "자재 납품 일정 확인",
+      "current": {
+        "stage": "interpret",
+        "state": "running",
+        "since": "2026-11-30T14:41:00+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "running",
+        "summarize": null,
+        "review": null,
+        "approve": null,
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": null,
+      "package_id": null,
+      "thread_count": 0,
+      "llm_calls": 0,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000010",
+      "channel": "voice_memo",
+      "captured_at": "2026-11-30T13:10:00+09:00",
+      "title": null,
+      "current": {
+        "stage": "interpret",
+        "state": "held",
+        "since": "2026-11-30T13:10:05+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "held",
+        "summarize": null,
+        "review": null,
+        "approve": null,
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": "policy_blocked",
+      "package_id": null,
+      "thread_count": 0,
+      "llm_calls": 0,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000012",
+      "channel": "kakao",
+      "captured_at": "2026-11-30T12:00:00+09:00",
+      "title": "월말 정산 확인",
+      "current": {
+        "stage": "approve",
+        "state": "waiting",
+        "since": "2026-11-30T14:55:00+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "done",
+        "summarize": "done",
+        "review": "done",
+        "approve": "waiting",
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": null,
+      "package_id": "pkg_0000000000000000000000000000000c",
+      "thread_count": 0,
+      "llm_calls": 2,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000004",
+      "channel": "webex",
+      "captured_at": "2026-11-30T11:20:00+09:00",
+      "title": "주간 운영 점검",
+      "current": {
+        "stage": "summarize",
+        "state": "waiting",
+        "since": "2026-11-30T11:32:05+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "done",
+        "summarize": "waiting",
+        "review": null,
+        "approve": null,
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 2,
+      "error_code": null,
+      "package_id": null,
+      "thread_count": 0,
+      "llm_calls": 2,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000006",
+      "channel": "call",
+      "captured_at": "2026-11-30T10:00:00+09:00",
+      "title": "사내 교육 일정 공유",
+      "current": {
+        "stage": "review",
+        "state": "waiting",
+        "since": "2026-11-30T10:02:00+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "done",
+        "summarize": "done",
+        "review": "waiting",
+        "approve": null,
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": null,
+      "package_id": "pkg_00000000000000000000000000000006",
+      "thread_count": 0,
+      "llm_calls": 2,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000008",
+      "channel": "webex",
+      "captured_at": "2026-11-30T08:32:00+09:00",
+      "title": "보안 교육 안내",
+      "current": {
+        "stage": "approve",
+        "state": "held",
+        "since": "2026-11-30T09:45:02+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "done",
+        "summarize": "done",
+        "review": "done",
+        "approve": "held",
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": "policy_blocked",
+      "package_id": "pkg_00000000000000000000000000000008",
+      "thread_count": 0,
+      "llm_calls": 2,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000007",
+      "channel": "webex",
+      "captured_at": "2026-11-30T08:30:00+09:00",
+      "title": "장비 점검 결과 공유",
+      "current": {
+        "stage": "approve",
+        "state": "running",
+        "since": "2026-11-30T09:40:02+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "done",
+        "summarize": "done",
+        "review": "done",
+        "approve": "running",
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": null,
+      "package_id": "pkg_00000000000000000000000000000007",
+      "thread_count": 0,
+      "llm_calls": 1,
+      "batched": true
+    },
+    {
+      "source_id": "src_01JF0000000000000000000005",
+      "channel": "kakao",
+      "captured_at": "2026-11-29T16:05:00+09:00",
+      "title": "신규 협력사 견적 비교",
+      "current": {
+        "stage": "summarize",
+        "state": "failed",
+        "since": "2026-11-29T16:14:00+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "done",
+        "summarize": "failed",
+        "review": null,
+        "approve": null,
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 2,
+      "error_code": "schema_mismatch",
+      "package_id": null,
+      "thread_count": 0,
+      "llm_calls": 3,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000011",
+      "channel": "share_text",
+      "captured_at": "2026-11-29T11:00:00+09:00",
+      "title": "협력사 계약 갱신",
+      "current": {
+        "stage": "approve",
+        "state": "failed",
+        "since": "2026-11-29T13:30:00+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "done",
+        "summarize": "done",
+        "review": "done",
+        "approve": "failed",
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": "apply_stopped",
+      "package_id": "pkg_0000000000000000000000000000000b",
+      "thread_count": 0,
+      "llm_calls": 4,
+      "batched": false
+    }
+  ],
+  "next_cursor": "cur_0001",
+  "total": 13
+}

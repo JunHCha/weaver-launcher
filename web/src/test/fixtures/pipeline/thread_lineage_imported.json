@@ -1,0 +1,133 @@
+{
+  "thread": {
+    "thread_id": "thr_0000000000000000000000000000000000000000000000000000000000000005",
+    "kind": "결정",
+    "content": "점검 주기를 월 1회로 정한다.",
+    "occurred_at": "2026-11-12T15:10:00+09:00",
+    "recorded_at": "2026-11-12T18:00:00+09:00",
+    "tags": [
+      "운영",
+      "예산"
+    ],
+    "counterpart": null,
+    "field": null,
+    "value": null,
+    "source_id": "src_01JF0000000000000000000009",
+    "actor": "ai_approved",
+    "direction": null,
+    "resolves": null,
+    "retracts": null,
+    "correction": null,
+    "blocked_by": null,
+    "executes": null,
+    "updates": null,
+    "amends": null,
+    "seq": 12
+  },
+  "origin": "approval",
+  "lineage": {
+    "nodes": [
+      {
+        "id": "source:src_01JF0000000000000000000009",
+        "kind": "source",
+        "ref": "src_01JF0000000000000000000009",
+        "label": "지난달 운영 회의",
+        "at": "2026-11-12T15:00:00+09:00",
+        "source_id": null,
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": null,
+        "seq": null
+      },
+      {
+        "id": "package_revision:pkg_00000000000000000000000000000009:1",
+        "kind": "package_revision",
+        "ref": "pkg_00000000000000000000000000000009",
+        "label": "revision 1",
+        "at": null,
+        "source_id": "src_01JF0000000000000000000009",
+        "revision": 1,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": null,
+        "seq": null
+      },
+      {
+        "id": "verdict:pkg_00000000000000000000000000000009:1",
+        "kind": "verdict",
+        "ref": "pkg_00000000000000000000000000000009",
+        "label": "승인",
+        "at": null,
+        "source_id": "src_01JF0000000000000000000009",
+        "revision": 1,
+        "action": "approve",
+        "state": "applied",
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": null,
+        "seq": null
+      },
+      {
+        "id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000005",
+        "kind": "thread",
+        "ref": "thr_0000000000000000000000000000000000000000000000000000000000000005",
+        "label": "결정",
+        "at": "2026-11-12T18:00:00+09:00",
+        "source_id": null,
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": "결정",
+        "seq": 12
+      },
+      {
+        "id": "wiki_page:Areas/운영/점검.md",
+        "kind": "wiki_page",
+        "ref": "Areas/운영/점검.md",
+        "label": "점검",
+        "at": null,
+        "source_id": null,
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": null,
+        "seq": null
+      }
+    ],
+    "edges": [
+      {
+        "from_id": "source:src_01JF0000000000000000000009",
+        "to_id": "package_revision:pkg_00000000000000000000000000000009:1",
+        "kind": "summarized"
+      },
+      {
+        "from_id": "package_revision:pkg_00000000000000000000000000000009:1",
+        "to_id": "verdict:pkg_00000000000000000000000000000009:1",
+        "kind": "decided"
+      },
+      {
+        "from_id": "verdict:pkg_00000000000000000000000000000009:1",
+        "to_id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000005",
+        "kind": "recorded"
+      },
+      {
+        "from_id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000005",
+        "to_id": "wiki_page:Areas/운영/점검.md",
+        "kind": "compiled"
+      }
+    ]
+  },
+  "confidence": {
+    "review": "exact",
+    "llm_call": "none"
+  }
+}

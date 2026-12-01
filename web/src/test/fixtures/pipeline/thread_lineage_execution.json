@@ -1,0 +1,96 @@
+{
+  "thread": {
+    "thread_id": "thr_0000000000000000000000000000000000000000000000000000000000000004",
+    "kind": "실행",
+    "content": "캘린더에 등록함",
+    "occurred_at": "2026-11-28T09:30:00+09:00",
+    "recorded_at": "2026-11-28T11:09:00+09:00",
+    "tags": [],
+    "counterpart": null,
+    "field": null,
+    "value": {
+      "action_id": "act_00000000000000000000000000000001",
+      "action": "calendar.register",
+      "outcome": "completed",
+      "external_id": "evt_0001",
+      "error": null
+    },
+    "source_id": "src_01JF0000000000000000000001",
+    "actor": "system",
+    "direction": null,
+    "resolves": null,
+    "retracts": null,
+    "correction": null,
+    "blocked_by": null,
+    "executes": "act_00000000000000000000000000000001",
+    "updates": null,
+    "amends": null,
+    "seq": 44
+  },
+  "origin": "execution",
+  "lineage": {
+    "nodes": [
+      {
+        "id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000003",
+        "kind": "thread",
+        "ref": "thr_0000000000000000000000000000000000000000000000000000000000000003",
+        "label": "일정",
+        "at": "2026-11-28T11:06:10+09:00",
+        "source_id": null,
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": "일정",
+        "seq": 43
+      },
+      {
+        "id": "action:act_00000000000000000000000000000001",
+        "kind": "action",
+        "ref": "act_00000000000000000000000000000001",
+        "label": "calendar.register",
+        "at": "2026-11-28T11:06:10+09:00",
+        "source_id": null,
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": null,
+        "seq": null
+      },
+      {
+        "id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000004",
+        "kind": "thread",
+        "ref": "thr_0000000000000000000000000000000000000000000000000000000000000004",
+        "label": "실행",
+        "at": "2026-11-28T11:09:00+09:00",
+        "source_id": null,
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": "실행",
+        "seq": 44
+      }
+    ],
+    "edges": [
+      {
+        "from_id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000003",
+        "to_id": "action:act_00000000000000000000000000000001",
+        "kind": "dispatched"
+      },
+      {
+        "from_id": "action:act_00000000000000000000000000000001",
+        "to_id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000004",
+        "kind": "executed"
+      }
+    ]
+  },
+  "confidence": {
+    "review": null,
+    "llm_call": null
+  }
+}

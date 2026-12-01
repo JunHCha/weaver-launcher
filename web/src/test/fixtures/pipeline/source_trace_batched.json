@@ -1,0 +1,187 @@
+{
+  "source": {
+    "source_id": "src_01JF0000000000000000000007",
+    "channel": "webex",
+    "captured_at": "2026-11-30T08:30:00+09:00",
+    "title": "장비 점검 결과 공유",
+    "imported": false
+  },
+  "stages": [
+    {
+      "key": "collect",
+      "group": "spinner",
+      "label": "수집",
+      "state": "done",
+      "attempts": [
+        {
+          "attempt": 1,
+          "state": "done",
+          "started_at": "2026-11-30T08:30:00+09:00",
+          "finished_at": "2026-11-30T08:30:01+09:00",
+          "duration_ms": 1000,
+          "error_code": null,
+          "job_id": null
+        }
+      ]
+    },
+    {
+      "key": "interpret",
+      "group": "spinner",
+      "label": "해석",
+      "state": "done",
+      "attempts": [
+        {
+          "attempt": 1,
+          "state": "done",
+          "started_at": "2026-11-30T08:31:00+09:00",
+          "finished_at": "2026-11-30T08:31:30+09:00",
+          "duration_ms": 30000,
+          "error_code": null,
+          "job_id": 161
+        }
+      ]
+    },
+    {
+      "key": "summarize",
+      "group": "loom",
+      "label": "요약",
+      "state": "done",
+      "attempts": [
+        {
+          "attempt": 1,
+          "state": "done",
+          "started_at": "2026-11-30T08:33:00+09:00",
+          "finished_at": "2026-11-30T08:35:00+09:00",
+          "duration_ms": 120000,
+          "error_code": null,
+          "job_id": null
+        }
+      ]
+    },
+    {
+      "key": "review",
+      "group": "loom",
+      "label": "검토",
+      "state": "done",
+      "attempts": [
+        {
+          "attempt": 1,
+          "state": "done",
+          "started_at": "2026-11-30T08:35:00+09:00",
+          "finished_at": "2026-11-30T09:40:00+09:00",
+          "duration_ms": 3900000,
+          "error_code": null,
+          "job_id": null
+        }
+      ]
+    },
+    {
+      "key": "approve",
+      "group": "loom",
+      "label": "승인",
+      "state": "running",
+      "attempts": [
+        {
+          "attempt": 1,
+          "state": "running",
+          "started_at": "2026-11-30T09:40:02+09:00",
+          "finished_at": null,
+          "duration_ms": null,
+          "error_code": null,
+          "job_id": 165
+        }
+      ]
+    },
+    {
+      "key": "fabric",
+      "group": "fabric",
+      "label": "Fabric 기록",
+      "state": null,
+      "attempts": []
+    },
+    {
+      "key": "wiki",
+      "group": "wiki",
+      "label": "Wiki 반영",
+      "state": null,
+      "attempts": []
+    }
+  ],
+  "jobs": [
+    {
+      "id": 161,
+      "kind": "source.interpret",
+      "state": "succeeded",
+      "hold_reason": null,
+      "attempts": 1,
+      "error_type": null,
+      "lane": "llm",
+      "max_attempts": 5,
+      "run_after": "2026-11-30T08:30:00+09:00",
+      "created_at": "2026-11-30T08:30:00+09:00",
+      "finished_at": "2026-11-30T08:31:30+09:00"
+    },
+    {
+      "id": 165,
+      "kind": "review.apply",
+      "state": "running",
+      "hold_reason": null,
+      "attempts": 1,
+      "error_type": null,
+      "lane": "llm",
+      "max_attempts": 5,
+      "run_after": "2026-11-30T09:40:00+09:00",
+      "created_at": "2026-11-30T09:40:00+09:00",
+      "finished_at": null
+    }
+  ],
+  "llm_calls": [
+    {
+      "id": 221,
+      "job_id": 161,
+      "source_id": "src_01JF0000000000000000000007",
+      "stage": "interpret",
+      "purpose": "spinner.revise",
+      "backend": "codex_cli",
+      "model": "gpt-5-codex",
+      "prompt_id": "spinner.revise",
+      "prompt_version": "d4774be9feb6a8c1ce2b43dd03c5ebbfc35d7a13be715981032144228db82e1f",
+      "prompt_current": true,
+      "input_tokens": 3200,
+      "output_tokens": 640,
+      "duration_ms": 60000,
+      "outcome": "succeeded",
+      "started_at": "2026-11-30T08:31:00+09:00"
+    }
+  ],
+  "batch": {
+    "lead_source_id": "src_01JF0000000000000000000008",
+    "member_source_ids": [
+      "src_01JF0000000000000000000007",
+      "src_01JF0000000000000000000008"
+    ],
+    "llm_call_id": 223
+  },
+  "review": {
+    "package_id": "pkg_00000000000000000000000000000007",
+    "open": false,
+    "revisions": [
+      {
+        "revision": 1,
+        "created_at": "2026-11-30T08:35:00+09:00",
+        "verdict": {
+          "action": "approve",
+          "state": "applying",
+          "received_at": "2026-11-30T09:40:00+09:00",
+          "applied_at": null,
+          "operation_id": "op_00000000000000000000000000000007",
+          "edited": false,
+          "has_feedback": false,
+          "answer_count": 0
+        }
+      }
+    ]
+  },
+  "threads": [],
+  "pages": []
+}
