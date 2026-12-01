@@ -463,7 +463,7 @@ class SourceWork:
         threshold = max(
             2, 2 if job.payload.get(BATCH_BACKLOG) else self.batch_min_backlog
         )
-        size = max(self.batch_max_sources - 1, 1)
+        size = self.batch_max_sources - 1  # siblings; _batching needs >= 2
         # Prepared (parsed, policy-checked) siblings: only as many as the
         # threshold and one batch need. Past that, the rest of the same
         # channel's backlog is only looked up (no parsing) to be flagged.
@@ -661,6 +661,7 @@ class SourceWork:
         if (
             self.backend not in SUBSCRIPTION_BACKENDS
             or self.batch_min_backlog <= 0
+            or self.batch_max_sources < 2
             or self.policy is None
         ):
             return False
