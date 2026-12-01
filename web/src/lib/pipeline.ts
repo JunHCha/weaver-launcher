@@ -444,3 +444,351 @@ export interface VerdictPage {
   items: VerdictRow[];
   next_cursor: string | null;
 }
+
+// --- event topics (server/src/weaver/events/topics.py) ---------------------------
+
+/** Outbox topics the dashboard listens to; each only says what changed. */
+export const PIPELINE_TOPICS = [
+  "source.collected",
+  "source.interpreted",
+  "review.created",
+  "review.decided",
+  "review.applied",
+  "stage.changed",
+  "llm.gate",
+  "job.exhaustion_unhandled",
+] as const;
+export type PipelineTopic = (typeof PIPELINE_TOPICS)[number];
+
+// --- screen labels ---------------------------------------------------------------
+
+export const STAGE_STATE_LABEL: Record<StageState, string> = {
+  waiting: "대기",
+  running: "처리 중",
+  done: "완료",
+  failed: "실패",
+  held: "정지",
+};
+export const VERDICT_STATE_LABEL: Record<VerdictState, string> = {
+  received: "접수됨",
+  applying: "반영 중",
+  held: "보류",
+  stopped: "실패",
+  applied: "반영됨",
+};
+export const VERDICT_ACTION_LABEL: Record<VerdictAction, string> = {
+  approve: "승인",
+  edit: "편집",
+  reject: "거절",
+};
+export const GROUP_LABEL: Record<StageGroup, string> = {
+  spinner: "Spinner",
+  loom: "Loom",
+  fabric: "Fabric",
+  wiki: "Wiki",
+};
+export const CHANNEL_LABEL: Record<Channel, string> = {
+  call: "통화",
+  voice_memo: "음성 메모",
+  kakao: "카카오톡",
+  share_text: "공유 텍스트",
+  webex: "Webex",
+};
+export const HOLD_REASON_LABEL: Record<HoldReason, string> = {
+  gate: "LLM 게이트",
+  policy: "정책",
+  manual: "수동",
+  exhaust: "재시도 소진",
+};
+export const JOB_STATE_LABEL: Record<JobState, string> = {
+  queued: "대기",
+  running: "실행 중",
+  succeeded: "성공",
+  failed: "실패",
+  held: "보류",
+};
+export const ORIGIN_LABEL: Record<ThreadOrigin, string> = {
+  approval: "승인으로 기록됨",
+  rejection: "거절로 기록됨",
+  human_edit: "직접 고쳐 기록됨",
+  execution: "실행 결과로 기록됨",
+  wiki_edit: "Wiki 편집에서 기록됨",
+  reextract: "다시 추출해 기록됨",
+  system: "시스템이 기록함",
+};
+export const NODE_KIND_LABEL: Record<NodeKind, string> = {
+  source: "원본",
+  script: "Script",
+  package_revision: "검토 문서",
+  verdict: "Verdict",
+  llm_call: "LLM 호출",
+  thread: "Thread",
+  wiki_page: "Wiki 페이지",
+  action: "Action",
+};
+export const EDGE_KIND_LABEL: Record<EdgeKind, string> = {
+  interpreted: "해석",
+  summarized: "요약",
+  decided: "판정",
+  revised: "수정본 작성",
+  extracted: "반영 추출",
+  recorded: "기록",
+  compiled: "Wiki 반영",
+  dispatched: "Action 요청",
+  executed: "실행",
+  retracts: "철회·정정",
+};
+
+// --- views (one static page; details open by query string) -------------------
+
+export type PipelineView =
+  | { kind: "overview" }
+  | { kind: "source"; id: string }
+  | { kind: "thread"; id: string }
+  | { kind: "prompt"; id: string };
+
+const VIEW_PARAMS = ["source", "thread", "prompt"] as const;
+
+export function viewFromParams(params: {
+  get(name: string): string | null;
+}): PipelineView {
+  for (const kind of VIEW_PARAMS) {
+    const id = params.get(kind);
+    if (id) return { kind, id };
+  }
+  return { kind: "overview" };
+}
+
+export function viewHref(view: PipelineView): string {
+  return view.kind === "overview"
+    ? "/pipeline"
+    : `/pipeline?${view.kind}=${encodeURIComponent(view.id)}`;
+}
+
+// --- overview grouping -------------------------------------------------------------
+
+export function groupStages<T extends { group: StageGroup }>(
+  stages: readonly T[],
+): { group: StageGroup; stages: T[] }[] {
+  return STAGE_GROUPS.map((group) => ({
+    group,
+    stages: stages.filter((s) => s.group === group),
+  })).filter((g) => g.stages.length > 0);
+}
+
+/** Totals of every stage's counts (the board's headline). */
+export function stageTotals(stages: readonly { counts: StageCounts }[]) {
+  const totals = Object.fromEntries(STAGE_STATES.map((s) => [s, 0])) as Record<
+    StageState,
+    number
+  >;
+  for (const stage of stages)
+    for (const state of STAGE_STATES) totals[state] += stage.counts[state];
+  return totals;
+}
+
+/** Sources still moving (not done) under the stage they are in now. */
+export function flowingByStage(
+  rows: readonly SourceRow[],
+): Record<StageKey, SourceRow[]> {
+  const lanes = Object.fromEntries(
+    STAGE_KEYS.map((k) => [k, [] as SourceRow[]]),
+  ) as Record<StageKey, SourceRow[]>;
+  for (const row of rows)
+    if (row.current && row.current.state !== "done")
+      lanes[row.current.stage].push(row);
+  return lanes;
+}
+
+export function verdictLanes(
+  rows: readonly VerdictRow[],
+): Record<VerdictState, VerdictRow[]> {
+  const lanes = Object.fromEntries(
+    VERDICT_STATES.map((s) => [s, [] as VerdictRow[]]),
+  ) as Record<VerdictState, VerdictRow[]>;
+  for (const row of rows) lanes[row.state].push(row);
+  return lanes;
+}
+
+/** The Wiki stage of a Thread's source when that source row is loaded. */
+export function wikiStateOf(
+  ref: ThreadRef,
+  rows: readonly SourceRow[],
+): StageState | null | undefined {
+  const row = rows.find((r) => r.source_id === ref.source_id);
+  return row ? row.stages.wiki : undefined;
+}
+
+// --- lineage diagram ---------------------------------------------------------------
+
+export interface EdgeCertainty {
+  /** True when the link is inferred rather than recorded row to row. */
+  inferred: boolean;
+  label: string | null;
+}
+
+const CALL_BYPASS: ReadonlySet<EdgeKind> = new Set([
+  "summarized",
+  "revised",
+  "recorded",
+  "extracted",
+]);
+
+/**
+ * Which edges the confidence weakens: `by_source` makes the review→Thread
+ * link (`recorded`) a guess by source; `none` marks every edge that would
+ * pass through an LLM call but skips it because no call row is known.
+ */
+export function edgeCertainty(
+  edge: LineageEdge,
+  kinds: ReadonlyMap<string, NodeKind>,
+  confidence: LineageConfidence,
+): EdgeCertainty {
+  const labels: string[] = [];
+  if (confidence.review === "by_source" && edge.kind === "recorded")
+    labels.push("원본으로 추정한 연결");
+  if (
+    confidence.llm_call === "none" &&
+    CALL_BYPASS.has(edge.kind) &&
+    kinds.get(edge.from_id) !== "llm_call" &&
+    kinds.get(edge.to_id) !== "llm_call"
+  )
+    labels.push("LLM 호출 기록 없음");
+  return labels.length
+    ? { inferred: true, label: labels.join(" · ") }
+    : { inferred: false, label: null };
+}
+
+export interface LineageSize {
+  nodeWidth: number;
+  nodeHeight: number;
+  columnGap: number;
+  rowGap: number;
+  pad: number;
+}
+
+export const LINEAGE_SIZE: LineageSize = {
+  nodeWidth: 132,
+  nodeHeight: 54,
+  columnGap: 40,
+  rowGap: 16,
+  pad: 12,
+};
+
+export interface PlacedNode {
+  node: LineageNode;
+  column: number;
+  row: number;
+  x: number;
+  y: number;
+}
+
+export interface PlacedEdge extends EdgeCertainty {
+  edge: LineageEdge;
+  path: string;
+  /** Midpoint, for the label of an inferred edge. */
+  mid: { x: number; y: number };
+}
+
+export interface LineageLayout {
+  width: number;
+  height: number;
+  columns: number;
+  nodes: PlacedNode[];
+  edges: PlacedEdge[];
+}
+
+/**
+ * Fixed placement: a node's column is the longest path from a root (so every
+ * edge points right), its row is its order among the column's nodes in the
+ * response, and each column is centred on the tallest one. Edges to unknown
+ * nodes are dropped; a cycle cannot loop (a node on the stack counts as 0).
+ */
+export function layoutLineage(
+  lineage: Lineage,
+  confidence: LineageConfidence,
+  size: LineageSize = LINEAGE_SIZE,
+): LineageLayout {
+  const kinds = new Map(lineage.nodes.map((n) => [n.id, n.kind]));
+  const edges = lineage.edges.filter(
+    (e) => kinds.has(e.from_id) && kinds.has(e.to_id) && e.from_id !== e.to_id,
+  );
+  const parents = new Map<string, string[]>();
+  for (const e of edges)
+    parents.set(e.to_id, [...(parents.get(e.to_id) ?? []), e.from_id]);
+  const depth = new Map<string, number>();
+  const visiting = new Set<string>();
+  const columnOf = (id: string): number => {
+    const known = depth.get(id);
+    if (known !== undefined) return known;
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    let column = 0;
+    for (const p of parents.get(id) ?? [])
+      column = Math.max(column, columnOf(p) + 1);
+    visiting.delete(id);
+    depth.set(id, column);
+    return column;
+  };
+  const byColumn: LineageNode[][] = [];
+  for (const node of lineage.nodes) {
+    const column = columnOf(node.id);
+    (byColumn[column] ??= []).push(node);
+  }
+  const columns = byColumn.length;
+  const tallest = Math.max(0, ...byColumn.map((c) => c?.length ?? 0));
+  const stepX = size.nodeWidth + size.columnGap;
+  const stepY = size.nodeHeight + size.rowGap;
+  const nodes: PlacedNode[] = [];
+  byColumn.forEach((list = [], column) => {
+    const offset = ((tallest - list.length) * stepY) / 2;
+    list.forEach((node, row) =>
+      nodes.push({
+        node,
+        column,
+        row,
+        x: size.pad + column * stepX,
+        y: size.pad + offset + row * stepY,
+      }),
+    );
+  });
+  const placed = new Map(nodes.map((p) => [p.node.id, p]));
+  const placedEdges = edges.map((edge): PlacedEdge => {
+    const a = placed.get(edge.from_id)!;
+    const b = placed.get(edge.to_id)!;
+    const x1 = a.x + size.nodeWidth;
+    const y1 = a.y + size.nodeHeight / 2;
+    const x2 = b.x;
+    const y2 = b.y + size.nodeHeight / 2;
+    const bend = Math.max(16, Math.abs(x2 - x1) / 2);
+    return {
+      edge,
+      path: `M${x1} ${y1}C${x1 + bend} ${y1} ${x2 - bend} ${y2} ${x2} ${y2}`,
+      mid: { x: (x1 + x2) / 2, y: (y1 + y2) / 2 },
+      ...edgeCertainty(edge, kinds, confidence),
+    };
+  });
+  return {
+    width: columns ? size.pad * 2 + columns * stepX - size.columnGap : 0,
+    height: tallest ? size.pad * 2 + tallest * stepY - size.rowGap : 0,
+    columns,
+    nodes,
+    edges: placedEdges,
+  };
+}
+
+// --- formatting ------------------------------------------------------------------
+
+export function formatDuration(ms: number | null): string {
+  if (ms === null) return "—";
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${Math.round(seconds * 10) / 10}초`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds % 60);
+  if (minutes < 60) return rest ? `${minutes}분 ${rest}초` : `${minutes}분`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}시간 ${minutes % 60}분`;
+}
+
+export const shortHash = (hash: string) => hash.slice(0, 8);

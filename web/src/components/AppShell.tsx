@@ -25,6 +25,7 @@ export function AppShell({
             ["spinner", "Spinner", "/spinner"],
             ["loom", "Loom", "/loom"],
             ["dictionary", "태그 사전", "/dictionary"],
+            ["pipeline", "파이프라인", "/pipeline"],
           ].map(([key, label, href]) => (
             <Link
               key={key}
