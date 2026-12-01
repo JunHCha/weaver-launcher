@@ -177,6 +177,18 @@ class HttpExchangeTest {
         assertEquals("no second PUT for the same operation", 1, server.count("/verdict"))
     }
 
+    @Test fun aRejectionTheServerFinishedInTheRequestIsAppliedWithoutAnOperationRead() {
+        val case = ContractFixtures["reviews.verdict_rejected"]
+        server.serve("reviews.verdict_rejected")
+        val reject = CourierClient.decoded<Verdict>(case.requestBody.toString())
+        spoolVerdict(reject, case.requestHeaders.getValue("if-match"))
+        assertFalse(exchange().push().retry)
+        assertEquals(listOf("PUT /mobile/v1/reviews/pkg_c/revisions/1/verdict"), server.requests)
+        assertEquals("APPLIED", state.load().verdictOutcomes["pkg_c.r1.json"])
+        assertFalse(spool.exists("decisions", "pkg_c.r1.json"))
+        assertTrue(state.load().verdictOps.isEmpty())
+    }
+
     @Test fun lostAcceptanceResponseResendsTheSameVerdictAndGetsTheSameOperation() {
         server.serve("reviews.list", "reviews.get_revision", "reviews.verdict_accepted", "reviews.verdict_resent", "reviews.operation_queued")
         exchange().pull(); spoolVerdict(Fx.verdict, Fx.reviewEtag)
@@ -245,14 +257,15 @@ class HttpExchangeTest {
     // ---- actions ----
 
     @Test fun actionResultIsKeptUntilTheServerAppliedItThenTheActionIsRetired() {
-        server.serve("actions.list", "actions.result_accepted", "actions.operation_applied")
+        server.serve("actions.list", "actions.result_accepted")
         exchange().pull()
         assertTrue(spool.exists("actions", "${Fx.actionId}.json"))
         CourierClient.decoded<Action>(spool.read("actions", "${Fx.actionId}.json").use { it.readBytes().decodeToString() })
         spool.publish("action-results", "${Fx.actionId}.json") { it.write(Fx.resultText.toByteArray()) }
         exchange().push()
         assertEquals(1, server.count("/result"))
-        assertFalse("the first poll already says applied in this fixture order", spool.exists("action-results", "${Fx.actionId}.json"))
+        assertEquals("a 200 with state applied is the result itself: no operation read", 0, server.count("/operations/"))
+        assertFalse(spool.exists("action-results", "${Fx.actionId}.json"))
         assertFalse(spool.exists("actions", "${Fx.actionId}.json"))
         assertTrue(Fx.actionId in state.load().actionsDone)
         server.reset("actions.list"); server.serve("actions.list_after_finish")
@@ -268,6 +281,19 @@ class HttpExchangeTest {
         exchange().push()
         assertEquals(2, server.count("/result"))
         assertFalse(spool.exists("action-results", "${Fx.actionId}.json"))
+    }
+
+    @Test fun aServerThatAnswersEveryResult202IsAskedForTheOperationAndEndsTheSame() {
+        // A server from before final writes answered 200: same body, always 202.
+        server.serve(FakeMobileServer.Scenario(listOf(ContractFixtures["actions.result_accepted"].withStatus(202))))
+        server.serve("actions.operation_applied")
+        spool.publish("actions", "${Fx.actionId}.json") { it.write(Fx.actionText.toByteArray()) }
+        spool.publish("action-results", "${Fx.actionId}.json") { it.write(Fx.resultText.toByteArray()) }
+        exchange().push()
+        assertEquals(listOf("PUT /mobile/v1/actions/${Fx.actionId}/result", "GET /mobile/v1/operations/op_00000000000000000000000000000001"), server.requests)
+        assertFalse(spool.exists("action-results", "${Fx.actionId}.json"))
+        assertFalse(spool.exists("actions", "${Fx.actionId}.json"))
+        assertTrue(Fx.actionId in state.load().actionsDone)
     }
 
     @Test fun conflictingActionResultIsBlockedNotRetried() {

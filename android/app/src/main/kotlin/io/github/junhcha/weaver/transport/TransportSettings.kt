@@ -24,7 +24,7 @@ enum class TransportFeature(val wire: String, val label: String) {
 enum class TransportRoute(val label: String) { FILES("Syncthing"), HTTP("HTTP") }
 
 /** Optional server features; while the server does not offer one the phone keeps reading its folder over files. */
-enum class ServerFeature(val wire: String) { ALERTS("alerts"), PIPELINE("pipeline") }
+enum class ServerFeature(val wire: String) { ALERTS("alerts"), PIPELINE("pipeline"), EVENTS("events") }
 
 /**
  * What the pairing QR carries (server `weaver mobile pair`). The phone pins the server's local CA, not the leaf,
