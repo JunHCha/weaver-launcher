@@ -19,13 +19,14 @@ uv run --project server pytest server/tests/mobile            # 이후에는 비
 
 | 파일 | 역할 |
 |---|---|
-| `api.py` | FastAPI 앱 팩토리, 라우트, 오류 형식, operation·시간 표기 |
+| `api.py` | 폰 라우트 앱(`create_phone_app`), 오류 형식, operation·시간 표기. 리스너 조립은 `weaver.api` |
 | `auth.py` | Host·Origin → whois → bearer token → node 대조 (순수 ASGI 미들웨어) |
 | `whois.py`, `tls.py` | tailscale whois(CLI/LocalAPI, 5초 캐시), 로컬 CA·서버 인증서 |
 | `store.py` | PostgreSQL `mobile_*` 테이블: devices(token 해시), operations(공통 journal), feed, checkpoint |
 | `captures.py`, `reviews.py`, `edits.py`, `read.py`, `feed.py` | 기능별 서비스 |
-| `applier.py`, `verdicts.py`, `maintenance.py` | 데몬 안에서 접수 작업을 적용하는 worker, 판정 적용·재시도, Alert 본문 보존 정리 |
-| `cli.py` | `weaver mobile serve/pair/devices/revoke/cert/status/crashes` (Typer) |
+| `actions.py` | ActionResult를 요청 안에서 한 Unit of Work로 적용 |
+| `applier.py`, `verdicts.py`, `maintenance.py` | 데몬 안에서 접수된 Verdict를 적용하는 worker, 판정 적용·재시도, Alert 본문 보존 정리 |
+| `cli.py` | `weaver mobile pair/devices/revoke/cert/status/crashes` (Typer). 서버는 `weaver api` |
 
 ## 공통 규칙
 
@@ -163,7 +164,7 @@ Wiki 덮어쓰기 알림은 같은 페이지의 미확인 발생을 같은 ID에
 
 | 요청 | 응답 |
 |---|---|
-| `GET /actions` | `{items:[Action v2], next_cursor:null}` seq 순. Action 디스패치가 없는 앱(예: Shepherd loopback)은 503 `actions_unavailable` |
+| `GET /actions` | `{items:[Action v2], next_cursor:null}` seq 순 |
 | `GET /actions/{id}` | Action v2. 자기 lineage만 조회한다. 없거나 지금 내려 주지 않는 것은 404 `action_not_found` |
 | `PUT /actions/{id}/result` | ActionResult v2 → **202 operation**. 409 `result_conflict`, 404 `unknown_action`, 422 `invalid_result`·`id_mismatch` |
 
@@ -250,11 +251,17 @@ tombstone은 리소스 제거(review/action 종료, 만료된 Alert 본문, 사�
 | ActionResult | `action_id` | `ActionOutbox` + operations |
 | 편집 | `client_id` + 내용 해시 | operations(결정적 Thread ID) |
 
-HTTP 요청은 durable inbox(operations)만 커밋하고 202를 답한다. 데몬의 `mobile` 유지보수 작업이
-`VerdictIngest.apply`(`verdicts.py`: 도메인 적용·재시도·backoff·`apply_stopped`)와 `ActionDispatch.apply_result`로 적용한다.
-capture의 `/captures` 경로는 `ArchiveStore.commit`으로 `ArchiveStore.captures` journal과 Receipt 경계를 유지하고
-journal의 최초 Receipt를 반환한다. 별도 HTTP 도메인 journal은 만들지 않는다.
-적용 뒤 operation 갱신 전에 종료돼도 도메인 journal이 막아 중복 적용이 없다. 재시작하면 중지된 Verdict를 다시 시도한다.
+요청 안에서 끝나는 쓰기(편집, ActionResult, 알림 수신·확인, checkpoint, capture 인덱스)는 요청 하나가
+Unit of Work 하나다. 필요한 store lock을 처음에 이름 순서로 잡고 journal 행·도메인 행·operation 결과를 한
+트랜잭션으로 커밋한다. 중간에 실패하면 아무것도 남지 않고 같은 요청을 다시 보내면 한 번만 반영된다.
+lock이 30초 안에 풀리지 않으면 503(`retryable: true`; 편집은 `dictionary_busy`, 그 밖은 `store_busy`)이다.
+ActionResult는 그래서 202 본문이 이미 `applied`다(폰은 지금처럼 operation을 조회하면 된다). Fabric 기록이
+실패하면 503 `fabric_failed`(retryable)이고 아무것도 남지 않는다.
+
+Verdict만 HTTP 요청이 durable inbox(operations)를 커밋하고 202를 답한 뒤, 데몬의 `mobile` 유지보수 작업이
+`VerdictIngest.apply`(`verdicts.py`: 도메인 적용·재시도·backoff·`apply_stopped`)로 적용한다. 재시작하면 중지된
+Verdict를 다시 시도한다. capture는 본문 파일을 트랜잭션 밖에서 먼저 보관하고, 인덱스와 staging 정리를 한
+Unit of Work로 커밋한 뒤 journal의 최초 Receipt를 반환한다.
 
 ## 인증 (서버 설정)
 
@@ -331,7 +338,7 @@ head가 아닌 해당 요청의 업무 revision이다. 누락 대상 404, 요청
 
 ## Mac Shepherd capture listener (ADR-044/045)
 
-`weaver shepherd register|revoke|serve|outbox` adds stable capture-only instances,
+`weaver shepherd register|revoke|outbox` (served by `weaver api`) adds stable capture-only instances,
 private 0600 token files and a separate explicit loopback socket. Local tokens
 never work on this tailnet listener, which still requires real-peer whois.
 Both listeners reuse the capture routes and ArchiveStore Receipt journal above.

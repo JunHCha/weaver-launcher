@@ -172,7 +172,7 @@ def test_an_explicit_link_makes_one_update_and_the_event_id_is_kept(rig):
     rig.add(schedule("s2", start="2026-12-03T10:00:00+09:00", updates="s1"))
     rig.job.run()
     assert rig.kinds() == ["calendar.register", "calendar.update"]
-    (action, event) = rig.outbox.dispatchable(0)[0]
+    (action, event) = rig.outbox.dispatchable()[0]
     assert action.kind == "calendar.update"
     assert event == "content://calendar/events/7"
 
@@ -192,7 +192,7 @@ def test_actions_of_one_event_run_in_order_with_the_event_id(rig):
     rig.add(schedule("s2", start="2026-12-03T10:00:00+09:00", updates="s1"))
     rig.engine.run()
     register, update = rig.actions()
-    offered = rig.outbox.dispatchable(0)
+    offered = rig.outbox.dispatchable()
     assert [(a.action_id, e) for a, e in offered] == [(register.action_id, None)]
     rig.outbox.finish(
         register.action_id,
@@ -201,7 +201,7 @@ def test_actions_of_one_event_run_in_order_with_the_event_id(rig):
         error=None,
         attempts=1,
     )
-    offered = rig.outbox.dispatchable(0)
+    offered = rig.outbox.dispatchable()
     assert [(a.action_id, e) for a, e in offered] == [
         (update.action_id, "content://calendar/events/7")
     ]
@@ -275,7 +275,7 @@ def test_lost_outbox_is_rebuilt_without_running_finished_actions_again(rig):
     assert rebuilt.action_id == action.action_id
     assert rebuilt.status == "completed"
     assert rebuilt.external_id == "content://calendar/events/7"
-    assert rig.outbox.dispatchable(0) == []
+    assert rig.outbox.dispatchable() == []
 
 
 def test_payload_carries_title_and_description(rig):

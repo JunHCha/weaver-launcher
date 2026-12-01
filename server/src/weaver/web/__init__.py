@@ -1,16 +1,20 @@
-"""Local HTTP views and authenticated human tag edits.
+"""Local HTTP views, authenticated human edits and the event stream.
 
-GETs only read PostgreSQL (and log files). The web command sets umask 077,
-including for files created by explicit writes.
+GETs only read PostgreSQL (and log files); each write is one Unit of Work
+(``weaver.web.editing``). ``GET /api/events`` streams outbox events as SSE.
+``weaver api`` serves this app on its loopback listener only and sets umask
+077, including for files created by explicit writes.
 """
 
 import logging
 import re
+import threading
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
+import anyio.to_thread
 import psycopg
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -20,10 +24,11 @@ from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import Scope
 
-from weaver.archive import ArchiveIndex
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
 from weaver.db.database import Database
+from weaver.events.feed import EventFeed
+from weaver.events.sse import Feed, sse_response
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.fabric.requests import request_values
 from weaver.fabric.state import project
@@ -31,10 +36,34 @@ from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.progress import PipelineJournal
 from weaver.schema import PipelineItem, Thread
 
-from .editing import canonical_threads, editing_router
+from .editing import canonical_threads, editing_router, loopback_source
 from .presentation import presentation
 
 logger = logging.getLogger(__name__)
+
+
+#: Open ``/api/events`` subscriptions per process (each one LISTEN connection).
+MAX_SUBSCRIBERS = 8
+
+
+class Slots:
+    """A counted, thread-safe number of places."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self.taken = 0
+        self._lock = threading.Lock()
+
+    def take(self) -> bool:
+        with self._lock:
+            if self.taken >= self.size:
+                return False
+            self.taken += 1
+            return True
+
+    def give_back(self) -> None:
+        with self._lock:
+            self.taken = max(0, self.taken - 1)
 
 
 class PresentedThread(Thread):
@@ -206,21 +235,42 @@ class ExportFiles(StaticFiles):
                 raise
         if path == "api" or path.startswith("api/"):
             raise HTTPException(404)
+        # resolve()/is_file() touch the disk: keep them off the event loop.
+        page, not_found = await anyio.to_thread.run_sync(self._fallback, path)
+        if page is not None:
+            return FileResponse(page)
+        if not_found is not None:
+            return FileResponse(not_found, status_code=404)
+        raise HTTPException(404)
+
+    def _fallback(self, path: str) -> tuple[Path | None, Path | None]:
+        """The exported ``<path>.html`` page, else the export's 404 page."""
         root = Path(str(self.directory)).resolve()
         page = (root / f"{path.rstrip('/')}.html").resolve()
         if not page.is_relative_to(root):
             raise HTTPException(404)
         if not Path(path).suffix and page.is_file():
-            return FileResponse(page)
+            return page, None
         not_found = root / "404.html"
-        if not_found.is_file():
-            return FileResponse(not_found, status_code=404)
-        raise HTTPException(404)
+        return None, not_found if not_found.is_file() else None
 
 
 def create_app(
-    config: ServerConfig, database: Database, static_dir: Path | None = None
+    config: ServerConfig,
+    database: Database,
+    static_dir: Path | None = None,
+    *,
+    events: Feed | None = None,
+    stopping: threading.Event | None = None,
+    keepalive_seconds: float = 15.0,
+    max_subscribers: int = MAX_SUBSCRIBERS,
 ) -> FastAPI:
+    """``events`` defaults to the outbox feed; each subscription holds its own
+    LISTEN connection outside the pool, so at most ``max_subscribers`` are
+    open at once (more get 503 + ``Retry-After``). Streams end soon after
+    ``stopping`` is set, so an open browser tab never holds up a shutdown."""
+    feed = events or EventFeed(database.url)
+    subscribers = Slots(max_subscribers)
     app = FastAPI(title="weaver", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         TrustedHostMiddleware,
@@ -333,7 +383,33 @@ def create_app(
             }
         return result
 
-    app.include_router(editing_router(database, ArchiveIndex(database)))
+    @app.get("/api/events", response_model=None)
+    async def event_stream(request: Request) -> Response:
+        # A page from another origin must not hold a subscription open (a
+        # no-cors fetch or EventSource): same rule as the write routes.
+        if "origin" in request.headers and not loopback_source(request):
+            return JSONResponse(
+                {"detail": "같은 loopback 출처만 구독할 수 있습니다."}, status_code=403
+            )
+        if not subscribers.take():
+            return JSONResponse(
+                {"detail": "Too many event subscriptions."},
+                status_code=503,
+                headers={"Retry-After": "5"},
+            )
+        try:
+            return sse_response(
+                request,
+                feed,
+                keepalive_seconds=keepalive_seconds,
+                stopping=stopping,
+                on_close=subscribers.give_back,
+            )
+        except BaseException:
+            subscribers.give_back()
+            raise
+
+    app.include_router(editing_router(database))
 
     if static_dir is not None:
         app.mount("/", ExportFiles(directory=static_dir, html=True))

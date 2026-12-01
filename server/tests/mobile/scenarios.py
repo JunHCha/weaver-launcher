@@ -126,7 +126,61 @@ def errors(databases, tmp: Path) -> Recorder:
     revoked = h.pair("read", label="gone")
     h.store.revoke(h.device.device_id)
     r.call("token_revoked", "GET", f"{BASE}/capabilities", headers=revoked)
+    busy_and_failed_writes(h, r)
     return r
+
+
+def busy_and_failed_writes(h: Harness, r: Recorder) -> None:
+    """503s a phone write may answer, from a held store lock and a Fabric
+    conflict (both leave nothing behind; send the same request again)."""
+    from fastapi.testclient import TestClient
+
+    from weaver.action.outbox import execution_thread_id
+    from weaver.api.app import build_api
+    from weaver.db.database import Database
+    from weaver.db.store import lock
+
+    from .helpers import schedule, thread
+
+    reader = h.pair("read", label="busy")
+    cursor = h.client.get(f"{BASE}/changes", headers=reader).json()["next_cursor"]
+    phone = h.client
+    with (
+        Database(h.database.url, lock_timeout=0.2) as impatient,
+        Database(h.database.url) as other,
+        other.uow() as writer,
+    ):
+        lock(writer.conn, "mobile")  # another writer holds the phone journal
+        h.client = TestClient(
+            build_api(h.config, impatient, clock=lambda: NOW).tailnet(h.whois),
+            base_url="https://127.0.0.1:8787",
+            client=("100.108.10.0", 40000),
+        )
+        try:
+            r.call(
+                "store_busy",
+                "PUT",
+                f"{BASE}/devices/self/checkpoint",
+                headers=reader,
+                json_body={"cursor": cursor},
+                note="Another writer held a store past the lock limit; nothing was "
+                "written. Retry the same request later.",
+            )
+        finally:
+            h.client = phone
+    h.fabric.append([schedule("s1")])
+    ActionJob(h.fabric, h.outbox).run()
+    (record,) = h.outbox.all()
+    # A different row already holds the execution Thread's ID: Fabric refuses.
+    h.fabric.append([thread(execution_thread_id(record.action_id))])
+    r.call(
+        "fabric_failed",
+        "PUT",
+        f"{BASE}/actions/{record.action_id}/result",
+        headers=h.pair("read", "action", executor=True, label="runner"),
+        json_body=result(record.action_id),
+        note="Fabric refused the result; nothing was kept. Retry the same result.",
+    )
 
 
 def captures(databases, tmp: Path) -> Recorder:

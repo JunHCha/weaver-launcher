@@ -2,8 +2,8 @@
 
 ``capture``, ``decide`` and ``report`` call the functions the capture, verdict
 and Action result handlers call (``CaptureService``, ``ReviewService.submit``,
-``mobile.actions.submit_result``), so they accept and journal exactly what the
-API would; the loop's own mobile task then applies them. ``start`` gives the runtime and its
+``mobile.actions.report_result``), so they accept exactly what the API would;
+an Action result is applied at once, a verdict by the loop's own mobile task. ``start`` gives the runtime and its
 verdict retries one test clock, and ``step`` advances it past every backoff and
 task interval before one pass.
 """
@@ -15,13 +15,11 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from weaver.action import ActionDispatch, ActionOutbox
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig, load_config
 from weaver.db.database import Database
-from weaver.fabric import FabricStore
 from weaver.loom.summary_state import SummaryState
-from weaver.mobile.actions import submit_result
+from weaver.mobile.actions import report_result
 from weaver.mobile.captures import CaptureService
 from weaver.mobile.reviews import ReviewService, etag
 from weaver.mobile.store import Device, MobileStore
@@ -96,10 +94,9 @@ def capture(
 ) -> Source:
     """Upload the payload, then the manifest, as ``PUT /captures/{id}/…`` do."""
     archive = ArchiveStore.from_config(database, config)
-    store = MobileStore(database)
     service = CaptureService(
+        database,
         archive,
-        store,
         config.state_root / "mobile" / "staging",
         max_payload_bytes=config.mobile.max_payload_bytes,
         staging_days=config.mobile.staging_days,
@@ -166,9 +163,8 @@ def open_packages(config: ServerConfig, database: Database) -> list[ReviewPackag
 
 def report(database: Database, result: ActionResult) -> str:
     """Report the executor's result as ``PUT /actions/{id}/result`` does."""
-    operation = submit_result(
-        MobileStore(database),
-        ActionDispatch(ActionOutbox(database), FabricStore(database)),
+    operation = report_result(
+        database,
         device(database, "action").device_id,
         result.action_id,
         result.model_dump_json().encode(),

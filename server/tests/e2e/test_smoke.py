@@ -17,8 +17,8 @@ import pytest
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
 
+from weaver.api.app import build_api
 from weaver.config import load_config
-from weaver.mobile.api import create_app
 from weaver.mobile.store import MobileStore
 from weaver.mobile.whois import PeerIdentity
 from weaver.runtime.assemble import Plugins, build_runtime
@@ -113,11 +113,8 @@ class World:
         # One complete run-loop pass, then a completion condition instead of sleep.
         self.runtime._wait = lambda delay: True
         self.http = TestClient(
-            create_app(
-                self.config,
-                SyntheticWhois(),
-                database=self.database,
-                archive=self.runtime.feed,
+            build_api(self.config, self.database, archive=self.runtime.feed).tailnet(
+                SyntheticWhois()
             ),
             base_url="https://127.0.0.1:8787",
             client=("100.108.10.0", 40000),

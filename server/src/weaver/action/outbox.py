@@ -232,7 +232,7 @@ class ActionOutbox(Store):
         ]
 
     def dispatchable(
-        self, now: float, lineage: str | None = None
+        self, lineage: str | None = None
     ) -> list[tuple[ActionRecord, str | None]]:
         """Pending Actions the phone may run now, with the event they target.
 
@@ -254,8 +254,6 @@ class ActionOutbox(Store):
                     event = None
                 if record.status != "pending":
                     continue
-                if record.next_attempt_at is not None and record.next_attempt_at > now:
-                    break
                 if record.kind == "calendar.register":
                     offered.append((record, None))
                 elif event is not None:
@@ -288,15 +286,6 @@ class ActionOutbox(Store):
             ).fetchone()
             if row is not None and outcome == "failed":
                 _skip_orphans(conn, str(row["lineage"]))
-
-    def record_error(self, action_id: str, error: str, next_attempt_at: float) -> None:
-        """A server-side failure to record a result; the Action stays pending."""
-        with self._write() as conn:
-            conn.execute(
-                "UPDATE action_outbox SET attempts = attempts + 1, error=%s,"
-                " next_attempt_at=%s WHERE action_id=%s AND status='pending'",
-                (error, next_attempt_at, action_id),
-            )
 
 
 def _set_cursor(conn: Conn, value: int) -> None:

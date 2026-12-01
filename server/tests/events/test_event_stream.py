@@ -6,7 +6,8 @@ whose unit has not committed yet. A subscriber is woken by
 ``NOTIFY`` when a Unit of Work commits and never sees events of a rolled-back
 one. A client reconnecting with ``Last-Event-ID: n`` receives exactly the
 events after ``n``; without the header it receives only new events. The SSE
-stream labels every frame with its number and sends keep-alives while idle.
+stream labels every frame with its number and sends keep-alives while idle;
+failure texts in a payload leave only as their error type.
 
 Events older than the retention period are pruned, oldest first. A subscriber
 asking for pruned events, or overtaken by pruning while behind, is told which
@@ -230,6 +231,19 @@ def test_an_sse_frame_carries_the_seq_as_its_id():
         '"seq":7,"subject_id":"r-1","topic":"review.approved"}\n\n'
     )
     assert json.loads(frame.split("data: ", 1)[1])["seq"] == 7
+
+
+def test_failure_texts_never_leave_in_an_event():
+    failed = Event(
+        seq=8,
+        topic="job.exhaustion_unhandled",
+        subject_id="41",
+        payload={"kind": "source.summarize", "error": "ValueError: 회의록 원문"},
+        created_at=SAMPLE.created_at,
+    )
+    data = json.loads(encode_event(failed).split("data: ", 1)[1])
+    assert data["payload"] == {"kind": "source.summarize", "error_type": "ValueError"}
+    assert "회의록" not in encode_event(failed)
 
 
 @pytest.mark.parametrize(

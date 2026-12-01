@@ -56,7 +56,7 @@ def mobile_request(database, config, fabric, source_id):
     )[0]
     store = MobileStore(database)
     device, _ = store.create_device("synthetic", "node", frozenset({"edit"}))
-    RequestEditService(database, store).apply(
+    RequestEditService(database).apply(
         device.device_id,
         "complete",
         RequestEdit(

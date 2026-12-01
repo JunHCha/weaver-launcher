@@ -1,4 +1,8 @@
-"""Document feedback from the phone: journaled by client_id like other edits."""
+"""Document feedback from the phone: journaled by client_id like other edits.
+
+A note is one Unit of Work (store locks ``mobile``, ``wiki-feedback``); its
+undo also appends the retraction Threads (``fabric`` as well).
+"""
 
 from datetime import datetime
 from typing import Annotated
@@ -16,10 +20,12 @@ from weaver.wiki.feedback import (
     undo_feedback,
 )
 
-from .edits import _LOCK, ClientId, EditService
+from .edits import ClientId, EditService
 from .results import ResultModel
-from .store import MobileStore, Operation
+from .store import Operation
 
+SUBMIT_LOCKS = ("wiki-feedback",)
+UNDO_LOCKS = ("fabric", "wiki-feedback")
 Text = Annotated[str, Field(strict=True, min_length=1, max_length=2000, pattern=r"\S")]
 Ref = Annotated[str, Field(strict=True, min_length=1, max_length=256)]
 
@@ -40,61 +46,56 @@ class FeedbackUndo(BaseModel):
 
 
 class FeedbackService(EditService):
-    def __init__(
-        self,
-        database: Database | UnitOfWork,
-        store: MobileStore,
-        feedback: FeedbackStore,
-        results: ResultModel,
-    ) -> None:
-        super().__init__(database, store)
-        self.feedback, self.results = feedback, results
+    """Feedback notes and their undo, each one Unit of Work with its journal row.
+
+    ``results`` resolves a document before anything is journaled; feedback rows
+    and Fabric retractions are written through stores on the unit.
+    """
+
+    def __init__(self, database: Database, results: ResultModel) -> None:
+        super().__init__(database)
+        self.results = results
 
     def submit(self, device_id: str, edit: FeedbackEdit) -> tuple[Operation, bool]:
         # An unknown document is refused before anything is journaled.
         page_key = self.results.document_key(edit.document_id)
-        with _LOCK:
-            operation, _ = self._journal(
-                device_id, "feedback", "submit", edit, edit.client_id
+
+        def run(uow: UnitOfWork, operation: Operation) -> dict[str, object]:
+            item = FeedbackStore(uow).submit(
+                document_id=edit.document_id,
+                page_key=page_key,
+                bullet_id=edit.bullet_id,
+                text=edit.text,
+                chips=list(edit.chips),
+                client_key=operation.operation_id,
+                now=datetime.fromisoformat(operation.created_at),
             )
+            return item.model_dump(mode="json")
 
-            def run() -> dict[str, object]:
-                item = self.feedback.submit(
-                    document_id=edit.document_id,
-                    page_key=page_key,
-                    bullet_id=edit.bullet_id,
-                    text=edit.text,
-                    chips=list(edit.chips),
-                    client_key=operation.operation_id,
-                    now=datetime.fromisoformat(operation.created_at),
-                )
-                return item.model_dump(mode="json")
-
-            return self._finish(operation, run)
+        return self._apply(
+            device_id, "feedback", "submit", edit, edit.client_id, SUBMIT_LOCKS, run
+        )
 
     def undo(self, device_id: str, edit: FeedbackUndo) -> tuple[Operation, bool]:
-        with _LOCK:
-            operation, _ = self._journal(
-                device_id, "feedback", "undo", edit, edit.client_id
-            )
+        def run(uow: UnitOfWork, operation: Operation) -> dict[str, object]:
+            try:
+                item = undo_feedback(
+                    FeedbackStore(uow),
+                    FabricStore(uow),
+                    edit.feedback_id,
+                    datetime.fromisoformat(operation.created_at),
+                    operation.operation_id,
+                )
+            except FeedbackNotFound:
+                raise EditRejected(
+                    404, "feedback_not_found", "feedback_not_found"
+                ) from None
+            except FeedbackAlreadyUndone:
+                raise EditRejected(
+                    409, "feedback_already_undone", "feedback_already_undone"
+                ) from None
+            return item.model_dump(mode="json")
 
-            def run() -> dict[str, object]:
-                try:
-                    item = undo_feedback(
-                        self.feedback,
-                        FabricStore(self.database),
-                        edit.feedback_id,
-                        datetime.fromisoformat(operation.created_at),
-                        operation.operation_id,
-                    )
-                except FeedbackNotFound:
-                    raise EditRejected(
-                        404, "feedback_not_found", "feedback_not_found"
-                    ) from None
-                except FeedbackAlreadyUndone:
-                    raise EditRejected(
-                        409, "feedback_already_undone", "feedback_already_undone"
-                    ) from None
-                return item.model_dump(mode="json")
-
-            return self._finish(operation, run)
+        return self._apply(
+            device_id, "feedback", "undo", edit, edit.client_id, UNDO_LOCKS, run
+        )

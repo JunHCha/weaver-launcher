@@ -27,7 +27,7 @@ from weaver.mobile.whois import (
     parse_whois,
 )
 
-from .helpers import LOGIN, NODE, Harness, write_config
+from .helpers import LOGIN, NODE, FakeWhois, Harness, write_config
 
 CAPS = "/mobile/v1/capabilities"
 WHOIS_JSON = json.dumps(
@@ -458,18 +458,23 @@ def test_pair_can_prefill_the_node_through_whois(database, tmp_path, monkeypatch
     assert (device.node_id, device.login_name) == (NODE, LOGIN)
 
 
-def test_serve_requires_a_configured_bind(tmp_path):
-    path = tmp_path / "config.toml"
-    path.write_text(
-        "\n".join(
-            f'{n}_root = "{n}"' for n in ("sync", "archive", "vault", "state", "log")
-        )
-    )
+def test_without_a_configured_bind_there_is_no_phone_listener(database, tmp_path):
+    from weaver.api.app import build_api
+    from weaver.api.process import plan_listeners
     from weaver.config import load_config
 
-    load_config(path, init_directories=True)
-    result = CliRunner().invoke(cli, ["mobile", "serve", "--config", str(path)])
-    assert result.exit_code == 78
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "\n".join(f'{n}_root = "{n}"' for n in ("archive", "vault", "state", "log"))
+    )
+    config = load_config(path, init_directories=True)
+    api = build_api(config, database)
+    planned = plan_listeners(
+        config, api, web_host="127.0.0.1", web_port=8765, whois=None, tls=None
+    )
+    assert [listener.name for listener in planned] == ["ui", "collector"]
+    with pytest.raises(ValueError, match="mobile.bind"):
+        api.tailnet(FakeWhois())
 
 
 # ---- HTTPS ----------------------------------------------------------------------

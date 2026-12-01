@@ -1,8 +1,12 @@
 """Capture and phone API, ``/mobile/v1`` (ADR-040/044, transport contract v1).
 
-The tailnet HTTPS and Shepherd loopback listeners use separate ASGI apps and
-authentication modes. Neither shares the loopback web app's session token. Success of a write means only that the durable inbox or
-archive step named in the contract is complete.
+``create_phone_app`` builds the routes without authentication: ``weaver api``
+puts it behind the tailnet listener (``AuthMiddleware`` with whois) and the
+Shepherd loopback listener (capture-only credential), never behind the web
+UI's. Writes that finish inside the request (edits, Action results, alert
+receipts, checkpoints, capture index) are one Unit of Work each; a verdict is
+journaled here and applied by the resident runtime. Success of a write means
+only that the step named in the contract is durable.
 """
 
 import hashlib
@@ -20,21 +24,24 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException
 
-from weaver.action import ActionDispatch
+from weaver.action import ActionDispatch, ActionOutbox
 from weaver.alert.history import (
     AlertBodyExpired,
     AlertHistory,
     AlertRevisionChanged,
 )
+from weaver.api.limits import run_write
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
 from weaver.db.database import Database
+from weaver.db.store import StoreBusy
+from weaver.fabric import FabricStore
 from weaver.loom.summary_state import SummaryState
 from weaver.spinner.pipeline import SpinnerResults
 from weaver.wiki.feedback import FeedbackStore
 
-from .actions import submit_result
-from .auth import PREFIX, AuthMiddleware, Principal
+from .actions import report_result
+from .auth import PREFIX, Principal
 from .captures import CaptureService
 from .crashes import CrashStore
 from .edits import (
@@ -53,7 +60,6 @@ from .requests import DeadlineEdit, RequestEdit, RequestEditService, UndoEdit
 from .results import ResultModel
 from .reviews import ReviewEntry, ReviewService, etag
 from .store import MobileStore, Operation, canonical, content_hash
-from .whois import Whois
 
 logger = logging.getLogger("weaver.mobile")
 MAX_JSON_BYTES = 1 << 20
@@ -139,21 +145,18 @@ def operation_body(op: Operation) -> dict[str, object]:
     return body
 
 
-def create_app(
+def create_phone_app(
     config: ServerConfig,
-    whois: Whois | None,
     *,
     database: Database,
     store: MobileStore | None = None,
     archive: ArchiveStore | None = None,
     summary: SummaryState | None = None,
-    actions: ActionDispatch | None = None,
     clock: Callable[[], datetime] | None = None,
-    local_bind: tuple[str, int] | None = None,
 ) -> FastAPI:
+    """The ``/mobile/v1`` routes. They expect a listener wrapper to have put
+    the authenticated ``Principal`` in ``scope["state"]``."""
     mobile = config.mobile
-    if mobile.bind is None and local_bind is None:
-        raise ValueError("mobile.bind is not configured")
     store = store or MobileStore(database)
     archive = archive or ArchiveStore.from_config(database, config)
     summary = summary or SummaryState(
@@ -162,9 +165,10 @@ def create_app(
     alerts = AlertHistory(database)
     pipeline = PipelineReadModel(database)
     reviews = ReviewService(summary, store)
+    actions = ActionDispatch(ActionOutbox(database), FabricStore(database))
     captures = CaptureService(
+        database,
         archive,
-        store,
         config.state_root / "mobile" / "staging",
         max_payload_bytes=mobile.max_payload_bytes,
         staging_days=mobile.staging_days,
@@ -173,10 +177,10 @@ def create_app(
     clock = clock or database.clock
     read = ReadModel(config, archive, clock, database=database)
     results = ResultModel(read)
-    request_edits = RequestEditService(database, store)
-    edits = EditService(database, store, archive)
+    request_edits = RequestEditService(database)
+    edits = EditService(database)
     feedback_store = FeedbackStore(database)
-    feedback = FeedbackService(database, store, feedback_store, results)
+    feedback = FeedbackService(database, results)
     feed = FeedProducer(
         store,
         reviews,
@@ -191,13 +195,6 @@ def create_app(
 
     app = FastAPI(
         title="weaver-mobile", docs_url=None, redoc_url=None, openapi_url=None
-    )
-    app.add_middleware(
-        AuthMiddleware,
-        store=store,
-        whois=whois,
-        allowed_hosts=allowed_hosts(*(local_bind or (mobile.bind or "", mobile.port))),
-        local_bind=local_bind,
     )
 
     @app.exception_handler(ApiError)
@@ -222,6 +219,15 @@ def create_app(
         )
         return JSONResponse(
             {"code": code, "retryable": False}, status_code=error.status_code
+        )
+
+    @app.exception_handler(StoreBusy)
+    async def busy(_request: Request, _error: StoreBusy) -> JSONResponse:
+        # A store lock stayed taken past its limit: nothing was written.
+        return JSONResponse(
+            {"code": "store_busy", "retryable": True},
+            status_code=503,
+            headers={"Cache-Control": "no-store", "Retry-After": "1"},
         )
 
     @app.exception_handler(Exception)
@@ -318,8 +324,10 @@ def create_app(
 
     @router.post("/diagnostics/crashes")
     async def crash(request: Request, who: Anyone) -> JSONResponse:
-        status, body = CrashStore(config.state_root).submit(
-            await _body(request, 64 * 1024), who.device.device_id
+        status, body = await _in_thread(
+            CrashStore(config.state_root).submit,
+            await _body(request, 64 * 1024),
+            who.device.device_id,
         )
         return json_response(body, status)
 
@@ -345,7 +353,7 @@ def create_app(
         capture_id: str, request: Request, _who: CaptureScope
     ) -> JSONResponse:
         raw = await _body(request, 64 * 1024)
-        status, receipt = captures.put_manifest(capture_id, raw)
+        status, receipt = await run_write(captures.put_manifest, capture_id, raw)
         return json_response(receipt, status)
 
     @router.get("/captures/{capture_id}/receipt")
@@ -376,7 +384,8 @@ def create_app(
         who: ReviewScope,
     ) -> JSONResponse:
         raw = await _body(request, MAX_JSON_BYTES)
-        operation, _created = reviews.submit(
+        operation, _created = await run_write(
+            reviews.submit,
             who.device.device_id,
             package_id,
             revision,
@@ -419,17 +428,22 @@ def create_app(
             alert, headers={"ETag": '"' + content_hash(alert.model_dump_json()) + '"'}
         )
 
+    def ack(device_id: str, alert_id: str, occurrences: int | None) -> bool:
+        with database.uow() as uow:
+            uow.lock_stores("alert")
+            return AlertHistory(uow).ack(device_id, alert_id, clock(), occurrences)
+
+    def see(alert_id: str, occurrences: int) -> bool:
+        with database.uow() as uow:
+            uow.lock_stores("alert")
+            return AlertHistory(uow).see_wiki(alert_id, occurrences)
+
     @router.put("/alerts/{alert_id}/ack")
-    def ack_alert(
+    async def ack_alert(
         alert_id: str, who: ReviewScope, occurrences: int | None = None
     ) -> JSONResponse:
         try:
-            received = alerts.ack(
-                who.device.device_id,
-                alert_id,
-                clock(),
-                occurrences,
-            )
+            received = await run_write(ack, who.device.device_id, alert_id, occurrences)
         except AlertBodyExpired:
             raise ApiError(410, "alert_body_expired") from None
         except AlertRevisionChanged:
@@ -439,8 +453,10 @@ def create_app(
         return json_response({"alert_id": alert_id, "state": "received"})
 
     @router.put("/alerts/{alert_id}/seen")
-    def seen_alert(alert_id: str, who: ReviewScope, occurrences: int) -> JSONResponse:
-        if not alerts.see_wiki(alert_id, occurrences):
+    async def seen_alert(
+        alert_id: str, who: ReviewScope, occurrences: int
+    ) -> JSONResponse:
+        if not await run_write(see, alert_id, occurrences):
             raise ApiError(409, "alert_revision_changed")
         return json_response({"alert_id": alert_id, "state": "seen"})
 
@@ -455,14 +471,10 @@ def create_app(
 
     @router.get("/actions")
     def list_actions(_who: Executor) -> JSONResponse:
-        if actions is None:
-            raise ApiError(503, "actions_unavailable", retryable=True)
         return json_response({"items": actions.dispatchable(), "next_cursor": None})
 
     @router.get("/actions/{action_id}")
     def get_action(action_id: str, _who: Executor) -> JSONResponse:
-        if actions is None:
-            raise ApiError(503, "actions_unavailable", retryable=True)
         action = actions.dispatchable_one(action_id)
         if action is None:
             raise ApiError(404, "action_not_found")
@@ -472,10 +484,11 @@ def create_app(
     async def put_result(
         action_id: str, request: Request, who: Executor
     ) -> JSONResponse:
-        if actions is None:
-            raise ApiError(503, "actions_unavailable", retryable=True)
         raw = await _body(request, MAX_JSON_BYTES)
-        operation = submit_result(store, actions, who.device.device_id, action_id, raw)
+        operation = await run_write(
+            report_result, database, who.device.device_id, action_id, raw
+        )
+        # 202 as before; the result is already applied, so the body says so.
         return json_response(
             operation_body(operation),
             202,
@@ -559,12 +572,13 @@ def create_app(
         match = CURSOR.fullmatch(body.cursor)
         if match is None:
             raise ApiError(422, "invalid_cursor")
-        if (
-            match.group(1) != store.feed_epoch
-            or int(match.group(2)) > store.feed_head()
-        ):
-            raise ApiError(410, "cursor_expired")
-        store.set_checkpoint(who.device.device_id, match.group(1), int(match.group(2)))
+        await run_write(
+            save_checkpoint,
+            database,
+            who.device.device_id,
+            match.group(1),
+            int(match.group(2)),
+        )
         return json_response({"cursor": body.cursor})
 
     # ---- read model ------------------------------------------------------------
@@ -830,7 +844,7 @@ def create_app(
     async def complete_request(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, RequestEdit)
         return edit_response(
-            *await _in_thread(
+            *await run_write(
                 request_edits.apply, who.device.device_id, "complete", edit
             )
         )
@@ -839,7 +853,7 @@ def create_app(
     async def change_deadline(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, DeadlineEdit)
         return edit_response(
-            *await _in_thread(
+            *await run_write(
                 request_edits.apply, who.device.device_id, "deadline", edit
             )
         )
@@ -848,27 +862,27 @@ def create_app(
     async def undo_request_edit(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, UndoEdit)
         return edit_response(
-            *await _in_thread(request_edits.apply, who.device.device_id, "undo", edit)
+            *await run_write(request_edits.apply, who.device.device_id, "undo", edit)
         )
 
     @router.post("/edits/feedback")
     async def submit_feedback(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, FeedbackEdit)
         return edit_response(
-            *await _in_thread(feedback.submit, who.device.device_id, edit)
+            *await run_write(feedback.submit, who.device.device_id, edit)
         )
 
     @router.post("/edits/feedback/undo")
     async def undo_feedback_edit(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, FeedbackUndo)
         return edit_response(
-            *await _in_thread(feedback.undo, who.device.device_id, edit)
+            *await run_write(feedback.undo, who.device.device_id, edit)
         )
 
     @router.post("/edits/tags")
     async def edit_tags(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, MobileTagEdit)
-        return edit_response(*await _in_thread(edits.tags, who.device.device_id, edit))
+        return edit_response(*await run_write(edits.tags, who.device.device_id, edit))
 
     @router.post("/edits/dictionary/{operation}")
     async def edit_dictionary(
@@ -887,14 +901,23 @@ def create_app(
         edit = await parse(request, model)
         client_id: str = edit.client_id  # type: ignore[attr-defined]
         return edit_response(
-            *await _in_thread(
+            *await run_write(
                 edits.dictionary, who.device.device_id, operation, edit, client_id
             )
         )
 
     app.include_router(router)
-    app.state.store = store
     return app
+
+
+def save_checkpoint(database: Database, device_id: str, epoch: str, seq: int) -> None:
+    """Validate and store a feed checkpoint in one Unit of Work."""
+    with database.uow() as uow:
+        uow.lock_stores("mobile")
+        store = MobileStore(uow)
+        if epoch != store.feed_epoch or seq > store.feed_head():
+            raise ApiError(410, "cursor_expired")
+        store.set_checkpoint(device_id, epoch, seq)
 
 
 async def _stream(request: Request) -> AsyncIterator[bytes]:
@@ -903,6 +926,7 @@ async def _stream(request: Request) -> AsyncIterator[bytes]:
 
 
 async def _in_thread(function: Any, *args: Any) -> Any:
+    """Run blocking work that is not a database write (read budget)."""
     import anyio.to_thread
 
     return await anyio.to_thread.run_sync(function, *args)

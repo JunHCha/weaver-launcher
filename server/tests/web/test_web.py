@@ -289,7 +289,7 @@ def test_empty_state_and_static(database, tmp_path):
     "host", ["0.0.0.0", "192.168.1.2", "::", "127.0.0.2", "example.com"]
 )
 def test_cli_refuses_nonloopback(host):
-    result = CliRunner().invoke(cli, ["web", "--host", host])
+    result = CliRunner().invoke(cli, ["api", "--web-host", host])
     assert result.exit_code != 0
     assert "loopback" in result.output
 
@@ -301,12 +301,16 @@ def test_cli_loopback_and_static_env(tmp_path, host, monkeypatch, database):
     static = tmp_path / "export"
     static.mkdir()
     monkeypatch.setenv("WEAVER_WEB_DIR", str(static))
-    with patch("uvicorn.run") as run:
+    with patch("weaver.api.process.run", return_value=0) as run:
         result = CliRunner().invoke(
-            cli, ["web", "--config", str(config.config_file), "--host", host]
+            cli, ["api", "--config", str(config.config_file), "--web-host", host]
         )
     assert result.exit_code == 0, result.output
-    assert run.call_args.kwargs == {"host": host, "port": 8765}
+    assert run.call_args.kwargs == {
+        "web_host": host,
+        "web_port": 8765,
+        "static_dir": static,
+    }
 
 
 def test_log_chunks_preserve_utf8_and_skip_unused_rotations(setup):
@@ -421,7 +425,7 @@ def test_status_interprets_log_time_in_system_local_zone(setup, monkeypatch):
         time.tzset()
 
 
-def test_web_cli_creates_private_files(tmp_path, monkeypatch, database):
+def test_api_cli_creates_private_files(tmp_path, monkeypatch, database):
     monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config = config_at(tmp_path)
     monkeypatch.delenv("WEAVER_WEB_DIR", raising=False)
@@ -431,11 +435,12 @@ def test_web_cli_creates_private_files(tmp_path, monkeypatch, database):
         descriptor = os.open(probe, os.O_WRONLY | os.O_CREAT, 0o666)
         os.close(descriptor)
         assert probe.stat().st_mode & 0o777 == 0o600
+        return 0
 
     # Begin permissively to verify the command itself installs the private mask.
     os.umask(0o022)
-    with patch("uvicorn.run", side_effect=serve):
-        result = CliRunner().invoke(cli, ["web", "--config", str(config.config_file)])
+    with patch("weaver.api.process.run", side_effect=serve):
+        result = CliRunner().invoke(cli, ["api", "--config", str(config.config_file)])
     assert result.exit_code == 0, result.output
 
 

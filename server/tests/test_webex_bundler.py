@@ -372,11 +372,11 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     """Poller -> close -> loopback Courier -> archive -> Spinner/Loom, one page each."""
     from fastapi.testclient import TestClient
 
+    from weaver.api.app import build_api
     from weaver.archive import ArchiveStore
     from weaver.context import ContextDictionary
     from weaver.llm.policy import LlmPolicy
     from weaver.loom.summary import SummaryDrafts
-    from weaver.mobile.api import create_app
     from weaver.mobile.store import MobileStore
     from weaver.runtime.gate import LlmGate, LlmStatus
     from weaver.runtime.summary import SummaryLookup, SummaryProcessor
@@ -397,13 +397,7 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     Registry(store).register("mac-webex-primary", token_file)
     headers = {"Authorization": "Bearer " + token_file.read_text().strip()}
     server = TestClient(
-        create_app(
-            config,
-            None,
-            database=database,
-            store=store,
-            local_bind=("127.0.0.1", 8788),
-        ),
+        build_api(config, database, store=store).collector(("127.0.0.1", 8788)),
         base_url="http://127.0.0.1:8788",
         client=("127.0.0.1", 40000),
     )

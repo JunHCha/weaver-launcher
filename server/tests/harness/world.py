@@ -12,10 +12,10 @@ from datetime import datetime
 
 from fastapi.testclient import TestClient
 
+from weaver.api.app import build_api
 from weaver.config import load_config
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.loom.summary_state import SummaryState
-from weaver.mobile.api import create_app
 from weaver.mobile.store import MobileStore
 from weaver.runtime.assemble import Plugins, build_runtime
 from weaver.schema import Manifest, Receipt, ReviewPackage, Verdict
@@ -79,14 +79,13 @@ class World:
         self.mobile = MobileStore(self.database)
         self.summary = SummaryState(self.database, self.config.state_root, spinner=None)
         self.http = TestClient(
-            create_app(
+            build_api(
                 self.config,
-                SyntheticWhois(),
-                database=self.database,
+                self.database,
                 store=self.mobile,
                 archive=self.archive,
                 summary=self.summary,
-            ),
+            ).tailnet(SyntheticWhois()),
             base_url="https://127.0.0.1:8787",
             client=("100.108.10.0", 40000),
         )

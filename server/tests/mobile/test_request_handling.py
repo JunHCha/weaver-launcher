@@ -189,32 +189,34 @@ def test_concurrent_view_and_rejected_key_replay(databases, tmp_path):
     assert len(rows(h)) == 2
 
 
-def test_append_then_journal_failure_replays_original_row(
+def test_a_failure_after_the_append_keeps_nothing_and_the_retry_applies_once(
     databases, tmp_path, monkeypatch
 ):
+    from weaver.mobile.store import MobileStore
+
     h = Harness(databases, tmp_path)
     seed(h)
     auth = h.pair("read", "edit")
-    original = h.store.update_operation
+    original = MobileStore.update_operation
 
-    def interrupt(operation_id, status, **kwargs):
+    def interrupt(self, operation_id, status, **kwargs):
         if status == "applied":
-            raise RuntimeError("crash after Fabric commit")
-        return original(operation_id, status, **kwargs)
+            raise RuntimeError("failed after the Fabric append")
+        return original(self, operation_id, status, **kwargs)
 
-    monkeypatch.setattr(h.store, "update_operation", interrupt)
+    monkeypatch.setattr(MobileStore, "update_operation", interrupt)
     body = {"thread_id": "req", "expected_revision": 1, "content": "완료"}
-    with pytest.raises(RuntimeError, match="crash after"):
+    with pytest.raises(RuntimeError, match="after the Fabric append"):
         post(h, auth, **body)
-    before = rows(h)
-    assert len(before) == 2
-    monkeypatch.setattr(h.store, "update_operation", original)
-    # Unrelated facts arriving after the crash must not change the first result.
+    assert len(rows(h)) == 1  # the append rolled back with the journal
+    monkeypatch.setattr(MobileStore, "update_operation", original)
     h.fabric.append([thread("unrelated")])
     again = post(h, auth, **body)
     assert again.status_code == 200, again.text
-    assert again.json()["result"]["edit_thread_id"] == before[-1].thread_id
-    assert again.json()["result"]["revision"] == before[-1].seq
+    assert again.json()["state"] == "applied"
+    assert len(rows(h)) == 3
+    replay = post(h, auth, **body)
+    assert replay.json()["result"] == again.json()["result"]
     assert len(rows(h)) == 3
 
 

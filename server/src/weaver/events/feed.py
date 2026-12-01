@@ -9,7 +9,9 @@ overtaken by pruning, first receives a ``Truncated`` marker and then continues
 after the gap.
 """
 
-from collections.abc import AsyncGenerator
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import Any
 
 import psycopg
 from psycopg import sql
@@ -25,19 +27,26 @@ class EventFeed:
         self.batch_size = batch_size
 
     async def follow(
-        self, after_seq: int | None, *, idle_timeout: float
+        self,
+        after_seq: int | None,
+        *,
+        idle_timeout: float,
+        stop: Callable[[], Awaitable[object]] | None = None,
     ) -> AsyncGenerator[Event | Truncated | None]:
         """Yield events after ``after_seq`` (None: only new ones), forever.
 
         Yields ``Truncated`` before the first event after a pruned gap, and
         ``None`` whenever ``idle_timeout`` seconds pass without a
         notification, so callers can send keep-alives or check for disconnects.
-        Closing the iterator closes the connection.
+        Closing the iterator closes the connection. When ``stop`` completes
+        while waiting for a notification, the subscription ends.
         """
         conn: AsyncConn = await psycopg.AsyncConnection.connect(
             self.url, autocommit=True, row_factory=dict_row
         )
-        async with conn:
+        # Closed without first awaiting a rollback: a cancelled subscriber (a
+        # dropped client) must still release its connection at once.
+        try:
             await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(CHANNEL)))
             last = await self._head(conn) if after_seq is None else after_seq
             pruned = await self._pruned_through(conn)
@@ -55,11 +64,17 @@ class EventFeed:
                         last = event.seq
                     if len(events) < self.batch_size:
                         break
-                woke = False
-                async for _ in conn.notifies(timeout=idle_timeout, stop_after=1):
-                    woke = True
+                if stop is None:
+                    woke = await _notified(conn, idle_timeout)
+                else:
+                    outcome = await _notified_or_stopped(conn, idle_timeout, stop)
+                    if outcome is None:
+                        return
+                    woke = outcome
                 if not woke:
                     yield None
+        finally:
+            await conn.close()
 
     async def _head(self, conn: AsyncConn) -> int:
         cursor = await conn.execute("SELECT last_seq FROM outbox_sequence")
@@ -80,3 +95,40 @@ class EventFeed:
             (after_seq, self.batch_size),
         )
         return [Event(**row) for row in await cursor.fetchall()]
+
+
+async def _notified(conn: AsyncConn, timeout: float) -> bool:
+    """Wait up to ``timeout`` for one notification."""
+    woke = False
+    async for _ in conn.notifies(timeout=timeout, stop_after=1):
+        woke = True
+    return woke
+
+
+def _forget(task: "asyncio.Future[Any]") -> None:
+    if not task.cancelled():
+        task.exception()  # retrieved, so asyncio does not report it
+
+
+async def _notified_or_stopped(
+    conn: AsyncConn, timeout: float, stop: Callable[[], Awaitable[object]]
+) -> bool | None:
+    """Like ``_notified``; ``None`` when ``stop`` completed first."""
+    waiting = asyncio.ensure_future(_notified(conn, timeout))
+    stopping = asyncio.ensure_future(stop())
+    try:
+        done, _ = await asyncio.wait(
+            {waiting, stopping}, return_when=asyncio.FIRST_COMPLETED
+        )
+    except BaseException:
+        # The subscriber itself was cancelled: drop both waits.
+        for task in (waiting, stopping):
+            task.cancel()
+            task.add_done_callback(_forget)
+        raise
+    loser = stopping if waiting in done else waiting
+    loser.cancel()
+    await asyncio.gather(loser, return_exceptions=True)
+    if waiting in done:
+        return waiting.result()
+    return None

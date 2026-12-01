@@ -13,11 +13,11 @@ from fastapi.testclient import TestClient
 
 from weaver.action import ActionDispatch, ActionOutbox
 from weaver.alert.delivery import AlertDelivery
+from weaver.api.app import build_api
 from weaver.archive import ArchiveStore
 from weaver.config import CourierSettings, ServerConfig, load_config
 from weaver.fabric import FabricStore
 from weaver.loom.summary_state import SummaryState
-from weaver.mobile.api import create_app
 from weaver.mobile.applier import MobileApplier
 from weaver.mobile.reviews import ReviewService
 from weaver.mobile.store import MobileStore
@@ -123,17 +123,16 @@ class Harness:
             ),
             clock=lambda: self.clock[0],
         )
-        self.applier = MobileApplier(self.store, self.ingest, self.actions)
-        self.app = create_app(
+        self.applier = MobileApplier(self.store, self.ingest)
+        self.api = build_api(
             self.config,
-            self.whois,
-            database=self.database,
+            self.database,
             store=self.store,
             archive=self.archive,
             summary=self.summary,
-            actions=self.actions,
             clock=clock,
         )
+        self.app = self.api.tailnet(self.whois)
         self.client = TestClient(
             self.app, base_url="https://127.0.0.1:8787", client=("100.108.10.0", 40000)
         )

@@ -7,9 +7,9 @@ import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
+from weaver.api.app import build_api
 from weaver.app import cli
 from weaver.config import ConfigError, load_config
-from weaver.mobile.api import create_app
 from weaver.mobile.store import MobileStore
 from weaver.shepherd.registry import Registry
 
@@ -32,9 +32,7 @@ def test_local_capture_scope_host_origin_revoke_and_rotation(
         assert token not in repr(db.execute("SELECT * FROM mobile_device").fetchall())
     assert device.scopes == frozenset({"capture"})
     host = f"[{bind}]" if ":" in bind else bind
-    app = create_app(
-        config, None, database=database, store=store, local_bind=(bind, 8788)
-    )
+    app = build_api(config, database, store=store).collector((bind, 8788))
     client = TestClient(app, base_url=f"http://{host}:8788", client=(bind, 40000))
     headers = {"Authorization": f"Bearer {token}"}
     receipt = f"/mobile/v1/captures/{CAP}/receipt"
@@ -82,9 +80,7 @@ def test_listener_and_real_peer_boundary_and_tailnet_whois(
     token_file = tmp_path / "secrets" / "courier.token"
     registry.register("local", token_file)
     headers = {"Authorization": "Bearer " + token_file.read_text().strip()}
-    app = create_app(
-        config, None, database=database, store=store, local_bind=("127.0.0.1", 8788)
-    )
+    app = build_api(config, database, store=store).collector(("127.0.0.1", 8788))
     client = TestClient(app, base_url="http://127.0.0.1:8788", client=("100.1.2.3", 2))
     assert (
         client.get(
@@ -102,7 +98,7 @@ def test_listener_and_real_peer_boundary_and_tailnet_whois(
     )
     whois = FakeWhois()
     tailnet = TestClient(
-        create_app(config, whois, database=database, store=store),
+        build_api(config, database, store=store).tailnet(whois),
         base_url="http://127.0.0.1:8787",
         client=("100.1.2.3", 2),
     )
@@ -204,9 +200,7 @@ def test_loopback_upload_uses_existing_archive_journal_and_receipt(
     token_file = tmp_path / "secrets" / "token"
     Registry(store).register("one", token_file)
     local = TestClient(
-        create_app(
-            config, None, database=database, store=store, local_bind=("127.0.0.1", 8788)
-        ),
+        build_api(config, database, store=store).collector(("127.0.0.1", 8788)),
         base_url="http://127.0.0.1:8788",
         client=("127.0.0.1", 40000),
     )
@@ -263,7 +257,7 @@ def test_loopback_upload_uses_existing_archive_journal_and_receipt(
 
 def test_duplicate_authority_headers_are_rejected(database, tmp_path: Path) -> None:
     config = write_config(tmp_path)
-    app = create_app(config, None, database=database, local_bind=("127.0.0.1", 8788))
+    app = build_api(config, database).collector(("127.0.0.1", 8788))
     client = TestClient(app, base_url="http://127.0.0.1:8788", client=("127.0.0.1", 1))
     for headers in (
         [("Host", "127.0.0.1:8788"), ("Host", "evil.example")],
@@ -326,9 +320,7 @@ def test_loopback_capture_only_allowlist(
     Registry(store).register("one", token_file)
     headers = {"Authorization": "Bearer " + token_file.read_text().strip()}
     client = TestClient(
-        create_app(
-            config, None, database=database, store=store, local_bind=("127.0.0.1", 8788)
-        ),
+        build_api(config, database, store=store).collector(("127.0.0.1", 8788)),
         base_url="http://127.0.0.1:8788",
         client=("127.0.0.1", 1),
     )
@@ -366,9 +358,7 @@ def test_real_uvicorn_loopback_scope_matches_listener(
             pytest.skip("IPv6 loopback unavailable")
         raise
     port = sock.getsockname()[1]
-    app = create_app(
-        config, None, database=database, store=store, local_bind=(bind, port)
-    )
+    app = build_api(config, database, store=store).collector((bind, port))
     seen = []
 
     async def observed(scope, receive, send):
@@ -485,12 +475,20 @@ def test_listener_port_conflicts_are_rejected(tmp_path: Path) -> None:
         load_config(config_file)
     config_file.write_text(original)
     result = CliRunner().invoke(
-        cli, ["web", "--config", str(config_file), "--port", "8788"]
+        cli, ["api", "--config", str(config_file), "--web-port", "8788"]
     )
     assert result.exit_code == 2 and "conflicts" in result.output
     result = CliRunner().invoke(
         cli,
-        ["web", "--config", str(config_file), "--port", "8787", "--host", "localhost"],
+        [
+            "api",
+            "--config",
+            str(config_file),
+            "--web-port",
+            "8787",
+            "--web-host",
+            "localhost",
+        ],
     )
     assert result.exit_code == 2 and "conflicts" in result.output
 

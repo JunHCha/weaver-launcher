@@ -87,27 +87,43 @@ class AuthMiddleware:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
             return
+        try:
+            principal = await self._authenticate(scope, send)
+        except Exception as error:
+            # The database or whois failed while checking: refuse (fail closed)
+            # in the API's error shape; only the error class is logged.
+            logger.error("mobile authentication failed: %s", type(error).__name__)
+            await _respond(send, 500, "internal_error", retryable=True)
+            return
+        if principal is None:
+            return  # already refused
+        state: dict[str, Any] = scope.setdefault("state", {})
+        state["principal"] = principal
+        await self.app(scope, receive, send)
+
+    async def _authenticate(self, scope: Scope, send: Send) -> Principal | None:
+        """The caller, or None after sending the refusal."""
         path: str = scope["path"]
         if path != PREFIX and not path.startswith(PREFIX + "/"):
             await _respond(send, 404, "not_found")
-            return
+            return None
         raw_headers = scope["headers"]
         for name in (b"host", b"authorization"):
             if sum(k.lower() == name for k, _ in raw_headers) > 1:
                 await _respond(send, 400, "invalid_headers")
-                return
+                return None
         headers = {k.lower(): v for k, v in raw_headers}
         host = headers.get(b"host", b"").decode("latin-1").lower()
         if host not in self.allowed_hosts:
             await _respond(send, 400, "invalid_host")
-            return
+            return None
         if b"origin" in headers:
             await _respond(send, 403, "origin_not_allowed")
-            return
+            return None
         client = scope.get("client")
         if not client:
             await _respond(send, 403, "peer_unverified")
-            return
+            return None
         identity = None
         if self.local_bind is not None:
             # Both real peer and listener must be loopback; ignore forwarded headers.
@@ -116,7 +132,7 @@ class AuthMiddleware:
                 or tuple(scope.get("server") or ()) != self.local_bind
             ):
                 await _respond(send, 403, "socket_mismatch")
-                return
+                return None
         else:
             assert self.whois is not None
             try:
@@ -126,35 +142,35 @@ class AuthMiddleware:
             except WhoisUnavailable:
                 logger.info("mobile deferred: whois_unavailable")
                 await _respond(send, 503, "whois_unavailable", retryable=True)
-                return
+                return None
             if identity is None:
                 logger.info("mobile refused: peer_unverified")
                 await _respond(send, 403, "peer_unverified")
-                return
+                return None
         authorization = headers.get(b"authorization", b"").decode("latin-1")
         scheme, _, token = authorization.partition(" ")
         challenge = [(b"www-authenticate", b"Bearer")]
         if scheme.lower() != "bearer" or not token or not token.isascii():
             await _respond(send, 401, "invalid_token", headers=challenge)
-            return
+            return None
         device = await anyio.to_thread.run_sync(self.store.device_for_token, token)
         if device is None:
             await _respond(send, 401, "invalid_token", headers=challenge)
-            return
+            return None
         if not device.active:
             logger.info("mobile refused: token_revoked %s", device.device_id)
             await _respond(send, 401, "token_revoked", headers=challenge)
-            return
+            return None
         transport = await anyio.to_thread.run_sync(
             Registry(self.store).transport, device.device_id
         )
         if self.local_bind is not None:
             if transport != "loopback" or device.scopes != frozenset({"capture"}):
                 await _respond(send, 403, "socket_mismatch")
-                return
+                return None
         elif transport == "loopback":
             await _respond(send, 403, "socket_mismatch")
-            return
+            return None
         elif (
             identity is None
             or device.node_id != identity.node_id
@@ -165,7 +181,7 @@ class AuthMiddleware:
         ):
             logger.info("mobile refused: node_mismatch %s", device.device_id)
             await _respond(send, 403, "node_mismatch")
-            return
+            return None
         if self.local_bind is not None and not (
             (
                 scope["method"] == "PUT"
@@ -177,7 +193,5 @@ class AuthMiddleware:
             )
         ):
             await _respond(send, 403, "scope_denied")
-            return
-        state: dict[str, Any] = scope.setdefault("state", {})
-        state["principal"] = Principal(device)
-        await self.app(scope, receive, send)
+            return None
+        return Principal(device)

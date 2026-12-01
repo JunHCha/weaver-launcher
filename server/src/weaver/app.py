@@ -374,6 +374,71 @@ def _require_database(settings: "ServerConfig") -> None:
         raise typer.Exit(code=EX_CONFIG)
 
 
+def _check_config(
+    config: str | None,
+    init_directories: bool,
+    llm: LlmBackend | None,
+    check_llm: bool,
+    as_json: bool,
+) -> None:
+    settings = _load(
+        config, init_directories=init_directories, llm=llm, as_json=as_json
+    )
+    report: dict[str, object] = {"ok": True}
+    if check_llm:
+        import os
+
+        from weaver.runtime.pipeline import llm_status
+
+        status = llm_status(settings.llm, os.environ)
+        report["llm"] = {
+            "backend": settings.llm.backend,
+            "available": status.available,
+            "reason": status.reason,
+        }
+    if as_json:
+        _echo_json(report)
+    else:
+        typer.echo("Configuration valid.")
+        if check_llm:
+            llm_report = report["llm"]
+            assert isinstance(llm_report, dict)
+            state = "available" if llm_report["available"] else "unavailable"
+            typer.echo(f"LLM {state} ({llm_report['reason']}).")
+
+
+config_cli = typer.Typer(
+    add_completion=False,
+    pretty_exceptions_enable=False,
+    help="Inspect the configuration file.",
+)
+cli.add_typer(config_cli, name="config")
+
+
+@config_cli.command("check")
+def config_check(
+    config: ConfigOption = None,
+    llm: LlmOption = None,
+    init_directories: Annotated[
+        bool,
+        typer.Option("--init-directories", help="Also create missing data directories"),
+    ] = False,
+    check_llm: Annotated[
+        bool,
+        typer.Option(
+            "--check-llm",
+            help="Also report whether the LLM backend is usable (key present, "
+            "CLI logged in); no API call",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print one JSON object on stdout")
+    ] = False,
+) -> None:
+    """Validate settings and exit (78 when invalid)."""
+    _check_config(config, init_directories, llm, check_llm, as_json)
+
+
 @cli.command()
 def run(
     config: ConfigOption = None,
@@ -415,38 +480,20 @@ def run(
         float, typer.Option("--interval", min=0.5, help="Rescan interval seconds")
     ] = 5.0,
 ) -> None:
-    """Run Weaver in the foreground until SIGTERM (launchd-friendly)."""
+    """Run Weaver in the foreground until SIGTERM (launchd-friendly).
+
+    The validation flags are kept for existing callers; ``weaver config
+    check`` is the same check.
+    """
     validating = check_config or init_directories
     if (check_llm or as_json) and not validating:
         raise typer.BadParameter(
             "--check-llm/--json require --check-config or --init-directories"
         )
-    settings = _load(
-        config, init_directories=init_directories, llm=llm, as_json=as_json
-    )
     if validating:
-        report: dict[str, object] = {"ok": True}
-        if check_llm:
-            import os
-
-            from weaver.runtime.pipeline import llm_status
-
-            status = llm_status(settings.llm, os.environ)
-            report["llm"] = {
-                "backend": settings.llm.backend,
-                "available": status.available,
-                "reason": status.reason,
-            }
-        if as_json:
-            _echo_json(report)
-        else:
-            typer.echo("Configuration valid.")
-            if check_llm:
-                llm_report = report["llm"]
-                assert isinstance(llm_report, dict)
-                state = "available" if llm_report["available"] else "unavailable"
-                typer.echo(f"LLM {state} ({llm_report['reason']}).")
+        _check_config(config, init_directories, llm, check_llm, as_json)
         return
+    settings = _load(config, llm=llm)
 
     import logging
 
@@ -851,32 +898,46 @@ def status(config: ConfigOption = None, llm: LlmOption = None) -> None:
 
 
 @cli.command()
-def web(
+def api(
     config: ConfigOption = None,
-    port: Annotated[int, typer.Option(min=1, max=65535)] = 8765,
-    host: str = "127.0.0.1",
-    static_dir: Annotated[Path | None, typer.Option(envvar="WEAVER_WEB_DIR")] = None,
+    web_port: Annotated[
+        int, typer.Option("--web-port", min=1, max=65535, help="Web UI port")
+    ] = 8765,
+    web_host: Annotated[
+        str, typer.Option("--web-host", help="Web UI loopback address")
+    ] = "127.0.0.1",
+    static_dir: Annotated[
+        Path | None,
+        typer.Option(envvar="WEAVER_WEB_DIR", help="Built web UI (web/out)"),
+    ] = None,
+    console: ConsoleOption = None,
 ) -> None:
-    """Serve the local web UI on loopback only."""
-    if host not in {"127.0.0.1", "::1", "localhost"}:
-        raise typer.BadParameter("host must be loopback (127.0.0.1, ::1, localhost)")
+    """Serve the phone API, the local web UI and the collector capture
+    listener in one process until SIGTERM (ADR-054).
+
+    The phone listener uses the configured tailnet address only, over HTTPS,
+    and fails closed: if that address is not assigned, nothing starts. Without
+    [mobile] bind only the web UI and the collector listener run.
+    """
     import os
 
+    from weaver.api.process import (
+        ListenerConflict,
+        check_web_host,
+        check_web_listener,
+    )
+
+    try:
+        check_web_host(web_host)
+    except ListenerConflict as error:
+        raise typer.BadParameter(str(error)) from None
     os.umask(0o077)
-    import uvicorn
-
-    from weaver.web import create_app
-
     settings = _load(config)
-    local = settings.shepherds.courier
-    if port == local.port and (host == local.bind or host == "localhost"):
-        raise typer.BadParameter("web port conflicts with shepherds.courier listener")
-    if (
-        settings.mobile.bind is not None
-        and port == settings.mobile.port
-        and (host == "localhost" or settings.mobile.bind in (host, "0.0.0.0", "::"))
-    ):
-        raise typer.BadParameter("web port conflicts with mobile listener")
+    try:
+        check_web_listener(settings, web_host, web_port)
+    except ListenerConflict as error:
+        raise typer.BadParameter(str(error)) from None
+    _require_database(settings)
     if static_dir is None:
         candidate = Path(__file__).resolve().parents[3] / "web" / "out"
         if candidate.is_dir():
@@ -887,10 +948,16 @@ def web(
         )
     elif not static_dir.is_dir():
         raise typer.BadParameter("static-dir must be an existing directory")
-    from weaver.db.cli import open_database
 
-    with open_database(settings) as database:
-        uvicorn.run(create_app(settings, database, static_dir), host=host, port=port)
+    from weaver.api import process
+    from weaver.runtime.logs import configure_logging
+
+    configure_logging(settings.log_root, process="api", console=console)
+    code = process.run(
+        settings, web_host=web_host, web_port=web_port, static_dir=static_dir
+    )
+    if code:
+        raise typer.Exit(code=code)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

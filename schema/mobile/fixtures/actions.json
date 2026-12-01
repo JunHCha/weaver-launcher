@@ -128,7 +128,7 @@
         },
         "body": {
           "operation_id": "op_00000000000000000000000000000001",
-          "state": "queued",
+          "state": "applied",
           "kind": "action_result",
           "target_id": "act_33e7c09122402846bba400b277ee6339",
           "target_revision": null,
@@ -162,7 +162,7 @@
         },
         "body": {
           "operation_id": "op_00000000000000000000000000000001",
-          "state": "queued",
+          "state": "applied",
           "kind": "action_result",
           "target_id": "act_33e7c09122402846bba400b277ee6339",
           "target_revision": null,

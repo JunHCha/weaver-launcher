@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
-from weaver.action import ActionDispatch, ActionJob, ActionOutbox
+from weaver.action import ActionJob, ActionOutbox
 from weaver.alert import ScheduleAlertDetector
 from weaver.alert.delivery import AlertDelivery
 from weaver.alert.history import AlertBodyExpired
@@ -216,8 +216,8 @@ def build_runtime(
     maintenance.append(MaintenanceTask("actions", interval, actions.run))
 
     if config.mobile.bind is not None:
-        # Phone HTTP API operations are journaled by `weaver mobile serve` and
-        # finished here, through the decision and action journals.
+        # Phone verdicts are journaled by `weaver api` and finished here,
+        # through the decision journal (Action results finish in the request).
         from weaver.alert.history import AlertHistory
         from weaver.mobile.applier import MobileApplier
         from weaver.mobile.maintenance import MobileRuntime
@@ -227,7 +227,7 @@ def build_runtime(
         mobile = MobileRuntime(
             config,
             mobile_store,
-            MobileApplier(mobile_store, ingest, ActionDispatch(outbox, fabric)),
+            MobileApplier(mobile_store, ingest),
             AlertHistory(database),
         )
         maintenance.append(MaintenanceTask("mobile", interval, mobile.run))

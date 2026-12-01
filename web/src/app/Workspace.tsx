@@ -74,7 +74,7 @@ export default function Workspace({
       {error ? (
         <div className="empty" role="alert">
           서버에 연결할 수 없습니다.{" "}
-          <code>uv run --project server python -m weaver.app web</code>으로
+          <code>uv run --project server python -m weaver.app api</code>으로
           서버를 시작하세요.
           <button type="button" onClick={() => setRetry(retry + 1)}>
             다시 시도

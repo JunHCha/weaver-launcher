@@ -277,7 +277,7 @@ def test_edit_service_is_serialized_for_concurrent_duplicate_requests(
 
     h = Harness(databases, tmp_path)
     seed(h)
-    service = EditService(h.database, h.store)
+    service = EditService(h.database)
     results = []
 
     def run():
@@ -310,7 +310,7 @@ def test_a_busy_store_answers_503_and_the_same_edit_succeeds_later(databases, tm
         Database(h.database.url, lock_timeout=0.2) as impatient,
         Database(h.database.url) as other_process,
     ):
-        service = EditService(impatient, h.store)
+        service = EditService(impatient)
         with other_process.uow() as other_writer:
             lock(other_writer.conn, "fabric")
             with pytest.raises(ApiError) as busy:

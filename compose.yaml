@@ -15,8 +15,9 @@
 # behind the `reference` profile. Weaver runs them as host processes: phone
 # authentication needs the real socket peer for tailscaled whois, and the
 # subscription CLI login and the vault live on the host. The worker and
-# scheduler services run `weaver worker` and `weaver scheduler`; the api command
-# arrives later in the execution structure (ADR-054 stage 3).
+# scheduler services run `weaver worker`, `weaver scheduler` and `weaver api`.
+# `weaver api` binds its web UI listener to loopback only, so the published
+# 8765 port of this reference service is not reachable from the host.
 
 name: weaver
 

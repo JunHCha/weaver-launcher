@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
@@ -96,33 +95,6 @@ def revoke(instance_id: str, config: ConfigOption = None) -> None:
         typer.echo("Error: no active instance", err=True)
         raise typer.Exit(1)
     typer.echo(f"Revoked {instance_id}")
-
-
-@shepherd_cli.command()
-def serve(config: ConfigOption = None) -> None:
-    """Run a separate loopback capture listener; no tailnet whois bypass."""
-    import uvicorn
-
-    from weaver.db.cli import open_database
-    from weaver.mobile.api import create_app
-
-    os.umask(0o077)
-    settings = _load(config)
-    local = settings.shepherds.courier
-    with open_database(settings) as database:
-        app = create_app(
-            settings, None, database=database, local_bind=(local.bind, local.port)
-        )
-        uvicorn.run(
-            app,
-            host=local.bind,
-            port=local.port,
-            proxy_headers=False,
-            server_header=False,
-            access_log=False,
-            log_level="warning",
-            ws="none",
-        )
 
 
 outbox_cli = typer.Typer(add_completion=False, pretty_exceptions_enable=False)

@@ -239,6 +239,90 @@ class ArchiveIndex(Store):
             ).fetchall()
         return [(str(row["source_id"]), str(row["source_json"])) for row in rows]
 
+    def index_capture(
+        self,
+        manifest: Manifest,
+        payload_ref: str,
+        *,
+        new_id: Callable[[], str] = new_source_id,
+    ) -> tuple[Source, bytes]:
+        """Index a capture whose body is already durable at ``payload_ref``.
+
+        The first manifest of a body creates its Source; a later capture of the
+        same body links to it. The same capture_id with another sha256 raises
+        ``CaptureConflict``. Inside a Unit of Work this joins its transaction.
+        """
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT sha256, source_id, receipt_json FROM archive_capture"
+                " WHERE capture_id = %s",
+                (manifest.capture_id,),
+            ).fetchone()
+            if row is not None:  # a concurrent put of the same capture won
+                if row["sha256"] != manifest.sha256:
+                    raise CaptureConflict()
+                stored = conn.execute(
+                    "SELECT source_json FROM archive_source WHERE source_id = %s",
+                    (row["source_id"],),
+                ).fetchone()
+                assert stored is not None  # archive_capture references it
+                return (
+                    Source.model_validate_json(stored["source_json"]),
+                    row["receipt_json"].encode("utf-8"),
+                )
+            existing = conn.execute(
+                "SELECT source_json FROM archive_source WHERE sha256 = %s",
+                (manifest.sha256,),
+            ).fetchone()
+            if existing is None:
+                source = Source(
+                    schema_version=1,
+                    source_id=new_id(),
+                    capture_id=manifest.capture_id,
+                    kind=manifest.kind,
+                    channel=manifest.channel,
+                    captured_at=manifest.captured_at,
+                    occurred_at=manifest.occurred_at,
+                    sha256=manifest.sha256,
+                    hints=manifest.hints,
+                    payload_ref=payload_ref,
+                )
+                conn.execute(
+                    "INSERT INTO archive_source"
+                    " (source_id, sha256, payload_ref, channel, source_json)"
+                    " VALUES (%s, %s, %s, %s, %s)",
+                    (
+                        source.source_id,
+                        source.sha256,
+                        source.payload_ref,
+                        source.channel,
+                        source.model_dump_json(),
+                    ),
+                )
+            else:
+                source = Source.model_validate_json(existing["source_json"])
+            receipt = Receipt(
+                schema_version=1,
+                capture_id=manifest.capture_id,
+                source_id=source.source_id,
+                sha256=manifest.sha256,
+                received_at=self.clock(),
+            ).model_dump_json()
+            conn.execute(
+                "INSERT INTO archive_capture (capture_id, source_id, sha256,"
+                " manifest_json, receipt_json, capture_host)"
+                " VALUES (%s, %s, %s, %s, %s, %s)",
+                (
+                    manifest.capture_id,
+                    source.source_id,
+                    manifest.sha256,
+                    manifest.model_dump_json(),
+                    receipt,
+                    storable(manifest.capture_host),
+                ),
+            )
+        return source, receipt.encode("utf-8")
+
 
 class ArchiveStore(ArchiveIndex):
     """SourceStore over one ``archive_root``.
@@ -261,6 +345,11 @@ class ArchiveStore(ArchiveIndex):
         payloads = archive_root / PAYLOADS
         payloads.mkdir(mode=0o700, exist_ok=True)
         self.sweep_temporaries()
+
+    @property
+    def new_id(self) -> Callable[[], str]:
+        """Source ID generator for ``index_capture`` on a Unit of Work."""
+        return self._new_id
 
     @classmethod
     def from_config(
@@ -316,6 +405,14 @@ class ArchiveStore(ArchiveIndex):
         known = self._known_capture(manifest)
         if known is not None:
             return known
+        return self._index_capture(manifest, self.store_body(manifest, payload))
+
+    def store_body(self, manifest: Manifest, payload: Path) -> str:
+        """Make the body durable (step 1) and return its ``payload_ref``.
+
+        A body already archived under the manifest's sha256 is reused (it must
+        still exist). No index row is written: ``index_capture`` does that.
+        """
         with self._read() as conn:
             row = conn.execute(
                 "SELECT payload_ref FROM archive_source WHERE sha256 = %s",
@@ -329,7 +426,7 @@ class ArchiveStore(ArchiveIndex):
             payload_ref = str(row["payload_ref"])
             if not (self.root / payload_ref).is_file():
                 raise ArchiveIntegrityError("indexed payload is missing")
-        return self._index_capture(manifest, payload_ref)
+        return payload_ref
 
     def _known_capture(self, manifest: Manifest) -> tuple[Source, bytes] | None:
         with self._read() as conn:
@@ -407,73 +504,4 @@ class ArchiveStore(ArchiveIndex):
     def _index_capture(
         self, manifest: Manifest, payload_ref: str
     ) -> tuple[Source, bytes]:
-        with self._write() as conn:
-            row = conn.execute(
-                "SELECT sha256, source_id, receipt_json FROM archive_capture"
-                " WHERE capture_id = %s",
-                (manifest.capture_id,),
-            ).fetchone()
-            if row is not None:  # a concurrent put of the same capture won
-                if row["sha256"] != manifest.sha256:
-                    raise CaptureConflict()
-                stored = conn.execute(
-                    "SELECT source_json FROM archive_source WHERE source_id = %s",
-                    (row["source_id"],),
-                ).fetchone()
-                assert stored is not None  # archive_capture references it
-                return (
-                    Source.model_validate_json(stored["source_json"]),
-                    row["receipt_json"].encode("utf-8"),
-                )
-            existing = conn.execute(
-                "SELECT source_json FROM archive_source WHERE sha256 = %s",
-                (manifest.sha256,),
-            ).fetchone()
-            if existing is None:
-                source = Source(
-                    schema_version=1,
-                    source_id=self._new_id(),
-                    capture_id=manifest.capture_id,
-                    kind=manifest.kind,
-                    channel=manifest.channel,
-                    captured_at=manifest.captured_at,
-                    occurred_at=manifest.occurred_at,
-                    sha256=manifest.sha256,
-                    hints=manifest.hints,
-                    payload_ref=payload_ref,
-                )
-                conn.execute(
-                    "INSERT INTO archive_source"
-                    " (source_id, sha256, payload_ref, channel, source_json)"
-                    " VALUES (%s, %s, %s, %s, %s)",
-                    (
-                        source.source_id,
-                        source.sha256,
-                        source.payload_ref,
-                        source.channel,
-                        source.model_dump_json(),
-                    ),
-                )
-            else:
-                source = Source.model_validate_json(existing["source_json"])
-            receipt = Receipt(
-                schema_version=1,
-                capture_id=manifest.capture_id,
-                source_id=source.source_id,
-                sha256=manifest.sha256,
-                received_at=self.clock(),
-            ).model_dump_json()
-            conn.execute(
-                "INSERT INTO archive_capture (capture_id, source_id, sha256,"
-                " manifest_json, receipt_json, capture_host)"
-                " VALUES (%s, %s, %s, %s, %s, %s)",
-                (
-                    manifest.capture_id,
-                    source.source_id,
-                    manifest.sha256,
-                    manifest.model_dump_json(),
-                    receipt,
-                    storable(manifest.capture_host),
-                ),
-            )
-        return source, receipt.encode("utf-8")
+        return self.index_capture(manifest, payload_ref, new_id=self._new_id)
