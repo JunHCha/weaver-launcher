@@ -270,10 +270,10 @@ def test_login_probe(setup, code, timed_out, expected):
 
 def test_missing_binary_and_gate(setup, monkeypatch):
     from weaver.llm.cli import CliStatus
-    from weaver.runtime.pipeline import llm_status
+    from weaver.work.gate import llm_status
 
     monkeypatch.setattr(
-        "weaver.runtime.pipeline.codex_status", lambda *a: CliStatus(True, "configured")
+        "weaver.work.gate.codex_status", lambda *a: CliStatus(True, "configured")
     )
     assert llm_status(setup[0], {}).available
     assert (

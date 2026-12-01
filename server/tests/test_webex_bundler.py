@@ -4,9 +4,9 @@ Synthetic Webex fixtures only (assumed REST shape, see test_webex_poller); no re
 token, API, LLM or user vault. Time is KST (the default settings time zone).
 """
 
-import threading
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -278,13 +278,13 @@ def test_correction_part_follows_predecessor_part_zero_when_split_differently(
 def test_correction_rule_is_one_replaceable_point():
     from types import SimpleNamespace
 
-    from weaver.runtime.summary import SummaryProcessor
     from weaver.spinner.webex import WebexProvenance
     from weaver.webex.review_rule import (
         CorrectionCase,
         ReviewDecision,
         ReviewEveryCorrection,
     )
+    from weaver.work.sources import SourceWork
 
     value = WebexProvenance(
         source_id="src_X",
@@ -297,10 +297,23 @@ def test_correction_rule_is_one_replaceable_point():
         corrects_capture_id="cap_prev",
     )
     provenance = SimpleNamespace(get=lambda _: value)
-    source = SimpleNamespace(source_id="src_X")
-    default = SummaryProcessor(None, None, None, webex=provenance)  # type: ignore[arg-type]
+    source = SimpleNamespace(source_id="src_X", channel="webex")
+
+    def work(**changes):
+        return SourceWork(
+            None,  # type: ignore[arg-type]
+            None,  # type: ignore[arg-type]
+            None,  # type: ignore[arg-type]
+            None,  # type: ignore[arg-type]
+            Path(),
+            "anthropic",
+            webex=provenance,  # type: ignore[arg-type]
+            **changes,
+        )
+
+    default = work()
     assert isinstance(default.correction_rule, ReviewEveryCorrection)
-    assert default._correction_decision(source).action == "review"  # type: ignore[arg-type]
+    assert default._decision(source).action == "review"  # type: ignore[arg-type]
     seen: list[CorrectionCase] = []
 
     class Supersede:
@@ -308,28 +321,27 @@ def test_correction_rule_is_one_replaceable_point():
             seen.append(case)
             return ReviewDecision("supersede", ("src_OLD",))
 
-    custom = SummaryProcessor(
-        None,
-        None,
-        None,  # type: ignore[arg-type]
-        webex=provenance,  # type: ignore[arg-type]
-        correction_rule=Supersede(),
-    )
-    decision = custom._correction_decision(source)  # type: ignore[arg-type]
+    custom = work(correction_rule=Supersede())
+    decision = custom._decision(source)  # type: ignore[arg-type]
     assert (decision.action, decision.supersedes) == ("supersede", ("src_OLD",))
     assert seen[0].revision == 2 and seen[0].corrects_capture_id == "cap_prev"
     # Originals are never offered to the rule.
     value.revision = 0
-    assert custom._correction_decision(source).action == "review"  # type: ignore[arg-type]
+    assert custom._decision(source).action == "review"  # type: ignore[arg-type]
     assert len(seen) == 1
 
 
 def test_policy_runs_before_the_rule_and_a_skip_is_never_final():
+    from datetime import UTC
+    from datetime import datetime as instant
     from types import SimpleNamespace
 
-    from weaver.runtime.summary import SummaryProcessor
+    from server.tests.work.helpers import job_for
+
+    from weaver.jobs.worker import Defer
     from weaver.spinner.webex import WebexProvenance
     from weaver.webex.review_rule import ReviewDecision
+    from weaver.work.sources import INTERPRET, SUMMARIZE, SourceWork
 
     value = WebexProvenance(
         source_id="src_X",
@@ -341,6 +353,7 @@ def test_policy_runs_before_the_rule_and_a_skip_is_never_final():
         revision=1,
     )
     order: list[str] = []
+    source = SimpleNamespace(source_id="src_X", channel="webex")
     spinner = SimpleNamespace(spin=lambda source: order.append("spin"))
     policy = SimpleNamespace(check=lambda provenance: order.append("policy"))
 
@@ -349,19 +362,24 @@ def test_policy_runs_before_the_rule_and_a_skip_is_never_final():
             order.append("rule")
             return ReviewDecision("skip")
 
-    processor = SummaryProcessor(
+    work = SourceWork(
+        SimpleNamespace(clock=lambda: instant.now(UTC)),  # type: ignore[arg-type]
+        SimpleNamespace(get=lambda sid: source),  # type: ignore[arg-type]
         spinner,  # type: ignore[arg-type]
-        None,  # type: ignore[arg-type]
-        None,  # type: ignore[arg-type]
+        SimpleNamespace(state=None),  # type: ignore[arg-type]
+        Path(),
+        "anthropic",
         policy=policy,  # type: ignore[arg-type]
         webex=SimpleNamespace(get=lambda _: value),  # type: ignore[arg-type]
         correction_rule=Skip(),
     )
-    source = SimpleNamespace(source_id="src_X", channel="webex")
-    # "waiting_llm" is the loop's re-evaluable state; "done" would be permanent.
-    assert processor.process(source, threading.Event()) == "waiting_llm"  # type: ignore[arg-type]
+    work.interpret(job_for(INTERPRET, "src_X"))  # local parse first
+    # A skip defers the job (asked again later); it never becomes final.
+    with pytest.raises(Defer):
+        work.summarize(job_for(SUMMARIZE, "src_X"))
     assert order == ["spin", "policy", "rule"]
-    assert processor.process(source, threading.Event()) == "waiting_llm"  # type: ignore[arg-type]
+    with pytest.raises(Defer):
+        work.summarize(job_for(SUMMARIZE, "src_X"))
     assert order.count("rule") == 2  # asked again, not remembered as done
 
 
@@ -378,18 +396,19 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     from weaver.llm.policy import LlmPolicy
     from weaver.loom.summary import SummaryDrafts
     from weaver.mobile.store import MobileStore
-    from weaver.runtime.gate import LlmGate, LlmStatus
-    from weaver.runtime.summary import SummaryLookup, SummaryProcessor
+    from weaver.runtime.summary import SummaryLookup
     from weaver.shepherd.outbox import Outbox, OutboxLimits
     from weaver.shepherd.registry import Registry
     from weaver.spinner import Spinner
     from weaver.spinner.webex import WebexProvenanceStore
     from weaver.webex.poller import Poller
     from weaver.webex.settings import WebexSettings
+    from weaver.work.sources import SourceWork
 
     from .mobile.helpers import write_config
     from .test_call_single_pass import Llm
     from .test_webex_poller import Clock, Tokens
+    from .work.helpers import chain, process
 
     config = write_config(tmp_path / "cfg")
     store = MobileStore(database)
@@ -475,13 +494,17 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
         database=database,
         state_root=state_root,
     )
-    processor = SummaryProcessor(
+    work = SourceWork(
+        database,
+        archive,
         Spinner(archive, state_root, database=database, configuration_version="t"),
         drafts,
-        LlmGate(lambda: LlmStatus(True, "ok")),
+        state_root,
+        "anthropic",
         policy=LlmPolicy(provenance, excluded_space_ids=frozenset()),
         webex=provenance,
     )
+    worker = chain(database, work)
 
     def sources(wanted: set[str] | None = None):
         found = []
@@ -492,7 +515,7 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
         return found
 
     for source in sources():
-        assert processor.process(source, threading.Event()) == "done"
+        assert process(database, worker, source) == "done"
 
     def pages():
         return sorted(drafts.state.first_revisions(), key=lambda p: p.package_id)
@@ -520,9 +543,8 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     box.deliver(courier)
     new = sources({k.capture_id for k in corrections})
     assert len(new) == len(corrections)
-    assert processor.prepare_batch(new[0]) is not None
     for source in new:
-        assert processor.process(source, threading.Event()) == "done"
+        assert process(database, worker, source) == "done"
     lookup = SummaryLookup(tmp_path / "summaries", archive, provenance)
     # Wiki titles (and paths) carry only the date; the suffix is Loom-review only.
     for source in (*new, *sources()):
@@ -536,7 +558,7 @@ def test_integration_parts_corrections_receipt_loss_and_one_review_per_source(
     assert approved in after
     assert drafts.state.review(approved.package_id, 1).stage == "APPLIED"
     # Processing the same Source again never makes a second page.
-    assert processor.process(new[0], threading.Event()) == "done"
+    assert process(database, worker, new[0]) == "done"
     assert len(pages()) == len(after)
 
 

@@ -9,7 +9,9 @@ Guarantees:
 
 - The old files are opened ``mode=ro&immutable=1`` and never written; files
   with a leftover ``-wal``/``-journal`` (an unclean shutdown) are refused, and
-  the server's instance lock (``weaver.lock``) is held for the whole run.
+  the server's instance locks (an old release's ``weaver.lock`` and the
+  database's worker lock, ``instance_lock.server_stopped``) are held for the
+  whole run.
 - Every problem found before writing (non-empty targets, an earlier import, an
   unfinished re-extraction plan, rows the new constraints reject, unexpected
   schema versions, unknown non-empty tables) is reported together, by file,
@@ -890,7 +892,7 @@ def run_import(
     archive_copied_from: str | None = None,
 ) -> Summary:
     """Import; raise ``ImportRefused`` before writing, ``VerificationFailed``
-    after rolling back, or ``CommitUnknown``. Caller holds ``weaver.lock``."""
+    after rolling back, or ``CommitUnknown``. Caller holds ``server_stopped``."""
     from weaver.db.migrate import status
 
     paths = legacy_paths(state_root, archive_root)
@@ -1102,8 +1104,12 @@ def import_sqlite(
     names files, tables, rowids and ports only: never row contents, the
     database URL or its password.
     """
-    from weaver.instance_lock import AlreadyRunning, InstanceLock
-    from weaver.runtime.loop import LOCK_NAME
+    from weaver.instance_lock import (
+        LEGACY_LOCK_NAME,
+        AlreadyRunning,
+        WorkerRunning,
+        server_stopped,
+    )
 
     if not state_root.is_dir():
         echo(f"Error: state_root {state_root} is not a directory")
@@ -1123,7 +1129,7 @@ def import_sqlite(
             "(--archive-copied-from, rehearsal only)"
         )
     try:
-        with InstanceLock(state_root / LOCK_NAME):
+        with server_stopped(state_root, url):
             summary = run_import(
                 url,
                 state_root,
@@ -1132,10 +1138,16 @@ def import_sqlite(
                 clock=clock,
                 archive_copied_from=archive_copied_from,
             )
+    except WorkerRunning:
+        echo(
+            "Error: a weaver worker runs on this database; stop it before "
+            "importing (nothing was written)"
+        )
+        return 1
     except AlreadyRunning:
         echo(
-            f"Error: a server holds {state_root / LOCK_NAME}; stop it before "
-            "importing (nothing was written)"
+            f"Error: a server holds {state_root / LEGACY_LOCK_NAME}; stop it "
+            "before importing (nothing was written)"
         )
         return 1
     except ImportRefused as refused:

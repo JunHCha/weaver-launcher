@@ -1,6 +1,6 @@
 # Synthetic server worlds
 
-Specifications exercise production runtime assembly, archive, codecs, review
+Specifications exercise the production worker assembly (`weaver.work`), archive, codecs, review
 journals, Fabric, Wiki (including private Git), and mobile ASGI routing. Existing
 tests remain intact. Import `world_factory` from `server.tests.harness.fixtures`
 in a suite's `conftest.py` to opt into isolation; it does not change legacy suites.
@@ -16,10 +16,12 @@ world.restart()
 world.run_until(lambda: bool(world.read_threads()))
 ```
 
-`step()` runs one complete resident-loop pass without sleeping. `advance(seconds)`
-moves its scheduling clock, and `run_until(predicate, passes=5)` bounds progress by
-an explicit observable outcome. The loop wait hook is confined to the harness.
-`restart()` reconstructs both runtime and HTTP objects with the same config/data,
+`step()` runs one scheduler tick, the worker until no job is ready and one
+`LegacyTick` pass, on the test thread and without sleeping (`harness/loop.py`).
+`advance(seconds)` moves the LegacyTick clock, and `run_until(predicate, passes=5)`
+bounds progress by an explicit observable outcome. Job backoffs follow the
+database clock. `restart()` reconstructs the worker process, scheduler and HTTP
+objects with the same config/data,
 provider sink, and device credentials. It simulates ordinary restart, not SIGKILL
 or power loss. Capture IDs are deterministic within a world, survive its restart,
 and production IDs remain production generated.

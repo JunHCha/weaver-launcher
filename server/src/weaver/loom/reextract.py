@@ -1287,7 +1287,7 @@ def apply_report(
     archive: WebexPresence | None = None,
     default_sphere: str = "회사",
 ) -> Report:
-    """No model dependency; caller holds InstanceLock for validation and apply."""
+    """No model dependency; caller holds ``server_stopped`` for validation and apply."""
     if (
         not supplied.valid
         or supplied.state_root != str(root.resolve())

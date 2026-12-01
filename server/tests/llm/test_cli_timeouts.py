@@ -383,10 +383,19 @@ def test_codex_real_subprocess_timeout_or_signal_removes_process_group_and_temp_
     import signal
     import threading
     import time
+    from contextlib import contextmanager
 
     from weaver.llm.cli import cancel_cli_on_stop
     from weaver.llm.errors import LlmInterrupted
-    from weaver.runtime.loop import stop_on_signals
+
+    @contextmanager
+    def stop_on_signals(stop):
+        """SIGTERM sets ``stop`` (as the worker's signal handler stops it)."""
+        previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
     pidfile = tmp_path / "pids.json"
     binary = tmp_path / "fake-tree"

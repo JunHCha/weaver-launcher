@@ -1,31 +1,86 @@
-"""Feed the resident loop through the phone API's own services, without HTTP.
+"""Drive the worker, scheduler and LegacyTick of one database by hand.
 
 ``capture``, ``decide`` and ``report`` call the functions the capture, verdict
 and Action result handlers call (``CaptureService``, ``ReviewService.submit``,
-``mobile.actions.report_result``), so they accept exactly what the API would;
-an Action result is applied at once, a verdict by the loop's own mobile task. ``start`` gives the runtime and its
-verdict retries one test clock, and ``step`` advances it past every backoff and
-task interval before one pass.
+``mobile.actions.report_result``), so they accept exactly what the API would:
+a capture registers its ``source.interpret`` job in its own unit, an Action
+result is applied at once, a verdict by ``LegacyTick``'s mobile task.
+``start`` assembles the worker process as ``weaver worker`` does (and runs its
+start-up repair) with one test clock for ``LegacyTick`` and the verdict
+retries; ``step`` advances that clock past every backoff and task interval,
+then runs one scheduler tick, the worker until no job is ready, and one
+``LegacyTick`` pass, all on the calling thread. Job backoffs follow the
+database clock, which only the test moves.
 """
 
 import asyncio
 import hashlib
-import threading
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig, load_config
 from weaver.db.database import Database
+from weaver.jobs.queue import Job
+from weaver.jobs.scheduler import Scheduler
+from weaver.jobs.service import build_scheduler, build_worker_process
+from weaver.jobs.worker import Worker
 from weaver.loom.summary_state import SummaryState
 from weaver.mobile.actions import report_result
 from weaver.mobile.captures import CaptureService
 from weaver.mobile.reviews import ReviewService, etag
 from weaver.mobile.store import Device, MobileStore
-from weaver.runtime.assemble import Plugins, build_runtime
-from weaver.runtime.loop import Runtime
+from weaver.runtime.ledger import RuntimeLedger
 from weaver.schema import ActionResult, Manifest, ReviewPackage, Source, Verdict
+from weaver.work.assemble import Plugins, Services
+from weaver.work.legacy import LegacyTick
+
+MAX_JOBS_PER_STEP = 500
+
+
+@dataclass
+class Server:
+    """One worker process (with its LegacyTick) and the scheduler."""
+
+    database: Database
+    worker: Worker
+    services: Services
+    scheduler: Scheduler
+    now: list[float] = field(default_factory=lambda: [1000.0])
+    ran: list[Job] = field(default_factory=list)
+
+    @property
+    def legacy(self) -> LegacyTick:
+        return self.services.legacy
+
+    @property
+    def ledger(self) -> RuntimeLedger:
+        return RuntimeLedger(self.database)
+
+    @property
+    def archive(self) -> ArchiveStore:
+        return self.services.archive
+
+    def drain(self) -> list[Job]:
+        """Run ready jobs until none is left; the jobs run."""
+        ran = []
+        for _ in range(MAX_JOBS_PER_STEP):
+            job = self.worker.run_once()
+            if job is None:
+                self.ran.extend(ran)
+                return ran
+            ran.append(job)
+        raise AssertionError("the worker never ran out of ready jobs")
+
+    def tick(self) -> list[Job]:
+        """One scheduler tick, the worker until idle, one LegacyTick pass."""
+        self.scheduler.tick()
+        ran = self.drain()
+        self.legacy.tick()
+        return ran
+
 
 ROOTS = ("archive", "vault", "state", "log")
 
@@ -41,20 +96,29 @@ def write_config(directory: Path, extra: str = "") -> ServerConfig:
     return load_config(path, init_directories=True)
 
 
-def start(config: ServerConfig, database: Database, plugins: Plugins) -> Runtime[Any]:
-    runtime = build_runtime(config, database=database, plugins=plugins)
-    now = [1000.0]
-    runtime.now = now  # type: ignore[attr-defined]
-    runtime.clock = lambda: now[0]
-    for task in runtime.maintenance:
-        if task.name == "mobile":
-            task.run.__self__.applier.ingest._clock = lambda: now[0]  # type: ignore[attr-defined]
-    return runtime
+def start(
+    config: ServerConfig,
+    database: Database,
+    plugins: Plugins,
+    environ: dict[str, str] | None = None,
+) -> Server:
+    process = build_worker_process(
+        database, config, plugins=plugins, environ=environ or {}
+    )
+    scheduler = build_scheduler(database, config)
+    scheduler.register()
+    server = Server(database, process.worker, process.services, scheduler)
+    now = server.now
+    server.legacy.clock = lambda: now[0]
+    if process.services.ingest is not None:
+        process.services.ingest._clock = lambda: now[0]
+    process.services.start()
+    return server
 
 
-def step(runtime: Runtime[Any], seconds: float = 10000) -> None:
-    runtime.now[0] += seconds  # type: ignore[attr-defined]
-    runtime._tick(threading.Event())
+def step(server: Server, seconds: float = 10000) -> list[Job]:
+    server.now[0] += seconds
+    return server.tick()
 
 
 def manifest(capture_id: str, body: bytes, **changes: Any) -> Manifest:

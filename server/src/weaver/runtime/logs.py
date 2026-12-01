@@ -1,9 +1,10 @@
 """Operational log under ``log_root``; separate from Fabric's domain records.
 
 Each process writes its own file, because a rotating handler cannot be shared
-between processes: ``run`` (and any process without a name) writes
-``weaver.log``, the ``worker`` writes ``weaver-worker.log`` and the
-``scheduler`` ``weaver-scheduler.log``. Each rotates at 5 MiB keeping 5 old
+between processes: the ``api`` writes ``weaver-api.log``, the ``worker``
+``weaver-worker.log`` (Spinner, Loom and the Wiki log there; ``/api/logs``
+reads it) and the ``scheduler`` ``weaver-scheduler.log``; a process without a
+name (commands) writes ``weaver.log``. Each rotates at 5 MiB keeping 5 old
 files (at most ~30 MiB per process), each 0600. launchd's StandardOutPath/StandardErrorPath (``launchd.out.log`` and
 ``launchd.err.log``) only catch output before this handler is installed or from
 a hard interpreter failure; uncaught exceptions are logged by type name only,
@@ -45,7 +46,7 @@ class _NoTracebacks(logging.Formatter):
 
 
 def log_name(process: str | None = None) -> str:
-    """The log file name of ``process`` (None: the resident ``run``)."""
+    """The log file name of ``process`` (None: ``weaver.log``)."""
     if process is None:
         return LOG_NAME
     if not process.isascii() or not process.replace("-", "").isalnum():

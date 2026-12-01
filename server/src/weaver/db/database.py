@@ -151,6 +151,19 @@ class UnitOfWork:
         """Queue an outbox event that becomes visible only if this work commits."""
         self._events.append(NewEvent(topic, subject_id, dict(payload or {})))
 
+    @contextmanager
+    def savepoint(self) -> Iterator[None]:
+        """A nested transaction: if it raises, its writes are rolled back and
+        the events it published are dropped too (the rest of the unit goes on
+        once the caller handles the error)."""
+        mark = len(self._events)
+        try:
+            with self.conn.transaction():
+                yield
+        except BaseException:
+            del self._events[mark:]
+            raise
+
     def lock_stores(self, *names: str) -> None:
         """Take these store locks for the rest of this unit, in name order.
 

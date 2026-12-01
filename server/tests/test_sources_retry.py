@@ -1,14 +1,13 @@
-"""`weaver sources retry` resets failed Sources so the loop processes them again.
+"""`weaver sources retry` resets failed Sources so the worker processes them again.
 
-Preview writes nothing. Apply needs a stopped server and confirmation, never
-resets a done Source or one with a review package, resets every selected
-Source in one transaction, and the loop then works through the backlog in
-archive arrival order under the daily LLM cap. Runtime progress and the
-archive index and review packages are synthetic PostgreSQL rows.
+Preview writes nothing. Apply needs a stopped worker (and no older `weaver
+run`) and confirmation, never resets a done Source or one with a review
+package, resets every selected Source in one transaction, and the worker's
+repair then queues the backlog in archive arrival order. Runtime progress and
+the archive index and review packages are synthetic PostgreSQL rows.
 """
 
 import json
-import threading
 from types import SimpleNamespace
 
 import psycopg
@@ -19,12 +18,12 @@ from weaver.app import cli
 from weaver.archive import ArchiveStore
 from weaver.config import load_config
 from weaver.instance_lock import EXIT_ALREADY_RUNNING, InstanceLock
-from weaver.llm.errors import UsageLimited
-from weaver.llm.ledger import Ledger
-from weaver.runtime.gate import LlmGate, LlmStatus
 from weaver.runtime.ledger import RuntimeLedger
-from weaver.runtime.loop import Runtime
 from weaver.runtime.source_retry import reset_targets, select_targets
+from weaver.work.reconcile import RECONCILE, reconcile
+from weaver.work.sources import INTERPRET
+
+from .work.helpers import job_for, jobs
 
 
 def archive_row(database, source_id, source_json):
@@ -149,7 +148,7 @@ def test_lock_refuses_apply_but_allows_preview(data):
     with InstanceLock(data[1].state_root / "weaver.lock"):
         result = invoke(data, "--apply", input="y\n")
         assert result.exit_code == EXIT_ALREADY_RUNNING
-        assert "stop the Weaver server" in result.output
+        assert "stop the Weaver worker" in result.output
         assert "Reset these Sources" not in result.output
         assert invoke(data).exit_code == 0
     assert data[3].counts() == {"done": 1, "failed": 38}
@@ -316,44 +315,15 @@ def test_invalid_filters(data, args):
     assert invoke(data, *args).exit_code != 0
 
 
-@pytest.mark.parametrize("calls_per_source", [1, 3])
-def test_backlog_arrival_order_daily_cap_and_new_source(
-    database, data, calls_per_source
-):
+def test_reset_sources_are_queued_again_in_arrival_order(database, data):
     _, settings, archive, ledger = data
     targets = select_targets(database)
     with InstanceLock(settings.state_root / "weaver.lock"):
         assert reset_targets(database, targets) == 37
-    accounting = Ledger(database)
-    day = ["2026-11-28"]
-    processed = []
-
-    class Processor:
-        def process(self, source, stop):
-            for _ in range(calls_per_source):
-                if not accounting.take_daily_call(day[0], 100):
-                    raise UsageLimited()
-            processed.append(source.source_id)
-            return "done"
-
-    runtime = Runtime(
-        state_root=settings.state_root,
-        sources=archive,
-        decode=lambda raw: SimpleNamespace(**json.loads(raw)),
-        processor=Processor(),
-        ledger=ledger,
-        gate=LlmGate(lambda: LlmStatus(True, "test")),
-        interval=1,
-    )
-    runtime._process_sources(threading.Event())
-    expected = [t.source_id for t in targets] + ["src_039"]
-    assert processed == expected[: len(processed)]
-    if calls_per_source == 1:
-        assert processed == expected  # 37 recovered + new fit under 100
-    else:
-        assert len(processed) == 33  # multiple calls can postpone new arrivals
-        assert not accounting.take_daily_call(day[0], 100)
-        day[0] = "2026-11-29"
-        runtime.gate.refresh()
-        runtime._process_sources(threading.Event())
-        assert processed == expected
+    commit = reconcile(SimpleNamespace())(job_for(RECONCILE, "-"))  # type: ignore[arg-type]
+    with database.uow() as uow:
+        commit(uow)
+    queued = [job["source_id"] for job in jobs(database, INTERPRET)]
+    # The 37 recovered Sources and the new one, in archive arrival order; the
+    # done Source and the one with a package are not queued.
+    assert queued == [t.source_id for t in targets] + ["src_039"]

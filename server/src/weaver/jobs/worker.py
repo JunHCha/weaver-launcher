@@ -23,6 +23,9 @@ may raise:
   spent. ``LlmGateClosed`` is the ``gate`` hold, released when the gate
   reopens (or requeued at once if it already reopened); ``policy`` and
   ``manual`` holds stay until resumed explicitly.
+- ``RetryAt(run_after)``: a failed attempt (it is spent) that runs again at
+  ``run_after`` instead of after the queue's own backoff; once the attempts
+  are used up it fails like any other error.
 - ``PermanentJobError``: fail now without retry.
 - anything else (any ``BaseException`` from the handler, such as a stray
   ``CancelledError``): retried with backoff up to ``max_attempts``. A
@@ -49,11 +52,18 @@ job is claimed; running jobs get ``shutdown_grace`` seconds to finish, after
 which ``run`` returns anyway and their heartbeats end with the process, so a
 later start reclaims them. If a job was reclaimed while its handler ran,
 completing it raises ``LostJob`` and the result is rolled back rather than
-applied twice. ``owner`` (see ``WorkerLock``) is checked every poll and by each
+applied twice. A job that adopted others (``JobQueue.adopt``) and does not
+complete (it fails, is deferred or held, or its commit raises) hands them back
+to the queue before it is settled. ``owner`` (see ``WorkerLock``) is checked every poll and by each
 lane before it claims; once it reports the worker lock lost, the worker stops
 the same way and ``lost_ownership`` is set. A lane thread that dies (an error
 outside any job) stops the worker too, with ``lane_failed`` set, so its
 supervisor restarts the process instead of leaving a lane silently idle.
+Threads given to ``supervise`` (the worker process's ``LegacyTick``) are
+watched the same way. ``watchers`` (conditions such as the closed LLM gate's
+due probe: the same functions the scheduler runs) also run on the
+supervising loop every ``watch_interval`` seconds; their jobs are
+deduplicated, so running them in both processes registers nothing twice.
 """
 
 import logging
@@ -63,7 +73,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -75,6 +85,7 @@ import psycopg
 from weaver.db import locks
 from weaver.db.database import Database, UnitOfWork
 from weaver.jobs.queue import GATED_LANES, HoldReason, Job, JobQueue, LostJob
+from weaver.tracking.llm import call_context
 
 Commit = Callable[[UnitOfWork], None]
 Handler = Callable[[Job], Commit | None]
@@ -89,6 +100,9 @@ MAX_EXHAUST_FAILURES = 3
 #: Deferrals in a row before a job counts as failed once.
 MAX_DEFERS = 1000
 EXHAUSTION_UNHANDLED = "job.exhaustion_unhandled"
+#: How often the supervising loop runs ``watchers`` (the scheduler's
+#: conditions, so a dead scheduler cannot leave the LLM gate closed forever).
+WATCH_SECONDS = 30.0
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +128,15 @@ class Defer(Exception):
 
     def __init__(self, run_after: datetime, detail: str = "") -> None:
         super().__init__(detail or f"deferred until {run_after.isoformat()}")
+        self.run_after = run_after
+        self.detail = detail
+
+
+class RetryAt(Exception):
+    """This attempt failed; run again at ``run_after`` (spends the attempt)."""
+
+    def __init__(self, run_after: datetime, detail: str) -> None:
+        super().__init__(detail)
         self.run_after = run_after
         self.detail = detail
 
@@ -161,6 +184,8 @@ class Worker:
         max_defers: int = MAX_DEFERS,
         max_exhaust_failures: int = MAX_EXHAUST_FAILURES,
         exhaust_backoff: timedelta = timedelta(seconds=30),
+        watchers: Sequence[Callable[[UnitOfWork], list[int]]] = (),
+        watch_interval: float = WATCH_SECONDS,
     ) -> None:
         if stale_after.total_seconds() <= heartbeat_interval:
             raise ValueError("stale_after must exceed heartbeat_interval")
@@ -188,6 +213,10 @@ class Worker:
         self.max_defers = max_defers
         self.max_exhaust_failures = max_exhaust_failures
         self.exhaust_backoff = exhaust_backoff
+        self.watchers = list(watchers)
+        self.watch_interval = watch_interval
+        self._watched_at: float | None = None
+        self._companions: list[threading.Thread] = []
         self._stopping = threading.Event()
         self._lost_ownership = False
         self._lane_failed = False
@@ -208,6 +237,11 @@ class Worker:
         return self._stopping.is_set()
 
     @property
+    def stop_event(self) -> threading.Event:
+        """Set once the worker stops claiming (for handlers that cancel work)."""
+        return self._stopping
+
+    @property
     def lost_ownership(self) -> bool:
         """True once ``owner`` reported the worker lock lost."""
         return self._lost_ownership
@@ -216,6 +250,11 @@ class Worker:
     def lane_failed(self) -> bool:
         """True once a lane thread died; the process should exit non-zero."""
         return self._lane_failed
+
+    def supervise(self, thread: threading.Thread) -> None:
+        """Watch another thread of this process like a lane: if it dies while
+        the worker runs, the worker stops with ``lane_failed`` set."""
+        self._companions.append(thread)
 
     def install_signal_handlers(self) -> None:
         """SIGTERM/SIGINT request a graceful stop (main thread only)."""
@@ -238,7 +277,7 @@ class Worker:
         try:
             while not self._stopping.is_set():
                 self._check_owner()
-                self._check_lanes(threads)
+                self._check_lanes(threads + self._companions)
                 if self._stopping.is_set():
                     break
                 try:
@@ -246,6 +285,7 @@ class Worker:
                     self.settle_exhaustions()
                 except Exception as error:
                     logger.warning("worker reclaim failed: %s", type(error).__name__)
+                self._watch_if_due()
                 self._stopping.wait(self.poll_interval)
         finally:
             self._stopping.set()
@@ -277,6 +317,28 @@ class Worker:
         if reclaimed:
             logger.warning("reclaimed jobs with lost heartbeat: %s", reclaimed)
         return reclaimed
+
+    def watch(self) -> list[int]:
+        """Run the watchers once (in one Unit of Work); the jobs they registered."""
+        job_ids: list[int] = []
+        with self.database.uow() as uow:
+            for watcher in self.watchers:
+                job_ids.extend(watcher(uow))
+        return job_ids
+
+    def _watch_if_due(self) -> None:
+        if not self.watchers:
+            return
+        now = time.monotonic()
+        if self._watched_at is not None and now - self._watched_at < (
+            self.watch_interval
+        ):
+            return
+        self._watched_at = now
+        try:
+            self.watch()
+        except Exception as error:
+            logger.warning("worker watcher failed: %s", type(error).__name__)
 
     def settle_exhaustions(self) -> None:
         """Retry the on_exhausted callbacks that are due (parked jobs)."""
@@ -345,17 +407,27 @@ class Worker:
     def _execute(self, job: Job) -> None:
         registration = self.registrations[job.kind]
         try:
-            commit = registration.handler(job)
-            with self.database.uow() as uow:
-                if commit is not None:
-                    commit(uow)
-                self._queue(uow).complete(job.id, self.worker_id)
+            try:
+                # LLM calls made by the handler are recorded against this job.
+                with call_context(job_id=job.id, source_id=job.source_id):
+                    commit = registration.handler(job)
+                with self.database.uow() as uow:
+                    if commit is not None:
+                        commit(uow)
+                    self._queue(uow).complete(job.id, self.worker_id)
+            except BaseException:
+                # Jobs it adopted go back to the queue now, not when its
+                # heartbeat goes stale (their rows only: the lock order holds).
+                self._release_adopted(job)
+                raise
         except LostJob:
             logger.warning("job %d was reclaimed; result discarded", job.id)
         except Defer as deferred:
             self._settle(job, partial(self._defer, job, deferred))
         except HoldJob as hold:
             self._settle(job, partial(self._hold, job, hold))
+        except RetryAt as retry:
+            self._fail(job, retry, retry=True, run_after=retry.run_after)
         except PermanentJobError as error:
             self._fail(job, error, retry=False)
         except (KeyboardInterrupt, SystemExit) as error:
@@ -363,6 +435,20 @@ class Worker:
             self.stop()
         except BaseException as error:
             self._fail(job, error, retry=True)
+
+    def _release_adopted(self, job: Job) -> None:
+        """Requeue the jobs ``job`` adopted (best effort: otherwise they go
+        stale with its heartbeat and are reclaimed)."""
+        try:
+            with self.database.uow() as uow:
+                released = self._queue(uow).release_adopted(job.id, self.worker_id)
+        except Exception as error:
+            logger.warning(
+                "job %d: adopted jobs not released: %s", job.id, type(error).__name__
+            )
+            return
+        if released:
+            logger.info("job %d: %d adopted jobs back in the queue", job.id, released)
 
     def _defer(self, job: Job, deferred: Defer, uow: UnitOfWork) -> None:
         if job.defers >= self.max_defers:
@@ -380,7 +466,14 @@ class Worker:
             job.id, self.worker_id, reason=hold.reason, detail=hold.detail
         )
 
-    def _fail(self, job: Job, error: BaseException, *, retry: bool) -> None:
+    def _fail(
+        self,
+        job: Job,
+        error: BaseException,
+        *,
+        retry: bool,
+        run_after: datetime | None = None,
+    ) -> None:
         logger.warning("job %d (%s) failed: %s", job.id, job.kind, type(error).__name__)
         message = f"{type(error).__name__}: {error}"
         registration = self.registrations[job.kind]
@@ -391,7 +484,7 @@ class Worker:
         self._settle(
             job,
             lambda uow: self._queue(uow).fail(
-                job.id, self.worker_id, message, retry=retry
+                job.id, self.worker_id, message, retry=retry, run_after=run_after
             ),
         )
 

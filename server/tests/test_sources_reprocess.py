@@ -9,12 +9,11 @@ fake LLM only.
 """
 
 import json
-import threading
 
 import pytest
 from server.tests.fake_responses import fixture_response
 from server.tests.harness.loop import capture as commit_capture
-from server.tests.harness.loop import manifest
+from server.tests.harness.loop import manifest, start
 from typer.testing import CliRunner
 
 from weaver.app import cli
@@ -24,8 +23,8 @@ from weaver.instance_lock import EXIT_ALREADY_RUNNING, InstanceLock
 from weaver.llm.errors import RateLimited
 from weaver.llm.policy import LlmPolicy
 from weaver.runtime import source_reprocess
-from weaver.runtime.assemble import Plugins, build_runtime
 from weaver.runtime.ledger import RuntimeLedger
+from weaver.work.assemble import Plugins
 
 
 class _AnyOrigin:
@@ -57,10 +56,8 @@ def tick(database, config, client):
     policy = LlmPolicy(
         _AnyOrigin(), shared_sources=lambda: (), webex_present=lambda: False
     )
-    runtime = build_runtime(
-        config, database=database, plugins=Plugins(client=client, policy=policy)
-    )
-    runtime._tick(threading.Event())
+    # A worker start: start-up repair, then every ready job and one LegacyTick.
+    start(config, database, Plugins(client=client, policy=policy)).tick()
 
 
 def capture(database, config, number):
@@ -134,6 +131,8 @@ class World:
         self.ids = ArchiveIndex(database).source_ids()
         for sid in self.ids:
             self.ledger.record(sid, "failed", attempts=20, error_class="RateLimited")
+        # ...and their jobs failed with them (attempts used up).
+        pg(database, "UPDATE job SET state = 'failed' WHERE kind LIKE 'source.%%'")
 
     def invoke(self, *args, input=None):
         return CliRunner().invoke(

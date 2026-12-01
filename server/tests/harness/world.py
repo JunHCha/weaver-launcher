@@ -1,12 +1,13 @@
 """Capture and approval go through the phone HTTP API over temporary durable stores.
 
-Restart reopens runtime and HTTP objects over the same directories. Only the
-provider sink and peer lookup are fake; no SQL rows stand in for domain work.
-The one-pass loop hook stays here so specifications use observable outcomes.
+Restart reopens the worker process (with its LegacyTick), the scheduler and
+the HTTP objects over the same directories. Only the provider sink and peer
+lookup are fake; no SQL rows stand in for domain work. ``step`` is one
+scheduler tick, the worker until no job is ready and one LegacyTick pass, so
+specifications use observable outcomes.
 """
 
 import hashlib
-import threading
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -17,10 +18,11 @@ from weaver.config import load_config
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.loom.summary_state import SummaryState
 from weaver.mobile.store import MobileStore
-from weaver.runtime.assemble import Plugins, build_runtime
 from weaver.schema import Manifest, Receipt, ReviewPackage, Verdict
+from weaver.work.assemble import Plugins
 
 from .llm import AT, TEXT, SyntheticLlm
+from .loop import start
 
 PREFIX = "/mobile/v1"
 NODE = "nSYNTHETIC01"
@@ -66,15 +68,9 @@ class World:
 
     def restart(self):
         self.close()
-        self.runtime = build_runtime(
-            self.config,
-            database=self.database,
-            plugins=Plugins(client=self.llm),
-            environ={},
-        )
-        self.runtime.clock = lambda: self.now
-        self.runtime._wait = lambda delay: True
-        self.archive = self.runtime.feed
+        self.server = start(self.config, self.database, Plugins(client=self.llm))
+        self.server.now[0] = self.now
+        self.archive = self.server.archive
         self.fabric = FabricStore(self.database)
         self.mobile = MobileStore(self.database)
         self.summary = SummaryState(self.database, self.config.state_root, spinner=None)
@@ -96,11 +92,12 @@ class World:
 
     def advance(self, seconds=60):
         self.now += seconds
+        self.server.now[0] = self.now
 
     def step(self):
         self.advance()
-        self.runtime.run(threading.Event())
-        assert self.runtime.consecutive_failures == 0
+        self.server.tick()
+        assert self.server.legacy.consecutive_failures == 0
         assert self.human.read_text() == "합성 사람이 쓴 메모\n"
 
     def run_until(self, outcome, *, passes=5):

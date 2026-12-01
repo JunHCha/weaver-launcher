@@ -33,6 +33,7 @@ from weaver.fabric import FabricStore, ThreadQuery
 from weaver.fabric.requests import request_values
 from weaver.fabric.state import project
 from weaver.runtime.ledger import RuntimeLedger
+from weaver.runtime.logs import log_name
 from weaver.runtime.progress import PipelineJournal
 from weaver.schema import PipelineItem, Thread
 
@@ -200,8 +201,10 @@ def read_logs(
 ) -> list[LogLine]:
     result: list[LogLine] = []
     prefix = f"weaver.{component}"
+    # Spinner and Loom log from the worker process (ADR-054).
+    name = log_name("worker")
     for suffix in ("", ".1", ".2", ".3", ".4", ".5"):
-        path = config.log_root / f"weaver.log{suffix}"
+        path = config.log_root / f"{name}{suffix}"
         if not path.is_file():
             continue
         for line in _reverse_lines(path):

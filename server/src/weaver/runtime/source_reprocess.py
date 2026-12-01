@@ -3,8 +3,9 @@
 Only three places are touched: the ``runtime_source`` row, ``spinner_result``
 rows and the ``pipeline_item`` row. The discarded item's revision is kept in ``pipeline_revision_floor``. The
 archive, Spinner attempts, reviews, Fabric, Wiki and everything else stay.
-Call :func:`back_up` and :func:`apply` only while holding the resident
-server's InstanceLock.
+Call :func:`back_up` and :func:`apply` only while holding
+``instance_lock.server_stopped`` (no worker runs); the worker's
+``pipeline.reconcile`` queues the Sources again at its next start.
 """
 
 import json

@@ -17,13 +17,13 @@ from typing import Any
 
 import psycopg
 
-from weaver.archive import ArchiveStore
+from weaver.archive import ArchiveIndex
 from weaver.context import ContextDictionary, DictionarySnapshot
 from weaver.db.database import Database, UnitOfWork
 from weaver.db.store import Store
 from weaver.fabric import Fabric, ThreadQuery
 from weaver.loom.summary_review import Prepared
-from weaver.loom.summary_state import SummaryState
+from weaver.loom.summary_state import SummaryJournal
 from weaver.schema import (
     PipelineItem,
     PipelinePage,
@@ -299,8 +299,8 @@ class PipelinePublisher:
     def __init__(
         self,
         journal: PipelineJournal,
-        archive: ArchiveStore,
-        state: SummaryState,
+        archive: ArchiveIndex,
+        state: SummaryJournal,
         fabric: Fabric,
         *,
         context: ContextDictionary | None = None,

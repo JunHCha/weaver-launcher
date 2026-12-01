@@ -4,8 +4,11 @@ A payload PUT only stages bytes in private storage; it is not a Receipt. Its
 staging row is one Unit of Work after the file is durable. The manifest PUT
 makes the staged body durable in the archive first (outside any transaction),
 then indexes the capture and drops its staging row in one Unit of Work (store
-locks ``archive``, ``mobile``); the archive's capture/sha rules (and its
-Receipt) are the journal. The staged file is removed after that commit.
+locks ``archive``, ``mobile``, ``pipeline``); the archive's capture/sha rules
+(and its Receipt) are the journal. The same unit records the ``collect``
+stage, registers ``source.interpret`` for a new Source and creates its
+progress item (``weaver.work.collect``), so the worker starts on it at once.
+The staged file is removed after that commit.
 """
 
 import hashlib
@@ -25,6 +28,7 @@ from weaver.db.database import Database
 from weaver.fsio import fsync_directory
 from weaver.schema import Manifest, Receipt
 from weaver.schema.models import ULID
+from weaver.work.collect import COLLECT_LOCKS, record_collected
 
 from .errors import ApiError
 from .store import MobileStore
@@ -36,7 +40,7 @@ MAX_MANIFEST_BYTES = 64 * 1024
 _CHUNK = 1 << 20
 
 
-INDEX_LOCKS = ("archive", "mobile")
+INDEX_LOCKS = ("archive", "mobile", *COLLECT_LOCKS)
 
 
 def _create(path: Path) -> int:
@@ -69,8 +73,10 @@ class CaptureService:
         *,
         max_payload_bytes: int,
         staging_days: int,
+        failure_limit: int = 5,
     ) -> None:
         self.database = database
+        self.failure_limit = failure_limit
         self.archive = archive
         self.store = MobileStore(database)
         self.staging = staging
@@ -209,9 +215,12 @@ class CaptureService:
             with self.database.uow() as uow:
                 uow.lock_stores(*INDEX_LOCKS)
                 index = ArchiveIndex(uow)
-                index.index_capture(manifest, payload_ref, new_id=self.archive.new_id)
+                source, _ = index.index_capture(
+                    manifest, payload_ref, new_id=self.archive.new_id
+                )
                 MobileStore(uow).unstage(capture_id)
                 stored = index.stored_capture(capture_id)
+                record_collected(uow, source, failure_limit=self.failure_limit)
         except CaptureConflict:
             raise ApiError(409, "capture_conflict") from None
         except PayloadMismatch:

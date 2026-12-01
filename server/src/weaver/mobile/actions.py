@@ -10,7 +10,6 @@ the Fabric append fails, nothing is kept and the phone may send it again.
 """
 
 import logging
-import threading
 from dataclasses import dataclass
 
 import psycopg
@@ -150,39 +149,3 @@ def _finish_one(database: Database, operation: Operation) -> str:
             type(error).__name__,
         )
         return "remaining"
-
-
-def retry_pending_results(
-    database: Database, stopping: threading.Event, *, interval: float = 60.0
-) -> threading.Thread | None:
-    """One pass now; while some stay queued, another every ``interval`` until
-    none remain or ``stopping`` is set. Returns the retry thread, if any.
-
-    A stopgap inside the api process for journals an older server left behind;
-    PR-5 removes it together with the loop's ``LegacyTick`` work.
-    """
-
-    def report(outcome: PendingResults) -> None:
-        if outcome != PendingResults():
-            logger.info(
-                "pending action results: applied=%d failed=%d remaining=%d",
-                outcome.applied,
-                outcome.failed,
-                outcome.remaining,
-            )
-
-    first = finish_pending_results(database)
-    report(first)
-    if not first.remaining:
-        return None
-
-    def again() -> None:
-        while not stopping.wait(interval):
-            outcome = finish_pending_results(database)
-            report(outcome)
-            if not outcome.remaining:
-                return
-
-    thread = threading.Thread(target=again, name="weaver-pending-results", daemon=True)
-    thread.start()
-    return thread

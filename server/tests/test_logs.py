@@ -61,12 +61,13 @@ def test_console_policy(tmp_path, monkeypatch, tty, supervised, override, expect
         sys.excepthook = hook
 
 
-def test_run_help_exposes_console_override():
+@pytest.mark.parametrize("process", ["api", "worker", "scheduler"])
+def test_each_server_process_exposes_the_console_override(process):
     from typer.testing import CliRunner
 
     from weaver.app import cli
 
-    result = CliRunner().invoke(cli, ["run", "--help"], color=False)
+    result = CliRunner().invoke(cli, [process, "--help"], color=False)
     assert result.exit_code == 0
     assert "console" in result.stdout and "no-console" in result.stdout
 
@@ -74,37 +75,38 @@ def test_run_help_exposes_console_override():
 @pytest.mark.parametrize(
     "option,expected", [(None, None), ("--console", True), ("--no-console", False)]
 )
-def test_run_passes_console_override(database, tmp_path, monkeypatch, option, expected):
-    from types import SimpleNamespace
-
+def test_the_worker_passes_the_console_override(
+    database, tmp_path, monkeypatch, option, expected
+):
     from typer.testing import CliRunner
 
     import weaver.app
-    import weaver.runtime.assemble
     import weaver.runtime.logs
+    from weaver.jobs.worker import WorkerLock
 
-    settings = SimpleNamespace(
-        log_root=tmp_path,
-        state_root=tmp_path,
-        archive_root=tmp_path,
-        database=SimpleNamespace(url=database.url),
-    )
-    monkeypatch.setattr(weaver.app, "_load", lambda *args, **kwargs: settings)
     calls = []
 
-    def configure(path, *, console):
-        calls.append(console)
-        return path / "weaver.log"
+    def configure(path, *, process=None, console):
+        calls.append((process, console))
+        return path / "weaver-worker.log"
 
     monkeypatch.setattr(weaver.runtime.logs, "configure_logging", configure)
-    monkeypatch.setattr(
-        weaver.runtime.assemble,
-        "build_runtime",
-        lambda *args, **kwargs: SimpleNamespace(serve=lambda **kwargs: 0),
+    roots = ("archive_root", "vault_root", "state_root", "log_root")
+    for key in roots:
+        (tmp_path / key).mkdir()
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "\n".join(f'{key} = "{key}"' for key in roots)
+        + f'\n[database]\nurl = "{database.url}"\n'
     )
-    result = CliRunner().invoke(weaver.app.cli, ["run"] + ([option] if option else []))
-    assert result.exit_code == 0, result.exception
-    assert calls == [expected]
+    # Another worker holds the lock: the command stops right after logging is set.
+    with WorkerLock(database.url):
+        result = CliRunner().invoke(
+            weaver.app.cli,
+            ["worker", "--config", str(config)] + ([option] if option else []),
+        )
+    assert result.exit_code == 3, result.output
+    assert calls == [("worker", expected)]
 
 
 def test_each_process_writes_its_own_log_file(tmp_path):
