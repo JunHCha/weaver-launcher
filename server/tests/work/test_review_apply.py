@@ -44,7 +44,7 @@ from server.tests.work.helpers import (
     stages,
 )
 
-from weaver.config import ConfigError, CourierSettings
+from weaver.config import ConfigError, ReviewRetrySettings
 from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.llm.ledger import Ledger
@@ -355,7 +355,7 @@ def test_a_stopped_approval_stops_calling_the_model(database, tmp_path):
         server.drain()
         advance(database, 3600)
     assert operation_state(database, op) == "failed"
-    assert approvals(llm) == config.courier_settings.max_attempts
+    assert approvals(llm) == config.review_settings.max_attempts
     assert ("approve", "failed") in stages(database, source.source_id)
     assert item_status(database, source.source_id) == "apply_stopped"
 
@@ -459,8 +459,8 @@ def stage_rows(database, source_id):
     ],
 )
 def test_retry_settings_reject_invalid_values(values):
-    with pytest.raises(ConfigError, match="courier"):
-        CourierSettings(**values)
+    with pytest.raises(ConfigError, match="review"):
+        ReviewRetrySettings(**values)
 
 
 # ---- recording the Verdict (the request's Unit of Work) ---------------------------
@@ -526,7 +526,7 @@ def put_verdict(config, database, package, device_id, action="approve"):
         SummaryState(database, config.state_root, spinner=None),
         MobileStore(database),
         database=database,
-        failure_limit=config.courier_settings.max_attempts,
+        failure_limit=config.review_settings.max_attempts,
     )
     verdict = Verdict(
         schema_version=2,

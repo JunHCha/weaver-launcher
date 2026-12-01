@@ -16,6 +16,7 @@ from server.tests.harness.loop import capture, decide
 from weaver.mobile.pipeline import pipeline_payload
 from weaver.runtime.progress import PipelineJournal, package_title
 from weaver.schema import PipelineItem, PipelineTag, ReviewPackage, Source, ThreadDraft
+from weaver.tracking.sources import SourceStates
 
 
 def source():
@@ -177,7 +178,7 @@ def runtime_capture(database, tmp_path, failure_limit=5, counterpart=None):
         )
     )
     with config_file.open("a") as stream:
-        stream.write(f"\n[courier]\nmax_attempts = {failure_limit}\n")
+        stream.write(f"\n[review]\nmax_attempts = {failure_limit}\n")
         stream.write('\n[mobile]\nbind = "127.0.0.1"\n')
     config = load_config(config_file, init_directories=True)
     llm = FakeLlm()
@@ -231,6 +232,10 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(database, tmp_path, ca
     step(restarted)  # nothing retries a stopped approval by itself
     assert wire(restarted, package.source_id)[0].status == "apply_stopped"
     retry_stopped(database)
+    # Retried: the phone sees it applying again, never a smaller revision.
+    retried, _ = wire(restarted, package.source_id)
+    assert (retried.location, retried.status) == ("loom", "applying")
+    assert retried.revision > stopped_revision
     step(restarted)
     observed, capture_wire = wire(restarted, package.source_id)
     assert observed.location == "fabric" and observed.status == "done"
@@ -454,7 +459,7 @@ def test_observation_write_failure_does_not_repeat_paid_summary(
     monkeypatch.setattr(PipelineJournal, "_write", broken)
     step(runtime)
     package = open_package(runtime)
-    assert runtime.ledger.counts()["done"] == 1
+    assert SourceStates(database).counts()["done"] == 1
     monkeypatch.setattr(PipelineJournal, "_write", original)
     step(runtime)
     assert [call for call in llm.calls if call == "loom.summary"] == ["loom.summary"]

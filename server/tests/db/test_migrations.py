@@ -290,3 +290,87 @@ def test_reviews_are_received_or_applied_after_the_migration(empty_database_url)
     )
     with psycopg.connect(empty_database_url, autocommit=True) as conn:
         conn.execute(_review_received)
+
+
+def _before_stage_tracking(url: str) -> None:
+    shipped = load_migrations()
+    migrate(url, migrations=[m for m in shipped if m.version < 11])
+
+
+def _rows(url: str, sql: str) -> list[tuple]:
+    with psycopg.connect(url) as conn:
+        return [tuple(row) for row in conn.execute(sql).fetchall()]
+
+
+def test_runtime_source_rows_become_final_stage_rows_once(empty_database_url):
+    """A database with the old per-Source ledger (development, rehearsals, the
+    rows written beside the stages since the job chain) keeps the same final
+    Sources: each done/failed row is a summarize attempt unless the newest
+    interpret/summarize row already says so; nothing else moves."""
+    from weaver.tracking.sources import FINAL_ROW
+
+    url = empty_database_url
+    _before_stage_tracking(url)
+    t = "'2026-11-10T00:00:00+00:00'"
+    with psycopg.connect(url, autocommit=True) as conn:
+        for sid, status, error in (
+            ("src_done", "done", None),
+            ("src_failed", "failed", "SpinnerError"),
+            ("src_failed_bare", "failed", None),
+            ("src_both", "done", None),  # written beside its stages already
+            ("src_both_failed", "failed", "ValueError"),
+            ("src_retry", "retry", "TransientError"),
+            ("src_waiting", "waiting_llm", "UsageLimited"),
+        ):
+            conn.execute(
+                "INSERT INTO runtime_source (source_id, status, error_class,"
+                f" updated_at) VALUES (%s, %s, %s, {t})",
+                (sid, status, error),
+            )
+        conn.execute(
+            "INSERT INTO pipeline_stage_run (source_id, stage, attempt, state,"
+            " updated_at, error_code) VALUES"
+            " ('src_both', 'interpret', 1, 'done', now(), NULL),"
+            " ('src_both', 'summarize', 1, 'done', now(), NULL),"
+            " ('src_both_failed', 'interpret', 1, 'failed', now(), 'ValueError'),"
+            " ('src_failed', 'interpret', 1, 'done', now(), NULL),"
+            " ('src_failed', 'summarize', 1, 'waiting', now(), NULL)"
+        )
+    migrate(url)
+
+    assert "runtime_source" not in _tables(url)
+    assert {"runtime_batch_fallback", "runtime_batch_day"} <= _tables(url)
+    final = _rows(
+        url,
+        "SELECT s.source_id FROM (VALUES ('src_done'), ('src_failed'),"
+        " ('src_failed_bare'), ('src_both'), ('src_both_failed'), ('src_retry'),"
+        " ('src_waiting')) AS s(source_id) WHERE "
+        + FINAL_ROW.format(s="s.source_id")
+        + " ORDER BY 1",
+    )
+    assert final == [
+        ("src_both",),
+        ("src_both_failed",),
+        ("src_done",),
+        ("src_failed",),
+        ("src_failed_bare",),
+    ]
+    stamp = _rows(url, f"SELECT {t}::timestamptz")[0][0]
+    moved = _rows(
+        url,
+        "SELECT source_id, attempt, state, started_at, finished_at, updated_at,"
+        " error_code, job_id FROM pipeline_stage_run WHERE updated_at = "
+        + t
+        + " ORDER BY source_id",
+    )
+    assert moved == [
+        ("src_done", 1, "done", None, stamp, stamp, None, None),
+        ("src_failed", 2, "failed", None, stamp, stamp, "SpinnerError", None),
+        ("src_failed_bare", 1, "failed", None, stamp, stamp, "failed", None),
+    ]
+    # Already final in their stage rows: no second row.
+    assert _rows(
+        url,
+        "SELECT source_id, count(*) FROM pipeline_stage_run"
+        " WHERE source_id LIKE 'src_both%' GROUP BY 1 ORDER BY 1",
+    ) == [("src_both", 2), ("src_both_failed", 1)]

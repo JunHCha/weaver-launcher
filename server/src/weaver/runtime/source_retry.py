@@ -1,9 +1,13 @@
 """Select recovery targets separately from their reset step.
 
 Call reset only while holding ``instance_lock.server_stopped`` (no worker
-runs). Selection only reads PostgreSQL: runtime progress, review packages and
-the archive index. The worker's ``pipeline.reconcile`` gives every reset
-Source a new ``source.interpret`` job at its next start.
+runs). Selection only reads PostgreSQL: each Source's state
+(``weaver.tracking.sources``), review packages and the archive index. Reset
+never deletes a stage row: a Source that has no unfinished job gets a new
+``interpret`` attempt ``waiting``, which makes it unfinished again, and the
+worker's ``pipeline.reconcile`` gives it a new ``source.interpret`` job at its
+next start; a Source whose job is still queued or held has that job start
+over instead.
 """
 
 import json
@@ -14,8 +18,8 @@ from datetime import datetime
 from weaver.archive import ArchiveIndex
 from weaver.db.database import Database
 from weaver.loom.summary_state import SummaryJournal
-
-from .ledger import RuntimeLedger
+from weaver.tracking.sources import SOURCE_JOB_KINDS, SourceStates, unfinished_job
+from weaver.tracking.stages import StageRuns
 
 
 @dataclass(frozen=True)
@@ -41,8 +45,11 @@ def select_targets(
 ) -> list[RetryTarget]:
     """Return eligible rows in archive arrival order; dates use captured_at.
 
+    ``status`` is a ``SourceStates`` state: ``failed`` (final), ``retry``,
+    ``waiting_llm`` (``done`` never selects anything). ``error_class`` is the
+    error type of the Source's newest stage row.
     Any package revision protects its Source, regardless of review verdict.
-    Missing runtime state means there is no recovery work to do.
+    A Source without a stage row or job has no recovery work to do.
     Damaged archive rows cannot be processed again: they are left as they are
     and their IDs are appended to ``unreadable``.
     Damaged package rows are skipped and described in ``unreadable_packages``;
@@ -56,11 +63,12 @@ def select_targets(
         raise ValueError("limit must be positive")
     if since and until and since >= until:
         raise ValueError("--since must be earlier than --until")
-    reasons = dict.fromkeys(source_ids, "no runtime record")
+    reasons = dict.fromkeys(source_ids, "no processing record")
     eligible: dict[str, str | None] = {}
-    for sid, current, error, _ in RuntimeLedger(database).statuses():
-        if source_ids and sid not in reasons:
-            continue
+    states = SourceStates(database)
+    found = states.of(list(source_ids)) if source_ids else states.all()
+    for sid, progress in found.items():
+        current, error = progress.state, progress.error_code
         if current == "done":
             reasons[sid] = "done"
         elif current != status:
@@ -120,19 +128,35 @@ def select_targets(
 
 
 def reset_targets(database: Database, targets: list[RetryTarget]) -> int:
-    """Reset runtime state in one transaction; caller holds ``server_stopped``.
+    """Make the targets unfinished in one transaction; caller holds
+    ``server_stopped``. How many Sources changed.
 
     This is the recovery step to extend with explicit artifact cleanup later.
-    It deliberately leaves Spinner, pipeline and review artifacts untouched.
-    Their unfinished Source jobs (queued, or held for the gate or the policy)
-    start over with fresh attempts; a policy hold is checked again when it runs.
+    It deliberately leaves Spinner, pipeline and review artifacts untouched,
+    and every stage row stays. A Source without an unfinished job gets a new
+    ``interpret`` attempt ``waiting`` (``pipeline.reconcile`` queues it); the
+    unfinished Source jobs (queued, or held for the gate or the policy) start
+    over with fresh attempts; a policy hold is checked again when it runs.
+    A Source that is ``done`` meanwhile is left alone.
     """
     if not targets:
         return 0
     ids = [target.source_id for target in targets]
+    changed = 0
     with database.uow() as uow:
-        uow.lock_stores("runtime")
-        changed = RuntimeLedger(uow).reset(ids)
+        stages = StageRuns(uow.conn, uow.clock)
+        current = SourceStates(uow).of(ids)
+        for sid in ids:
+            progress = current.get(sid)
+            if progress is None or progress.state == "done":
+                continue
+            changed += 1
+            row = uow.conn.execute(
+                f"SELECT {unfinished_job('%s', '%s')} AS queued",
+                (sid, list(SOURCE_JOB_KINDS)),
+            ).fetchone()
+            if row is not None and not row["queued"]:
+                stages.waiting(sid, "interpret")
         uow.conn.execute(
             "UPDATE job SET state = 'queued', hold_reason = NULL, attempts = 0,"
             " run_after = %s, locked_by = NULL, heartbeat_at = NULL"

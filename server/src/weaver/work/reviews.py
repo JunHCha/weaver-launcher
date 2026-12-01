@@ -46,7 +46,7 @@ review row) as a request would now.
 Failures: the gate (closed, or an error that closes it) holds the job for the
 gate and ``PolicyBlocked`` for the policy while the Source is in the backlog
 (neither spends an attempt; the phone sees ``apply_waiting``); anything else
-is retried after the ``[courier]`` backoff and after ``[courier]
+is retried after the ``[review]`` backoff and after ``[review]
 max_attempts`` attempts ``on_exhausted`` records, in the unit that fails the
 job, the operation ``failed``/``apply_stopped``, the progress item
 ``apply_stopped`` and the ``approve`` stage failed. Nothing retries a stopped
@@ -64,7 +64,7 @@ from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
 
-from weaver.config import CourierSettings
+from weaver.config import ReviewRetrySettings
 from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import FabricStore
 from weaver.jobs.queue import Job, JobQueue
@@ -87,7 +87,7 @@ from weaver.loom.summary_review import (
 )
 from weaver.loom.summary_state import SummaryJournal
 from weaver.mobile.store import MobileStore, Operation
-from weaver.runtime.progress import publisher_in
+from weaver.runtime.progress import PipelineJournal, publisher_in
 from weaver.runtime.summary import SummaryLookup
 from weaver.schema import ReviewPackage, Verdict
 from weaver.tracking.llm import call_context
@@ -252,7 +252,7 @@ class ReviewWork:
     lookup: SummaryLookup | None
     backend: str
     policy: LlmPolicy | None = None
-    retry: CourierSettings = field(default_factory=CourierSettings)
+    retry: ReviewRetrySettings = field(default_factory=ReviewRetrySettings)
     failure_limit: int = 5
     stop: threading.Event | None = None
     #: False when ``[wiki]`` is disabled: no ``wiki`` stage waits for a pass.
@@ -493,8 +493,9 @@ def settle_stopped(work: ReviewWork) -> int:
 
 
 def reopen(uow: UnitOfWork, job: Job) -> None:
-    """``weaver jobs retry`` of a stopped approval: its operation and stage
-    wait again (the job itself is requeued by the caller)."""
+    """``weaver jobs retry`` of a stopped approval: its operation, stage and
+    progress item (``applying`` instead of ``apply_stopped``) wait again (the
+    job itself is requeued by the caller)."""
     pid, rev = ReviewWork._target(job)
     uow.lock_stores("mobile", "pipeline", "summary")
     record = SummaryJournal(uow).review(pid, rev)
@@ -506,6 +507,13 @@ def reopen(uow: UnitOfWork, job: Job) -> None:
         store.update_operation(operation.operation_id, "queued")
     if job.source_id is not None:
         StageRuns(uow.conn, uow.clock).waiting(job.source_id, "approve", job_id=job.id)
+        journal = PipelineJournal(uow)
+        try:
+            item = journal.get(job.source_id)
+        except LookupError:
+            return  # an old package without an indexed capture has no item
+        if item.status == "apply_stopped" and item.package_revision == rev:
+            journal.update(job.source_id, location="loom", status="applying")
 
 
 def adopt_journaled(database: Database, *, failure_limit: int) -> int:

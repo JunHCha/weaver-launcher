@@ -305,8 +305,8 @@ tailnet ACL에서 폰 → 서버 `tcp:8787`만 허용한다. tailscaled가 꺼�
 **2. 실행.** `api`, `worker`, `scheduler` 세 프로세스를 띄운다. 편집·실행 결과·알림
 수신·거절은 요청 안에서 반영되고, 캡처의 해석·요약, 승인·편집의 반영(LLM 추출), Wiki,
 Action과 알림은 worker가 하므로 api와 worker가 함께 떠 있어야 한다. 승인은 접수 즉시
-기록되고 worker가 사전·Fabric·검토를 한 트랜잭션으로 반영한다. 반영이 `[courier]
-max_attempts`번 실패하면 멈추고(폰에 `apply_stopped`) 저절로 다시 시도하지 않는다.
+기록되고 worker가 사전·Fabric·검토를 한 트랜잭션으로 반영한다. 반영이 `[review]
+max_attempts`번(옛 이름 `[courier]`도 경고와 함께 읽는다) 실패하면 멈추고(폰에 `apply_stopped`) 저절로 다시 시도하지 않는다.
 원인을 고친 뒤 `weaver jobs retry <작업 ID>`로 다시 시도한다. scheduler는 주기 작업
 (Wiki, 파이프라인 수리, LLM 게이트 재확인, 알림 보존 정리 등)을 등록한다. worker는 DB 하나에 하나만 뜬다(두 번째는 코드 3으로 끝난다).
 리스너 하나라도 시작하지 못하면(포트 사용 중, tailnet 주소 없음) 아무것도 띄우지 않고
@@ -316,8 +316,12 @@ max_attempts`번 실패하면 멈추고(폰에 `apply_stopped`) 저절로 다시
 uv run --project server python -m weaver.app api --config server.toml
 uv run --project server python -m weaver.app worker --config server.toml
 uv run --project server python -m weaver.app scheduler --config server.toml
-uv run --project server python -m weaver.app status --config server.toml  # worker·게이트·작업 상태
+uv run --project server python -m weaver.app status --config server.toml  # worker·게이트·작업·Source 상태
 ```
+
+`status --json`은 같은 내용을 JSON 한 줄로 낸다(데스크톱 제어판용). worker 생존은
+`pg_locks`로 읽으므로 status가 worker lock을 잡지 않는다. Source 상태(`done`·`failed`·
+`retry`·`waiting_llm`·`processing`)는 `pipeline_stage_run`과 작업 표에서 계산한다.
 
 첫 실행이나 `pair`가 `state_root/mobile/tls/`에 로컬 CA와 서버 인증서를 만든다
 (0600, CA 10년·서버 인증서 1년). 공개 인증서(ts.net)를 쓰지 않으므로 기기 이름이

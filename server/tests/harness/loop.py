@@ -30,8 +30,8 @@ from weaver.mobile.actions import report_result
 from weaver.mobile.captures import CaptureService
 from weaver.mobile.reviews import ReviewService, etag
 from weaver.mobile.store import Device, MobileStore
-from weaver.runtime.ledger import RuntimeLedger
 from weaver.schema import ActionResult, Manifest, ReviewPackage, Source, Verdict
+from weaver.tracking.sources import SourceStates
 from weaver.work.assemble import Plugins, Services
 
 MAX_JOBS_PER_STEP = 500
@@ -49,8 +49,9 @@ class Server:
     ran: list[Job] = field(default_factory=list)
 
     @property
-    def ledger(self) -> RuntimeLedger:
-        return RuntimeLedger(self.database)
+    def sources(self) -> SourceStates:
+        """Where each Source stands (stage rows and jobs)."""
+        return SourceStates(self.database)
 
     @property
     def archive(self) -> ArchiveStore:
@@ -182,7 +183,7 @@ def decide(
         SummaryState(database, config.state_root, spinner=None),
         MobileStore(database),
         database=database,
-        failure_limit=config.courier_settings.max_attempts,
+        failure_limit=config.review_settings.max_attempts,
     )
     current = reviews.package(package.package_id, package.revision)
     verdict = Verdict(

@@ -219,12 +219,15 @@ def test_fleece_is_archived_but_permanently_unsupported(world):
     )
     receipt = world.receipt(manifest)
     world.tick()
-    assert world.runtime.ledger.failures() == [
-        {"source_id": receipt.source_id, "error_class": "SpinnerError"}
-    ]
+    [failed] = world.runtime.sources.all().values()
+    assert (failed.source_id, failed.state, failed.error_code) == (
+        receipt.source_id,
+        "failed",
+        "SpinnerError",
+    )
     world.restart()
     world.tick()
-    assert world.runtime.ledger.counts() == {"failed": 1}
+    assert world.runtime.sources.counts() == {"failed": 1}
     world.untouched()
 
 

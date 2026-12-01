@@ -15,7 +15,7 @@ from weaver.action import ActionDispatch, ActionOutbox
 from weaver.alert.delivery import AlertDelivery
 from weaver.api.app import build_api
 from weaver.archive import ArchiveStore
-from weaver.config import CourierSettings, ServerConfig, load_config
+from weaver.config import ReviewRetrySettings, ServerConfig, load_config
 from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore
 from weaver.jobs.worker import Worker
@@ -138,7 +138,7 @@ class Harness:
             ),
             lookup=None,
             backend="anthropic",
-            retry=CourierSettings(
+            retry=ReviewRetrySettings(
                 max_attempts=3, backoff_seconds=1, max_backoff_seconds=4
             ),
             failure_limit=3,
