@@ -5,8 +5,16 @@ rows and links describe one moment. The JSON shapes and their rules are
 ``weaver.web.pipeline_models``; this module fills them from the tables:
 
 - **stages**: ``pipeline_stage_run``. A Source's state in a stage is its newest
-  attempt there; its ``current`` stage is the furthest stage (pipeline order)
-  it has an attempt in. Counts are one aggregate over the newest attempts.
+  attempt there; its ``current`` attempt is its newest attempt of any stage
+  (the highest ``id``, the row ``weaver.tracking.sources`` judges a Source
+  by), so a retried Source is where the retry put it, not at the stage that
+  failed. Counts are one aggregate over each stage's newest attempts, where a
+  ``waiting``/``running``/``failed``/``held`` attempt counts only while it is
+  its Source's current one (a stage filter finds exactly those Sources).
+- **titles**: the LLM-made package title only (``summary_package``), never the
+  phone item's title, which falls back to a draft's first line or a
+  placeholder; a package title that is its draft's first line (what the
+  summary stores when the LLM gave none) is ``None`` too (``_llm_title``).
 - **verdicts**: ``summary_review`` and the newest ``review.apply`` job of the
   review's dedupe key: ``APPLIED`` is applied; ``RECEIVED`` follows the job
   (running: applying, held: held, failed: stopped, otherwise received).
@@ -15,7 +23,12 @@ rows and links describe one moment. The JSON shapes and their rules are
   is matched ``by_source``. The extraction call is the review's
   ``apply_llm_call_id``, or the newest successful ``approve`` call of its
   apply job (``exact``); without either it is unknown (``none``), as for
-  imported history. The summary call is ``summary_package.llm_call_id``.
+  imported history. The summary call is ``summary_package.llm_call_id``. A
+  ``compiled`` edge joins a Thread the Wiki documents compiler has read (its
+  ``seq`` at or below the ``wiki-documents`` bookmark) to each Wiki page of
+  its Source: which page took which Thread is not recorded.
+- **Thread references**: the Threads that retract, amend or correct one are
+  found through ``weaver_thread_refs`` (an index), never by scanning bodies.
 - **LLM calls**: only ``REAL_CALL`` rows; an ``outcome`` or gate reason that is
   not a short code is reported as a generic code.
 
@@ -45,6 +58,7 @@ from weaver.events.sse import public_payload
 from weaver.fabric.store import effective_tags
 from weaver.jobs.queue import JobHoldReason, JobState
 from weaver.llm.prompts import REGISTRY
+from weaver.loom.summary import _topic as topic_of
 from weaver.schema import Thread
 from weaver.tracking.llm import REAL_CALL, gate_status, prompt_version_of
 from weaver.tracking.stages import STAGE_STATES, STAGES, Stage, StageHistory, StageState
@@ -130,6 +144,10 @@ _WRAPPERS = ("RetryAt", "PermanentJobError", "HoldJob", "Defer", "LlmGateClosed"
 _ABANDONED = re.compile(r"^on_exhausted failed \d+ times; failed without it: ")
 _CHANNELS: frozenset[str] = frozenset(get_args(Channel))
 _THREAD_KINDS = frozenset(("요청", "결정", "일정", "기록", "태그정정", "거절", "실행"))
+#: What ``weaver.loom.summary`` titles a package whose draft has no line, and
+#: the suffix it adds for a Webex part or correction (``work.sources``).
+_UNTITLED = "검토할 내용"
+_TITLE_SUFFIX = re.compile(r"(?: \(\d+/\d+\))?(?: 정정 \d+)?$")
 
 
 class InvalidCursor(ValueError):
@@ -281,8 +299,12 @@ class Dashboard:
             for row in conn.execute(
                 "SELECT stage, state, count(*) AS n,"
                 " min(updated_at) FILTER (WHERE state = 'waiting') AS oldest"
-                " FROM (SELECT DISTINCT ON (source_id, stage) stage, state, updated_at"
-                "  FROM pipeline_stage_run ORDER BY source_id, stage, attempt DESC) l"
+                " FROM (SELECT DISTINCT ON (source_id, stage) source_id, id, stage,"
+                "  state, updated_at FROM pipeline_stage_run"
+                "  ORDER BY source_id, stage, attempt DESC) l"
+                " JOIN (SELECT source_id, max(id) AS newest FROM pipeline_stage_run"
+                "  GROUP BY source_id) n USING (source_id)"
+                " WHERE l.state = 'done' OR l.id = n.newest"
                 " GROUP BY stage, state"
             ).fetchall():
                 counts[row["stage"]][row["state"]] = int(row["n"])
@@ -305,8 +327,10 @@ class Dashboard:
                 " AND finished_at >= %s",
                 (now - timedelta(hours=24),),
             )
+            # Only a running job has a heartbeat (finishing clears it); the
+            # job_running index holds exactly those rows.
             seen = conn.execute(
-                "SELECT max(heartbeat_at) AS at FROM job WHERE heartbeat_at IS NOT NULL"
+                "SELECT max(heartbeat_at) AS at FROM job WHERE state = 'running'"
             ).fetchone()
             running = worker_lock_held(conn)
             threads_total = self._one(conn, "SELECT count(*) AS n FROM fabric_thread")
@@ -328,7 +352,10 @@ class Dashboard:
             )
             places = dict.fromkeys(get_args(VerdictState), 0)
             for row in conn.execute(
-                f"SELECT place, count(*) AS n FROM ({_VERDICTS}) v GROUP BY place"
+                f"SELECT place, count(*) AS n FROM ({_VERDICTS}) v"
+                " WHERE weaver_json_field(v.verdict, 'action') = ANY(%s)"
+                " GROUP BY place",
+                (list(VERDICT_ACTION_LABELS),),
             ).fetchall():
                 places[row["place"]] = int(row["n"])
         return PipelineSummary(
@@ -384,7 +411,6 @@ class Dashboard:
     ) -> SourcePage:
         after = decode_cursor("s", cursor)
         params: dict[str, Any] = {
-            "stages": list(STAGES),
             "stage": stage,
             "states": list(states),
             "after": after,
@@ -410,8 +436,7 @@ class Dashboard:
             " LEFT JOIN LATERAL (SELECT p.stage, p.state, p.updated_at, p.attempt,"
             "  p.error_code FROM pipeline_stage_run p"
             "  WHERE p.source_id = a.source_id"
-            "  ORDER BY array_position(%(stages)s::text[], p.stage) DESC,"
-            "  p.attempt DESC LIMIT 1) c ON true"
+            "  ORDER BY p.id DESC LIMIT 1) c ON true"
         )
         where = " WHERE " + " AND ".join(filters) if filters else ""
         with self._snapshot() as conn:
@@ -436,7 +461,6 @@ class Dashboard:
             rows = rows[:limit]
             ids = [str(row["source_id"]) for row in rows]
             latest = self._latest_states(conn, ids)
-            items = self._items(conn, ids)
             calls = {
                 str(row["source_id"]): int(row["n"])
                 for row in conn.execute(
@@ -468,7 +492,7 @@ class Dashboard:
                     captured_at=self._at(
                         _time(_json(row["source_json"]).get("captured_at"))
                     ),
-                    title=self._title(items.get(sid), package),
+                    title=package.title if package else None,
                     current=None
                     if row["stage"] is None
                     else CurrentStage(
@@ -545,7 +569,7 @@ class Dashboard:
                 source_id=source_id,
                 channel=self._channel(archived["channel"] if archived else None),
                 captured_at=self._at(_time(source_json.get("captured_at"))),
-                title=self._title(item, package),
+                title=package.title if package else None,
                 imported=imported,
             ),
             stages=[
@@ -794,22 +818,28 @@ class Dashboard:
             "states": list(states),
             "after": after,
             "limit": limit + 1,
+            "actions": list(VERDICT_ACTION_LABELS),
         }
-        where = "WHERE v.place = ANY(%(states)s)" if states else ""
+        # A verdict whose action cannot be read is never listed, nor counted.
+        where = "WHERE weaver_json_field(v.verdict, 'action') = ANY(%(actions)s)"
+        if states:
+            where += " AND v.place = ANY(%(states)s)"
         with self._snapshot() as conn:
             total = self._one(
                 conn, f"SELECT count(*) AS n FROM ({_VERDICTS}) v {where}", params
             )
-            page = [where] if where else []
+            page = [where]
             if after:
-                page.append(("AND" if where else "WHERE") + " v.row_id < %(after)s")
+                page.append("AND v.row_id < %(after)s")
             rows = conn.execute(
                 "SELECT v.*, weaver_json_field(p.package, 'source_id') AS source_id,"
-                " weaver_json_field(p.package, 'title') AS title,"
+                " weaver_json_field(f.package, 'title') AS title,"
+                " weaver_json_field(f.package, 'draft_body') AS draft,"
                 " o.operation_id, o.created_at AS operation_at"
                 f" FROM ({_VERDICTS}) v"
                 " LEFT JOIN summary_package p"
                 "  ON p.id = v.id AND p.revision = v.revision"
+                " LEFT JOIN summary_package f ON f.id = v.id AND f.revision = 1"
                 " LEFT JOIN mobile_operation o ON o.kind = 'verdict'"
                 "  AND o.key = v.id || ':' || v.revision "
                 + " ".join(page)
@@ -831,7 +861,7 @@ class Dashboard:
                     package_id=str(row["id"]),
                     revision=int(row["revision"]),
                     source_id=str(row["source_id"] or ""),
-                    title=row["title"] or None,
+                    title=_llm_title(row["title"], row["draft"]),
                     action=action,
                     state=row["place"],
                     hold_reason=row["job_hold_reason"]
@@ -869,31 +899,17 @@ class Dashboard:
             # Every Thread naming this one: corrections, retractions, amends.
             mentions = [
                 t
-                for r in conn.execute(
-                    "SELECT seq, payload FROM fabric_thread"
-                    " WHERE thread_id <> %s AND strpos(payload, %s) > 0",
-                    (thread_id, thread_id),
-                ).fetchall()
-                if (t := _parse_thread(r["seq"], r["payload"])) is not None
+                for t in _naming(conn, [thread_id])
+                if t.thread_id != thread_id and thread_id in _references_of(t)
             ]
             corrections = [
                 t.thread_id
                 for t in mentions
                 if t.correction is not None and t.correction.target == thread_id
             ]
-            undoing = (
-                [
-                    t
-                    for r in conn.execute(
-                        "SELECT seq, payload FROM fabric_thread"
-                        " WHERE payload LIKE ANY(%s)",
-                        ([f"%{_like(c)}%" for c in corrections],),
-                    ).fetchall()
-                    if (t := _parse_thread(r["seq"], r["payload"])) is not None
-                ]
-                if corrections
-                else []
-            )
+            undoing = [
+                t for t in _naming(conn, corrections) if t.retracts in corrections
+            ]
             subset = {t.thread_id: t for t in [target, *mentions, *undoing]}
             ordered = sorted(
                 subset.values(), key=lambda t: (t.occurred_at, t.recorded_at, t.seq)
@@ -935,13 +951,19 @@ class Dashboard:
     ) -> ThreadRef | None:
         data = _json(payload)
         recorded = _time(data.get("recorded_at"))
-        if data.get("kind") not in _THREAD_KINDS or recorded is None:
+        thread_id, source_id = data.get("thread_id"), data.get("source_id")
+        if (
+            data.get("kind") not in _THREAD_KINDS
+            or recorded is None
+            or not isinstance(thread_id, str)
+            or not isinstance(source_id, str)
+        ):
             return None
         return ThreadRef(
-            thread_id=str(data.get("thread_id")),
+            thread_id=thread_id,
             seq=int(seq),
             kind=data["kind"],
-            source_id=str(data.get("source_id")),
+            source_id=source_id,
             recorded_at=recorded.astimezone(self.zone),
             wiki_compiled=None if bookmark is None else bookmark >= int(seq),
         )
@@ -977,6 +999,7 @@ class Dashboard:
             "SELECT DISTINCT ON (src) weaver_json_field(p.package, 'source_id') AS src,"
             " p.id, p.created_at, p.llm_call_id,"
             " weaver_json_field(p.package, 'title') AS title,"
+            " weaver_json_field(p.package, 'draft_body') AS draft,"
             " c.source_id AS call_source"
             " FROM summary_package p LEFT JOIN llm_call c ON c.id = p.llm_call_id"
             " WHERE weaver_json_field(p.package, 'source_id') = ANY(%s)"
@@ -986,7 +1009,7 @@ class Dashboard:
         for row in rows:
             found[str(row["src"])] = _Package(
                 package_id=str(row["id"]),
-                title=row["title"] or None,
+                title=_llm_title(row["title"], row["draft"]),
                 llm_call_id=row["llm_call_id"],
                 batched_by=row["call_source"],
             )
@@ -1044,15 +1067,17 @@ class Dashboard:
                     if previous["job_state"] == "succeeded"
                     else None
                 )
+            verdict = _json(review["verdict"]) if review is not None else {}
             result.append(
                 ReviewRevision(
                     revision=revision,
                     created_at=self._at(created),
+                    # A verdict whose action cannot be read is left out, as
+                    # the verdict list and the lineage leave it out.
                     verdict=None
                     if review is None
-                    else self._verdict_ref(
-                        review, _json(review["verdict"]), _json(review["prepared"])
-                    ),
+                    or verdict.get("action") not in VERDICT_ACTION_LABELS
+                    else self._verdict_ref(review, verdict, _json(review["prepared"])),
                 )
             )
             previous = review
@@ -1064,7 +1089,9 @@ class Dashboard:
         ).fetchone()
         return ReviewTrace(
             package_id=package.package_id,
-            open=bool(result) and result[-1].verdict is None and superseded is None,
+            open=bool(revisions)
+            and int(revisions[-1]["revision"]) not in reviews
+            and superseded is None,
             revisions=result,
         )
 
@@ -1166,13 +1193,6 @@ class Dashboard:
             return cast(Channel, value)
         return None
 
-    @staticmethod
-    def _title(item: dict[str, Any] | None, package: "_Package | None") -> str | None:
-        title = (item or {}).get("title")
-        if isinstance(title, str) and title:
-            return title
-        return package.title if package else None
-
     def _pages(self, item: dict[str, Any] | None) -> list[WikiPageRef]:
         return [
             WikiPageRef(path=path, title=PurePosixPath(path).stem)
@@ -1197,8 +1217,40 @@ def _parse_thread(seq: int, payload: str) -> Thread | None:
         return None
 
 
-def _like(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+def _references_of(t: Thread) -> tuple[str | None, ...]:
+    """The Threads ``t`` retracts, amends or corrects (``weaver_thread_refs``)."""
+    return (t.retracts, t.amends, t.correction.target if t.correction else None)
+
+
+def _naming(conn: Conn, thread_ids: list[str]) -> list[Thread]:
+    """Threads that retract, amend or correct any of ``thread_ids``, found
+    through the ``fabric_thread_refs`` index (migration 0012)."""
+    if not thread_ids:
+        return []
+    return [
+        t
+        for r in conn.execute(
+            "SELECT seq, payload FROM fabric_thread"
+            " WHERE weaver_thread_refs(payload) && %s::text[] ORDER BY seq",
+            (thread_ids,),
+        ).fetchall()
+        if (t := _parse_thread(r["seq"], r["payload"])) is not None
+    ]
+
+
+def _llm_title(value: object, draft: object) -> str | None:
+    """A package's title when the LLM made it. When the LLM gives none the
+    summary stores its draft's first line instead (``weaver.loom.summary``:
+    ``_topic`` of the body, or ``_UNTITLED``, then the Webex part and
+    correction suffix): such a title is a body line and is ``None`` here.
+    An LLM title that is word for word the draft's first line is left out
+    too; the stored package cannot tell the two apart."""
+    if not isinstance(value, str) or not (title := value.strip()):
+        return None
+    bare = _TITLE_SUFFIX.sub("", title)
+    if bare == _UNTITLED or (isinstance(draft, str) and bare == topic_of(draft)):
+        return None
+    return title
 
 
 # --- lineage --------------------------------------------------------------------------
@@ -1404,13 +1456,12 @@ class _LineageBuilder:
         ).fetchone()
         if row is None:
             return None
-        item = self.view._items(self.conn, [source_id]).get(source_id)
         package = self.view._first_packages(self.conn, [source_id]).get(source_id)
         return self._node(
             "source",
             source_id,
             ref=source_id,
-            label=self.view._title(item, package) or "",
+            label=(package.title if package else None) or "",
             at=_time(_json(row["source_json"]).get("captured_at")),
         )
 
@@ -1479,6 +1530,10 @@ class _LineageBuilder:
         ]
 
     def _pages(self, source_id: str, threads: list[Thread]) -> None:
+        """``compiled`` edges (module docstring): only Threads the Wiki
+        documents compiler has read, to each page of their Source."""
+        bookmark = self.view._bookmark(self.conn)
+        threads = [t for t in threads if bookmark is not None and t.seq <= bookmark]
         if not threads:
             return
         item = self.view._items(self.conn, [source_id]).get(source_id)

@@ -3,13 +3,16 @@
 ``GET /api/pipeline/*`` answers on the web app with the contract's models
 (``weaver.web.pipeline_models``, which forbid extra fields): the summary counts
 Sources by their newest attempt per stage, verdicts by where they are, jobs and
-the LLM gate; the Source list is newest first, filtered on the current stage and
-state, with a total and cursors that neither skip nor repeat a Source when new
-ones arrive between pages; a Source's trace shows each attempt's times, length
+the LLM gate; the Source list is newest first, filtered on the current attempt
+(a retried Source stands at its retry, not at the failure before it), with a
+total and cursors that neither skip nor repeat a Source when new ones arrive
+between pages; a title is only ever the LLM's, never a draft's first line or a
+placeholder; a Source's trace shows each attempt's times, length
 and error code, its jobs, its real LLM calls (with whether the prompt version
 is the current code's), its batch and its review revisions; a Thread's lineage
 goes back through its verdicts and the calls that extracted it, exactly when the
-review names it and honestly (``none``, no time) for imported history; prompts
+review names it and honestly (``none``, no time) for imported history, and to
+Wiki pages only once the Wiki has read the Thread; prompts
 list every registered template with its versions. Bodies (the Source's text,
 Script, drafts, verdict inputs, the approved summary) leave only through
 ``/content``, which needs the page's session token and is never cached; the
@@ -193,6 +196,64 @@ def test_filters_match_the_current_stage_and_its_newest_attempt(server, database
     )
     codes = {row.source_id: (row.error_code, row.attempts) for row in blocked.items}
     assert codes == {held: ("policy_blocked", 1), failed: ("ValueError", 1)}
+
+
+def test_a_retried_source_stands_at_its_retry_not_at_the_stage_that_failed(
+    server, database
+):
+    config, worker, llm, client = server
+    retried, stuck = captured(config, database, 2)
+    with database.uow() as uow:
+        stages = StageRuns(uow)
+        for sid in (retried, stuck):
+            stages.start(sid, "interpret")
+            stages.done(sid, "interpret")
+            stages.start(sid, "summarize")
+            stages.failed(sid, "summarize", code="TimeoutError")
+        # What `weaver sources retry` does: a new interpret attempt, every
+        # earlier row kept.
+        stages.waiting(retried, "interpret")
+
+    rows = {
+        row.source_id: row
+        for row in read(client, "/api/pipeline/sources", contract.SourcePage).items
+    }
+    current = rows[retried].current
+    assert current is not None
+    assert (current.stage, current.state) == ("interpret", "waiting")
+    assert rows[retried].error_code is None
+    assert rows[retried].stages.summarize == "failed"  # its history stays
+    assert rows[stuck].current is not None
+    assert (rows[stuck].current.stage, rows[stuck].current.state) == (
+        "summarize",
+        "failed",
+    )
+    failed = read(
+        client,
+        "/api/pipeline/sources",
+        contract.SourcePage,
+        stage="summarize",
+        state="failed",
+    )
+    assert page_ids(failed) == [stuck] and failed.total == 1
+    summary = read(client, "/api/pipeline/summary", contract.PipelineSummary)
+    counts = {s.key: s.counts for s in summary.stages}
+    assert counts["summarize"].failed == 1  # the stuck one only, as listed
+    assert (counts["interpret"].waiting, counts["interpret"].done) == (1, 1)
+
+
+def test_worker_last_seen_is_the_heartbeat_of_a_running_job(server, database):
+    *_, client = server
+    with database.uow() as uow:
+        uow.jobs.enqueue("wiki.compile")
+        claimed = uow.jobs.claim("seed", kinds=["wiki.compile"])
+        assert claimed is not None
+    worker = read(client, "/api/pipeline/summary", contract.PipelineSummary).worker
+    assert worker.running_jobs == 1 and worker.last_seen_at is not None
+    with database.uow() as uow:
+        uow.jobs.complete(claimed.id, "seed")
+    worker = read(client, "/api/pipeline/summary", contract.PipelineSummary).worker
+    assert worker.running_jobs == 0 and worker.last_seen_at is None
 
 
 @pytest.mark.parametrize(
@@ -383,6 +444,27 @@ def test_verdict_pages_are_newest_first_and_continue_by_cursor(server, database)
     assert first.total == rest.total == 3 and rest.next_cursor is None
 
 
+def test_a_verdict_that_cannot_be_read_is_left_out_and_breaks_no_view(server, database):
+    config, worker, llm, client = server
+    [sid] = captured(config, database, 1)
+    worker.drain()
+    [package] = open_packages(config, database)
+    with database.uow() as uow:
+        uow.conn.execute(
+            "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+            " VALUES (%s, %s, 'not json', '{}', 'APPLIED')",
+            (package.package_id, package.revision),
+        )
+    trace = read(client, f"/api/pipeline/sources/{sid}", contract.SourceTrace)
+    assert trace.review is not None and not trace.review.open
+    [revision] = trace.review.revisions
+    assert revision.verdict is None
+    page = read(client, "/api/pipeline/verdicts", contract.VerdictPage)
+    assert (page.items, page.total) == ([], 0)
+    flows = read(client, "/api/pipeline/summary", contract.PipelineSummary).flows
+    assert flows.verdicts.applied == 0
+
+
 # ---- lineage ---------------------------------------------------------------------------
 
 
@@ -505,7 +587,7 @@ def seed_review_chain(database, sid):
             package_id=pid,
             revision=1,
             action="edit",
-            answers=[],
+            answers=["합성 답변"],
             edited_body="합성 편집",
             feedback="합성 피드백",
         )
@@ -715,6 +797,79 @@ def test_a_person_s_edit_is_traced_to_the_thread_it_retracts(server, database):
     assert edges(first) == edges(detail)
 
 
+def test_a_thread_s_tags_follow_its_corrections_and_their_retractions(server, database):
+    *_, client = server
+    correction = {"target": "thr_first", "add": ["합성 추가"], "remove": []}
+    FabricStore(database).append(
+        [
+            human("thr_first", tags=["합성 원래"]),
+            human("thr_first_other", tags=["합성 다른"]),
+            human("thr_fix", kind="태그정정", correction=correction),
+        ]
+    )
+    detail = read(client, "/api/pipeline/threads/thr_first", contract.ThreadDetail)
+    assert detail.thread.tags == ["합성 원래", "합성 추가"]
+    assert edges(detail) == {("thread:thr_fix", "thread:thr_first", "retracts")}
+
+    FabricStore(database).append([human("thr_undo", retracts="thr_fix")])
+    detail = read(client, "/api/pipeline/threads/thr_first", contract.ThreadDetail)
+    assert detail.thread.tags == ["합성 원래"]
+    assert edges(detail) == {("thread:thr_fix", "thread:thr_first", "retracts")}
+
+
+def with_pages(database, sid, *paths):
+    """The Source's Wiki pages, as the phone's progress item lists them."""
+    pages = [
+        {"path": path, "updated_at": T0.isoformat(), "sha256": "a" * 64}
+        for path in paths
+    ]
+    with database.uow() as uow:
+        uow.conn.execute(
+            "UPDATE pipeline_item SET payload ="
+            " jsonb_set(payload::jsonb, '{pages}', %s::jsonb)::text"
+            " WHERE source_id = %s",
+            (json.dumps(pages), sid),
+        )
+
+
+def wiki_bookmark(database, seq):
+    with database.uow() as uow:
+        uow.conn.execute(
+            "INSERT INTO wiki_compiler_bookmark (scope, seq)"
+            " VALUES ('wiki-documents', %s)"
+            " ON CONFLICT (scope) DO UPDATE SET seq = excluded.seq",
+            (seq,),
+        )
+
+
+def test_only_threads_the_wiki_has_read_are_compiled_into_their_source_s_pages(
+    server, database
+):
+    config, worker, llm, client = server
+    [sid] = captured(config, database, 1)
+    pid, (request, decision), _ = seed_review_chain(database, sid)
+    with_pages(database, sid, "Areas/합성/예산.md")
+    page = "wiki_page:Areas/합성/예산.md"
+
+    def compiled():
+        detail = read(
+            client, f"/api/pipeline/threads/{decision}", contract.ThreadDetail
+        )
+        return {(f, t) for f, t, kind in edges(detail) if kind == "compiled"}
+
+    assert compiled() == set()  # the Wiki has read nothing yet
+    seqs = {
+        t.thread_id: t.seq
+        for t in read(
+            client, f"/api/pipeline/sources/{sid}", contract.SourceTrace
+        ).threads
+    }
+    wiki_bookmark(database, seqs[request])
+    assert compiled() == {(f"thread:{request}", page)}
+    wiki_bookmark(database, seqs[decision])
+    assert compiled() == {(f"thread:{request}", page), (f"thread:{decision}", page)}
+
+
 def test_an_execution_thread_follows_the_action_of_the_thread_it_executed(
     server, database
 ):
@@ -875,6 +1030,146 @@ def test_bodies_and_failure_texts_leave_only_through_content(server, database):
     assert trace.source.title == "합성 제목"
     assert body.revisions[0].verdict is not None
     assert body.approved_body is not None and "합성 승인 요약" in body.approved_body
+
+
+TITLE_MARK = "TITLEMARK 초안 첫 줄"
+
+
+def test_a_source_without_an_llm_title_has_no_title_rather_than_a_body_line(
+    server, database
+):
+    config, worker, llm, client = server
+    answer = llm._call
+
+    def untitled(task, user, schema):
+        result = answer(task, user, schema)
+        if task == "loom.summary":
+            body = f"{TITLE_MARK}\n\n합성 둘째 줄"
+            return result.model_copy(update={"title": "", "body": body})
+        return result
+
+    llm._call = untitled
+    [sid] = captured(config, database, 1)
+    before = client.get("/api/pipeline/sources")
+    assert before.json()["items"][0]["title"] is None
+    assert "수확한 데이터" not in before.text  # the phone item's placeholder
+
+    worker.drain()
+    [package] = open_packages(config, database)
+    decide(config, database, package)
+    worker.drain()
+    with database.connection() as conn:
+        row = conn.execute(
+            "SELECT payload FROM pipeline_item WHERE source_id = %s", (sid,)
+        ).fetchone()
+    # The phone's item falls back to the draft's first line ...
+    assert TITLE_MARK in json.loads(row["payload"])["title"]
+    # ... which the dashboard never shows.
+    [thread] = read(
+        client, f"/api/pipeline/sources/{sid}", contract.SourceTrace
+    ).threads
+    for path in (
+        "/api/pipeline/summary",
+        "/api/pipeline/sources",
+        f"/api/pipeline/sources/{sid}",
+        "/api/pipeline/verdicts",
+    ):
+        assert TITLE_MARK not in client.get(path).text, path
+    assert (
+        read(client, "/api/pipeline/sources", contract.SourcePage).items[0].title
+        is None
+    )
+    [verdict] = read(client, "/api/pipeline/verdicts", contract.VerdictPage).items
+    assert verdict.title is None
+    detail = read(
+        client, f"/api/pipeline/threads/{thread.thread_id}", contract.ThreadDetail
+    )
+    [source] = [n for n in detail.lineage.nodes if n.kind == "source"]
+    assert source.label == ""
+
+
+def test_edited_bodies_feedback_and_answers_leave_only_through_content(
+    server, database
+):
+    config, worker, llm, client = server
+    [sid] = captured(config, database, 1)
+    pid, thread_ids, _ = seed_review_chain(database, sid)
+    bodies = {
+        "합성 편집",  # an edit's body
+        "합성 피드백",  # feedback
+        "합성 답변",  # an answer
+        "합성 초안",  # the drafts
+        "합성 원문",  # the Source's text in the package
+        "합성 Script",
+        "합성 사실",  # the Threads' content
+    }
+    responses = {
+        path: client.get(path).text
+        for path in (
+            "/api/pipeline/summary",
+            "/api/pipeline/sources",
+            f"/api/pipeline/sources/{sid}",
+            "/api/pipeline/verdicts",
+            "/api/pipeline/verdicts?state=applied",
+        )
+    }
+    for thread_id in thread_ids:
+        detail = client.get(f"/api/pipeline/threads/{thread_id}").json()
+        responses[thread_id] = json.dumps(
+            {k: v for k, v in detail.items() if k != "thread"}, ensure_ascii=False
+        )
+    for name, text in responses.items():
+        for body in bodies:
+            assert body not in text, (name, body)
+    verdicts = read(client, "/api/pipeline/verdicts", contract.VerdictPage)
+    assert {row.action for row in verdicts.items} == {"edit", "approve"}
+
+    token = client.get("/api/session").json()["token"]
+    content = client.get(
+        f"/api/pipeline/sources/{sid}/content",
+        headers={"x-weaver-token": token, "referer": "http://127.0.0.1/pipeline"},
+    )
+    first = contract.SourceContent.model_validate(content.json()).revisions[0]
+    assert first.verdict is not None
+    assert (first.verdict.edited_body, first.verdict.feedback) == (
+        "합성 편집",
+        "합성 피드백",
+    )
+    assert first.verdict.answers == ["합성 답변"]
+
+
+def test_stage_error_codes_and_call_outcomes_never_carry_a_sentence(server, database):
+    config, worker, llm, client = server
+    [sid] = captured(config, database, 1)
+    sentence = "FAILMARK the provider said the quota is gone"
+    with database.uow() as uow:
+        stages = StageRuns(uow)
+        stages.start(sid, "interpret")
+        stages.failed(sid, "interpret", code=sentence)
+        LlmCalls(uow.conn).start(
+            LlmCall(
+                purpose="loom.summary",
+                backend="anthropic",
+                outcome=sentence,
+                started_at=uow.clock(),
+                source_id=sid,
+                stage="summarize",
+                prompt_id="loom.summary",
+            )
+        )
+    for path in (
+        "/api/pipeline/sources?state=failed",
+        f"/api/pipeline/sources/{sid}",
+        "/api/pipeline/prompts/loom.summary",
+    ):
+        assert "FAILMARK" not in client.get(path).text, path
+    [row] = read(
+        client, "/api/pipeline/sources", contract.SourcePage, state="failed"
+    ).items
+    assert row.error_code == "error"
+    trace = read(client, f"/api/pipeline/sources/{sid}", contract.SourceTrace)
+    [call] = trace.llm_calls
+    assert call.outcome == "failed"
 
 
 @pytest.mark.parametrize(

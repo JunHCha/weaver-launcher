@@ -30,6 +30,28 @@ EXCEPTION WHEN others THEN
 END;
 $$;
 
+-- The Threads a Thread retracts, amends or corrects (its `retracts`,
+-- `amends` and `correction.target`), for finding the Threads that name one
+-- (a Thread's lineage and effective tags) by exact id through an index
+-- instead of scanning every body. Empty for a document that does not parse.
+CREATE FUNCTION weaver_thread_refs(document text) RETURNS text[]
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+DECLARE
+    parsed jsonb;
+BEGIN
+    parsed := document::jsonb;
+    RETURN array_remove(ARRAY[
+        parsed ->> 'retracts',
+        parsed ->> 'amends',
+        parsed -> 'correction' ->> 'target'
+    ], NULL);
+EXCEPTION WHEN others THEN
+    RETURN '{}'::text[];
+END;
+$$;
+CREATE INDEX fabric_thread_refs
+    ON fabric_thread USING gin (weaver_thread_refs(payload));
+
 -- A Source's Threads and packages (counts per listed Source, a trace, a
 -- lineage) without parsing every row.
 CREATE INDEX fabric_thread_source

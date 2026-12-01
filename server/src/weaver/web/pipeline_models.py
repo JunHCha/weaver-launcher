@@ -48,10 +48,12 @@ Rules every model here keeps:
   pages. ``limit`` defaults to 50 and must be 1..200; a ``limit`` outside it,
   an unknown ``stage``/``state`` value or an unreadable ``cursor`` is a 422.
 - **Source filters are on ``current``.** ``stage`` and ``state`` match the
-  source's ``current`` stage (the furthest stage it has an attempt in) and
-  that stage's newest attempt; a source without any attempt (``current`` is
-  ``None``) matches no ``stage`` or ``state`` filter. Without filters every
-  source is listed.
+  source's ``current`` attempt (its newest attempt of any stage); a source
+  without any attempt (``current`` is ``None``) matches no ``stage`` or
+  ``state`` filter. Without filters every source is listed.
+- **Titles are the LLM's.** A ``title`` is the summary package's LLM-made
+  title, ``None`` before a package exists or when the LLM gave none; never a
+  draft's first line or a placeholder.
 """
 
 from datetime import datetime
@@ -106,7 +108,9 @@ NodeKind = Literal[
 #: llm_call; ``revised`` that llm_call (or the verdict)→the next
 #: package_revision (an edit or feedback); ``recorded`` extraction llm_call (or
 #: verdict when no call is known)→thread, and source/wiki_page→thread for
-#: Threads not born from a review; ``compiled`` thread→wiki_page;
+#: Threads not born from a review; ``compiled`` thread→wiki_page: the Thread
+#: is at or below the Wiki documents compiler's bookmark and the page is one
+#: of its Source's pages (which page took which Thread is not recorded);
 #: ``dispatched`` thread→action; ``executed`` action→thread; ``retracts``
 #: thread→the thread it retracts, amends or corrects.
 EdgeKind = Literal[
@@ -207,7 +211,10 @@ STAGE_TABLE: tuple[StageInfo, ...] = (
 
 
 class StageCounts(PipelineModel):
-    """Sources whose newest attempt of the stage is in each state."""
+    """Sources whose newest attempt of the stage is in each state. ``done``
+    counts every such Source; the other states count a Source only while that
+    attempt is its ``current`` one, so a failure a retry has moved past is not
+    counted and each count is what the stage's filter lists."""
 
     waiting: int
     running: int
@@ -229,7 +236,9 @@ class StageStates(PipelineModel):
 
 
 class CurrentStage(PipelineModel):
-    """The furthest stage the source has an attempt in, and since when."""
+    """The source's newest attempt of any stage (the highest
+    ``pipeline_stage_run.id``), and since when: a retry's new ``interpret``
+    attempt, not the stage that failed before it."""
 
     stage: Stage
     state: StageState
@@ -297,7 +306,8 @@ class GateStatus(PipelineModel):
 class WorkerStatus(PipelineModel):
     #: ``running`` while a worker holds the worker lock.
     state: Literal["running", "stopped"]
-    #: Newest job heartbeat seen, if any.
+    #: The newest heartbeat of a running job; ``None`` while no job runs (a
+    #: finished job's heartbeat is cleared), even when the worker is running.
     last_seen_at: datetime | None
     running_jobs: int
 
@@ -366,7 +376,8 @@ class SourceRow(PipelineModel):
     channel: Channel | None
     #: From ``source_json``; ``None`` when it cannot be read.
     captured_at: datetime | None
-    #: The LLM-made short title (as on the phone map); ``None`` before one exists.
+    #: The package's LLM-made short title; ``None`` before one exists or when
+    #: the LLM gave none (see "Titles are the LLM's").
     title: str | None
     current: CurrentStage | None
     stages: StageStates
