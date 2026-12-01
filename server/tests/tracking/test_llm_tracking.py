@@ -8,7 +8,9 @@ limit. The gate backoff counts the rate limits since the last success. Closing t
 LLM (``llm`` and ``wiki`` lanes) from being claimed while other lanes keep
 running. Reopening it requeues the jobs held for the gate, and only those: a
 job the LLM policy refused stays held, so a reopened gate never sends input the
-policy blocked.
+policy blocked. Opening or closing the gate is announced once as ``llm.gate``
+with the new state only; closing a closed gate again (a later ``resume_at``)
+is not a change.
 """
 
 import hashlib
@@ -17,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 import pytest
 
-from weaver.tracking.llm import LlmCall, LlmCalls, LlmGate, PromptVersions
+from weaver.tracking.llm import LlmCall, LlmCalls, LlmGate, PromptVersions, gate_status
 
 T0 = datetime(2026, 11, 30, 0, 0, tzinfo=UTC)
 BODY = "Summarize the meeting in Korean.\n"
@@ -161,12 +163,12 @@ def test_a_closed_gate_stops_the_llm_and_wiki_lanes_only(database, db_clock):
         uow.jobs.enqueue("summarize", lane="llm")
         uow.jobs.enqueue("wiki.compile", lane="wiki")
         uow.jobs.enqueue("digest.build")
-        LlmGate(uow.conn, uow.clock).close("usage limit", resume_at=resume_at)
+        LlmGate(uow).close("usage limit", resume_at=resume_at)
 
     assert claim_kinds(database, "w1") == "digest.build"
     assert claim_kinds(database, "w2") is None
     with database.connection() as conn:
-        status = LlmGate(conn, database.clock).status()
+        status = gate_status(conn)
     assert (status.state, status.reason, status.resume_at) == (
         "closed",
         "usage limit",
@@ -179,15 +181,15 @@ def test_reopening_the_gate_requeues_held_llm_jobs(database, db_clock):
         job_id = uow.jobs.enqueue("summarize", lane="llm").id
     with database.uow() as uow:
         uow.jobs.claim("w1")
-        LlmGate(uow.conn, uow.clock).close("usage limit")
+        LlmGate(uow).close("usage limit")
         uow.jobs.hold(job_id, "w1", reason="gate", detail="usage limit")
     db_clock.advance(hours=5)
 
     with database.uow() as uow:
-        assert LlmGate(uow.conn, uow.clock).reopen() == 1
+        assert LlmGate(uow).reopen() == 1
 
     with database.connection() as conn:
-        status = LlmGate(conn, database.clock).status()
+        status = gate_status(conn)
     assert (status.state, status.reason, status.updated_at) == (
         "open",
         None,
@@ -211,7 +213,7 @@ def hold(database, job_id, reason):
 
 def close_gate(database):
     with database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).close("usage limit")
+        LlmGate(uow).close("usage limit")
 
 
 def job_state(database, job_id):
@@ -228,7 +230,7 @@ def test_reopening_the_gate_never_releases_a_job_the_policy_held(database):
     close_gate(database)
 
     with database.uow() as uow:
-        assert LlmGate(uow.conn, uow.clock).reopen() == 0
+        assert LlmGate(uow).reopen() == 0
 
     assert job_state(database, refused) == ("held", "policy")
     assert claim_kinds(database, "w2") is None
@@ -244,8 +246,41 @@ def test_reopening_the_gate_releases_gate_holds_in_every_lane(database):
     hold(database, paused, "manual")
 
     with database.uow() as uow:
-        assert LlmGate(uow.conn, uow.clock).reopen() == 2
+        assert LlmGate(uow).reopen() == 2
 
     assert job_state(database, summary) == ("queued", None)
     assert job_state(database, wiki) == ("queued", None)
     assert job_state(database, paused) == ("held", "manual")
+
+
+def gate_events(database):
+    with database.connection() as conn:
+        rows = conn.execute(
+            "SELECT subject_id, payload FROM outbox_event WHERE topic = 'llm.gate'"
+            " ORDER BY seq"
+        ).fetchall()
+    return [(row["subject_id"], row["payload"]) for row in rows]
+
+
+def test_opening_and_closing_the_gate_are_announced_once_each(database):
+    with database.uow() as uow:
+        LlmGate(uow).close("usage limit: GATEMARK provider text")
+    with database.uow() as uow:
+        LlmGate(uow).close("usage limit", resume_at=T0 + timedelta(hours=1))
+    with database.uow() as uow:
+        LlmGate(uow).reopen()
+    with database.uow() as uow:
+        LlmGate(uow).reopen()  # already open
+
+    assert gate_events(database) == [
+        (None, {"state": "closed"}),
+        (None, {"state": "open"}),
+    ]
+
+
+def test_a_rolled_back_gate_change_is_not_announced(database):
+    with pytest.raises(RuntimeError), database.uow() as uow:
+        LlmGate(uow).close("usage limit")
+        raise RuntimeError("rolled back")
+
+    assert gate_events(database) == []

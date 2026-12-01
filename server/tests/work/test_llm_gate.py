@@ -54,9 +54,7 @@ class Wiki:
 
 def close(database, reason="usage_limited", seconds=3600):
     with database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).close(
-            reason, resume_at=uow.clock() + timedelta(seconds=seconds)
-        )
+        LlmGate(uow).close(reason, resume_at=uow.clock() + timedelta(seconds=seconds))
 
 
 def test_while_the_gate_is_closed_no_llm_call_is_made(database, tmp_path):
@@ -472,7 +470,7 @@ def test_a_summary_the_gate_released_resumes_its_attempt_and_its_start(
 
     def summarize_runs():
         with database.uow() as uow:
-            found = StageRuns(uow.conn, uow.clock).for_source(sid)
+            found = StageRuns(uow).for_source(sid)
         return [run for run in found if run.stage == "summarize"]
 
     server.drain()

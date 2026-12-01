@@ -132,9 +132,7 @@ def gate_is_open(database: Database) -> bool:
 def close_gate(database: Database, reason: str, delay: float) -> None:
     """Close the gate until ``delay`` seconds from now (its own unit)."""
     with database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).close(
-            reason, resume_at=uow.clock() + timedelta(seconds=delay)
-        )
+        LlmGate(uow).close(reason, resume_at=uow.clock() + timedelta(seconds=delay))
     logger.warning("llm disabled: %s (recheck in %.0fs)", reason, delay)
 
 
@@ -246,7 +244,7 @@ def settle_probe(uow: UnitOfWork, status: LlmStatus, *, startup: bool = False) -
         return
     now = uow.clock()
     due = startup or row["resume_at"] is None or row["resume_at"] <= now
-    gate = LlmGate(uow.conn, uow.clock)
+    gate = LlmGate(uow)
     if status.available:
         if row["state"] == "closed" and due:
             resumed = gate.reopen()

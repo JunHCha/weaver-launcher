@@ -15,8 +15,9 @@ from datetime import timedelta
 from typing import Any
 
 from weaver.db import locks
+from weaver.db.conn import Conn
 from weaver.db.database import Database
-from weaver.tracking.llm import LlmGate
+from weaver.tracking.llm import gate_status
 from weaver.tracking.sources import SourceStates
 
 RECENT_FAILURES = 10
@@ -30,14 +31,19 @@ def worker_running(database: Database) -> bool:
     """Whether a worker holds the worker lock, read from ``pg_locks``: never
     taken here, so a worker starting meanwhile is not refused."""
     with database.connection() as conn:
-        row = conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'"
-            " AND granted AND objsubid = 2"
-            " AND database = (SELECT oid FROM pg_database"
-            "   WHERE datname = current_database())"
-            " AND classid::bigint = %s AND objid::bigint = %s) AS held",
-            (locks.NAMESPACE, locks.WORKER),
-        ).fetchone()
+        return worker_lock_held(conn)
+
+
+def worker_lock_held(conn: Conn) -> bool:
+    """``worker_running`` on a connection the caller holds."""
+    row = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'"
+        " AND granted AND objsubid = 2"
+        " AND database = (SELECT oid FROM pg_database"
+        "   WHERE datname = current_database())"
+        " AND classid::bigint = %s AND objid::bigint = %s) AS held",
+        (locks.NAMESPACE, locks.WORKER),
+    ).fetchone()
     assert row is not None
     return bool(row["held"])
 
@@ -45,7 +51,7 @@ def worker_running(database: Database) -> bool:
 def status_report(database: Database) -> dict[str, Any]:
     running = worker_running(database)
     with database.connection() as conn:
-        gate = LlmGate(conn, database.clock).status()
+        gate = gate_status(conn)
         counts = conn.execute(
             "SELECT state, coalesce(hold_reason, '') AS reason, count(*) AS n"
             " FROM job WHERE state IN ('queued', 'running', 'held')"

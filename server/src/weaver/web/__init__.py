@@ -2,12 +2,14 @@
 
 GETs only read PostgreSQL (and log files); each write is one Unit of Work
 (``weaver.web.editing``). ``GET /api/events`` streams outbox events as SSE.
+``GET /api/pipeline/*`` is the pipeline dashboard (``weaver.web.pipeline``).
 ``weaver api`` serves this app on its loopback listener only and sets umask
 077, including for files created by explicit writes.
 """
 
 import logging
 import re
+import secrets
 import threading
 from collections.abc import Iterator
 from datetime import datetime
@@ -37,7 +39,12 @@ from weaver.runtime.progress import PipelineJournal
 from weaver.schema import PipelineItem, Thread
 from weaver.tracking.sources import SourceStates
 
-from .editing import canonical_threads, editing_router, loopback_source
+from .editing import (
+    canonical_threads,
+    editing_router,
+    loopback_source,
+    session_check,
+)
 from .presentation import presentation
 
 logger = logging.getLogger(__name__)
@@ -411,7 +418,12 @@ def create_app(
             subscribers.give_back()
             raise
 
-    app.include_router(editing_router(database))
+    token = secrets.token_urlsafe(32)
+    app.include_router(editing_router(database, token=token))
+    # Imported here: the dashboard's read model imports this package's models.
+    from .pipeline import pipeline_router
+
+    app.include_router(pipeline_router(config, database, session_check(token)))
 
     if static_dir is not None:
         app.mount("/", ExportFiles(directory=static_dir, html=True))

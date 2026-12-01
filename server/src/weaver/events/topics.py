@@ -19,18 +19,16 @@ missed events (a ``truncated`` notice, a reconnect) reloads everything.
 | ``llm.gate`` | ``None`` | ``GatePayload`` |
 | ``job.exhaustion_unhandled`` | job id | ``ExhaustionPayload`` |
 
-Published today: ``source.collected`` (``weaver.work.collect``),
-``source.interpreted`` and ``review.created`` (``weaver.work.sources``),
-``review.decided`` and ``review.applied`` (``weaver.work.reviews``) and
-``job.exhaustion_unhandled`` (``weaver.jobs.worker``). The rest are named
-here so the dashboard can listen for them, but **nothing publishes them yet**
-(``NOT_YET_PUBLISHED``): ``stage.changed`` is to be published by every
-``pipeline_stage_run`` transition in the same Unit of Work (then a dashboard
-needs no other topic to follow stages) and ``llm.gate`` when the gate opens
-or closes. Until then the dashboard sees those changes only through the
-other topics and its reloads. Subscribers may already name them (the phone
-stream lists ``stage.changed``); a test fails once code *publishes* one, so
-this list is shortened in the same change.
+Who publishes each, always in the Unit of Work of the change it announces:
+``source.collected`` (``weaver.work.collect``), ``source.interpreted`` and
+``review.created`` (``weaver.work.sources``), ``review.decided`` and
+``review.applied`` (``weaver.work.reviews``), ``stage.changed`` (every
+``pipeline_stage_run`` transition, by ``weaver.tracking.stages.StageRuns``, so
+a dashboard needs no other topic to follow stages), ``llm.gate`` (the gate
+opening or closing, by ``weaver.tracking.llm.LlmGate``) and
+``job.exhaustion_unhandled`` (``weaver.jobs.worker``). Each publisher uses the
+constant below. ``NOT_YET_PUBLISHED`` lists a topic named here before any code
+publishes it (none now); a test fails once code publishes one still listed.
 
 The web UI keeps its own copy of ``TOPICS`` (``web/src/lib/pipeline.ts``); a
 generated ``web/src/test/fixtures/pipeline/topics.json`` ties the two.
@@ -72,7 +70,7 @@ TOPICS: Final[tuple[Topic, ...]] = (
 )
 
 #: Topics no server code publishes yet (see the module docstring).
-NOT_YET_PUBLISHED: Final[frozenset[Topic]] = frozenset({STAGE_CHANGED, LLM_GATE})
+NOT_YET_PUBLISHED: Final[frozenset[Topic]] = frozenset()
 
 
 class EmptyPayload(TypedDict):

@@ -175,7 +175,7 @@ def reconcile(
             for failed in failures:
                 work.on_exhausted(uow, failed)
             queued = orphans(uow)
-            stages = StageRuns(uow.conn, uow.clock)
+            stages = StageRuns(uow)
             for source_id, channel in queued:
                 if not any(r.stage == "collect" for r in stages.for_source(source_id)):
                     stages.start(source_id, "collect")

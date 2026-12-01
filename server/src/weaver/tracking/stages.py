@@ -9,15 +9,23 @@ one it parked, keeping its start. ``done``, ``failed`` and ``held`` close or
 park the open attempt; ``recode`` renames a failed attempt's error. Every
 change takes a transaction-level advisory lock on the source, so two units
 creating the first attempt of a stage at once serialize instead of colliding.
+
+``StageRuns`` writes only inside a Unit of Work, and every transition (a new
+attempt, or an attempt whose state changes) publishes ``stage.changed``
+(subject: the source; payload: stage, state, attempt) in that same unit, so a
+transition is announced exactly when it commits and never when it rolls back.
+``recode`` changes no state and publishes nothing. ``StageHistory`` reads.
 """
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, get_args
+from typing import TYPE_CHECKING, Literal, get_args
 
 from weaver.db import locks
-from weaver.db.clock import Clock
 from weaver.db.conn import Conn
+
+if TYPE_CHECKING:
+    from weaver.db.database import UnitOfWork
 
 Stage = Literal[
     "collect", "interpret", "summarize", "review", "approve", "fabric", "wiki"
@@ -52,10 +60,44 @@ _COLUMNS = (
 )
 
 
-class StageRuns:
-    def __init__(self, conn: Conn, clock: Clock) -> None:
+class StageHistory:
+    """Reads of ``pipeline_stage_run`` on any connection."""
+
+    def __init__(self, conn: Conn) -> None:
         self.conn = conn
-        self.clock = clock
+
+    def for_source(self, source_id: str) -> list[StageRun]:
+        """Every attempt for the source, in pipeline order then attempt order."""
+        rows = self.conn.execute(
+            f"SELECT {_COLUMNS} FROM pipeline_stage_run WHERE source_id = %s"
+            " ORDER BY array_position(%s, stage), attempt",
+            (source_id, list(STAGES)),
+        ).fetchall()
+        return [StageRun(**row) for row in rows]
+
+    def summary(self) -> dict[Stage, dict[StageState, int]]:
+        """Sources per stage and current state (newest attempt only)."""
+        counts: dict[Stage, dict[StageState, int]] = {
+            stage: dict.fromkeys(STAGE_STATES, 0) for stage in STAGES
+        }
+        rows = self.conn.execute(
+            "SELECT stage, state, count(*) AS n FROM ("
+            " SELECT DISTINCT ON (source_id, stage) stage, state"
+            " FROM pipeline_stage_run ORDER BY source_id, stage, attempt DESC"
+            ") latest GROUP BY stage, state"
+        ).fetchall()
+        for row in rows:
+            counts[row["stage"]][row["state"]] = int(row["n"])
+        return counts
+
+
+class StageRuns(StageHistory):
+    """Stage transitions in ``uow``, each published as ``stage.changed``."""
+
+    def __init__(self, uow: "UnitOfWork") -> None:
+        super().__init__(uow.conn)
+        self.uow = uow
+        self.clock = uow.clock
 
     def waiting(
         self, source_id: str, stage: Stage, *, job_id: int | None = None
@@ -132,30 +174,6 @@ class StageRuns:
             {"code": code, "detail": detail},
         )
 
-    def for_source(self, source_id: str) -> list[StageRun]:
-        """Every attempt for the source, in pipeline order then attempt order."""
-        rows = self.conn.execute(
-            f"SELECT {_COLUMNS} FROM pipeline_stage_run WHERE source_id = %s"
-            " ORDER BY array_position(%s, stage), attempt",
-            (source_id, list(STAGES)),
-        ).fetchall()
-        return [StageRun(**row) for row in rows]
-
-    def summary(self) -> dict[Stage, dict[StageState, int]]:
-        """Sources per stage and current state (newest attempt only)."""
-        counts: dict[Stage, dict[StageState, int]] = {
-            stage: dict.fromkeys(STAGE_STATES, 0) for stage in STAGES
-        }
-        rows = self.conn.execute(
-            "SELECT stage, state, count(*) AS n FROM ("
-            " SELECT DISTINCT ON (source_id, stage) stage, state"
-            " FROM pipeline_stage_run ORDER BY source_id, stage, attempt DESC"
-            ") latest GROUP BY stage, state"
-        ).fetchall()
-        for row in rows:
-            counts[row["stage"]][row["state"]] = int(row["n"])
-        return counts
-
     def _current(self, source_id: str, stage: Stage) -> StageRun | None:
         self.conn.execute(
             "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
@@ -215,7 +233,9 @@ class StageRuns:
             ),
         ).fetchone()
         assert row is not None
-        return StageRun(**row)
+        run = StageRun(**row)
+        self._announce(run)
+        return run
 
     def _update(
         self, current: StageRun, assignments: str, params: dict[str, object]
@@ -233,4 +253,19 @@ class StageRuns:
             },
         ).fetchone()
         assert row is not None
-        return StageRun(**row)
+        run = StageRun(**row)
+        if run.state != current.state:
+            self._announce(run)
+        return run
+
+    def _announce(self, run: StageRun) -> None:
+        from weaver.events import topics  # topics names the stage types
+
+        payload: topics.StageChangedPayload = {
+            "stage": run.stage,
+            "state": run.state,
+            "attempt": run.attempt,
+        }
+        self.uow.publish(
+            topics.STAGE_CHANGED, subject_id=run.source_id, payload=payload
+        )

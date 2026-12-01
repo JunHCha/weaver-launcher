@@ -126,13 +126,11 @@ def test_a_change_committed_during_a_pass_runs_the_pass_again(database, tmp_path
 def test_the_wiki_waits_while_the_gate_is_closed(database, tmp_path):
     config, server, llm, wiki = wired(database, tmp_path)
     with database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).close(
-            "usage_limited", resume_at=uow.clock() + timedelta(hours=1)
-        )
+        LlmGate(uow).close("usage_limited", resume_at=uow.clock() + timedelta(hours=1))
     compile_now(database, server)
     assert wiki.runs == 0
     with database.uow() as uow:
-        LlmGate(uow.conn, uow.clock).reopen()
+        LlmGate(uow).reopen()
     server.drain()
     assert wiki.runs == 1
 
@@ -175,7 +173,7 @@ def test_an_api_wiki_rate_limit_closes_the_gate_with_a_growing_wait(database, tm
         assert (current["state"], current["reason"]) == ("closed", "rate_limited")
         waits.append((current["resume_at"] - database.clock()).total_seconds())
         with database.uow() as uow:
-            LlmGate(uow.conn, uow.clock).reopen()
+            LlmGate(uow).reopen()
     assert waits == [300, 600, 1200]
     server.drain()  # the held pass succeeds now: the count starts over
     llm.fail(RateLimited())

@@ -48,10 +48,12 @@ Rules every model here keeps:
   pages. ``limit`` defaults to 50 and must be 1..200; a ``limit`` outside it,
   an unknown ``stage``/``state`` value or an unreadable ``cursor`` is a 422.
 - **Source filters are on ``current``.** ``stage`` and ``state`` match the
-  source's ``current`` stage (the furthest stage it has an attempt in) and
-  that stage's newest attempt; a source without any attempt (``current`` is
-  ``None``) matches no ``stage`` or ``state`` filter. Without filters every
-  source is listed.
+  source's ``current`` attempt (its newest attempt of any stage); a source
+  without any attempt (``current`` is ``None``) matches no ``stage`` or
+  ``state`` filter. Without filters every source is listed.
+- **Titles are the LLM's.** A ``title`` is the summary package's LLM-made
+  title, ``None`` before a package exists or when the LLM gave none; never a
+  draft's first line or a placeholder.
 """
 
 from datetime import datetime
@@ -106,7 +108,9 @@ NodeKind = Literal[
 #: llm_call; ``revised`` that llm_call (or the verdict)→the next
 #: package_revision (an edit or feedback); ``recorded`` extraction llm_call (or
 #: verdict when no call is known)→thread, and source/wiki_page→thread for
-#: Threads not born from a review; ``compiled`` thread→wiki_page;
+#: Threads not born from a review; ``compiled`` thread→wiki_page: the Thread
+#: is at or below the Wiki documents compiler's bookmark and the page is one
+#: of its Source's pages (which page took which Thread is not recorded);
 #: ``dispatched`` thread→action; ``executed`` action→thread; ``retracts``
 #: thread→the thread it retracts, amends or corrects.
 EdgeKind = Literal[
@@ -207,7 +211,10 @@ STAGE_TABLE: tuple[StageInfo, ...] = (
 
 
 class StageCounts(PipelineModel):
-    """Sources whose newest attempt of the stage is in each state."""
+    """Sources whose newest attempt of the stage is in each state. ``done``
+    counts every such Source; the other states count a Source only while that
+    attempt is its ``current`` one, so a failure a retry has moved past is not
+    counted and each count is what the stage's filter lists."""
 
     waiting: int
     running: int
@@ -229,7 +236,9 @@ class StageStates(PipelineModel):
 
 
 class CurrentStage(PipelineModel):
-    """The furthest stage the source has an attempt in, and since when."""
+    """The source's newest attempt of any stage (the highest
+    ``pipeline_stage_run.id``), and since when: a retry's new ``interpret``
+    attempt, not the stage that failed before it."""
 
     stage: Stage
     state: StageState
@@ -297,7 +306,8 @@ class GateStatus(PipelineModel):
 class WorkerStatus(PipelineModel):
     #: ``running`` while a worker holds the worker lock.
     state: Literal["running", "stopped"]
-    #: Newest job heartbeat seen, if any.
+    #: The newest heartbeat of a running job; ``None`` while no job runs (a
+    #: finished job's heartbeat is cleared), even when the worker is running.
     last_seen_at: datetime | None
     running_jobs: int
 
@@ -366,7 +376,8 @@ class SourceRow(PipelineModel):
     channel: Channel | None
     #: From ``source_json``; ``None`` when it cannot be read.
     captured_at: datetime | None
-    #: The LLM-made short title (as on the phone map); ``None`` before one exists.
+    #: The package's LLM-made short title; ``None`` before one exists or when
+    #: the LLM gave none (see "Titles are the LLM's").
     title: str | None
     current: CurrentStage | None
     stages: StageStates
@@ -440,14 +451,14 @@ class BatchRef(PipelineModel):
 class VerdictRef(PipelineModel):
     action: VerdictAction
     state: VerdictState
-    #: When the server took the verdict in. ``summary_review`` has no time
-    #: column: this is the ``mobile_operation(kind='verdict')`` row's time for
-    #: a phone verdict and ``None`` otherwise (web verdicts, imported rows),
-    #: unless a later migration adds the column.
+    #: When the server took the verdict in: the reception time the review row
+    #: keeps (``summary_review.prepared``'s ``received_at``), else the phone's
+    #: ``mobile_operation(kind='verdict')`` time; ``None`` when neither is
+    #: kept (imported rows).
     received_at: datetime | None
     #: The ``review.apply`` job's ``finished_at`` once applied; for a reject
-    #: (applied inside its request, no job) ``received_at``; ``None`` when
-    #: neither is known.
+    #: (applied inside its request, no job) ``received_at``; otherwise the
+    #: application time the review row keeps; ``None`` when none is known.
     applied_at: datetime | None
     #: The phone's ``mobile_operation`` id; ``None`` for a web verdict.
     operation_id: str | None
@@ -458,10 +469,11 @@ class VerdictRef(PipelineModel):
 
 class ReviewRevision(PipelineModel):
     revision: int
-    #: ``summary_package`` has no time column: the finish of the job that
-    #: wrote the revision when it is linked (the ``summarize`` attempt for
-    #: revision 1, the edit's ``review.apply`` job for later ones), a column a
-    #: later migration adds, or ``None`` (imported rows).
+    #: ``summary_package.created_at`` (migration 0012); for a row stored
+    #: before it, the finish of the job that wrote the revision when it is
+    #: linked (the ``summarize`` attempt for revision 1, the previous
+    #: revision's ``review.apply`` job for later ones), else ``None``
+    #: (imported rows).
     created_at: datetime | None
     verdict: VerdictRef | None
 

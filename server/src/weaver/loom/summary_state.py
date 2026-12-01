@@ -130,14 +130,30 @@ class SummaryJournal(Store):
             ):
                 raise ValueError("conflicting package revision")
             conn.execute(
-                "INSERT INTO summary_package (id, revision, package, script)"
-                " VALUES (%s, %s, %s, %s) ON CONFLICT (id, revision) DO NOTHING",
+                "INSERT INTO summary_package (id, revision, package, script,"
+                " created_at) VALUES (%s, %s, %s, %s, %s)"
+                " ON CONFLICT (id, revision) DO NOTHING",
                 (
                     package.package_id,
                     package.revision,
                     package.model_dump_json(),
                     script,
+                    self.clock(),
                 ),
+            )
+
+    def link_summary_call(self, package_id: str, revision: int, job_id: int) -> None:
+        """Record on the revision the summary call that drafted it: the newest
+        successful summary call of ``job_id`` (for a batch member, the batch
+        job's one call). Nothing is recorded when the job made none."""
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE summary_package SET llm_call_id = (SELECT max(id)"
+                " FROM llm_call WHERE job_id = %s AND stage = 'summarize'"
+                " AND outcome = 'succeeded'"
+                " AND purpose IN ('loom.summary', 'loom.summary_batch'))"
+                " WHERE id = %s AND revision = %s AND llm_call_id IS NULL",
+                (job_id, package_id, revision),
             )
 
     def load_package(self, package_id: str, revision: int) -> tuple[ReviewPackage, str]:
@@ -302,6 +318,19 @@ class SummaryJournal(Store):
                 " WHERE summary_review.stage = 'RECEIVED'"
                 " AND summary_review.verdict = excluded.verdict",
                 (package_id, revision, verdict, prepared),
+            )
+
+    def link_apply(self, package_id: str, revision: int, job_id: int) -> None:
+        """Record on an applied review the ``review.apply`` job that applied it
+        and that job's newest successful extraction call (``approve`` stage)."""
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE summary_review SET apply_job_id = %s,"
+                " apply_llm_call_id = (SELECT max(id) FROM llm_call"
+                "  WHERE job_id = %s AND stage = 'approve'"
+                "  AND outcome = 'succeeded')"
+                " WHERE id = %s AND revision = %s AND stage = 'APPLIED'",
+                (job_id, job_id, package_id, revision),
             )
 
     def review_received(self, source_id: str) -> bool:

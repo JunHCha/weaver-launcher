@@ -427,7 +427,7 @@ def test_a_restart_does_not_record_a_waiting_approval_again(database, tmp_path):
     with database.uow() as uow:
         from weaver.tracking.llm import LlmGate
 
-        LlmGate(uow.conn, uow.clock).close("usage_limited")
+        LlmGate(uow).close("usage_limited")
     op = decide(config, database, package)
     before = (
         stage_rows(database, source.source_id),

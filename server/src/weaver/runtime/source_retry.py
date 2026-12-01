@@ -144,7 +144,7 @@ def reset_targets(database: Database, targets: list[RetryTarget]) -> int:
     ids = [target.source_id for target in targets]
     changed = 0
     with database.uow() as uow:
-        stages = StageRuns(uow.conn, uow.clock)
+        stages = StageRuns(uow)
         current = SourceStates(uow).of(ids)
         for sid in ids:
             progress = current.get(sid)

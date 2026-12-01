@@ -246,6 +246,22 @@ def test_failure_texts_never_leave_in_an_event():
     assert "회의록" not in encode_event(failed)
 
 
+def test_a_stage_transition_reaches_the_stream_as_identifiers_and_states(database):
+    from weaver.tracking.stages import StageRuns
+
+    with database.uow() as uow:
+        StageRuns(uow).start("src-1", "summarize")
+        StageRuns(uow).failed(
+            "src-1", "summarize", code="TimeoutError", detail="STREAMMARK body text"
+        )
+    with database.connection() as conn:
+        frames = [encode_event(event) for event in read_events(conn, 0)]
+    assert "STREAMMARK" not in "".join(frames)
+    data = json.loads(frames[-1].split("data: ", 1)[1])
+    assert (data["topic"], data["subject_id"]) == ("stage.changed", "src-1")
+    assert data["payload"] == {"stage": "summarize", "state": "failed", "attempt": 1}
+
+
 @pytest.mark.parametrize(
     ("header", "expected"), [(None, None), ("", None), (" 12 ", 12), ("0", 0)]
 )

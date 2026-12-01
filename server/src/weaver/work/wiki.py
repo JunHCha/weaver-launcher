@@ -155,7 +155,7 @@ class WikiWork:
         if not sources:
             return
         with self.database.uow() as uow:
-            stages = StageRuns(uow.conn, uow.clock)
+            stages = StageRuns(uow)
             for source_id in sources:
                 close_stage(stages, source_id, "wiki", "done")
 

@@ -30,7 +30,10 @@ The gate is one row: while it is closed the gate-dependent lanes (``llm`` and
 gate (``hold_reason = 'gate'``, any lane). Jobs held for another reason, such as
 an LLM policy refusal, stay held: reopening the gate must never send input the
 policy refused. Gate holds use ``JobQueue.hold_for_gate``, which checks the gate
-under the same row lock.
+under the same row lock. ``LlmGate`` changes the gate inside a Unit of Work and
+publishes ``llm.gate`` (payload: the new state) in it whenever the gate opens
+or closes; closing an already closed gate again (a new ``resume_at``) is not
+a change of state. ``gate_status`` reads it on any connection.
 """
 
 import hashlib
@@ -39,13 +42,16 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from psycopg.types.json import Jsonb
 
 from weaver.db.clock import Clock
 from weaver.db.conn import Conn
 from weaver.jobs.queue import JobQueue
+
+if TYPE_CHECKING:
+    from weaver.db.database import UnitOfWork
 
 GateState = Literal["open", "closed"]
 
@@ -373,30 +379,53 @@ class GateStatus:
     updated_at: datetime
 
 
+def gate_status(conn: Conn) -> GateStatus:
+    row = conn.execute(
+        "SELECT state, reason, resume_at, updated_at FROM llm_gate"
+    ).fetchone()
+    assert row is not None, "llm_gate row is created by migration 0001"
+    return GateStatus(**row)
+
+
 class LlmGate:
-    def __init__(self, conn: Conn, clock: Clock) -> None:
-        self.conn = conn
-        self.clock = clock
+    """The gate's changes in ``uow``; opening or closing it publishes ``llm.gate``."""
+
+    def __init__(self, uow: "UnitOfWork") -> None:
+        self.uow = uow
+        self.conn = uow.conn
+        self.clock: Clock = uow.clock
 
     def status(self) -> GateStatus:
-        row = self.conn.execute(
-            "SELECT state, reason, resume_at, updated_at FROM llm_gate"
-        ).fetchone()
-        assert row is not None, "llm_gate row is created by migration 0001"
-        return GateStatus(**row)
+        return gate_status(self.conn)
 
     def close(self, reason: str, *, resume_at: datetime | None = None) -> None:
+        was = self._lock()
         self.conn.execute(
             "UPDATE llm_gate SET state = 'closed', reason = %s, resume_at = %s,"
             " updated_at = %s",
             (reason, resume_at, self.clock()),
         )
+        if was != "closed":
+            self._announce("closed")
 
     def reopen(self) -> int:
         """Open the gate and requeue the jobs held for it; return how many."""
+        was = self._lock()
         self.conn.execute(
             "UPDATE llm_gate SET state = 'open', reason = NULL, resume_at = NULL,"
             " updated_at = %s",
             (self.clock(),),
         )
+        if was != "open":
+            self._announce("open")
         return JobQueue(self.conn, self.clock).resume_held("gate")
+
+    def _lock(self) -> str | None:
+        row = self.conn.execute("SELECT state FROM llm_gate FOR UPDATE").fetchone()
+        return None if row is None else str(row["state"])
+
+    def _announce(self, state: GateState) -> None:
+        from weaver.events import topics  # topics names the gate's states
+
+        payload: topics.GatePayload = {"state": state}
+        self.uow.publish(topics.LLM_GATE, payload=payload)
