@@ -9,7 +9,8 @@ Everything a unit writes goes through its own connection. In tests, opening a
 second unit of the same database on the same thread, directly or through a
 store built from the database, fails at once: under load that pattern leaves
 every pooled connection waiting for another. Other threads, other databases
-and explicitly allowed paths are not affected.
+and explicitly allowed paths are not affected. Server processes log it
+instead, once per calling line, so a busy path cannot flood the log.
 """
 
 import logging
@@ -165,3 +166,30 @@ def test_an_autocommit_read_of_the_database_inside_a_unit_fails(database):
     with database.uow() as uow:
         ActionOutbox(uow).initialize(7)
         assert ActionOutbox(uow).baseline() == 7
+
+
+def test_a_server_logs_each_nested_line_once(database_url, db_clock, caplog):
+    from weaver.db.database import Database
+
+    with Database(database_url, clock=db_clock, nested_uow="warn") as db:
+        with caplog.at_level(logging.WARNING, logger="weaver.db.database"):
+            for _ in range(3):
+                with db.uow(), db.uow():
+                    pass
+            with db.uow(), db.uow():
+                pass
+
+    lines = [r for r in caplog.records if "inside a Unit of Work" in r.getMessage()]
+    assert len(lines) == 2
+    assert all(__file__ in r.getMessage() for r in lines)
+
+
+def test_server_processes_raise_only_an_unset_guard_to_warn(monkeypatch):
+    from weaver.db import database as module
+
+    monkeypatch.setattr(module, "NESTED_UOW_POLICY", "off")
+    monkeypatch.setattr(module, "NESTED_READ_POLICY", "raise")
+
+    module.warn_nested_units()
+
+    assert (module.NESTED_UOW_POLICY, module.NESTED_READ_POLICY) == ("warn", "raise")

@@ -14,15 +14,21 @@ declared template (a new purpose not yet listed, or a test double) is recorded
 under its purpose with the hash of the body actually sent, and an empty path.
 
 Only hashes and code locations are stored, never a prompt body: bodies may
-carry dictionary names or other private text.
+carry dictionary names or other private text. An unmatched purpose is logged
+once per process; a test checks that every purpose the code passes to an LLM
+client is declared here.
 """
 
+import logging
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
 from weaver.tracking.llm import prompt_version_of as version_of
+
+logger = logging.getLogger(__name__)
 
 #: Marks a per-call fragment inside a declared template.
 SLOT = "\x00"
@@ -297,4 +303,21 @@ def identify(purpose: str, system: str) -> PromptRef:
                 spec.symbol,
                 spec.inputs,
             )
+    _warn_unlisted(purpose)
     return PromptRef(purpose, version_of(system), "", "", ())
+
+
+_warned: set[str] = set()
+_warned_lock = threading.Lock()
+
+
+def _warn_unlisted(purpose: str) -> None:
+    """Once per purpose: a body-hash version per call can grow without bound."""
+    with _warned_lock:
+        if purpose in _warned:
+            return
+        _warned.add(purpose)
+    logger.warning(
+        "LLM purpose %s sent a system prompt no REGISTRY template matches",
+        purpose,
+    )

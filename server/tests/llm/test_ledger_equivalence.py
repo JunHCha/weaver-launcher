@@ -13,7 +13,7 @@ day counts, timeouts, Wiki availability and refusals.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import count
 from typing import Any
 
@@ -95,6 +95,8 @@ class Call:
     amount: int = 0
     charge: int = 0
     crash: bool = False
+    #: The new ledger marks the call abandoned (a restart) before it finishes.
+    abandoned_first: bool = False
 
 
 def drive(ledger: Any, clock, call: Call, cap: int, *, old: bool) -> str:
@@ -128,6 +130,10 @@ def drive(ledger: Any, clock, call: Call, cap: int, *, old: bool) -> str:
             record["cli_day"] = call.day
             if old and status in ("rate_limited", "usage_limited"):
                 ledger.refund_daily_call(call.day)
+            if call.abandoned_first and not old:
+                clock.now = call.at + timedelta(seconds=1)
+                assert ledger.close_abandoned() == 1
+                clock.now = call.at
     record["status"] = status
     ledger.finish(call_id, record, call.charge)
     return status
@@ -162,6 +168,27 @@ SEQUENCES = {
             Call(NOV, task="wiki.compile_batch"),  # paused for the day
             Call(NOV),  # other work still has its slots
             Call(NOV, day=D2, task="wiki.compile_batch"),
+        ],
+    ),
+    "odd_cap_pauses_wiki_at_two_timeouts_of_three": (
+        3,
+        [
+            Call(NOV, outcome="timeout"),
+            Call(NOV, task="wiki.compile_batch"),  # 1·2 < 3: Wiki still runs
+            Call(NOV, outcome="timeout"),
+            Call(NOV, task="wiki.compile_batch"),  # 2·2 ≥ 3: paused
+            Call(NOV, day=D2, task="wiki.compile_batch"),
+        ],
+    ),
+    "abandoned_calls_that_finish_later": (
+        4,
+        [
+            Call(NOV, outcome="timeout", abandoned_first=True),
+            Call(NOV, outcome="rate_limited", abandoned_first=True),
+            Call(NOV, abandoned_first=True),
+            Call(NOV, task="wiki.compile_batch"),
+            Call(NOV, outcome="timeout", abandoned_first=True),
+            Call(NOV, task="wiki.compile_batch"),
         ],
     ),
     "a_crash_keeps_its_slot": (

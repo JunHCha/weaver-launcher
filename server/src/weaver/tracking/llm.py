@@ -56,6 +56,15 @@ SUCCEEDED = "succeeded"
 SLOT_RETURNED = ("rate_limited", "usage_limited")
 TIMEOUT = "timeout"
 RATE_LIMITED = "rate_limited"
+UNTRACKED = "untracked"
+LEGACY_ADJUSTMENT = "legacy_adjustment"
+#: Rows that are calls actually made. The import's day-counter adjustments
+#: (purpose ``legacy.*``) and slots taken without a call (``untracked``) count
+#: toward the limits but are not calls: listings and statistics use this.
+REAL_CALL = (
+    f"outcome NOT IN ('{UNTRACKED}', '{LEGACY_ADJUSTMENT}')"
+    " AND left(purpose, 7) <> 'legacy.'"
+)
 
 
 def prompt_version_of(body: str) -> str:
@@ -216,7 +225,14 @@ _SELECT = "SELECT id, " + ", ".join(_COLUMNS) + " FROM llm_call"
 
 
 class LlmCalls:
-    """SQL over ``llm_call``; callers decide the transaction."""
+    """SQL over ``llm_call``; callers decide the transaction.
+
+    Two kinds of reads: the limits (``charged_in``, ``cli_calls_on``,
+    ``cli_timeouts_on``) count every row, adjustments included, because they
+    stand for what the old counters held; listings and statistics (``all``,
+    ``for_source``, ``attempted_between``, ``rate_limits_since_success``) see
+    only ``REAL_CALL`` rows.
+    """
 
     def __init__(self, conn: Conn) -> None:
         self.conn = conn
@@ -283,12 +299,12 @@ class LlmCalls:
         ).rowcount
 
     def all(self) -> list[LlmCall]:
-        rows = self.conn.execute(_SELECT + " ORDER BY id").fetchall()
+        rows = self.conn.execute(_SELECT + f" WHERE {REAL_CALL} ORDER BY id").fetchall()
         return [LlmCall(**row) for row in rows]
 
     def for_source(self, source_id: str) -> list[LlmCall]:
         rows = self.conn.execute(
-            _SELECT + " WHERE source_id = %s ORDER BY started_at, id",
+            _SELECT + f" WHERE source_id = %s AND {REAL_CALL} ORDER BY started_at, id",
             (source_id,),
         ).fetchall()
         return [LlmCall(**row) for row in rows]
@@ -326,7 +342,8 @@ class LlmCalls:
         """Calls of ``backend`` started in [start, end) that reached the provider."""
         row = self.conn.execute(
             "SELECT count(*) AS n FROM llm_call"
-            " WHERE backend = %s AND started_at >= %s AND started_at < %s"
+            f" WHERE {REAL_CALL} AND backend = %s"
+            " AND started_at >= %s AND started_at < %s"
             " AND jsonb_typeof(detail -> 'attempts') = 'number'"
             " AND (detail ->> 'attempts')::numeric > 0",
             (backend, start, end),

@@ -53,8 +53,9 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   second `database.uow()` or a `database.connection()` on the same thread takes
   another pooled connection (can deadlock the pool) and does not see the unit's
   uncommitted writes. Tests raise `NestedUnitOfWork` for both
-  (`NESTED_UOW_POLICY`, `NESTED_READ_POLICY` in `weaver.db.database`);
-  production allows it. The guard cannot see other threads or another
+  (`NESTED_UOW_POLICY`, `NESTED_READ_POLICY` in `weaver.db.database`); the
+  server processes (`run`, `api`, `worker`, `scheduler`) log it once per calling
+  line (`warn_nested_units`); other CLIs allow it. The guard cannot see other threads or another
   `Database` object; a test that deliberately reads from outside an open unit
   wraps that read in `allow_nested_uow()`.
 - Inside `_write()` never call another store's methods or slow I/O (files,
@@ -141,12 +142,18 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   then `succeeded` or the error code. Limits are computed from the rows
   (`weaver.tracking.llm.LlmCalls`): the UTC month's `charged_nano`, the CLI
   day cap from `cli_day` rows except `rate_limited`/`usage_limited`, the day's
-  `timeout` rows for the Wiki pause. `weaver run` marks rows a dead process left
-  `pending` as `abandoned` (they keep their reservation and slot). Calling the
-  LLM while the thread holds a UoW trips the nested-UoW guard: call outside the
-  transaction. Each purpose's system prompt is declared in
+  `timeout` rows for the Wiki pause. `weaver run` marks `pending` rows older
+  than `longest_call(cli_max_runtime_seconds)` `abandoned` (they keep their
+  reservation and slot). A call record cannot start inside an open UoW
+  (`CallInsideTransaction`, in production too, whatever the nested guard says):
+  call the LLM before opening the unit that stores the result. If the outcome
+  cannot be written (`Ledger.settle` retries briefly) the caller still gets the
+  result and the row stays `pending`. Listings and statistics read only
+  `REAL_CALL` rows (not import adjustments or untracked slots); the limits count
+  every row. Each purpose's system prompt is declared in
   `weaver.llm.prompts.REGISTRY` (template with `SLOT` for per-call fragments);
-  a new purpose or prompt constant is added there. The template hash is the
+  a new purpose or prompt constant is added there (a test checks every literal
+  purpose passed to `generate_json`/`generate_text`). The template hash is the
   `prompt_version`; prompt bodies are never stored. Code that starts work for a
   Source wraps it in `weaver.tracking.llm.call_context(source_id=, stage=)`.
 - Each process opens one pool: CLIs use `weaver.db.cli.open_database(settings)`

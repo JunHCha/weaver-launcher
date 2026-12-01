@@ -460,7 +460,7 @@ class ClaudeCliClient:
             _runtime_deadline.reset(runtime_token)
             record.pop("call_id", None)
             record["elapsed_seconds"] = time.monotonic() - started
-            self.ledger.finish(call_id, record, 0)
+            self.ledger.settle(call_id, record, 0)
 
     def _run[T: BaseModel](
         self,

@@ -2,16 +2,20 @@
 
 The record is committed in the ledger's own transaction before anything is
 sent, and its outcome after: a business transaction that rolls back keeps the
-record, and a call whose record cannot be written is never made. Opening that
-record while the same thread holds a business transaction is refused (the
-thread would hold the transaction while waiting on the model). The daily
+record, and a call whose record cannot be written is never made. A call
+started while the same thread holds a business transaction is refused before
+anything is sent, in production too (the thread would hold the transaction
+while waiting on the model). When the outcome cannot be recorded the caller
+still gets the call's result, and the call stays counted as pending. The daily
 cap's last slot goes to one caller only. Each record names the Source and
 pipeline stage it was made for, and the version of the code prompt template it
 sent: a prompt's per-call fragment (the dictionary rules) does not change the
-version, editing the template does. Prompt bodies are never stored. A dry run
+version, editing the template does; every purpose the code passes to an LLM
+client is declared. Prompt bodies are never stored. A dry run
 leaves no row behind.
 """
 
+import ast
 import json
 import threading
 from pathlib import Path
@@ -20,10 +24,11 @@ import psycopg
 import pytest
 
 from weaver.config import LlmConfig
-from weaver.db.database import NestedUnitOfWork, allow_nested_uow
-from weaver.llm import ClaudeCliClient, UsageLimited, create_client
+from weaver.db import database as db_module
+from weaver.db.database import allow_nested_uow
+from weaver.llm import ClaudeCliClient, RateLimited, UsageLimited, create_client
 from weaver.llm.cli import RunResult
-from weaver.llm.ledger import Ledger
+from weaver.llm.ledger import CallInsideTransaction, Ledger
 from weaver.llm.prompts import REGISTRY, SLOT, identify
 from weaver.loom import summary_review
 from weaver.loom.summary_review import approve_prompt
@@ -69,26 +74,85 @@ def test_a_rolled_back_business_transaction_keeps_the_call_record(
 ):
     runner = Runner()
     llm = client(database, tmp_path, claude, runner)
+    answer = llm.generate_text("loom.summary", "s", "u")
 
-    with allow_nested_uow(), pytest.raises(RuntimeError), database.uow():
-        assert llm.generate_text("loom.summary", "s", "u") == "ok"
-        raise RuntimeError("the business work fails after the call")
+    with pytest.raises(RuntimeError), database.uow() as uow:
+        uow.conn.execute("CREATE TEMP TABLE result (body text)")
+        uow.conn.execute("INSERT INTO result VALUES (%s)", (answer,))
+        raise RuntimeError("storing the result fails")
 
     assert runner.calls == 1
     assert [call.outcome for call in calls(database)] == ["succeeded"]
 
 
-def test_a_call_inside_a_business_transaction_is_refused_before_sending(
-    database, tmp_path, claude
+@pytest.mark.parametrize("policy", ["off", "warn", "raise"])
+def test_a_call_inside_a_business_transaction_is_refused_whatever_the_guard(
+    database, tmp_path, claude, monkeypatch, policy
 ):
+    monkeypatch.setattr(db_module, "NESTED_UOW_POLICY", policy)
+    monkeypatch.setattr(db_module, "NESTED_READ_POLICY", policy)
     runner = Runner()
     llm = client(database, tmp_path, claude, runner)
 
-    with pytest.raises(NestedUnitOfWork), database.uow():
+    with pytest.raises(CallInsideTransaction), database.uow():
+        llm.generate_text("loom.summary", "s", "u")
+    with allow_nested_uow(), pytest.raises(CallInsideTransaction), database.uow():
         llm.generate_text("loom.summary", "s", "u")
 
     assert runner.calls == 0
     assert calls(database) == []
+
+
+def test_a_ledger_inside_a_unit_cannot_start_a_call(database):
+    with pytest.raises(CallInsideTransaction), database.uow() as uow:
+        Ledger(uow).reserve({"status": "pending"}, 0)
+
+
+def test_the_result_survives_an_unrecordable_outcome(
+    database, tmp_path, claude, monkeypatch
+):
+    llm = client(database, tmp_path, claude, Runner())
+    unrecordable(monkeypatch)
+
+    assert llm.generate_text("loom.summary", "s", "u") == "ok"
+
+    [call] = calls(database)
+    assert call.outcome == "pending"
+    assert Ledger(database).daily_calls(call.cli_day) == 1
+
+
+def test_a_rate_limit_left_unrecorded_keeps_its_slot(
+    database, tmp_path, claude, monkeypatch
+):
+    limited = RunResult(
+        1,
+        json.dumps(
+            {
+                "type": "result",
+                "is_error": True,
+                "result": "rate limit",
+                "api_error_status": 429,
+            }
+        ).encode(),
+        b"",
+    )
+    llm = client(database, tmp_path, claude, lambda *a, **k: limited)
+    unrecordable(monkeypatch)
+
+    with pytest.raises(RateLimited):
+        llm.generate_text("loom.summary", "s", "u")
+
+    [call] = calls(database)
+    assert call.outcome == "pending"
+    assert Ledger(database).daily_calls(call.cli_day) == 1
+
+
+def unrecordable(monkeypatch):
+    def unavailable(self, call_id, **values):
+        raise psycopg.OperationalError("database unavailable")
+
+    monkeypatch.setattr(LlmCalls, "finish", unavailable)
+    monkeypatch.setattr(Ledger, "finish_retry_delays", (0.0, 0.0))
 
 
 def test_no_call_is_made_when_its_record_cannot_be_written(
@@ -254,3 +318,44 @@ def test_a_dry_run_leaves_no_call_or_prompt_version(database, tmp_path, claude):
     assert calls(database) == []
     with database.connection() as conn:
         assert PromptVersions(conn, database.clock).all() == []
+
+
+SOURCE = Path(__file__).parents[2] / "src" / "weaver"
+
+
+def purposes_in_code() -> dict[str, str]:
+    """Literal purposes passed to generate_json/generate_text (also via partial)."""
+    found: dict[str, str] = {}
+    for path in SOURCE.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(), str(path))):
+            if not isinstance(node, ast.Call):
+                continue
+            args = node.args
+            target = node.func
+            if (
+                isinstance(target, ast.Name)
+                and target.id == "partial"
+                and args
+                and isinstance(args[0], ast.Attribute)
+            ):
+                target, args = args[0], args[1:]
+            if not (
+                isinstance(target, ast.Attribute)
+                and target.attr in ("generate_json", "generate_text")
+            ):
+                continue
+            task = args[0] if args else None
+            for keyword in node.keywords:
+                if keyword.arg == "task":
+                    task = keyword.value
+            if isinstance(task, ast.Constant) and isinstance(task.value, str):
+                found[task.value] = f"{path.relative_to(SOURCE)}:{node.lineno}"
+    return found
+
+
+def test_every_llm_purpose_in_the_code_is_declared():
+    in_code = purposes_in_code()
+    declared = {spec.purpose for spec in REGISTRY}
+
+    assert {p: where for p, where in in_code.items() if p not in declared} == {}
+    assert declared == set(in_code)  # no stale declaration either

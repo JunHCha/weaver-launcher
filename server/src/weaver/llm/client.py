@@ -273,4 +273,4 @@ class AnthropicClient:
             if record["attempts"] and not unknown_cost and record["usage"]:
                 record["cost_usd"] = known_cost / NANO_USD
                 record["cost_source"] = "usage_calculated"
-            self.ledger.finish(call_id, record, charge)
+            self.ledger.settle(call_id, record, charge)

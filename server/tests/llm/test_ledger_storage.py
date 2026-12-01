@@ -6,16 +6,16 @@ policy holds are all read back from PostgreSQL, so a new ``Ledger`` over the
 same database sees everything an earlier one wrote. A call the provider refused
 for a limit gives its daily slot back. A call left ``pending`` by a dead
 process keeps its reservation and its slot, and the next start closes it as
-``abandoned``. A dry-run ``MemoryLedger`` starts from the same totals and
+``abandoned`` once it is older than any live call can be. A dry-run ``MemoryLedger`` starts from the same totals and
 enforces the same caps, but whatever it records disappears with it.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from weaver.llm.errors import BudgetExceeded, WikiTimeoutBudgetExceeded
-from weaver.llm.ledger import NANO_USD, Ledger, MemoryLedger
+from weaver.llm.ledger import NANO_USD, Ledger, MemoryLedger, longest_call
 
 DAY = "2026-11-30"
 
@@ -40,7 +40,7 @@ def test_daily_cap_and_records_survive_a_restart(database):
 
     assert restarted.take_daily_call(DAY, 2)
     assert not restarted.take_daily_call(DAY, 2)
-    [record, _slot] = restarted.records()
+    [record] = restarted.records()  # the untracked slot is not a call
     assert record["task"] == "loom.summary"
     assert record["status"] == "ok"
     assert record["cli_day"] == DAY
@@ -155,7 +155,8 @@ def test_a_dead_calls_pending_row_counts_and_is_abandoned_at_startup(
     assert restarted.daily_calls(DAY) == 1
     assert restarted.month_total("2026-11") == 7
 
-    assert restarted.close_abandoned() == 1
+    assert restarted.close_abandoned(timedelta(minutes=10)) == 0  # may be alive
+    assert restarted.close_abandoned(timedelta(minutes=4)) == 1
 
     [record] = restarted.records()
     assert record["status"] == "abandoned"
@@ -188,11 +189,7 @@ def test_dry_run_starts_from_saved_totals_and_never_persists(database):
     memory.reserve({"status": "pending", "task": "preview"}, 0)
     memory.policy_block(frozenset({"webex"}))
     memory.close_abandoned()
-    assert [record["task"] for record in memory.records()] == [
-        "saved",
-        "unknown",
-        "preview",
-    ]
+    assert [record["task"] for record in memory.records()] == ["saved", "preview"]
     memory.close()
 
     assert [(r["task"], r["status"]) for r in ledger.records()] == [
@@ -256,3 +253,10 @@ def test_a_record_reads_back_as_the_client_wrote_it(database):
     ledger.finish(call, record, 0)
 
     assert ledger.records() == [record]
+
+
+def test_a_call_can_stay_pending_for_its_longest_deadline():
+    # The CLI's overall deadline (default four hours), the API's 120 s,
+    # plus a minute for killing the process and writing the record.
+    assert longest_call(14400) == timedelta(hours=4, minutes=1)
+    assert longest_call(60) == timedelta(seconds=180)

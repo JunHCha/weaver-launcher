@@ -53,6 +53,13 @@ LlmOption = Annotated[
 EX_CONFIG = 78  # sysexits.h: configuration error
 
 
+def _server_guards() -> None:
+    """Long-running server processes log nested Units of Work (once per line)."""
+    from weaver.db.database import warn_nested_units
+
+    warn_nested_units()
+
+
 def _load(
     config: str | None,
     *,
@@ -507,6 +514,7 @@ def run(
     from weaver.runtime.logs import configure_logging
 
     _require_database(settings)
+    _server_guards()
     log_file = configure_logging(settings.log_root, console=console)
     logger = logging.getLogger("weaver.runtime")
     try:
@@ -515,12 +523,15 @@ def run(
             InstanceLock(settings.state_root / "weaver.lock"),
             open_database(settings, log=logger) as database,
         ):
-            from weaver.llm.ledger import Ledger
+            from weaver.llm.ledger import Ledger, longest_call
             from weaver.runtime.assemble import build_runtime
 
             try:
-                # Calls a dead run left pending keep their budget and daily slot.
-                Ledger(database).close_abandoned()
+                # Calls a dead run left pending keep their budget and daily slot;
+                # younger ones may belong to another live process.
+                Ledger(database).close_abandoned(
+                    longest_call(settings.llm.cli_max_runtime_seconds)
+                )
                 runtime = build_runtime(settings, database=database, interval=interval)
             except ConfigError as error:
                 logger.critical("runtime setup refused: %s", error)
@@ -549,6 +560,7 @@ def worker(config: ConfigOption = None, console: ConsoleOption = None) -> None:
     """Run queued jobs until SIGTERM; one worker per database (ADR-054)."""
     settings = _load(config)
     _require_database(settings)
+    _server_guards()
     import logging
 
     import psycopg
@@ -603,6 +615,7 @@ def scheduler(config: ConfigOption = None, console: ConsoleOption = None) -> Non
     """Register due scheduled jobs until SIGTERM (ADR-054)."""
     settings = _load(config)
     _require_database(settings)
+    _server_guards()
     import logging
 
     from weaver.db.cli import open_database
@@ -922,6 +935,7 @@ def api(
     and fails closed: if that address is not assigned, nothing starts. Without
     [mobile] bind only the web UI and the collector listener run.
     """
+    _server_guards()
     import os
 
     from weaver.api.process import (

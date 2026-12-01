@@ -22,6 +22,7 @@ lives here as well, so a dry run shadows it together with the calls.
 """
 
 import logging
+import time as monotonic_time
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -38,6 +39,7 @@ from weaver.db.database import Database, UnitOfWork
 from weaver.db.store import Store, storable
 from weaver.tracking.llm import (
     PENDING,
+    UNTRACKED,
     LlmCall,
     LlmCalls,
     PromptVersions,
@@ -48,10 +50,18 @@ from weaver.tracking.llm import (
 from .errors import BudgetExceeded, WikiTimeoutBudgetExceeded
 from .prompts import PromptRef
 
+
+class CallInsideTransaction(RuntimeError):
+    """An LLM call was started while this thread holds a Unit of Work.
+
+    The call is not made: it would hold the transaction (and its store locks)
+    while waiting on the model, and its record could not outlive a rollback.
+    Call the LLM before opening the unit that stores the result.
+    """
+
+
 logger = logging.getLogger(__name__)
 NANO_USD = 1_000_000_000
-#: A daily slot taken without a call record (tools and tests); it counts.
-UNTRACKED = "untracked"
 UNKNOWN = "unknown"
 _TABLES = ("llm_call", "prompt_version", "llm_policy_backlog")
 _ID_SEQUENCE_TABLES = ("llm_call",)
@@ -144,8 +154,27 @@ def record_of(call: LlmCall) -> dict[str, Any]:
     return record
 
 
+#: Slack over a call's own deadline: process kill, reader joins, the record.
+CALL_SLACK = timedelta(minutes=1)
+#: ``AnthropicClient`` refuses a deadline above 120 s for both attempts.
+API_DEADLINE = timedelta(seconds=120)
+
+
+def longest_call(cli_max_runtime_seconds: float) -> timedelta:
+    """How long one call can stay pending while its process lives.
+
+    A CLI call is killed at ``LlmConfig.cli_max_runtime_seconds`` from its
+    start (``weaver.llm.cli`` binds that overall deadline; the idle timeout is
+    shorter), an API call at ``API_DEADLINE`` (both attempts and backoff).
+    No caller retries inside one record.
+    """
+    return max(timedelta(seconds=cli_max_runtime_seconds), API_DEADLINE) + CALL_SLACK
+
+
 class Ledger(Store):
     lock_name = "llm_ledger"
+    #: Pauses before retrying a failed ``finish`` (seconds); then it gives up.
+    finish_retry_delays: tuple[float, ...] = (0.1, 0.5)
 
     def __init__(
         self,
@@ -209,7 +238,12 @@ class Ledger(Store):
         *,
         prompt: PromptRef | None = None,
     ) -> int:
-        """Record the call (normally ``pending``) holding ``amount``; its id."""
+        """Record the call (normally ``pending``) holding ``amount``; its id.
+
+        Refused with ``CallInsideTransaction`` when this thread holds a Unit
+        of Work, whatever the nested-unit guard policy says.
+        """
+        self._refuse_inside_transaction()
         now = self.clock()
         month = budget_month(now)
         context = current_call_context()
@@ -252,6 +286,15 @@ class Ledger(Store):
             # Only fixed text: no prompt, credential, provider body or task value.
             logger.warning("LLM monthly budget warning threshold reached")
         return call_id
+
+    def _refuse_inside_transaction(self) -> None:
+        source = self._source
+        if isinstance(source, Database):
+            if source.in_unit_of_work():
+                raise CallInsideTransaction()
+        else:
+            # A ledger built from a unit would write the record into it.
+            raise CallInsideTransaction()
 
     def take_daily_call(
         self,
@@ -329,14 +372,35 @@ class Ledger(Store):
             logger.warning("Wiki CLI paused: daily timeout allowance reached")
         self._log_call(record)
 
-    def close_abandoned(self) -> int:
-        """Mark the calls a dead process left ``pending`` as ``abandoned``.
+    def settle(self, call_id: int, record: dict[str, Any], charge: int) -> None:
+        """``finish``, retried briefly; never raises an unavailable database.
 
-        Run at startup. They keep their reservation and daily slot.
+        The call already happened: its result must reach the caller even when
+        the record cannot be completed. The row then stays ``pending`` and
+        counts as it is (reservation held, daily slot used, no refund).
+        """
+        for delay in (*self.finish_retry_delays, None):
+            try:
+                self.finish(call_id, record, charge)
+                return
+            except psycopg.OperationalError as error:
+                if delay is None:
+                    logger.error(
+                        "LLM call record left pending: %s", type(error).__name__
+                    )
+                    return
+                monotonic_time.sleep(delay)
+
+    def close_abandoned(self, older_than: timedelta = timedelta(0)) -> int:
+        """Mark ``pending`` calls started over ``older_than`` ago ``abandoned``.
+
+        Run at startup with ``longest_call(...)``: a younger pending call may
+        still run in another live process, and is left for a later start.
+        Closed calls keep their reservation and daily slot.
         """
         now = self.clock()
         with self._write() as conn:
-            closed = LlmCalls(conn).close_abandoned(now, now)
+            closed = LlmCalls(conn).close_abandoned(now - older_than, now)
         if closed:
             logger.warning("LLM calls left pending by a previous run: %d", closed)
         return closed
@@ -431,6 +495,9 @@ class MemoryLedger(Ledger):
 
     def close(self) -> None:
         self._closer()
+
+    def _refuse_inside_transaction(self) -> None:
+        """Its own session, never a business unit: records nothing lasting."""
 
     @contextmanager
     def _tx(self) -> Iterator[Conn]:

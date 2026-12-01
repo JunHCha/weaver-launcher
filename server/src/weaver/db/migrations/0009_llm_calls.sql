@@ -12,7 +12,23 @@
 -- died during it, otherwise 'succeeded' or the stable error code.
 -- llm_policy_backlog stays. Rows of the dropped tables are not moved: the
 -- integration database holds no real data, and `weaver db import-sqlite`
--- imports the old llm.sqlite3 straight into llm_call.
+-- imports the old llm.sqlite3 straight into llm_call. A database that already
+-- holds old-format rows (imported by the stage-2 command) is refused instead
+-- of losing its month totals and day counts; the whole migration rolls back.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM llm_ledger_call)
+        OR EXISTS (SELECT 1 FROM llm_ledger_cli_daily)
+        OR EXISTS (SELECT 1 FROM llm_ledger_cli_timeout)
+        OR EXISTS (SELECT 1 FROM llm_ledger_wiki_pause)
+    THEN
+        RAISE EXCEPTION 'this database holds the LLM ledger in its previous format'
+            USING HINT = 'create a new database, run `weaver db migrate`, then run'
+                ' `weaver db import-sqlite` again';
+    END IF;
+END
+$$;
+
 ALTER TABLE llm_call
     ADD COLUMN month text,
     ADD COLUMN charged_nano bigint NOT NULL DEFAULT 0,
