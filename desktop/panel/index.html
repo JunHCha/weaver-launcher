@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weaver 제어판</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e; --muted: #6e7781;
+    --line: color-mix(in srgb, CanvasText 15%, transparent);
+  }
+  body { margin: 0; padding: 20px 24px 40px; font: 14px/1.5 -apple-system, system-ui, sans-serif;
+         background: Canvas; color: CanvasText; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  h2 { font-size: 14px; margin: 24px 0 8px; }
+  .muted { color: var(--muted); }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 600; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .badge.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); }
+  .badge.warn { background: color-mix(in srgb, var(--warn) 15%, transparent); }
+  .badge.bad { background: color-mix(in srgb, var(--bad) 15%, transparent); }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+  button { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--line);
+           background: ButtonFace; color: ButtonText; cursor: pointer; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .5; cursor: default; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+  .box { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin: 6px 0; }
+  code, pre { font: 12px ui-monospace, Menlo, monospace; }
+  pre { white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+  #log { max-height: 320px; overflow: auto; background: color-mix(in srgb, CanvasText 5%, Canvas);
+         padding: 8px; border-radius: 6px; }
+  #message:empty { display: none; }
+</style>
+</head>
+<body>
+<h1>Weaver 서버 <span id="overall" class="badge">확인 중…</span></h1>
+<div class="muted" id="where"></div>
+<div class="actions">
+  <button id="start">서버 시작</button>
+  <button id="restart">재시작</button>
+  <button id="stop" class="danger">서버 중지</button>
+  <button id="ui">UI 열기</button>
+  <button id="refresh">새로고침</button>
+</div>
+<div id="notices"></div>
+<div class="muted">창을 닫거나 앱을 종료해도 서버는 launchd에서 계속 돕니다. 멈추려면 “서버 중지”를 누르세요(재부팅 뒤에도 멈춘 채로 남습니다).</div>
+<pre id="message" class="box"></pre>
+
+<h2>프로세스</h2>
+<table><thead><tr><th>프로세스</th><th>등록</th><th>상태</th><th>시작 횟수</th></tr></thead><tbody id="processes"></tbody></table>
+
+<h2>설정</h2><div id="config" class="box"></div>
+<h2>데이터베이스</h2><div id="database" class="box"></div>
+<h2>작업과 LLM</h2><div id="work" class="box"></div>
+
+<h2>로그</h2>
+<div class="actions">
+  <select id="logname">
+    <option>weaver-api.log</option><option>weaver-worker.log</option><option>weaver-scheduler.log</option>
+    <option>launchd-api.err.log</option><option>launchd-worker.err.log</option><option>launchd-scheduler.err.log</option>
+  </select>
+  <button id="loadlog">끝부분 보기</button>
+</div>
+<pre id="log" class="muted">로그를 고르고 “끝부분 보기”를 누르세요.</pre>
+
+<script>
+const invoke = window.__TAURI__.core.invoke;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+let snap = null;
+let busy = false;
+
+const OVERALL = {
+  stopped: ["중지됨", "warn"], legacy: ["옛 weaver run agent", "warn"], config_missing: ["설정 없음", "warn"],
+  restarting: ["재시작 반복 중", "bad"], running: ["실행 중", "ok"], config_hold: ["설정 오류로 대기", "bad"],
+  config_invalid: ["설정 오류", "bad"], database_blocked: ["데이터베이스 대기", "bad"], partial: ["일부만 실행", "warn"],
+};
+
+// POSIX single quoting, as control.rs shell_quote: safe for any path.
+const sq = (s) => /^[A-Za-z0-9\/._-]+$/.test(String(s)) ? String(s) : `'${String(s).replace(/'/g, "'\\''")}'`;
+
+function serverCommand(args) {
+  const m = snap && snap.mode;
+  if (!m) return `weaver ${args}`;
+  return m.kind === "dev"
+    ? `${sq(m.uv)} run --no-sync --project ${sq(m.repo + "/server")} python -m weaver.app ${args}`
+    : `${sq(m.exe)} ${args}`;
+}
+
+// launchd's `runs` growing between polls: the agent keeps dying and coming
+// back, even if a poll happens to catch it running.
+const RESTART_WINDOW_MS = 120000;
+const lastRuns = {};
+const restartedAt = {};
+function trackRestarts() {
+  const now = Date.now();
+  for (const p of snap.processes) {
+    const prev = lastRuns[p.name];
+    if (p.runs != null && prev != null && p.runs > prev) restartedAt[p.name] = now;
+    if (p.runs == null) delete restartedAt[p.name];
+    lastRuns[p.name] = p.runs;
+  }
+}
+const restarting = (p) => restartedAt[p.name] && Date.now() - restartedAt[p.name] < RESTART_WINDOW_MS;
+
+function renderProcesses() {
+  $("processes").innerHTML = snap.processes.map((p) => {
+    let state;
+    if (p.running) state = `<span class="ok">실행 중</span> <span class="muted">pid ${esc(p.pid ?? "?")}</span>`;
+    else if (p.loaded) state = `<span class="warn">재시작 대기</span>`;
+    else state = `<span class="muted">실행 안 함</span>`;
+    if (restarting(p)) state += ` <span class="bad">재시작 반복 중</span>`;
+    if (p.running && snap.overall === "config_hold") state += ` <span class="bad">(설정 오류로 대기, 약 10분마다 재시도)</span>`;
+    if (p.last_exit_code != null && p.last_exit_code !== 0)
+      state += `<div class="muted">마지막 종료 코드 ${esc(p.last_exit)}${p.exit_meaning ? ` — ${esc(p.exit_meaning)}` : ""}</div>`;
+    if (p.err_tail) state += `<pre class="muted">${esc(p.err_tail)}</pre>`;
+    return `<tr><td>${esc(p.name)}</td><td>${p.registered ? "등록됨" : "<span class=muted>없음</span>"}</td><td>${state}</td><td>${esc(p.runs ?? "-")}</td></tr>`;
+  }).join("");
+}
+
+function renderConfig() {
+  const c = snap.config;
+  let html = `<div class="muted">${esc(snap.config_file)}</div>`;
+  if (c.state === "missing") {
+    const p = c.plan;
+    html += `<div class="warn">설정 파일이 없습니다. 앱은 직접 누르기 전에는 아무것도 만들지 않습니다.</div>
+      <div>“설정 만들기”를 누르면 다음을 만듭니다(폴더가 이미 있으면 그대로 씁니다):</div>
+      <ul><li>설정 파일: <code>${esc(p.config_file)}</code></li>
+        <li>vault: <code>${esc(p.vault_root)}</code></li>
+        <li>archive: <code>${esc(p.archive_root)}</code></li>
+        <li>state: <code>${esc(p.state_root)}</code></li>
+        <li>log: <code>${esc(p.log_root)}</code></li>
+        <li>LLM 키 파일 경로(파일은 만들지 않음): <code>${esc(p.api_key_file)}</code></li></ul>
+      <div class="muted">터미널에서 <code>WEAVER_CONFIG</code>나 <code>XDG_CONFIG_HOME</code>으로 다른 설정을 쓰고 있었다면 만들지 마세요. Finder에서 연 앱은 그 변수를 보지 못합니다. 기존 설정을 쓰려면 이 경로에 링크를 두세요: <code>${esc(`mkdir -p ${sq(p.config_file.replace(/\/[^/]*$/, ""))} && ln -s <기존 설정 파일> ${sq(p.config_file)}`)}</code></div>
+      <button id="createconfig">설정 만들기</button>`;
+  } else if (c.state === "valid") {
+    html += `<div class="ok">설정이 올바릅니다.</div>`;
+    if (c.llm_available === false) {
+      const key = snap.llm_key_file;
+      html += `<div class="warn">LLM 키: launchd에서 도는 서버는 셸 환경 변수를 받지 못하므로 키는 파일로 둡니다.</div>`;
+      html += key
+        ? `<div>키만 한 줄 복사한 뒤 터미널에서: <code>${esc(`umask 077; pbpaste > ${sq(key)}`)}</code> (권한 600)</div>`
+        : `<div>설정의 <code>[llm]</code>에 <code>api_key_file = "/절대/경로"</code>를 넣고, 그 파일에 키만 담으세요(<code>chmod 600</code>).</div>`;
+    }
+    if (c.password_placeholder) html += `<div class="bad">[database] url의 비밀번호가 아직 자리표시자입니다. compose.yaml 옆 .env의 WEAVER_POSTGRES_PASSWORD로 바꾸세요.</div>`;
+  } else if (c.state === "invalid") {
+    html += `<div class="bad">설정 오류: <code>${esc(c.field)}</code> — ${esc(c.reason)}</div>`;
+    html += `<div class="muted">설정 파일을 고친 뒤 “새로고침”을 누르세요. 등록된 프로세스는 고칠 때까지 대기합니다.</div>`;
+  } else {
+    html += `<div class="bad">설정을 확인하지 못했습니다.</div><pre>${esc(c.message)}</pre>`;
+  }
+  $("config").innerHTML = html;
+}
+
+function renderDatabase() {
+  const d = snap.status.database;
+  let html = "";
+  switch (d.state) {
+    case "unchecked": html = `<span class="muted">설정을 먼저 고쳐야 확인할 수 있습니다.</span>`; break;
+    case "ready": html = `<span class="ok">연결됨, 스키마 최신</span>`; break;
+    case "not_configured": html = `<span class="bad">[database] url이 없습니다.</span> 설정 파일에 <code>[database] url = "postgresql://weaver:&lt;비밀번호&gt;@127.0.0.1:5432/weaver"</code>를 넣으세요.`; break;
+    case "migration_needed":
+      html = `<span class="warn">스키마가 최신이 아닙니다.</span> <button id="migrate">weaver db migrate 실행</button>`; break;
+    case "schema_mismatch":
+      html = `<span class="bad">데이터베이스 스키마가 이 서버 코드와 맞지 않습니다</span>(알 수 없거나 바뀐 마이그레이션). <code>${esc(serverCommand("db status"))}</code>로 확인하고 맞는 버전을 쓰세요.`; break;
+    case "legacy_unimported":
+      html = `<span class="bad">옛 SQLite 상태가 아직 PostgreSQL로 옮겨지지 않아 서버가 시작을 거절합니다.</span>
+        <div class="muted">${esc(d.paths)}</div>
+        <div>데이터 이전은 직접 실행합니다(앱이 대신 실행하지 않음). 서버를 중지한 상태에서 먼저 검증만 하고, 결과를 확인한 뒤 실제 이전을 실행하세요:</div>
+        <pre>${esc(serverCommand(`db import-sqlite --dry-run --config ${sq(snap.config_file)}`))}
+${esc(serverCommand(`db import-sqlite --config ${sq(snap.config_file)}`))}</pre>`; break;
+    case "unavailable": {
+      html = `<span class="bad">PostgreSQL에 연결할 수 없습니다</span> <span class="muted">(${esc(d.reason)})</span>`;
+      const pg = snap.postgres;
+      if (pg) {
+        const docker = { not_installed: "Docker를 찾지 못했습니다. Docker Desktop을 설치하거나 PostgreSQL 17을 직접 띄우세요.",
+          not_running: "Docker가 설치돼 있지만 실행 중이 아닙니다. Docker Desktop을 여세요.",
+          running: "Docker가 실행 중입니다." }[pg.docker.state];
+        html += `<ul><li>${docker}</li>
+          <li>compose.yaml: ${pg.compose_file ? `<code>${esc(pg.compose_file)}</code>${pg.compose_exists ? "" : " <span class=bad>(없음)</span>"}` : "<span class=bad>위치 모름 — desktop.json의 compose_file 또는 dev_repo를 설정하세요</span>"}</li>
+          <li>.env: ${pg.env_exists ? "있음" : "<span class=bad>없음 — .env.example을 .env로 복사하고 WEAVER_POSTGRES_PASSWORD를 정하세요</span>"}</li>
+          <li>직접 실행: <code>${esc(pg.command)}</code></li></ul>`;
+        if (pg.docker.state === "running" && pg.compose_exists && pg.env_exists)
+          html += `<button id="postgres">PostgreSQL 시작 (docker compose up -d postgres)</button>`;
+      }
+      break;
+    }
+    default: html = `<span class="bad">상태를 읽지 못했습니다.</span><pre>${esc(d.message)}</pre>`;
+  }
+  $("database").innerHTML = html;
+  $("migrate")?.addEventListener("click", () => act("migrate_database", "마이그레이션 중…"));
+  $("postgres")?.addEventListener("click", () => act("start_postgres", "PostgreSQL을 띄우는 중…"));
+}
+
+function renderWork() {
+  const r = snap.status.report;
+  const c = snap.config;
+  let html = "";
+  if (c.state === "valid" && c.llm_available !== null && c.llm_available !== undefined)
+    html += `<div>LLM 설정: ${c.llm_available ? "<span class=ok>사용 가능</span>" : `<span class=bad>사용 불가</span> (${esc(c.llm_reason)})`}</div>`;
+  if (!r) { $("work").innerHTML = html + `<span class="muted">데이터베이스에 연결되면 표시합니다.</span>`; return; }
+  const g = r.llm_gate || {};
+  const held = Object.entries(r.jobs?.held || {}).map(([k, v]) => `${esc(k)} ${v}`).join(", ") || "0";
+  html += `<div>worker: ${r.worker === "running" ? "<span class=ok>실행 중</span>" : "<span class=bad>실행 안 함</span>"}</div>
+    <div>LLM 게이트: <b>${esc(g.state)}</b>${g.reason ? ` (${esc(g.reason)})` : ""}${g.resume_at ? ` — 재개 ${esc(g.resume_at)}` : ""}</div>
+    <div>작업: 대기 ${r.jobs?.queued ?? 0}, 실행 ${r.jobs?.running ?? 0}, 보류 ${held}</div>
+    <div>최근 실패: ${(r.recent_failures || []).length}건</div>`;
+  $("work").innerHTML = html;
+}
+
+let lastNotices = null;
+function renderNotices() {
+  let html = "";
+  if (snap.mode_error)
+    html += `<div class="box bad">서버 실행 방식을 정하지 못했습니다: ${esc(snap.mode_error)}<div class="muted">시작은 할 수 없고, 등록된 서버의 중지는 plist에 적힌 실행 파일로 시도합니다.</div></div>`;
+  if (snap.location_problem)
+    html += `<div class="box bad">${esc(snap.location_problem)}. 이 위치로는 서버를 등록하지 않습니다. Weaver.app을 /Applications로 옮긴 뒤 거기서 여세요.</div>`;
+  if (snap.program_mismatch)
+    html += `<div class="box warn">등록된 서버 실행 파일이 지금 앱과 다릅니다: <code>${esc(snap.registered_program)}</code><div class="muted">앱을 옮기거나 업데이트했거나 모드를 바꿨다면 “재시작”으로 지금 경로(<code>${esc(snap.current_program)}</code>)로 다시 등록하세요.</div></div>`;
+  const l = snap.legacy;
+  if (l) {
+    html += `<div class="box warn"><b>옛 <code>weaver run</code> LaunchAgent가 있습니다</b> (${l.running ? `실행 중, pid ${esc(l.pid ?? "?")}` : l.loaded ? "등록됨, 실행 안 함" : "plist만 있음"}).
+      <div><code>${esc(l.plist)}</code>${l.config ? ` — 설정 <code>${esc(l.config)}</code>` : ""}</div>
+      <div>이 서버를 시작하면 그 agent는 중지되고 plist가 지워집니다. 그 agent가 쓰던 설정·데이터를 이 앱의 설정(<code>${esc(snap.config_file)}</code>)이 쓰는지 먼저 확인하세요. “서버 중지”는 옛 agent를 건드리지 않습니다.</div>
+      <button id="replacelegacy" class="danger">옛 agent를 내리고 새로 시작</button></div>`;
+  }
+  // Re-rendering would reset a half-confirmed (armed) button.
+  if (html !== lastNotices) { lastNotices = html; $("notices").innerHTML = html; }
+  const replace = $("replacelegacy");
+  if (replace && !replace.onclick) {
+    replace.onclick = armed(replace, "한 번 더 누르면 옛 agent를 내리고 시작", () =>
+      act("start_server", "옛 agent를 내리고 서버를 등록하는 중…", { replaceLegacy: true }));
+  }
+}
+
+function render() {
+  trackRestarts();
+  let [label, cls] = OVERALL[snap.overall] || [snap.overall, "warn"];
+  if ((snap.overall === "running" || snap.overall === "partial") && snap.processes.some(restarting))
+    [label, cls] = OVERALL.restarting;
+  $("overall").textContent = label;
+  $("overall").className = `badge ${cls}`;
+  const m = snap.mode;
+  $("where").textContent = !m ? "서버 실행 방식 오류" : m.kind === "dev" ? `개발 모드: ${m.repo}/server (uv ${m.uv})` : `번들 서버: ${m.exe}`;
+  const anyKnown = snap.processes.some((p) => p.loaded || p.registered);
+  const cannotStart = !m || !!snap.location_problem || !!snap.legacy || snap.config.state === "missing";
+  $("start").disabled = busy || cannotStart || anyKnown && snap.overall !== "partial";
+  $("restart").disabled = busy || cannotStart || !anyKnown;
+  $("stop").disabled = busy || !anyKnown;
+  renderNotices(); renderProcesses(); renderConfig(); renderDatabase(); renderWork();
+  if ($("replacelegacy")) $("replacelegacy").disabled = busy || !m || !!snap.location_problem;
+  $("createconfig")?.addEventListener("click", () => act("create_config", "설정과 폴더를 만드는 중…"));
+  if (busy) document.querySelectorAll("button").forEach((b) => (b.disabled = true));
+}
+
+let refreshing = false;
+// Polling continues during a long action (an image pull), so the state stays
+// current; the buttons stay disabled until it finishes.
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try { snap = await invoke("snapshot"); render(); }
+  catch (e) { $("overall").textContent = "오류"; $("overall").className = "badge bad"; $("message").textContent = String(e); }
+  finally { refreshing = false; }
+}
+
+async function act(command, pending, args = {}) {
+  if (busy) return;
+  busy = true;
+  document.querySelectorAll("button").forEach((b) => (b.disabled = true));
+  $("message").textContent = pending;
+  try { $("message").textContent = (await invoke(command, args)) || "완료"; }
+  catch (e) { $("message").textContent = String(e); }
+  busy = false;
+  document.querySelectorAll("button").forEach((b) => (b.disabled = false));
+  while (refreshing) await new Promise((r) => setTimeout(r, 100));
+  await refresh();
+}
+
+// Two clicks instead of confirm(): the webview may not show JS dialogs.
+function armed(button, prompt, run) {
+  let timer = null;
+  const original = button.textContent;
+  return () => {
+    if (!timer) {
+      button.textContent = prompt;
+      timer = setTimeout(() => { timer = null; button.textContent = original; }, 5000);
+      return;
+    }
+    clearTimeout(timer); timer = null; button.textContent = original;
+    run();
+  };
+}
+
+$("start").onclick = () => act("start_server", "서버를 등록하고 시작하는 중…", { replaceLegacy: false });
+$("restart").onclick = () => act("restart_server", "다시 등록하고 재시작하는 중…", { replaceLegacy: false });
+$("stop").onclick = armed($("stop"), "한 번 더 누르면 중지", () => act("stop_server", "서버를 중지하는 중…"));
+$("refresh").onclick = refresh;
+$("ui").onclick = async () => { try { await invoke("open_ui"); } catch (e) { $("message").textContent = String(e); } };
+$("loadlog").onclick = async () => {
+  try { $("log").textContent = (await invoke("read_log", { name: $("logname").value })) || "(비어 있음)"; $("log").scrollTop = 1e9; }
+  catch (e) { $("log").textContent = String(e); }
+};
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>
