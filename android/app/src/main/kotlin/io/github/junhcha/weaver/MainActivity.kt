@@ -15,6 +15,7 @@ import io.github.junhcha.weaver.inbox.InboxRuntime
 import io.github.junhcha.weaver.phone.PhoneReadModels
 import io.github.junhcha.weaver.review.ReviewRuntime
 import io.github.junhcha.weaver.shepherd.ShepherdRuntime
+import io.github.junhcha.weaver.transport.TransportRuntime
 import io.github.junhcha.weaver.ui.HomeScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -44,6 +45,17 @@ class MainActivity : ComponentActivity() {
         showInbox.value = false
         alertPackage.value = null
         setIntent(Intent(intent).setAction(null))
+    }
+
+    // The change stream follows the visible app only; background notifications stay with the periodic WorkManager run.
+    override fun onStart() {
+        super.onStart()
+        TransportRuntime.foreground(applicationContext)
+    }
+
+    override fun onStop() {
+        TransportRuntime.background(applicationContext)
+        super.onStop()
     }
 
     override fun onPause() {
