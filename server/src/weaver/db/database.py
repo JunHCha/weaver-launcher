@@ -26,6 +26,13 @@ connection ends up waiting for another. ``NESTED_UOW_POLICY`` makes that
 mistake visible: ``raise`` (tests) fails at once with ``NestedUnitOfWork``,
 ``warn`` logs it, ``off`` (the default) allows it. ``allow_nested_uow()`` marks
 a known path that still does it.
+
+``NESTED_READ_POLICY`` does the same for ``database.connection()`` (an
+autocommit read, e.g. ``Store(database)._read()``) on a thread inside a unit:
+it also takes a second pooled connection, and it cannot see the unit's
+uncommitted writes. The guards only see the thread and the ``Database``
+instance they belong to: a unit opened on another thread, or through another
+``Database`` object on the same server, is not caught.
 """
 
 import logging
@@ -58,6 +65,8 @@ logger = logging.getLogger(__name__)
 NestedPolicy = Literal["off", "warn", "raise"]
 #: What opening a second Unit of Work of one Database on one thread does.
 NESTED_UOW_POLICY: NestedPolicy = "off"
+#: What an autocommit ``connection()`` of that Database inside a unit does.
+NESTED_READ_POLICY: NestedPolicy = "off"
 
 
 class _Depth(threading.local):
@@ -139,17 +148,20 @@ class Database:
         lock_timeout: float = LOCK_TIMEOUT_SECONDS,
         idle_in_transaction_timeout: float | None = None,
         nested_uow: NestedPolicy | None = None,
+        nested_read: NestedPolicy | None = None,
     ) -> None:
         """``max_size`` bounds the pool (each concurrently working thread needs
         one connection). ``idle_in_transaction_timeout`` (seconds; 0 disables
         it) makes the server end a session whose transaction sits idle that
         long; None keeps the server's setting. ``nested_uow`` overrides
-        ``NESTED_UOW_POLICY`` for this database."""
+        ``NESTED_UOW_POLICY`` and ``nested_read`` ``NESTED_READ_POLICY`` for
+        this database."""
         self.url = url
         self.clock = clock
         #: Seconds a store write waits for its store lock (see weaver.db.store).
         self.lock_timeout = lock_timeout
         self.nested_uow = nested_uow
+        self.nested_read = nested_read
         self._open_units = _Depth()
         configure = None
         if idle_in_transaction_timeout is not None:
@@ -200,6 +212,8 @@ class Database:
     @contextmanager
     def connection(self) -> Iterator[Conn]:
         """An autocommit connection for reads that need no transaction."""
+        if self._open_units.depth:
+            self._nested(read=True)
         with self.pool.connection() as conn:
             yield conn
 
@@ -218,12 +232,16 @@ class Database:
                 self._open_units.depth = depth
             work._flush()
 
-    def _nested(self) -> None:
-        policy = self.nested_uow or NESTED_UOW_POLICY
+    def _nested(self, *, read: bool = False) -> None:
+        if read:
+            policy = self.nested_read or NESTED_READ_POLICY
+        else:
+            policy = self.nested_uow or NESTED_UOW_POLICY
         if policy == "off" or _allowed.depth:
             return
+        what = "Autocommit read" if read else "Unit of Work"
         message = (
-            "Unit of Work opened inside another one on the same thread; "
+            f"{what} opened inside a Unit of Work on the same thread; "
             "use the open unit's connection"
         )
         if policy == "raise":

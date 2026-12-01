@@ -15,6 +15,7 @@ import threading
 import pytest
 
 from weaver.action import ActionOutbox
+from weaver.db.database import allow_nested_uow
 from weaver.mobile.store import FeedItem, MobileStore
 
 
@@ -56,7 +57,8 @@ def test_feed_sequence_becomes_visible_in_commit_order(database):
         thread.start()
         started.wait(5)
         assert not done.wait(0.3)  # waits for the open feed transaction
-        assert store.feed_page(0, 10) == ([], False)
+        with allow_nested_uow():  # an outside reader
+            assert store.feed_page(0, 10) == ([], False)
     thread.join(5)
 
     items, _ = store.feed_page(0, 10)

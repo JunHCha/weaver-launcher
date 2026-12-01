@@ -9,9 +9,12 @@ adding a second copy; a schedule may name the dedupe key it shares with other
 registrations of the same work. After downtime the missed runs collapse into
 one job. When two schedulers run, only the one holding the scheduler lock
 registers anything. Restarting the scheduler keeps each schedule's next run,
-unless a daily schedule's time changed.
+unless a daily schedule's time changed or a shorter interval brings it
+earlier. A clock moving back never repeats a run, and a database that is down
+when the scheduler starts only delays it.
 """
 
+import time as time_module
 from collections import Counter
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -289,3 +292,65 @@ def test_a_schedule_has_exactly_one_rule(database):
         Schedule("none", None, "noop")
     with pytest.raises(ValueError, match="naive"):
         Schedule.daily("aware", time(3, tzinfo=UTC), SEOUL, "noop")
+
+
+def test_a_shorter_interval_brings_the_next_run_earlier(database, db_clock):
+    hourly = Schedule("digest", timedelta(hours=6), "digest.build")
+    scheduler = Scheduler(database, [hourly])
+    scheduler.register()
+    scheduler.tick()
+    finish_all(database)
+    db_clock.advance(minutes=10)
+
+    faster = Scheduler(
+        database, [Schedule("digest", timedelta(minutes=5), "digest.build")]
+    )
+    faster.register()
+    faster.tick()
+
+    assert [job["kind"] for job in jobs(database)] == ["digest.build", "digest.build"]
+
+
+def test_a_clock_moving_back_does_not_repeat_a_daily_run(database, db_clock):
+    db_clock.now = datetime(2026, 11, 30, 3, 0, tzinfo=SEOUL)
+    scheduler = Scheduler(database, [prune_at(time(3, 30), SEOUL)])
+    scheduler.register()
+    run_ticks(
+        database, scheduler, db_clock, until=datetime(2026, 11, 30, 3, 45, tzinfo=SEOUL)
+    )
+
+    db_clock.now = datetime(2026, 11, 30, 3, 0, tzinfo=SEOUL)  # NTP stepped back
+    run_ticks(
+        database, scheduler, db_clock, until=datetime(2026, 11, 30, 4, 0, tzinfo=SEOUL)
+    )
+
+    assert daily_jobs(database, SEOUL) == [datetime(2026, 11, 30, 3, 30, tzinfo=SEOUL)]
+
+
+def test_a_scheduler_started_while_the_database_is_down_registers_later(
+    database, monkeypatch
+):
+    import threading
+
+    scheduler = Scheduler(database, [DIGEST], poll_interval=0.01)
+    real_uow = database.uow
+    failures = iter([psycopg.OperationalError("server closed the connection")])
+
+    def flaky_uow():
+        failure = next(failures, None)
+        if failure is not None:
+            raise failure
+        return real_uow()
+
+    monkeypatch.setattr(database, "uow", flaky_uow)
+    thread = threading.Thread(target=scheduler.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time_module.monotonic() + 10
+        while not jobs(database) and time_module.monotonic() < deadline:
+            time_module.sleep(0.01)
+    finally:
+        scheduler.stop()
+        thread.join(5)
+
+    assert [job["kind"] for job in jobs(database)] == ["digest.build"]

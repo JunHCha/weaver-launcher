@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from weaver.db.database import allow_nested_uow
 from weaver.fabric import FabricStore, ThreadConflict, ThreadQuery
 from weaver.schema import ThreadDraft
 
@@ -68,10 +69,12 @@ def test_a_writer_arriving_during_a_slow_commit_waits_and_takes_the_next_seq(
         with database.uow() as uow:
             slow = FabricStore(uow).append([draft("slow")])
             later = pool.submit(FabricStore(database).append, [draft("later")])
-            wait_for_lock_waiter(database)
-            # Neither is visible while the first commit is pending: the later
-            # writer cannot show a higher seq ahead of the uncommitted one.
-            assert visible(database) == []
+            with allow_nested_uow():  # observed from outside the open unit
+                wait_for_lock_waiter(database)
+                # Neither is visible while the first commit is pending: the
+                # later writer cannot show a higher seq ahead of the
+                # uncommitted one.
+                assert visible(database) == []
             assert not later.done()
         assert visible(database) in ([1], [1, 2])
         assert later.result(timeout=10)[0].seq == 2

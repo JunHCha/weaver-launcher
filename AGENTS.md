@@ -49,10 +49,14 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   is held until the UoW ends, so a UoW that writes several stores first calls
   `uow.lock_stores(*lock_names)` (takes them all, sorted, each within
   `lock_timeout`); the stores' own `_write()` locks are then re-entrant no-ops.
-- Inside a UoW use only `Store(uow)`: a `Store(database)` write or a second
-  `database.uow()` on the same thread takes another pooled connection and can
-  deadlock the pool. Tests raise `NestedUnitOfWork` for it
-  (`weaver.db.database.NESTED_UOW_POLICY`); production allows it.
+- Inside a UoW use only `Store(uow)`: a `Store(database)` write or read, a
+  second `database.uow()` or a `database.connection()` on the same thread takes
+  another pooled connection (can deadlock the pool) and does not see the unit's
+  uncommitted writes. Tests raise `NestedUnitOfWork` for both
+  (`NESTED_UOW_POLICY`, `NESTED_READ_POLICY` in `weaver.db.database`);
+  production allows it. The guard cannot see other threads or another
+  `Database` object; a test that deliberately reads from outside an open unit
+  wraps that read in `allow_nested_uow()`.
 - Inside `_write()` never call another store's methods or slow I/O (files,
   network, LLM): the production pool has 4 connections.
 - A writer waits at most `lock_timeout` (`Database(lock_timeout=30.0)`, like
@@ -117,7 +121,10 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   `HoldJob(detail, reason="gate"|"policy"|"manual")` (`LlmGateClosed` is the
   gate hold; reopening the gate releases only gate holds) or
   `PermanentJobError`; `register(kind, handler, on_exhausted=...)` runs a
-  callback in the UoW that records the final failure. Closing the LLM gate
+  callback in the UoW that records the final failure (callback first, then the
+  job row). A failing callback parks the job (`hold_reason = 'exhaust'`, no lane
+  held) and is retried with backoff; after 3 failures the job fails without it
+  (`exhaustion_unhandled`, event `job.exhaustion_unhandled`). Closing the LLM gate
   stops the `llm` and `wiki` lanes.
 - Each process opens one pool: CLIs use `weaver.db.cli.open_database(settings)`
   (refuses missing config, unreachable servers, mismatched schemas and unimported

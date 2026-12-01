@@ -16,6 +16,7 @@ from weaver.llm import policy
 # from the Database writing while a UoW is open) fails at once in tests: with a
 # small pool it deadlocks under load (see weaver.db.database).
 _database.NESTED_UOW_POLICY = "raise"
+_database.NESTED_READ_POLICY = "raise"
 
 
 class _AnyOrigin:

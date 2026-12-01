@@ -11,7 +11,9 @@ instead of bursting.
 
 A new interval schedule is due at registration; a new daily schedule first
 runs at its next local time. Re-registering keeps the stored next run unless
-the daily time or timezone changed. Daily times follow the zone's offset on
+the daily time or timezone changed (then the new rule's first run applies) or
+the interval changed (then whichever comes first). A clock that moves back
+never repeats a run already registered: the next run only moves forward. Daily times follow the zone's offset on
 each date: a time skipped by a daylight-saving jump runs at the instant the
 wall clock would have shown without the jump (02:30 becomes 03:30), and a time
 repeated when clocks go back runs at its first occurrence only, so every local
@@ -106,9 +108,10 @@ class Schedule:
         return now if self.daily_at is None else self.daily_at.next_after(now)
 
     def next_run(self, previous: datetime, now: datetime) -> datetime:
-        """The next run after a tick at ``now`` handled the one at ``previous``."""
+        """The next run after a tick at ``now`` handled the one at ``previous``
+        (never before ``previous``, even if the clock moved back)."""
         if self.daily_at is not None:
-            return self.daily_at.next_after(now)
+            return self.daily_at.next_after(max(now, previous))
         assert self.every is not None
         missed = (now - previous) // self.every
         return previous + self.every * (missed + 1)
@@ -147,7 +150,11 @@ class Scheduler:
                     " next_run_at = CASE"
                     "   WHEN schedule.daily_at IS DISTINCT FROM EXCLUDED.daily_at"
                     "   OR schedule.timezone IS DISTINCT FROM EXCLUDED.timezone"
-                    "   THEN EXCLUDED.next_run_at ELSE schedule.next_run_at END",
+                    "   THEN EXCLUDED.next_run_at"
+                    "   WHEN schedule.interval_seconds"
+                    "     IS DISTINCT FROM EXCLUDED.interval_seconds"
+                    "   THEN least(schedule.next_run_at, EXCLUDED.next_run_at)"
+                    "   ELSE schedule.next_run_at END",
                     (
                         schedule.name,
                         None if every is None else every.total_seconds(),
@@ -208,9 +215,14 @@ class Scheduler:
         return self._stopping.is_set()
 
     def run(self) -> None:
-        self.register()
+        """Register, then tick until ``stop``; database errors (also while
+        registering) are logged and retried after ``poll_interval``."""
+        registered = False
         while not self._stopping.is_set():
             try:
+                if not registered:
+                    self.register()
+                    registered = True
                 self.tick()
             except Exception as error:
                 logger.warning("scheduler tick failed: %s", type(error).__name__)

@@ -154,4 +154,14 @@ def test_outside_tests_a_nested_unit_is_only_logged(database_url, db_clock, capl
                 ActionOutbox(inner).initialize(7)
 
         assert ActionOutbox(db).baseline() == 7
-    assert "inside another one" in caplog.text
+    assert "inside a Unit of Work" in caplog.text
+
+
+def test_an_autocommit_read_of_the_database_inside_a_unit_fails(database):
+    with pytest.raises(NestedUnitOfWork), database.uow() as uow:
+        ActionOutbox(uow).initialize(7)
+        ActionOutbox(database).baseline()  # would not see the 7 yet
+
+    with database.uow() as uow:
+        ActionOutbox(uow).initialize(7)
+        assert ActionOutbox(uow).baseline() == 7

@@ -24,6 +24,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from weaver.db.database import allow_nested_uow
 from weaver.events.feed import EventFeed
 from weaver.events.outbox import (
     Event,
@@ -143,7 +144,7 @@ def test_a_later_seq_is_never_visible_before_an_earlier_uncommitted_one(database
         later.start()
         # The later unit cannot take a number until the earlier one commits.
         assert not later_done.wait(0.3)
-        with database.connection() as conn:
+        with allow_nested_uow(), database.connection() as conn:  # an outside reader
             assert read_events(conn, 0) == []
     later.join(timeout=10)
 

@@ -543,6 +543,9 @@ def worker(config: ConfigOption = None, console: ConsoleOption = None) -> None:
     if runner.lost_ownership:
         typer.echo("Error: the worker lost its database lock and stopped", err=True)
         raise typer.Exit(code=1)
+    if runner.lane_failed:
+        typer.echo("Error: a worker lane stopped unexpectedly; see the log", err=True)
+        raise typer.Exit(code=1)
 
 
 @cli.command()

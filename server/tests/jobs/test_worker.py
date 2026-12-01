@@ -529,38 +529,93 @@ def test_the_exhausted_callback_does_not_run_while_attempts_remain(operations):
     assert operation_states(operations) == []
 
 
-def test_a_failing_exhausted_callback_leaves_the_job_unsettled_until_reclaimed(
-    operations, db_clock
-):
-    job_id = enqueue(operations, max_attempts=1)
-    broken = [True]
+def timeout(job):
+    raise TimeoutError("model did not answer")
+
+
+def flaky_report(failures):
+    """on_exhausted that fails ``failures`` times, then records the operation."""
+    remaining = [failures]
 
     def report(uow, job):
         mark_operation_failed(uow, job)
-        if broken[0]:
+        if remaining[0] > 0:
+            remaining[0] -= 1
             raise RuntimeError("operation store unavailable")
 
-    def fails(job):
-        raise TimeoutError("model did not answer")
+    return report
 
+
+def test_a_job_whose_exhausted_callback_fails_does_not_block_its_lane(operations):
+    stuck = enqueue(operations, kind="summarize", lane="llm", max_attempts=1)
     worker = Worker(operations, worker_id="w1")
-    worker.register("interpret", fails, on_exhausted=report)
+    worker.register("summarize", timeout, on_exhausted=flaky_report(99))
+    worker.register("interpret", save_and_continue)
+    worker.run_once()
+    following = enqueue(operations, lane="llm", source_id="src-1")
+
+    assert worker.run_once().id == following
+    assert state(operations, following) == "succeeded"
+    [job] = [j for j in jobs(operations) if j.id == stuck]
+    assert (job.state, job.hold_reason, job.exhaust_failures) == ("held", "exhaust", 1)
+    assert operation_states(operations) == []
+
+
+def test_an_exhausted_callback_is_retried_with_backoff_and_commits_with_the_failure(
+    operations, db_clock
+):
+    job_id = enqueue(operations, max_attempts=1)
+    worker = Worker(operations, worker_id="w1")
+    worker.register("interpret", timeout, on_exhausted=flaky_report(1))
     worker.run_once()
 
-    assert state(operations, job_id) == "running"
+    worker.settle_exhaustions()  # not due yet: no second run
+    db_clock.advance(seconds=29)
+    worker.settle_exhaustions()
+    assert state(operations, job_id) == "held"
     assert operation_states(operations) == []
 
-    db_clock.advance(minutes=3)
-    worker.reclaim()  # still broken: nothing changes
-    assert state(operations, job_id) == "running"
-    assert operation_states(operations) == []
+    db_clock.advance(seconds=1)
+    worker.settle_exhaustions()
 
-    broken[0] = False
-    worker.reclaim()
-    assert state(operations, job_id) == "failed"
+    [job] = jobs(operations)
+    assert (job.state, job.last_error, job.exhaustion_unhandled) == (
+        "failed",
+        "TimeoutError: model did not answer",
+        False,
+    )
     assert operation_states(operations) == [
-        {"job_id": job_id, "state": "failed: heartbeat lost: w1"}
+        {"job_id": job_id, "state": "failed: TimeoutError: model did not answer"}
     ]
+
+
+def test_a_job_whose_exhausted_callback_keeps_failing_fails_without_it(
+    operations, db_clock
+):
+    job_id = enqueue(operations, max_attempts=1)
+    worker = Worker(operations, worker_id="w1")
+    worker.register("interpret", timeout, on_exhausted=flaky_report(99))
+    worker.run_once()  # first callback failure
+    for _ in range(2):
+        db_clock.advance(hours=1)
+        worker.settle_exhaustions()
+
+    [job] = jobs(operations)
+    assert (job.state, job.exhaust_failures, job.exhaustion_unhandled) == (
+        "failed",
+        3,
+        True,
+    )
+    assert job.last_error == (
+        "on_exhausted failed 3 times; failed without it: "
+        "TimeoutError: model did not answer"
+    )
+    assert operation_states(operations) == []
+    with operations.connection() as conn:
+        events = [(e.topic, e.subject_id) for e in read_events(conn, 0)]
+        unhandled = JobQueue(conn, operations.clock).unhandled_exhaustions()
+    assert events == [("job.exhaustion_unhandled", str(job_id))]
+    assert [found.id for found in unhandled] == [job_id]
 
 
 def test_the_exhausted_callback_runs_when_the_last_attempt_lost_its_heartbeat(
@@ -573,7 +628,7 @@ def test_the_exhausted_callback_runs_when_the_last_attempt_lost_its_heartbeat(
 
     worker = Worker(operations, worker_id="w2")
     worker.register("interpret", save_and_continue, on_exhausted=mark_operation_failed)
-    worker.reclaim()
+    worker.run_once()
 
     assert operation_states(operations) == [
         {"job_id": job_id, "state": "failed: heartbeat lost: crashed"}
@@ -609,5 +664,125 @@ def test_a_worker_that_lost_its_lock_stops_claiming_and_returns(results):
         assert not thread.is_alive()
         assert worker.lost_ownership
         assert state(results, later) == "queued"
+    finally:
+        lock.release()
+
+
+def test_a_defer_into_the_past_still_waits_the_minimum_delay(results, db_clock):
+    job_id = enqueue(results, max_attempts=1)
+
+    def defers_to_now(job):
+        raise Defer(db_clock.now - timedelta(hours=1))
+
+    Worker(
+        results,
+        {"interpret": defers_to_now},
+        worker_id="w1",
+        min_defer=timedelta(seconds=5),
+    ).run_once()
+
+    [job] = jobs(results)
+    assert (job.id, job.state, job.run_after, job.defers) == (
+        job_id,
+        "queued",
+        db_clock.now + timedelta(seconds=5),
+        1,
+    )
+
+
+def test_a_job_deferred_too_often_in_a_row_counts_as_failed_once(results, db_clock):
+    enqueue(results, max_attempts=3)
+
+    def always_later(job):
+        raise Defer(db_clock.now)
+
+    worker = Worker(results, {"interpret": always_later}, worker_id="w1", max_defers=2)
+    for _ in range(3):
+        db_clock.advance(minutes=1)
+        worker.run_once()
+
+    [job] = jobs(results)
+    assert (job.state, job.attempts, job.defers, job.last_error) == (
+        "queued",
+        1,
+        0,
+        "_TooManyDefers: deferred 2 times in a row",
+    )
+
+
+def test_a_handler_raising_a_base_exception_fails_the_job_and_the_lane_goes_on(
+    results, running_worker
+):
+    import asyncio
+
+    cancelled = enqueue(results, kind="summarize", max_attempts=3)
+
+    def cancels(job):
+        raise asyncio.CancelledError()
+
+    worker = Worker(
+        results,
+        {"summarize": cancels, "interpret": save_and_continue},
+        lanes={"default": 1},
+        poll_interval=0.01,
+    )
+    running_worker(worker)
+    following = enqueue(results, source_id="src-1")
+
+    assert wait_for(lambda: state(results, following) == "succeeded")
+    [job] = [j for j in jobs(results) if j.id == cancelled]
+    assert (job.state, job.attempts, job.last_error) == (
+        "queued",
+        1,
+        "CancelledError: ",
+    )
+
+
+def test_an_interrupt_in_a_handler_fails_the_job_and_stops_the_worker(results):
+    enqueue(results, max_attempts=3)
+
+    def interrupted(job):
+        raise KeyboardInterrupt()
+
+    worker = Worker(results, {"interpret": interrupted}, worker_id="w1")
+    worker.run_once()
+
+    [job] = jobs(results)
+    assert (job.state, job.attempts) == ("queued", 1)
+    assert worker.stopping
+
+
+def test_a_lane_thread_that_dies_stops_the_worker(results, monkeypatch):
+    class Fatal(BaseException):
+        pass
+
+    worker = Worker(results, {"interpret": save_and_continue}, poll_interval=0.01)
+
+    def broken(*args, **kwargs):
+        raise Fatal()
+
+    monkeypatch.setattr(worker, "_step", broken)
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert worker.lane_failed
+
+
+def test_a_lock_check_that_does_not_answer_counts_as_a_lost_lock(database):
+    lock = WorkerLock(database.url, check_timeout=0.1)
+    lock.acquire()
+    try:
+        # The lock's connection is busy (as with a silently dropped network).
+        busy = threading.Thread(
+            target=lambda: lock._conn.execute("SELECT pg_sleep(1)"), daemon=True
+        )
+        busy.start()
+        time.sleep(0.05)
+
+        assert lock.held() is False
+        busy.join(5)
+        assert lock.held() is True
     finally:
         lock.release()
