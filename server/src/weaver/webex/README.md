@@ -43,7 +43,7 @@ attachments = "metadata_only"
 ```
 
 Relative paths use the TOML parent. `~/` uses HOME; environment substitution
-is unsupported. Secret parents must be outside sync_root, vault_root and any
+is unsupported. Secret parents must be outside vault_root and any
 separate wiki vault. Symlink paths and identical credential/Courier files are
 rejected. Config loading does not read secrets or create their directory.
 With no section, Webex is disabled and has no secret path. Enabling settings does not start a worker; run `webex poll` explicitly.

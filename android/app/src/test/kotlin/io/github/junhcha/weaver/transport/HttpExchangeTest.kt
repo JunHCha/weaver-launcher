@@ -152,13 +152,6 @@ class HttpExchangeTest {
         assertEquals("peer_unverified", run.errorCode)
     }
 
-    @Test fun actionsThatTheServerStillSendsOverFilesAreNotAnError() {
-        server.serve("actions_files.transport_files")
-        val run = HttpExchange(HttpsMobileApi(FakeMobileServer.pairing(server)), spool, state,
-            { if (it == TransportFeature.ACTION_RESULT) TransportRoute.HTTP else TransportRoute.FILES }).pull()
-        assertFalse(run.retry); assertNull(run.errorCode); assertTrue(state.load().blocked.isEmpty())
-    }
-
     // ---- reviews, verdicts, operations ----
 
     @Test fun pullStoresReviewPackagesAndTheirEtag() {

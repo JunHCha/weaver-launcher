@@ -167,6 +167,15 @@ class FakeMobileServer(
     /** Serve a whole capabilities fixture case (e.g. `pipeline.enabled_capabilities`) instead of the default one. */
     fun capabilitiesFrom(name: String) { capabilityOverride = ContractFixtures[name].responseBody as JsonObject }
 
+    /**
+     * Answer as a server from before the files transport was removed (see [olderCapabilities]); later
+     * [capabilities] calls change it further.
+     */
+    fun olderServer(transports: Map<String, String>, features: Map<String, Boolean>? = null) {
+        capabilityOverride = olderCapabilities(transports)
+        if (features != null) capabilities(features = features)
+    }
+
     init {
         val store = pki.leaf(leaf)
         val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(store, TestPki.PASSWORD.toCharArray()) }
@@ -257,6 +266,29 @@ class FakeMobileServer(
     }
 
     companion object {
+        /**
+         * Capabilities of a server from before the files transport was removed. Today's server answers every
+         * feature over http, so these can no longer come from its fixtures, but phones still follow them:
+         * exactly [transports] (a feature left out is not offered), alert/pipeline schema versions and features only
+         * when that route is http, and the feed kinds its recorded fixtures carried: fabric and wiki plus alert or
+         * pipeline when that route is http (review and action come from their own lists unless a test names them).
+         */
+        fun olderCapabilities(transports: Map<String, String>): JsonObject {
+            val base = ContractFixtures["capabilities.capabilities"].responseBody as JsonObject
+            val http = transports.filterValues { it == "http" }.keys
+            val versions = (base["schema_versions"] as JsonObject).filterKeys { it !in setOf("alert", "pipeline") || it in http }
+            val features = (base["features"] as JsonObject).toMutableMap().also {
+                it["alerts"] = JsonPrimitive("alert" in http); it["pipeline"] = JsonPrimitive("pipeline" in http)
+            }
+            val kinds = (setOf("fabric", "wiki") + http.intersect(setOf("alert", "pipeline"))).sorted()
+            return JsonObject(base.toMutableMap().also {
+                it["schema_versions"] = JsonObject(versions)
+                it["transports"] = JsonObject(transports.mapValues { (_, v) -> JsonPrimitive(v) })
+                it["features"] = JsonObject(features)
+                it["feed_kinds"] = kotlinx.serialization.json.JsonArray(kinds.map(::JsonPrimitive))
+            })
+        }
+
         fun pairing(server: FakeMobileServer, pki: TestPki = server.pki, token: String = server.token) =
             Pairing(server.url, server.serverId, (ContractFixtures.pairingPayload()["device_id"] as JsonPrimitive).content, token, pki.caSha256, pki.caDer)
 

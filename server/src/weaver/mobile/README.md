@@ -24,8 +24,8 @@ uv run --project server pytest server/tests/mobile            # 이후에는 비
 | `whois.py`, `tls.py` | tailscale whois(CLI/LocalAPI, 5초 캐시), 로컬 CA·서버 인증서 |
 | `store.py` | PostgreSQL `mobile_*` 테이블: devices(token 해시), operations(공통 journal), feed, checkpoint |
 | `captures.py`, `reviews.py`, `edits.py`, `read.py`, `feed.py` | 기능별 서비스 |
-| `applier.py`, `transport.py` | 데몬 안에서 접수 작업을 적용하는 worker, 기능별 전송 전환 |
-| `cli.py` | `weaver mobile serve/pair/devices/revoke/cert/status/reconcile` (Typer) |
+| `applier.py`, `verdicts.py`, `maintenance.py` | 데몬 안에서 접수 작업을 적용하는 worker, 판정 적용·재시도, Alert 본문 보존 정리 |
+| `cli.py` | `weaver mobile serve/pair/devices/revoke/cert/status/crashes` (Typer) |
 
 ## 공통 규칙
 
@@ -69,15 +69,13 @@ uv run --project server pytest server/tests/mobile            # 이후에는 비
 tailnet IP가 바뀌어도 CA가 같으면 다시 페어링하지 않는다. CLI는 QR만 출력하며 payload 텍스트(토큰 포함)는
 `--print-json`일 때만 출력한다. 예시: `schema/mobile/fixtures/pairing.json`.
 
-## 기능별 전송 경로
+## 전송 경로
 
-`capabilities.transports`의 `capture`·`review`·`action`이 `files`(Syncthing 폴더)|`http` 중 무엇을 쓰는지
-알려 준다. **서버 설정이 단일 기준이고 폰은 이 값을 읽어 따른다**(폰 UI는 상태 표시만, 독자 전환 없음).
-`capabilities.features`는 기능 제공 여부다: `capture·review·action·read·dictionary·edits`는 `true`,
-`alerts`·`pipeline`은 각각 `[mobile.features] alert|pipeline = "http"`로 명시했을 때만 `true`다. 아니면 `false`이고
-폰은 해당 엔드포인트를 부르지 않고 그 폴더(`proposals/alert_*`, `proposals/pipeline/`)를 files(Syncthing)로 계속 읽는다.
-Verdict를 HTTP로 바꿔도 알림·지도는 끊기지 않아야 한다. `capabilities.feed_kinds`는 서버가 지금 `/changes`로 내려 주는
-kind 목록이다(files로 돌아간 기능의 kind는 빠진다).
+폰과 서버 사이의 전송은 이 API 하나다(files 전송은 제거됐다). `capabilities.transports`는 기능
+(`capture`·`review`·`action`·`alert`·`pipeline`)마다 경로를 알려 주며 값은 모두 `http`다. 폰은 이 값을 읽어 따른다.
+`capabilities.features`는 기능 제공 여부이고 `alerts`·`pipeline`도 `true`다. `capabilities.feed_kinds`는 서버가 지금
+`/changes`로 내려 주는 kind 목록이다. 서버 설정의 `[mobile] transport = "files"`(또는 `[mobile.features]`의 `files`)는
+설정 오류이고, `http` 값은 그대로 받는다.
 
 ## 엔드포인트
 
@@ -87,7 +85,7 @@ scope: `read`, `capture`, `review`, `action`(+실행 폰 1대), `edit`. 표시 �
 
 | 요청 | 응답 |
 |---|---|
-| `GET /capabilities` | `{server_id, transport_version, schema_versions, transports:{capture,review,action}, features:{…}, limits:{max_payload_bytes, max_json_bytes, max_feed_items, max_feed_bytes}, feed_kinds:[…], feed_epoch, device:{device_id, scopes, executor}}` |
+| `GET /capabilities` | `{server_id, transport_version, schema_versions, transports:{capture,review,action,alert,pipeline}, features:{…}, limits:{max_payload_bytes, max_json_bytes, max_feed_items, max_feed_bytes}, feed_kinds:[…], feed_epoch, device:{device_id, scopes, executor}}` |
 | `GET /operations/{id}` | operation(아래). 접수한 기기만 조회, 아니면 404 `operation_not_found` |
 
 ### operation
@@ -144,37 +142,28 @@ scope: `read`, `capture`, `review`, `action`(+실행 폰 1대), `edit`. 표시 �
 | `PUT /alerts/{id}/seen?occurrences=N` | Wiki 덮어쓰기 알림의 N번째 본문을 읽었음을 기록한다. 갱신된 본문에는 409 |
 
 본문·History·미완료 게시 기록은 PostgreSQL `alert_*` 테이블의 같은 트랜잭션에 먼저 저장한다.
-파일 게시 뒤 marker commit 전에 중단되면 같은 ID/본문으로 재생한다. 실제 존재하는 기존 alert 파일만 이관하며
-삭제된 파일의 History만으로 본문을 만들지 않는다. 생성자는 파일 이관을 하지 않고 reconcile에서 수행한다.
-본문 충돌·잘못된 파일은 원본을 보존하고 파일명/오류 종류를 경고한 뒤 다른 파일을 계속 이관한다.
-만료된 DB 본문에 실제 같은 ID 파일이 다시 오면 본문을 복원하며 History/ack는 유지한다.
-
-Alert HTTP는 새 APK의 로컬 ledger 배포 뒤 `[mobile.features] alert = "http"`로 명시적으로 켠다.
-기본 Alert 경로는 global `transport="http"`여도 `files`다. 이 경우 기존 capabilities bytes 호환성을 위해
-`transports.alert`·`schema_versions.alert`를 생략한다. HTTP를 명시하면 각각 `http`·`2`와 `features.alerts=true`를 보낸다.
-Alert 전송은 review의 경로와 독립이고, `/changes`의 Alert kind는 hint만 싣고 본문·ack는 `/alerts`에 둔다(아래 변경 피드).
+게시 표시 commit 전에 중단되면 같은 ID/본문으로 재생한다. 옛 files 전송의 `alert_*.json` 파일은 읽지도 지우지도 않는다.
+`capabilities`는 `transports.alert = "http"`, `schema_versions.alert = 2`, `features.alerts = true`를 보낸다.
+`/changes`의 Alert kind는 hint만 싣고 본문·ack는 `/alerts`에 둔다(아래 변경 피드).
 
 수신 ack는 폰 DB commit 성공만 뜻하며 알림 읽음/닫음이나 다른 기기의 수신 상태를 바꾸지 않는다.
 Wiki 덮어쓰기 알림은 같은 페이지의 미확인 발생을 같은 ID에 합치며 `occurrences`와 `last_at`을 갱신한다.
 갱신하면 각 기기의 수신 확인을 비워 다시 전달한다. 한 기기의 읽음 확인은 해당 알림의 집계를 끝내며,
-확인되지 않은 본문은 보존 기간이 지나도 유지한다. files 경로는 새 필드와 갱신 계약을 지원하지 않는다.
+확인되지 않은 본문은 보존 기간이 지나도 유지한다.
 서버는 `(device_id, alert_id)`로 ack를 보관한다. 재페어링의 새 device_id는 기존 ack를 상속하지 않는다.
-HTTP→files에서는 ack된 것도 같은 ID/본문으로 일회 재게시하며, 폰이 `(server_id, alert_id)` ledger로
-이미 닫거나 알림을 게시한 ID를 다시 알리지 않고 읽지 않은 본문을 유지해야 한다.
 
 `[mobile] alert_body_days`는 양의 정수이며 기본값은 30일이다.
-HTTP 유지보수는 현재 활성 review 기기가 모두 영속 수신 ack를 완료한 시점부터 그 일수가 지난 본문만 지운다.
-미수신·수신 기기 없음·files 경로는 기간에 관계없이 보존하고 History/ack는 GC하지 않는다.
-보존 기간이 지난 본문은 새 페어링/파일 복귀에서도 복구되지 않으므로 APK의 private 본문 보존이 필요하다.
+유지보수는 현재 활성 review 기기가 모두 영속 수신 ack를 완료한 시점부터 그 일수가 지난 본문만 지운다.
+미수신·수신 기기 없음은 기간에 관계없이 보존하고 History/ack는 GC하지 않는다.
+보존 기간이 지난 본문은 새 페어링에서도 복구되지 않으므로 APK의 private 본문 보존이 필요하다.
 만료 ID는 GET과 ack 모두 410으로 응답하며 기존/새 기기의 ack 기록을 추가하지 않는다.
-롤백 결과 `ReplayResult(published, expired)`와 로그는 만료로 재게시하지 못한 건수를 표시한다.
-HTTP 유지보수 로그 `waiting_review_devices`는 보존 본문 중 하나라도 미수신인 활성 review 기기 수다.
+유지보수 로그 `waiting_review_devices`는 보존 본문 중 하나라도 미수신인 활성 review 기기 수다.
 
 ### Action (scope `action`, 실행 폰 1대 — 아니면 403 `not_executor`)
 
 | 요청 | 응답 |
 |---|---|
-| `GET /actions` | `{items:[Action v2], next_cursor:null}` seq 순. `transports.action`이 `http`일 때만(아니면 409 `transport_files`) |
+| `GET /actions` | `{items:[Action v2], next_cursor:null}` seq 순. Action 디스패치가 없는 앱(예: Shepherd loopback)은 503 `actions_unavailable` |
 | `GET /actions/{id}` | Action v2. 자기 lineage만 조회한다. 없거나 지금 내려 주지 않는 것은 404 `action_not_found` |
 | `PUT /actions/{id}/result` | ActionResult v2 → **202 operation**. 409 `result_conflict`, 404 `unknown_action`, 422 `invalid_result`·`id_mismatch` |
 
@@ -182,20 +171,19 @@ HTTP 유지보수 로그 `waiting_review_devices`는 보존 본문 중 하나라
 
 `GET /changes?cursor=<epoch>.<seq>.<pin>&limit=<=100&kinds=…` →
 `{feed_epoch, items:[{seq, kind, id, revision, op:"upsert|tombstone", body}], next_cursor, has_more}`.
-`kind`: `review`(scope review, `review`가 http일 때만; body에 etag·stage), `action`(scope action; body 없음, 내용은 `GET /actions`),
+`kind`: `review`(scope review; body에 etag·stage), `action`(scope action; body 없음, 내용은 `GET /actions`),
 `fabric`(scope read; 읽기 모델이 바뀌었다는 힌트, revision=Fabric head seq),
-`alert`(scope review, `alert`가 http일 때만; id=alert_id, body 없음, 본문·수신 ack는 `/alerts`),
-`pipeline`(scope read, `pipeline`이 http일 때만; id=source_id, revision=PipelineItem.revision, body `{etag}`, 본문은 `GET /read/pipeline/{id}`),
+`alert`(scope review; id=alert_id, body 없음, 본문·수신 ack는 `/alerts`),
+`pipeline`(scope read; id=source_id, revision=PipelineItem.revision, body `{etag}`, 본문은 `GET /read/pipeline/{id}`),
 `wiki`(scope read; id=페이지 ID, body `{etag}`, 본문은 `GET /read/wiki/pages/{id}`; 사람 편집·컴파일이 Fabric head와 별개라 독립 hint).
 `kinds` 쿼리(쉼표 구분)로 폰이 이해하는 kind를 밝힌다. **생략하면 구형 앱으로 보고 `review·action·fabric`만** 보내며,
 서버가 모르는 이름은 무시한다. 협상은 `kinds`로 하고 capabilities `feed_kinds`는 서버가 내릴 수 있는 목록이다.
 `next_cursor`의 `<pin>`은 요청 kind 집합(알려진 이름만, 순서 무관)의 해시 8자리다. **다른 `kinds`로 이어 쓴 cursor는 410
 `cursor_expired`**이므로(pin이 없는 옛 형식은 `kinds` 생략=구형 집합에만 유효) kind를 늘린 폰은 cursor 없이 새 스냅샷을 받아야 한다.
 이렇게 이전 구간의 새 kind 누락을 서버가 막는다. cursor는 불투명 문자열로 다룬다.
-기능이 files로 돌아가면(`review`·`action`·`alert`·`pipeline`) 그 kind는 해당 응답과 `feed_kinds`에서 빠지지만 **tombstone은 만들지 않는다**
-(기록된 항목은 그대로 남고 숨겨질 뿐이다). `review`는 transport가 files인 동안 feed에서 내려가며 폰은 `proposals/`를 읽는다
-(문서 syncthing-removal-http-migration 확정). **다시 http로 돌아오면 그 kind의 현재 항목을 모두 새 seq로 다시 알린다**
-(files 구간에 snapshot을 받은 폰이 놓치지 않게 한다). `wiki`는 files 경로가 없어 롤백 대상이 아니다.
+원천이 없는 kind(예: Action 디스패치가 없는 앱의 `action`)는 해당 응답과 `feed_kinds`에서 빠지지만 **tombstone은 만들지 않는다**
+(기록된 항목은 그대로 남고 숨겨질 뿐이다). **숨겨졌던 kind가 다시 서빙되면 그 kind의 현재 항목을 모두 새 seq로 다시 알린다**
+(숨겨진 구간에 snapshot을 받은 폰이 놓치지 않게 한다). 옛 files 전송 시절 숨겨진 kind도 업그레이드 뒤 첫 reconcile에서 이렇게 다시 알린다.
 Alert hint는 `/alerts`가 서빙하는 본문(보존 중인 `alert_delivery` 행, `AlertHistory.bodies/body`)과 같은 집합이며, 본문이 만료되면 tombstone이다.
 tombstone은 리소스 제거(review/action 종료, 만료된 Alert 본문, 사라진 Wiki 페이지·pipeline 항목)만 뜻한다. 원천(PostgreSQL `pipeline_item`,
 `wiki_page`)을 일시적으로 읽지 못하면 그 kind는 갱신을 건너뛰고 기존 항목을 보존한다(누락을 삭제로 해석하지 않는다).
@@ -208,8 +196,7 @@ tombstone은 리소스 제거(review/action 종료, 만료된 Alert 본문, 사�
 ### 읽기 모델 (scope `read`)
 
 - `GET /read/pipeline?cursor&limit(≤500, 기본 500)` → `{items:[PipelineItem v2], next_cursor}`, `source_id` 순.
-  `transports.pipeline=http`(`features.pipeline=true`)일 때만이고 아니면 409 `transport_files`. 원천은 PostgreSQL `pipeline_item`이며
-  Courier 파일 projection을 읽지 않는다. 기본값 key(`capture_hosts`·`summary`·`counterpart`·`related_tags`·`wiki_edit`)는 생략한다.
+  원천은 PostgreSQL `pipeline_item`이다. 기본값 key(`capture_hosts`·`summary`·`counterpart`·`related_tags`·`wiki_edit`)는 생략한다.
   cursor는 목록 세대를 고정하므로 목록이 바뀐 뒤 쓰면 410 `cursor_expired`이다. **클라이언트는 cursor 없이 목록 전체를 다시 받아
   가진 목록을 통째로 교체해야 한다**(일부 페이지만 이어 붙이지 않는다). 형식이 틀리면 422 `invalid_cursor`, 원천을 일시적으로 못 읽으면
   재시도 가능한 503 `pipeline_unavailable`이다. 검증에 실패한 행 하나는 그 행만 건너뛰고(로그에 ID·오류 종류) 나머지를 준다.
@@ -258,18 +245,15 @@ tombstone은 리소스 제거(review/action 종료, 만료된 Alert 본문, 사�
 
 | 쓰기 | 키 | 공통 journal |
 |---|---|---|
-| capture | `capture_id` + sha | `ArchiveStore.captures`(파일 경로와 동일) |
+| capture | `capture_id` + sha | `ArchiveStore.captures` |
 | Verdict | `(package_id, revision)` + 정규화 JSON 해시 | 결정 journal(`VerdictIngest` 적용 경로) + operations |
 | ActionResult | `action_id` | `ActionOutbox` + operations |
 | 편집 | `client_id` + 내용 해시 | operations(결정적 Thread ID) |
 
 HTTP 요청은 durable inbox(operations)만 커밋하고 202를 답한다. 데몬의 `mobile` 유지보수 작업이
-`VerdictIngest.apply_external`(파일 Courier와 공유하는 도메인 적용·재시도·backoff·`apply_stopped`)과 `ActionCourier.apply_result`로 적용한다.
-파일 Courier는 같은 서비스의 `apply`를 호출하며 파일 검증·정리만 맡는다. capture의 `/captures` 경로는 기존
-`ArchiveStore.commit`으로 `ArchiveStore.captures` journal과 Receipt 경계를 유지한다.
-HTTP 수집은 공유 `receipts/`에 게시하지 않고 journal의 최초 Receipt를 반환한다. 파일 Courier의
-`put`/`accept`/`confirm`은 같은 영속 커밋 뒤 별도 `ReceiptPublisher`로 게시하므로 롤백 경로를 유지한다.
-별도 HTTP 도메인 journal은 만들지 않는다.
+`VerdictIngest.apply`(`verdicts.py`: 도메인 적용·재시도·backoff·`apply_stopped`)와 `ActionDispatch.apply_result`로 적용한다.
+capture의 `/captures` 경로는 `ArchiveStore.commit`으로 `ArchiveStore.captures` journal과 Receipt 경계를 유지하고
+journal의 최초 Receipt를 반환한다. 별도 HTTP 도메인 journal은 만들지 않는다.
 적용 뒤 operation 갱신 전에 종료돼도 도메인 journal이 막아 중복 적용이 없다. 재시작하면 중지된 Verdict를 다시 시도한다.
 
 ## 인증 (서버 설정)
@@ -281,31 +265,12 @@ HTTP 수집은 공유 `receipts/`에 게시하지 않고 journal의 최초 Recei
 기준 **5초 동안 캐시**한다(성공만; 토큰은 키에 넣지 않으며 실패는 기억하지 않는다). 토큰은 256비트, 해시 저장,
 node(+로그인 사용자) 결합, scope 분리다.
 
-## 전송 전환 시 재시작 순서
-
-설정(`transport`/`[mobile.features]`)을 바꾼 뒤 두 프로세스를 **이 순서로** 재시작한다. `mobile serve`는 시작할 때
-설정을 읽어 `capabilities.transports`와 HTTP 디스패치를 정하고, 데몬(`weaver run`)은 파일 게시와 재게시를 정한다.
-
-- **files → http**: ① 데몬 재시작(Action 파일을 비우고 Alert 파일은 private DB commit 후 비운다) → ② `mobile serve` 재시작(HTTP 디스패치와 capabilities를 연다).
-- **http → files**: ① `mobile serve` 재시작(HTTP 디스패치를 닫고 capabilities가 `files`가 된다) → ② 데몬 재시작
-  (미결 검토 패키지·Action과 보존된 Alert 본문 전체를 폴더에 다시 게시한다). 데몬을 띄우기 전에 `weaver mobile reconcile`로 재게시만 먼저 할 수도 있다.
-
-어느 쪽이든 실행기 두 대가 같은 Action을 받는 구간이 없고, 이미 보낸 capture·Verdict·결과는 어느 경로로 늦게 와도
-공통 journal이 한 번만 반영한다.
-
 ## 범위 밖
 
 vault 스냅샷·첨부 API는 아직 없다.
-**W5-A5 APK 이전에는 `pipeline="http"`를 운영에 켜지 않는다.** 구형 APK는 `/pipeline` 호환 경로로 지도를 갱신하지만 feed·tombstone·410 재시작을 모르고, review가 files이면 지도를 읽지 않는다.
-배포 순서는 APK 먼저, 서버 설정은 나중이다. Alert·pipeline HTTP는 위의 명시적 APK 배포 gate를 따른다.
-검토 패키지·legacy diff 파일(`proposals/`)은 review transport가 `files`일 때만 선택적으로 게시한다.
-요약 journal과 private archive 및 PostgreSQL `pipeline_item` 관찰이 원천이며 공유 폴더 쓰기 실패는 HTTP durable
-commit을 실패로 바꾸지 않는다. Pipeline 파일 projection은 `pipeline`을 명시하지 않았다면 capture/review/action/alert 중 하나라도 `files`일 때 유지한다(미설정 `pipeline`은 files로 세지 않아
-기존 all-http 설정이 그대로 동작한다). `pipeline`을 명시하면 그 값이 판정을 덮어쓴다(`http`면 게시하지 않고 `files`면 게시).
-모든 transport가 HTTP면 설정 로딩·초기화도 공유 Courier 폴더의 존재/쓰기 권한을 요구하거나 폴더를 만들지 않는다.
-private state/archive/vault 경계·권한 검사는 유지한다. capture를 HTTP에서 files로 복귀하면 archive journal의 Receipt도 다시 게시한다(기존 bytes/수신 시각 유지).
-미결 파일 재게시와 명시적 `mobile reconcile`은
-롤백용이며 I7 관찰 완료 전까지 파일 어댑터를 제거하지 않는다.
+구형 APK(feed 이전)는 `/pipeline` 호환 경로로 지도를 갱신하지만 feed·tombstone·410 재시작을 모른다.
+요약 journal과 private archive 및 PostgreSQL `pipeline_item` 관찰이 원천이다. 설정 로딩·초기화는 공유 폴더를 요구하거나
+만들지 않고, 남아 있는 옛 `sync_root` 키는 경고 한 줄과 함께 무시한다. 그 폴더의 파일은 서버가 읽지도 지우지도 않는다.
 
 
 ### 충돌 진단 (인증된 모든 기기, scope 제한 없음)

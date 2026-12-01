@@ -177,14 +177,14 @@ def archive_webex(database, config, number, space_id, *, provenance=True):
     from weaver.archive import ArchiveStore
     from weaver.spinner.webex import WebexProvenance, WebexProvenanceStore
 
-    from .archive.conftest import manifest, outbox_file
+    from .archive.conftest import manifest, staged_file
 
     body = f"synthetic webex {number}".encode()
     m = manifest(
         f"cap_01ARZ3NDEKTSV4RRFFQ69G5FA{number}", body, kind="text", channel="webex"
     )
-    source = ArchiveStore.from_config(database, config).put(
-        m, outbox_file(config.courier.outbox, m, body)
+    source = ArchiveStore.from_config(database, config).commit(
+        m, staged_file(config.state_root, m, body)
     )
     if provenance:
         WebexProvenanceStore(database).save(
@@ -372,13 +372,13 @@ def make_vault(database, tmp_path, *, webex):
     from weaver.context import ContextDictionary
     from weaver.llm.policy_archive import configured_policy
 
-    from .archive.conftest import manifest, outbox_file
+    from .archive.conftest import manifest, staged_file
 
     config = load_config(write_config(tmp_path), environ={})
     body = b"synthetic share text"
     m = manifest(body=body, kind="text", channel="share_text")
-    source = ArchiveStore.from_config(database, config).put(
-        m, outbox_file(config.courier.outbox, m, body)
+    source = ArchiveStore.from_config(database, config).commit(
+        m, staged_file(config.state_root, m, body)
     )
     ContextDictionary(database, archive=ArchiveIndex(database)).add_entry(
         "합성 프로젝트", "project"

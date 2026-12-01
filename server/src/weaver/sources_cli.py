@@ -213,7 +213,6 @@ def _preview_plan(plan: "Plan", limit: int | None) -> None:
     typer.echo(f"runtime_source rows to reset: {len(plan.runtime)}")
     typer.echo(f"spinner_result rows to delete: {len(plan.spinner)}")
     typer.echo(f"pipeline_item rows to delete: {len(plan.pipeline)}")
-    typer.echo(f"pipeline projection files to delete: {len(plan.projections)}")
     low, high = estimate_llm_calls(plan)
     count = str(low) if low == high else f"{low}..{high}"
     typer.echo(
@@ -272,9 +271,7 @@ def reprocess(
                     f"Unreadable Fabric rows: {len(unreadable_threads)} skipped"
                     f" ({', '.join(unreadable_threads)}); their Sources are not protected."
                 )
-            return service.build_plan(
-                database, settings.courier.proposals, select(approved)
-            )
+            return service.build_plan(database, select(approved))
 
         with _errors("reprocess"):
             if not apply:

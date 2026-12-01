@@ -591,24 +591,6 @@ class MobileStore(Store):
             ).fetchall()
         return [str(row["capture_id"]) for row in rows]
 
-    # ---- transports ----------------------------------------------------------
-
-    def recorded_transport(self, feature: str) -> str | None:
-        with self._read() as conn:
-            row = conn.execute(
-                "SELECT transport FROM mobile_transport WHERE feature=%s", (feature,)
-            ).fetchone()
-        return None if row is None else str(row["transport"])
-
-    def record_transport(self, feature: str, transport: str) -> None:
-        with self._write() as conn:
-            conn.execute(
-                "INSERT INTO mobile_transport (feature, transport, changed_at)"
-                " VALUES (%s,%s,%s) ON CONFLICT (feature) DO UPDATE"
-                " SET transport=excluded.transport, changed_at=excluded.changed_at",
-                (feature, transport, self.clock()),
-            )
-
 
 def canonical(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

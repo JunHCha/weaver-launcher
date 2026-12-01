@@ -79,7 +79,7 @@ def sources(
         sid: (status, at) for sid, status, _, at in RuntimeLedger(database).statuses()
     }
     result = []
-    for _, raw in PipelineJournal(database, publish_files=False).payloads():
+    for _, raw in PipelineJournal(database).payloads():
         try:
             item = PipelineItem.model_validate_json(str(raw))
         except ValidationError:

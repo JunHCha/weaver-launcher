@@ -63,9 +63,12 @@ class HttpTransportSpecificationTest {
         assertEquals("the phone sent what the fixtures expect", emptyList<String>(), (server.mismatches + extra.flatMap { it.mismatches }).toList())
     }
 
-    /** Pairs and lets the server's capabilities decide the routes, exactly as the worker does. */
+    /**
+     * Pairs with a server from before the files transport was removed (only [transports] offered, mixed routes)
+     * and lets its capabilities decide the routes, exactly as the worker does.
+     */
     private fun pairFollowing(transports: Map<String, String> = captureOnly, features: Map<String, Boolean> = emptyMap(), on: FakeMobileServer = server) {
-        on.capabilities(transports, features)
+        on.olderServer(transports, features)
         TransportRuntime.pair(context, FakeMobileServer.code(on))
         TransportRuntime.refresh(context)
     }

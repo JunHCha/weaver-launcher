@@ -92,18 +92,12 @@ class Processor:
         return result
 
 
-class Scanner:
-    def scan_once(self):
-        pass
-
-
 def make_runtime(
     database, tmp_path, sources, processor, minimum=5, backend="claude_cli"
 ):
     gate = LlmGate(lambda: LlmStatus(True, "ok"))
     return Runtime(
         state_root=tmp_path,
-        scanner=Scanner(),
         sources=Feed(sources),
         decode=lambda raw: Source(**json.loads(raw)),
         processor=processor,

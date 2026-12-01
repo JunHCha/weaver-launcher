@@ -255,15 +255,6 @@ def test_staged_alert_publisher_reuses_staged_body(database, tmp_path):
         def __init__(self):
             self.history = AlertHistory(database)
             self.sent = []
-            self.config = type(
-                "Config",
-                (),
-                {
-                    "mobile": type(
-                        "Mobile", (), {"transport_for": lambda self, feature: "files"}
-                    )()
-                },
-            )()
 
         def publish_alert(self, alert):
             if self.history.body(alert.alert_id) != alert:
@@ -275,8 +266,8 @@ def test_staged_alert_publisher_reuses_staged_body(database, tmp_path):
     first = Alert(
         schema_version=2,
         alert_id="alt_" + "0" * 26,
-        package_id="wiki:abc",
-        thread_id="wiki-overwrite",
+        package_id="pkg_abc",
+        thread_id="thr_1",
         message="첫 메시지",
         created_at=datetime(2026, 11, 22, tzinfo=UTC),
     )
@@ -465,15 +456,6 @@ def test_real_edits_update_the_unseen_alert_and_restore_the_page(database, tmp_p
     class Delivery:
         def __init__(self):
             self.history = AlertHistory(database)
-            self.config = type(
-                "Config",
-                (),
-                {
-                    "mobile": type(
-                        "Mobile", (), {"transport_for": lambda self, feature: "http"}
-                    )()
-                },
-            )()
 
         def publish_alert(self, alert):
             assert self.history.body(alert.alert_id) == alert

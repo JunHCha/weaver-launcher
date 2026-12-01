@@ -3,11 +3,9 @@
 import hashlib
 import json
 from dataclasses import dataclass
-from pathlib import Path
 
 from pydantic import ValidationError
 
-from weaver.loom.projection import ReviewProjection
 from weaver.loom.summary_state import SummaryState
 from weaver.schema import ReviewPackage, Verdict
 
@@ -109,7 +107,7 @@ class ReviewService:
             raise ApiError(412, "etag_mismatch", extra={"current_revision": latest})
         recorded = self.recorded_verdict(package_id, revision)
         if recorded is not None and recorded != verdict:
-            # A different decision already arrived (for example over files).
+            # A different decision was already recorded.
             raise ApiError(409, "verdict_conflict")
         return self.store.enqueue(
             "verdict",
@@ -120,7 +118,3 @@ class ReviewService:
             revision,
             verdict.model_dump_json(),
         )
-
-    def republish(self, proposals: Path) -> list[str]:
-        """Explicit rollback adapter; HTTP reads never publish shared files."""
-        return ReviewProjection(proposals, strict=True).recover(self.state)

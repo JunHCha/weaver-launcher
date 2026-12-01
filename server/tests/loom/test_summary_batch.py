@@ -146,7 +146,6 @@ def test_validated_response_uses_existing_review_storage(
     drafts = SummaryDrafts(
         FakeLlm([]),
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path / "state",
     )
@@ -165,7 +164,6 @@ def test_validated_response_uses_existing_review_storage(
         package.questions[0].source_excerpt == "사과 관련 아주 특별한 논의 내용입니다"
     )
     assert drafts.state.load_package("pkg", 1) == (package, script)
-    assert (tmp_path / "proposals" / "pkg.r1.json").exists()
 
 
 def test_foreign_segment_is_rejected_for_its_source(tmp_path: Path, database) -> None:

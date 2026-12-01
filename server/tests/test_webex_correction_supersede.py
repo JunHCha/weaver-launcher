@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import pytest
 
 from weaver.db.database import Database
-from weaver.loom.projection import ReviewProjection
 from weaver.loom.summary_state import SummaryState
 from weaver.mobile.feed import FeedProducer
 from weaver.mobile.reviews import ReviewService
@@ -117,7 +116,6 @@ def run(world: World, value: WebexProvenance):
 
     class Drafts:
         state = world.state
-        projection = ReviewProjection(world.root / "proposals", enabled=False)
 
         def create(self, source_id, *args, **kwargs):
             created.append(source_id)
@@ -182,6 +180,27 @@ def test_two_unreviewed_corrections_leave_only_the_newest_waiting(world: World) 
         "pkg_" + sid(0): "upsert",
         "pkg_" + sid(2): "upsert",
         "pkg_" + sid(1): "tombstone",
+    }
+
+
+def test_every_unreviewed_older_correction_is_retired_not_only_the_first(
+    world: World,
+) -> None:
+    original = provenance(0, ["m1"])
+    world.add(original)
+    for revision in (1, 2, 3):
+        world.add(provenance(revision, ["m1"]))
+    assert world.waiting() == {sid(0), sid(1), sid(2), sid(3)}
+    newest = provenance(4, ["m1"])
+    world.webex.save(newest)
+    assert set(world.decide(newest).supersedes) >= {sid(1), sid(2), sid(3)}
+    outcome, created = run(world, newest)
+    assert (outcome, created) == ("done", [sid(4)])
+    assert world.waiting() == {sid(0), sid(4)}
+    assert world.state.superseded_sources() == {
+        sid(1): sid(4),
+        sid(2): sid(4),
+        sid(3): sid(4),
     }
 
 
@@ -263,36 +282,10 @@ def test_other_spaces_and_days_and_parts_are_independent(world: World) -> None:
     assert world.state.superseded_sources() == {}
 
 
-def test_file_projection_stops_offering_a_superseded_review(
-    world: World, tmp_path: Path
-) -> None:
-    folder = tmp_path / "proposals"
-    projection = ReviewProjection(folder)
-    world.add(provenance(1, ["m1"]))
-    world.add(provenance(2, ["m1"]))
-    projection.recover(world.state)
-    assert {p.name for p in folder.glob("*.json")} == {
-        f"pkg_{sid(1)}.r1.json",
-        f"pkg_{sid(2)}.r1.json",
-    }
-    assert world.state.supersede(sid(1), sid(2))
-    projection.recover(world.state)
-    assert {p.name for p in folder.glob("*.json")} == {f"pkg_{sid(2)}.r1.json"}
+def test_a_superseded_review_becomes_a_feed_tombstone(world: World) -> None:
+    from weaver.mobile.feed import FeedProducer
 
-
-def test_superseded_review_follows_the_feed_transport_rules(
-    world: World,
-) -> None:
-    from weaver.mobile.feed import FeedProducer, FeedSources
-
-    http = [True]
-    feed = FeedProducer(
-        world.store,
-        world.reviews,
-        None,
-        lambda: 0,
-        sources=FeedSources(review_http=lambda: http[0]),
-    )
+    feed = FeedProducer(world.store, world.reviews, None, lambda: 0)
     world.add(provenance(1, ["m1"]))
     world.add(provenance(2, ["m1"]))
     feed.reconcile()
@@ -300,10 +293,6 @@ def test_superseded_review_follows_the_feed_transport_rules(
         k[1]: v.op for k, v in world.store.feed_current().items() if k[0] == "review"
     }
     assert reviews() == {"pkg_" + sid(1): "upsert", "pkg_" + sid(2): "upsert"}
-    http[0] = False  # review back on files: the kind is dropped, nothing tombstoned
     assert world.state.supersede(sid(1), sid(2))
-    feed.reconcile()
-    assert reviews()["pkg_" + sid(1)] == "upsert"
-    http[0] = True  # returns to http: the retired review is a tombstone
     feed.reconcile()
     assert reviews() == {"pkg_" + sid(1): "tombstone", "pkg_" + sid(2): "upsert"}

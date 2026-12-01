@@ -66,8 +66,7 @@ def config_at(root):
     path = root / "config.toml"
     path.write_text(
         "\n".join(
-            f'{name}_root = "{name}"'
-            for name in ("sync", "archive", "vault", "state", "log")
+            f'{name}_root = "{name}"' for name in ("archive", "vault", "state", "log")
         )
     )
     return load_config(path, init_directories=True)

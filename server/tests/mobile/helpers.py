@@ -11,19 +11,17 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from weaver.action import ActionOutbox
-from weaver.action.courier import ActionCourier
+from weaver.action import ActionDispatch, ActionOutbox
 from weaver.alert.delivery import AlertDelivery
 from weaver.archive import ArchiveStore
 from weaver.config import CourierSettings, ServerConfig, load_config
-from weaver.courier import Courier
 from weaver.fabric import FabricStore
-from weaver.ingest import VerdictIngest
 from weaver.loom.summary_state import SummaryState
 from weaver.mobile.api import create_app
 from weaver.mobile.applier import MobileApplier
 from weaver.mobile.reviews import ReviewService
 from weaver.mobile.store import MobileStore
+from weaver.mobile.verdicts import VerdictIngest
 from weaver.mobile.whois import PeerIdentity, WhoisUnavailable
 from weaver.schema import Manifest, ReviewPackage, ThreadDraft, Verdict
 
@@ -53,7 +51,7 @@ class FakeWhois:
 
 
 class Decisions:
-    """The decision journal behind Courier, backed by the real review table."""
+    """The decision journal behind ``VerdictIngest``, on the real review table."""
 
     def __init__(self, summary: SummaryState, database: Any) -> None:
         self.summary, self.database = summary, database
@@ -90,8 +88,7 @@ def write_config(root: Path, mobile: str = "") -> ServerConfig:
     path = root / "config.toml"
     path.write_text(
         "\n".join(
-            f'{name}_root = "{name}"'
-            for name in ("sync", "archive", "vault", "state", "log")
+            f'{name}_root = "{name}"' for name in ("archive", "vault", "state", "log")
         )
         + '\n[mobile]\nbind = "127.0.0.1"\nport = 8787\n'
         + mobile
@@ -107,23 +104,15 @@ class Harness:
     ) -> None:
         self.config = write_config(tmp_path, mobile)
         self.database = databases(tmp_path)
-        # These fixtures also exercise explicit rollback/file replay in HTTP mode.
-        for directory in ("outbox", "receipts", "proposals", "decisions"):
-            (self.config.sync_root / directory).mkdir(parents=True, exist_ok=True)
         self.whois = FakeWhois()
         self.store = MobileStore(self.database)
         self.archive = ArchiveStore.from_config(self.database, self.config)
         self.summary = SummaryState(self.database, self.config.state_root, spinner=None)
         self.fabric = FabricStore(self.database)
         self.outbox = ActionOutbox(self.database)
-        self.actions = ActionCourier(
-            self.config.sync_root,
-            self.outbox,
-            self.fabric,
-            publish_files=lambda: self.config.mobile.transport_for("action") == "files",
-        )
+        self.actions = ActionDispatch(self.outbox, self.fabric)
         self.reviews = ReviewService(self.summary, self.store)
-        self.alerts = AlertDelivery(self.config, self.database)
+        self.alerts = AlertDelivery(self.database)
         self.decisions = Decisions(self.summary, self.database)
         self.clock = [1000.0]
         self.ingest = VerdictIngest(
@@ -133,13 +122,6 @@ class Harness:
                 max_attempts=3, backoff_seconds=1, max_backoff_seconds=4
             ),
             clock=lambda: self.clock[0],
-        )
-        self.courier = Courier(
-            self.config.courier,
-            self.archive,
-            self.reviews,
-            self.decisions,
-            ingest=self.ingest,
         )
         self.applier = MobileApplier(self.store, self.ingest, self.actions)
         self.app = create_app(
@@ -315,9 +297,7 @@ def receive_pipeline(
     from weaver.runtime.progress import PipelineJournal
     from weaver.schema import Source
 
-    journal = PipelineJournal(
-        h.database, h.config.courier.proposals, publish_files=False
-    )
+    journal = PipelineJournal(h.database)
     source = Source.model_validate(
         {
             "schema_version": 1,

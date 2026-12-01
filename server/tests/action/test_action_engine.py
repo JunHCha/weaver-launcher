@@ -4,6 +4,7 @@ import psycopg
 import pytest
 
 from weaver.action import NewAction
+from weaver.fabric import ThreadQuery
 from weaver.schema import CalendarPayload
 
 from .action_helpers import (
@@ -235,23 +236,27 @@ def test_failed_register_skips_followers_and_is_not_retried_forever(rig):
 
 
 def test_schedules_before_the_baseline_are_never_enqueued(rig):
-    (rig.root / "proposals" / "schedules").mkdir(parents=True)
-    (rig.root / "proposals" / "schedules" / "s1.json").write_text("{}")
     rig.add(schedule("s1"))
+    # An outbox carried over from an install whose old phone flow may already
+    # have registered s1.
+    rig.outbox.initialize(rig.fabric.entries(ThreadQuery())[-1].seq)
     rig.job.run()
     assert rig.actions() == []
-    assert not (rig.root / "proposals" / "schedules").exists()  # retired
     rig.add(schedule("s2", title="새 일정", tags=("김철수",)))
     rig.job.run()
     assert [a.thread_id for a in rig.actions()] == ["s2"]
-    assert (rig.root / "actions" / f"{rig.actions()[0].action_id}.json").exists()
+    assert [a.thread_id for a in rig.dispatch.dispatchable()] == ["s2"]
 
 
-def test_fresh_install_without_legacy_files_starts_from_the_beginning(rig):
+def test_a_new_outbox_starts_from_the_beginning_whatever_files_remain(rig):
+    legacy = rig.root / "proposals" / "schedules"
+    legacy.mkdir(parents=True)
+    (legacy / "s1.json").write_text("{}")
     rig.add(schedule("s1"))
     rig.job.run()
     assert rig.outbox.baseline() == 0
     assert [a.thread_id for a in rig.actions()] == ["s1"]
+    assert (legacy / "s1.json").read_text() == "{}"  # never read nor removed
 
 
 def test_lost_outbox_is_rebuilt_without_running_finished_actions_again(rig):

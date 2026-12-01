@@ -111,6 +111,13 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   at copies and a database URL. A rehearsal on copies whose dictionary is
   bound to the real archive adds `--archive-copied-from <real archive path>`
   (rehearsal only; never use it for the real switch-over).
+- Phone transport is HTTP only (`/mobile/v1`, ADR-054): `[mobile] transport =
+  "files"` (or a `files` value in `[mobile.features]`) is a config error, a
+  leftover `sync_root` is ignored with a warning, and files left in old
+  Syncthing folders are never read or removed. Contract fixtures
+  (`schema/mobile/fixtures`) are regenerated with
+  `WEAVER_UPDATE_FIXTURES=1 ... pytest server/tests/mobile/test_fixtures.py`;
+  Android tests read the same files.
 - Execution (ADR-054 stage 3): `weaver worker` runs jobs (`weaver.jobs`), one
   worker per database (session advisory lock; a second exits 3), with a thread
   per lane (`llm` 1, `wiki` 1, `default` 1). `weaver scheduler` turns schedules

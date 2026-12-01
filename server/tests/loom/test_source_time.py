@@ -197,7 +197,6 @@ def test_draft_saves_source_time_without_changing_phone_package(tmp_path, databa
     draft, _ = SummaryDrafts(
         DraftLlm(),
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path,
     ).create(
@@ -536,7 +535,6 @@ def test_summary_processor_stores_occurrence_or_capture_with_provenance(
     from weaver.loom.summary_state import read_source_reference
     from weaver.runtime.gate import LlmGate, LlmStatus
     from weaver.runtime.summary import SummaryProcessor
-    from weaver.schema import ReviewPackage
     from weaver.spinner import Spinner
 
     src = source("share_text", "합성 메모").model_copy(
@@ -555,7 +553,6 @@ def test_summary_processor_stores_occurrence_or_capture_with_provenance(
     drafts = SummaryDrafts(
         llm,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path / "state",
     )
@@ -563,9 +560,7 @@ def test_summary_processor_stores_occurrence_or_capture_with_provenance(
         spinner, drafts, LlmGate(lambda: LlmStatus(True, "ok"))
     )
     assert processor.process(src, threading.Event()) == "done"
-    saved = ReviewPackage.model_validate_json(
-        next(drafts.proposals.glob("*.r1.json")).read_bytes()
-    )
+    (saved,) = drafts.state.first_revisions()
     reference = read_source_reference(database, saved)
     assert reference.occurred_at == (SOURCE_TIME if has_occurrence else PROCESS_TIME)
     assert reference.is_fallback == (not has_occurrence)

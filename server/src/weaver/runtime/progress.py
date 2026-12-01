@@ -1,7 +1,7 @@
 """Durable, additive phone observations; never infer success from file deletion.
 
-Each source has a monotonic revision and a complete location history. The private
-journal is authoritative, while proposals/pipeline is a republishable projection.
+Each source has a monotonic revision and a complete location history. The
+``pipeline_item`` table is what the phone reads over HTTP.
 Missing historic stage times remain missing rather than being invented.
 """
 
@@ -35,8 +35,6 @@ from weaver.schema import (
     Verdict,
 )
 from weaver.wiki.store import WikiStore
-
-from .pipeline_projection import PipelineProjection
 
 logger = logging.getLogger(__name__)
 
@@ -127,31 +125,20 @@ def observation[**P](operation: Callable[P, None]) -> Callable[P, None]:
 
 
 class PipelineJournal(Store):
-    """Pipeline observations (``pipeline_item``) and their file projection.
-
-    Readers that never publish construct it with ``publish_files=False``.
-    """
+    """Pipeline observations (``pipeline_item``)."""
 
     lock_name = "pipeline"
 
     def __init__(
         self,
         source: Database | UnitOfWork,
-        proposals: Path | None = None,
         *,
         failure_limit: int = 5,
-        publish_files: bool = True,
     ) -> None:
         super().__init__(source)
         if failure_limit < 1:
             raise ValueError("pipeline failure limit must be positive")
         self.failure_limit = failure_limit
-        self.directory = proposals / "pipeline" if proposals is not None else None
-        self.projection = (
-            PipelineProjection(self.directory)
-            if publish_files and self.directory is not None
-            else None
-        )
 
     def get(self, source_id: str) -> PipelineItem:
         with self._read() as conn:
@@ -200,9 +187,7 @@ class PipelineJournal(Store):
                 " ON CONFLICT DO NOTHING",
                 (item.source_id, item.model_dump_json()),
             )
-        item = self.get(source.source_id)
-        self._write_file(item)
-        return item
+        return self.get(source.source_id)
 
     def receive_wiki_edit(self, item: PipelineItem) -> PipelineItem:
         """Wiki-origin observations have no capture receipt or review package."""
@@ -251,20 +236,7 @@ class PipelineJournal(Store):
                 " version=nextval('pipeline_item_version') WHERE source_id=%s",
                 (item.model_dump_json(), source_id),
             )
-        self._write_file(item)
         return item
-
-    def _write_file(self, item: PipelineItem) -> None:
-        if self.projection is None:
-            return
-        try:
-            self.projection.publish(item)
-        except OSError as error:
-            logger.warning("pipeline projection unavailable: %s", type(error).__name__)
-
-    def publish(self) -> None:
-        for _, raw in self.payloads():
-            self._write_file(PipelineItem.model_validate_json(raw))
 
     # ---- readers -------------------------------------------------------------------
 
@@ -330,16 +302,14 @@ class PipelinePublisher:
         archive: ArchiveStore,
         state: SummaryState,
         fabric: Fabric,
-        proposals: Path,
         *,
         context: ContextDictionary | None = None,
     ) -> None:
-        self.journal, self.archive, self.state, self.fabric, self.proposals = (
+        self.journal, self.archive, self.state, self.fabric = (
             journal,
             archive,
             state,
             fabric,
-            proposals,
         )
         self.context = context
         self.wiki: WikiStore | None = None
@@ -418,7 +388,6 @@ class PipelinePublisher:
                 self._reconcile(source)
             except (ValueError, LookupError, OSError, psycopg.Error):
                 logger.warning("pipeline observation unavailable: %s", sid)
-        self.journal.publish()
 
     def _reconcile(self, source: Source) -> None:
         package = next(

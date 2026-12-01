@@ -165,9 +165,8 @@ def test_archive_store_to_spinner(database, tmp_path):
     from weaver.archive import ArchiveStore
     from weaver.schema import Manifest
 
-    archive, receipts = tmp_path / "archive", tmp_path / "receipts"
+    archive = tmp_path / "archive"
     archive.mkdir()
-    receipts.mkdir()
     payload = tmp_path / "fake.txt"
     body = (FIXTURES / "mobile.txt").read_bytes()
     payload.write_bytes(body)
@@ -176,8 +175,8 @@ def test_archive_store_to_spinner(database, tmp_path):
         original.model_dump(exclude={"source_id", "payload_ref"})
         | {"payload": original.capture_id + ".txt", "size": len(body)}
     )
-    store = ArchiveStore(database, archive, receipts)
-    stored = store.put(manifest, payload)
+    store = ArchiveStore(database, archive)
+    stored = store.commit(manifest, payload)
     spinner = TextSpinner(store, timezone=ZONE)
     thread = spinner.spin(stored)
     assert thread.source_id == stored.source_id
@@ -221,8 +220,7 @@ def test_text_spinner_from_config_injects_common_timezone(tmp_path):
     config_path = tmp_path / "config.toml"
     config_path.write_text(
         "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
+            f'{key}_root = "{key}"' for key in ("archive", "vault", "state", "log")
         )
         + '\n[time]\ntimezone = "UTC"\n'
     )

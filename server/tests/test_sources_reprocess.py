@@ -1,19 +1,20 @@
 """`weaver sources reprocess` discards a failed Source's derived artifacts.
 
-Only the runtime row, Spinner results, the pipeline item and its projection
-file change; everything else stays byte- or row-identical. Apply backs up what
+Only the runtime row, Spinner results and the pipeline item change;
+everything else stays byte- or row-identical. Apply backs up what
 it changes, needs a stopped server and confirmation, stops safely part-way
 (Sources stay failed until a rerun finishes) and a rebuilt card is newer than
 the one the phone keeps. Synthetic data under tmp_path and PostgreSQL, and a
 fake LLM only.
 """
 
-import hashlib
 import json
 import threading
 
 import pytest
 from server.tests.fake_responses import fixture_response
+from server.tests.harness.loop import capture as commit_capture
+from server.tests.harness.loop import manifest
 from typer.testing import CliRunner
 
 from weaver.app import cli
@@ -62,23 +63,22 @@ def tick(database, config, client):
     runtime._tick(threading.Event())
 
 
-def capture(config, number):
+def capture(database, config, number):
     cap = f"cap_01ARZ3NDEKTSV4RRFFQ69G5FA{number}"
     data = f"synthetic text {number}".encode()
-    manifest = {
-        "schema_version": 1,
-        "capture_id": cap,
-        "kind": "text",
-        "channel": "share_text",
-        "captured_at": f"2026-01-0{number + 1}T00:00:00Z",
-        "occurred_at": None,
-        "payload": cap + ".txt",
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "size": len(data),
-        "hints": {"counterpart": "홍길동"},
-    }
-    (config.courier.outbox / manifest["payload"]).write_bytes(data)
-    (config.courier.outbox / (cap + ".json")).write_text(json.dumps(manifest))
+    received = manifest(
+        cap,
+        data,
+        captured_at=f"2026-01-0{number + 1}T00:00:00Z",
+        hints={"counterpart": "홍길동"},
+    )
+    commit_capture(config, database, received, data)
+
+
+def card(database, sid):
+    """The pipeline item the phone reads for ``sid``."""
+    rows = pg(database, "SELECT payload FROM pipeline_item WHERE source_id=%s", sid)
+    return json.loads(rows[0]["payload"]) if rows else None
 
 
 PACKAGE = (
@@ -122,20 +122,18 @@ class World:
         self.config_file = tmp_path / "config.toml"
         self.config_file.write_text(
             "\n".join(
-                f'{key}_root = "{key}"'
-                for key in ("sync", "archive", "vault", "state", "log")
+                f'{key}_root = "{key}"' for key in ("archive", "vault", "state", "log")
             )
         )
         self.config = load_config(self.config_file, init_directories=True)
         self.state = self.config.state_root
-        capture(self.config, 0)
-        capture(self.config, 1)
+        capture(database, self.config, 0)
+        capture(database, self.config, 1)
         tick(self.database, self.config, FakeLlm(limited=True))
         self.ledger = RuntimeLedger(database)
         self.ids = ArchiveIndex(database).source_ids()
         for sid in self.ids:
             self.ledger.record(sid, "failed", attempts=20, error_class="RateLimited")
-        self.projections = self.config.courier.proposals / "pipeline"
 
     def invoke(self, *args, input=None):
         return CliRunner().invoke(
@@ -155,9 +153,6 @@ class World:
                 "SELECT source_id, payload FROM pipeline_item WHERE source_id=%s",
                 sid,
             ),
-            "projection": (self.projections / f"{sid}.json").read_bytes()
-            if (self.projections / f"{sid}.json").exists()
-            else None,
         }
 
     def kept(self):
@@ -165,7 +160,7 @@ class World:
         files = {
             name: data
             for name, data in tree(self.root).items()
-            if not name.startswith(("state/backups", "sync/proposals/pipeline/"))
+            if not name.startswith("state/backups")
             and not name.endswith(("-wal", "-shm", "weaver.lock"))
         }
         attempts = pg(self.database, "SELECT * FROM spinner_attempt ORDER BY id")
@@ -193,7 +188,6 @@ def test_preview_reports_every_store_and_writes_nothing(world):
         "runtime_source rows to reset: 2",
         "spinner_result rows to delete: 2",
         "pipeline_item rows to delete: 2",
-        "pipeline projection files to delete: 2",
         "Estimated LLM calls to rebuild review documents: 2 ",
     ):
         assert line in result.output
@@ -219,11 +213,9 @@ def restore(world, backup):
                 f" ON CONFLICT ({key}) DO UPDATE SET {updates}",
                 *row.values(),
             )
-    for path in (backup / "projections").iterdir():
-        (world.projections / path.name).write_bytes(path.read_bytes())
 
 
-def test_apply_cleans_four_stores_keeps_the_rest_and_can_be_restored(world):
+def test_apply_cleans_three_stores_keeps_the_rest_and_can_be_restored(world):
     first, second = world.ids
     original, other = world.derived(first), world.derived(second)
     assert all(original.values())
@@ -231,11 +223,7 @@ def test_apply_cleans_four_stores_keeps_the_rest_and_can_be_restored(world):
     result = world.invoke("--apply", "--limit", "1", input="y\n")
     assert result.exit_code == 0, result.output
     cleaned = world.derived(first)
-    assert (cleaned["spinner"], cleaned["pipeline"], cleaned["projection"]) == (
-        [],
-        [],
-        None,
-    )
+    assert (cleaned["spinner"], cleaned["pipeline"]) == ([], [])
     [runtime] = cleaned["runtime"]
     assert (
         runtime["status"],
@@ -334,11 +322,10 @@ def test_reprocessed_source_is_spun_again_and_gets_a_review_package(database, wo
     (row,) = pg(database, "SELECT package FROM summary_package")
     assert json.loads(row["package"])["source_id"] == first
     assert world.ledger.counts() == {"done": 1, "failed": 1}
-    item = json.loads((world.projections / f"{first}.json").read_text())
-    assert item["status"] == "review"
+    assert card(database, first)["status"] == "review"
 
 
-@pytest.mark.parametrize("stage", ["projection", "items", "results", "sources"])
+@pytest.mark.parametrize("stage", ["items", "results", "sources"])
 def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
     world, monkeypatch, stage, database
 ):
@@ -347,45 +334,30 @@ def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
         "results": "spinner_result",
         "sources": "runtime_source",
     }
-    remove = source_reprocess._remove
-    if stage == "projection":
-
-        def fail(paths, done):
-            raise PermissionError()
-
-        monkeypatch.setattr(source_reprocess, "_remove", fail)
-    else:
-        action = "UPDATE" if stage == "sources" else "DELETE"
-        pg(
-            world.database,
-            "CREATE FUNCTION reject() RETURNS trigger LANGUAGE plpgsql AS"
-            " $$ BEGIN RAISE EXCEPTION 'test'; END $$",
-        )
-        pg(
-            world.database,
-            f"CREATE TRIGGER reject BEFORE {action} ON {tables[stage]}"
-            " FOR EACH ROW EXECUTE FUNCTION reject()",
-        )
+    action = "UPDATE" if stage == "sources" else "DELETE"
+    pg(
+        world.database,
+        "CREATE FUNCTION reject() RETURNS trigger LANGUAGE plpgsql AS"
+        " $$ BEGIN RAISE EXCEPTION 'test'; END $$",
+    )
+    pg(
+        world.database,
+        f"CREATE TRIGGER reject BEFORE {action} ON {tables[stage]}"
+        " FOR EACH ROW EXECUTE FUNCTION reject()",
+    )
     result = world.invoke("--apply", input="y\n")
     assert result.exit_code == 1, result.output
     assert "apply stopped" in result.output and "Backup:" in result.output
     assert world.ledger.counts() == {"failed": 2}
     if stage == "sources":
         assert "spinner results deleted: 2" in result.output
-    if stage == "projection":
-        monkeypatch.setattr(source_reprocess, "_remove", remove)
-    else:
-        pg(world.database, f"DROP TRIGGER reject ON {tables[stage]}")
+    pg(world.database, f"DROP TRIGGER reject ON {tables[stage]}")
     result = world.invoke("--apply", input="y\n")
     assert result.exit_code == 0, result.output
     assert world.ledger.counts() == {"retry": 2}
     for sid in world.ids:
         derived = world.derived(sid)
-        assert (derived["spinner"], derived["pipeline"], derived["projection"]) == (
-            [],
-            [],
-            None,
-        )
+        assert (derived["spinner"], derived["pipeline"]) == ([], [])
 
 
 def test_llm_estimate_counts_correction_calls_for_long_or_unknown_scripts(
@@ -470,7 +442,6 @@ def test_apply_replans_after_acquiring_the_lock(world, monkeypatch):
 
 def test_rebuilt_card_is_newer_than_the_one_the_phone_keeps(database, world):
     first = world.ids[0]
-    projection = world.projections / f"{first}.json"
     pg(
         database,
         "UPDATE pipeline_item SET payload ="
@@ -479,10 +450,11 @@ def test_rebuilt_card_is_newer_than_the_one_the_phone_keeps(database, world):
         7,
         first,
     )
-    kept = json.loads(projection.read_text()) | {"revision": 7}
+    kept = card(database, first)
+    assert kept["revision"] == 7
     assert world.invoke("--apply", "--limit", "1", input="y\n").exit_code == 0
     tick(database, world.config, FakeLlm())
-    rebuilt = json.loads(projection.read_text())
+    rebuilt = card(database, first)
     # PipelineStore.merge accepts only a higher revision of the same capture.
     assert rebuilt["status"] == "review"
     assert rebuilt["revision"] > kept["revision"]

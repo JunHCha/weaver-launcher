@@ -22,7 +22,6 @@ from .test_read import seed as seed_read
 
 BASE = "/mobile/v1"
 NOW = datetime(2026, 11, 12, 8, 0, tzinfo=ZoneInfo("Asia/Seoul"))
-HTTP = 'transport = "http"\n'
 
 
 def auth(headers: dict[str, str], **extra: str) -> dict[str, str]:
@@ -38,11 +37,7 @@ def with_tree(h: Harness) -> Harness:
 
 
 def capabilities(databases, tmp: Path) -> Recorder:
-    h = with_tree(
-        Harness(
-            databases, tmp, '[mobile.features]\ncapture = "http"\n', clock=lambda: NOW
-        )
-    )
+    h = with_tree(Harness(databases, tmp, clock=lambda: NOW))
     headers = h.pair("read", "capture", "review", "edit")
     r = Recorder(
         h,
@@ -55,7 +50,7 @@ def capabilities(databases, tmp: Path) -> Recorder:
         f"{BASE}/capabilities",
         headers=headers,
         note="transports is the single source of truth for which path each feature uses; "
-        "features.alerts/pipeline=false means keep reading those folders through files.",
+        "every feature is http.",
     )
     return r
 
@@ -312,8 +307,8 @@ def reviews(databases, tmp: Path) -> Recorder:
 
 
 def actions(databases, tmp: Path) -> Recorder:
-    h = Harness(databases, tmp, HTTP, clock=lambda: NOW)
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+    h = Harness(databases, tmp, clock=lambda: NOW)
+    job = ActionJob(h.fabric, h.outbox)
     from .helpers import schedule
 
     h.fabric.append([schedule("s1")])
@@ -363,28 +358,8 @@ def actions(databases, tmp: Path) -> Recorder:
     return r
 
 
-def actions_files(databases, tmp: Path) -> Recorder:
-    h = Harness(databases, tmp, clock=lambda: NOW)
-    fold = h.pair("read", "action", executor=True)
-    r = Recorder(
-        h,
-        "actions_files",
-        "While actions use the files transport, HTTP dispatch is closed.",
-    )
-    r.call(
-        "transport_files",
-        "GET",
-        f"{BASE}/actions",
-        headers=fold,
-        note="Follow capabilities.transports.action; do not execute from files and HTTP at once.",
-    )
-    return r
-
-
 def changes(databases, tmp: Path) -> Recorder:
-    h = Harness(
-        databases, tmp, '[mobile.features]\nreview = "http"\n', clock=lambda: NOW
-    )
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read", "review")
     r = Recorder(
         h, "changes", "Change feed (epoch.seq cursor, compacted) and device checkpoint."
@@ -1242,11 +1217,7 @@ def alerts(databases, tmp: Path) -> Recorder:
     from weaver.alert import AlertHistory
     from weaver.schema import Alert
 
-    h = with_tree(
-        Harness(
-            databases, tmp, '[mobile.features]\nalert = "http"\n', clock=lambda: NOW
-        )
-    )
+    h = with_tree(Harness(databases, tmp, clock=lambda: NOW))
     headers = h.pair("review")
     other = h.pair("review", label="second phone")
     body = Alert(
@@ -1302,9 +1273,7 @@ def wiki_updated_alert(databases, tmp: Path, alert_id: str) -> Recorder:
     from weaver.schema import Alert
     from weaver.wiki.checkbox import MESSAGE
 
-    h = Harness(
-        databases, tmp, '[mobile.features]\nalert = "http"\n', clock=lambda: NOW
-    )
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("review")
     store = WikiStore(
         h.database, h.config.vault_root, h.config.state_root, wiki_root="Weaver"
@@ -1342,12 +1311,7 @@ def changes_kinds(databases, tmp: Path) -> Recorder:
 
     from .helpers import receive_pipeline
 
-    h = Harness(
-        databases,
-        tmp,
-        '[mobile.features]\nreview = "http"\nalert = "http"\npipeline = "http"\n',
-        clock=lambda: NOW,
-    )
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read", "review")
     body = Alert(
         schema_version=2,
@@ -1420,21 +1384,7 @@ def changes_kinds(databases, tmp: Path) -> Recorder:
             "kinds": "review,action,alert,pipeline,wiki,fabric",
             "cursor": snapshot.json()["next_cursor"],
         },
-        note="Expiry of a retained body tombstones the alert hint. Leaving a route back to "
-        "files never writes a tombstone: the kind just disappears from the feed.",
-    )
-    files = with_tree(Harness(databases, tmp / "files", clock=lambda: NOW))
-    other = files.pair("read", "review")
-    r.h = files
-    r.call(
-        "review_on_files",
-        "GET",
-        f"{BASE}/changes",
-        headers=other,
-        params={"kinds": "review,fabric"},
-        note="While review runs over files the review kind leaves the feed (and "
-        "capabilities.feed_kinds) without a tombstone; read proposals/ instead. When it "
-        "returns to http every current review entry is announced again under new seq values.",
+        note="Expiry of a retained body tombstones the alert hint.",
     )
     return r
 
@@ -1442,14 +1392,9 @@ def changes_kinds(databases, tmp: Path) -> Recorder:
 def pipeline(databases, tmp: Path) -> Recorder:
     from .helpers import receive_pipeline
 
-    h = with_tree(
-        Harness(
-            databases, tmp, '[mobile.features]\npipeline = "http"\n', clock=lambda: NOW
-        )
-    )
+    h = with_tree(Harness(databases, tmp, clock=lambda: NOW))
     headers = h.pair("read")
     receive_pipeline(h, at=NOW)
-    files = with_tree(Harness(databases, tmp / "files", clock=lambda: NOW))
     r = Recorder(
         h,
         "pipeline",
@@ -1491,15 +1436,6 @@ def pipeline(databases, tmp: Path) -> Recorder:
         headers=headers,
         params={"cursor": "x"},
     )
-    other = files.pair("read")
-    r.h = files
-    r.call(
-        "files_route",
-        "GET",
-        f"{BASE}/read/pipeline",
-        headers=other,
-        note="While pipeline is on files the HTTP body is closed; keep reading proposals/pipeline.",
-    )
     return r
 
 
@@ -1511,7 +1447,6 @@ GROUPS = [
     captures,
     reviews,
     actions,
-    actions_files,
     changes,
     changes_kinds,
     pipeline,

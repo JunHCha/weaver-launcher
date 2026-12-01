@@ -77,7 +77,7 @@ def test_installed_package_and_boundaries(tmp_path: Path) -> None:
         tmp_path,
         "import importlib\n"
         "import weaver\n"
-        "for name in ('schema', 'courier', 'archive', 'spinner', 'llm', "
+        "for name in ('schema', 'mobile', 'archive', 'spinner', 'llm', "
         "'loom', 'fabric', 'wiki', 'alert', 'runtime'):\n"
         "    importlib.import_module('weaver.' + name)\n",
     )

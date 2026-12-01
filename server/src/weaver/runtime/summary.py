@@ -78,7 +78,7 @@ class SummaryLookup:
 
 
 class ReviewAdapter:
-    """Expose the summary journal through Courier ports."""
+    """Expose the summary journal as ``VerdictIngest``'s decision store."""
 
     def __init__(
         self,
@@ -333,7 +333,6 @@ class SummaryProcessor:
             if self.drafts.state.supersede(
                 source.source_id, decision.superseded_by or source.source_id
             ):
-                self.drafts.projection.recover(self.drafts.state)
                 return "done"
             # A Verdict already arrived for it: it stays a normal review.
         for package in self.drafts.state.first_revisions():
@@ -342,7 +341,6 @@ class SummaryProcessor:
                 if review is None or review.stage != "APPLIED":
                     if self.progress is not None:
                         self.progress.observe_package(package)
-                    self.drafts.projection.recover(self.drafts.state)
                 self._supersede(decision, source)
                 return "done"
         if not self.gate.available:
@@ -374,14 +372,17 @@ class SummaryProcessor:
         self._supersede(decision, source)
         return "done"
 
-    def _supersede(self, decision: ReviewDecision, source: Source) -> None:
-        """After this correction's page exists, retire the older undecided ones."""
-        if not any(
+    def _supersede(self, decision: ReviewDecision, source: Source) -> bool:
+        """After this correction's page exists, retire every older undecided one.
+
+        Returns whether any review was retired. Each one is tried: one that
+        already received a Verdict is kept without stopping the rest.
+        """
+        retired = [
             self.drafts.state.supersede(old, source.source_id)
             for old in decision.supersedes
-        ):
-            return
-        self.drafts.projection.recover(self.drafts.state)
+        ]
+        return any(retired)
 
 
 class AlertSink(Protocol):

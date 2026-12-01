@@ -543,13 +543,6 @@ TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         "mobile",
-        "transports",
-        "mobile_transport",
-        (text("feature"), text("transport"), instant("changed_at", ts_format=US)),
-        ("feature",),
-    ),
-    TableSpec(
-        "mobile",
         "staged",
         "mobile_staged",
         (
@@ -1124,13 +1117,6 @@ TABLES: tuple[TableSpec, ...] = (
         ("source_id",),
         row_id=True,
     ),
-    TableSpec(
-        "summary",
-        "pending_projections",
-        "summary_pending_projection",
-        (text("id"), int4("revision"), text("package")),
-        ("id", "revision"),
-    ),
 )
 
 #: Columns read only to derive others; never written.
@@ -1144,6 +1130,9 @@ DROPPED: Mapping[str, Mapping[str, str]] = {
         "origin_config": "archive binding comes from the configuration",
         "hidden": "never read",
     },
+    "mobile.sqlite3": {
+        "transports": "files transport removed; every feature is HTTP",
+    },
     "reextract.sqlite3": {
         "plans": "re-extraction journal, rebuilt; unfinished plans refuse",
         "runs": "re-extraction journal, rebuilt",
@@ -1151,6 +1140,11 @@ DROPPED: Mapping[str, Mapping[str, str]] = {
     "runtime.sqlite3": {
         "batch_fallback": "rebuilt by the loop",
         "batch_daily": "rebuilt by the loop",
+    },
+    "summary.sqlite3": {
+        # Each row is a finished package's review file still to write; the
+        # package itself is in ``packages``, so nothing is lost.
+        "pending_projections": "review file projection removed with files transport",
     },
     "wiki-compiler.sqlite3": {
         "wiki_evidence": "per-run search index, rebuilt in memory",

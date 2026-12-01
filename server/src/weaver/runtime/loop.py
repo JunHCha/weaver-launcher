@@ -1,8 +1,8 @@
-"""Resident foreground loop: rescan, process, maintain; one instance per state.
+"""Resident foreground loop: process, maintain; one instance per state.
 
-Every tick rescans Courier folders and the archive, so files that arrived
-while the process was stopped or the Mac was asleep are recovered without
-relying on file-system notifications. A wall-clock gap much longer than the
+Every tick rescans the archive, so captures that arrived while the process was
+stopped or the Mac was asleep are processed without relying on notifications.
+A wall-clock gap much longer than the
 scheduled wait is reported as a resume. SIGTERM/SIGINT are checked before each
 LLM/journal stage: an active CLI is cancelled with its process group; other
 stages already running finish. Remaining work is left for the next start,
@@ -91,10 +91,6 @@ _LLM_OFF = (
 _HOURLY_REASONS = (InsufficientCredit.code, UsageLimited.code)
 
 
-class Scanner(Protocol):
-    def scan_once(self) -> object: ...
-
-
 class HasSourceId(Protocol):
     @property
     def source_id(self) -> str: ...
@@ -165,7 +161,6 @@ class Runtime[S: HasSourceId]:
         self,
         *,
         state_root: Path,
-        scanner: Scanner,
         sources: SourceRows,
         decode: Callable[[str], S],
         processor: SourceProcessor[S],
@@ -186,7 +181,6 @@ class Runtime[S: HasSourceId]:
         if not interval > 0:
             raise ValueError("interval must be positive")
         self.state_root = state_root
-        self.scanner = scanner
         self.feed = sources
         self.decode = decode
         self.processor = processor
@@ -274,8 +268,6 @@ class Runtime[S: HasSourceId]:
         try:
             self._recheck_llm()
             was_available = self.gate.available
-            with self._observing_limits():  # Verdicts are applied here
-                self.scanner.scan_once()
             self._process_sources(stop)
             if not stop.is_set():
                 self.publisher.publish()

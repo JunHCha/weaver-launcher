@@ -6,12 +6,12 @@ tests remain intact. Import `world_factory` from `server.tests.harness.fixtures`
 in a suite's `conftest.py` to opt into isolation; it does not change legacy suites.
 
 ```python
-world = world_factory(transport="files")  # or "http"
-capture = world.capture()
-world.step()
+world = world_factory()
+capture = world.capture()  # over the phone HTTP API
 receipt = world.receipt(capture)
+world.step()
 review = world.read_review()
-operation_id = world.approve(review)  # HTTP: durable queued operation ID
+operation_id = world.approve(review)  # durable queued operation ID
 world.restart()
 world.run_until(lambda: bool(world.read_threads()))
 ```
@@ -30,8 +30,7 @@ literal domain data, not generated through production projections. Raw archive
 bytes are accessible through the production archive locator.
 
 `llm_failure(task, error)` injects provider failures after the real archive-backed
-policy prepares and checks input. `receipt_io_failure(monkeypatch)` makes shared
-Receipt publication raise `OSError`; HTTP capture should not call that boundary.
+policy prepares and checks input.
 Responses in `SyntheticLlm` are explicit schema-validated fixtures, never repaired
 by the older area-completion helper. Unexpected model tasks fail the test.
 

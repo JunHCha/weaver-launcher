@@ -20,17 +20,20 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException
 
-from weaver.action.courier import ActionCourier
-from weaver.alert.delivery import AlertDelivery
-from weaver.alert.history import AlertBodyExpired, AlertRevisionChanged
+from weaver.action import ActionDispatch
+from weaver.alert.history import (
+    AlertBodyExpired,
+    AlertHistory,
+    AlertRevisionChanged,
+)
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
 from weaver.db.database import Database
 from weaver.loom.summary_state import SummaryState
-from weaver.schema import ActionResult
 from weaver.spinner.pipeline import SpinnerResults
 from weaver.wiki.feedback import FeedbackStore
 
+from .actions import submit_result
 from .auth import PREFIX, AuthMiddleware, Principal
 from .captures import CaptureService
 from .crashes import CrashStore
@@ -58,6 +61,8 @@ MAX_FEED_PAGE = 100
 MAX_FEED_BYTES = 4 * 1024 * 1024
 CURSOR = re.compile(r"^(ep_[0-9a-f]{32})\.(\d+)(?:\.([0-9a-f]{8}))?$")
 TRANSPORT_VERSION = 1
+# Features whose path ``capabilities.transports`` names (all HTTP now).
+TRANSPORT_FEATURES = ("capture", "review", "action", "alert", "pipeline")
 
 
 def kinds_pin(kinds: frozenset[str]) -> str:
@@ -142,7 +147,7 @@ def create_app(
     store: MobileStore | None = None,
     archive: ArchiveStore | None = None,
     summary: SummaryState | None = None,
-    actions: ActionCourier | None = None,
+    actions: ActionDispatch | None = None,
     clock: Callable[[], datetime] | None = None,
     local_bind: tuple[str, int] | None = None,
 ) -> FastAPI:
@@ -154,7 +159,7 @@ def create_app(
     summary = summary or SummaryState(
         database, config.state_root, spinner=SpinnerResults(database)
     )
-    alerts = AlertDelivery(config, database).history
+    alerts = AlertHistory(database)
     pipeline = PipelineReadModel(database)
     reviews = ReviewService(summary, store)
     captures = CaptureService(
@@ -164,6 +169,8 @@ def create_app(
         max_payload_bytes=mobile.max_payload_bytes,
         staging_days=mobile.staging_days,
     )
+    # One injected clock for "now" reads and acks: the stores' clock unless overridden.
+    clock = clock or database.clock
     read = ReadModel(config, archive, clock, database=database)
     results = ResultModel(read)
     request_edits = RequestEditService(database, store)
@@ -175,13 +182,9 @@ def create_app(
         reviews,
         actions,
         read.head,
-        action_dispatch=lambda: mobile.transport_for("action") == "http",
         sources=FeedSources(
-            review_http=lambda: mobile.transport_for("review") == "http",
             alerts=alerts,
-            alerts_http=lambda: mobile.transport_for("alert") == "http",
             pipeline=pipeline,
-            pipeline_http=lambda: mobile.transport_for("pipeline") == "http",
             wiki_hints=read.wiki_hints,
         ),
     )
@@ -279,19 +282,11 @@ def create_app(
                     "verdict": 2,
                     "action": 2,
                     "action_result": 2,
-                    **({"alert": 2} if mobile.transport_for("alert") == "http" else {}),
-                    **(
-                        {"pipeline": 2}
-                        if mobile.transport_for("pipeline") == "http"
-                        else {}
-                    ),
+                    "alert": 2,
+                    "pipeline": 2,
                 },
-                "transports": {
-                    feature: mobile.transport_for(feature)
-                    for feature in ("capture", "review", "action", "alert", "pipeline")
-                    if feature not in ("alert", "pipeline")
-                    or mobile.transport_for(feature) != "files"
-                },
+                # Phones pick each feature's path from this; only HTTP remains.
+                "transports": dict.fromkeys(TRANSPORT_FEATURES, "http"),
                 "limits": {
                     "max_payload_bytes": mobile.max_payload_bytes,
                     "max_json_bytes": MAX_JSON_BYTES,
@@ -308,8 +303,8 @@ def create_app(
                     "thread_handling": True,
                     "results": has_tree,
                     "feedback": has_tree,
-                    "alerts": mobile.transport_for("alert") == "http",
-                    "pipeline": mobile.transport_for("pipeline") == "http",
+                    "alerts": True,
+                    "pipeline": True,
                 },
                 "feed_kinds": sorted(feed.served_kinds()),
                 "feed_epoch": store.feed_epoch,
@@ -403,13 +398,8 @@ def create_app(
 
     # ---- alerts (durable receipt, never local dismiss) --------------------------
 
-    def alert_http() -> None:
-        if mobile.transport_for("alert") != "http":
-            raise ApiError(409, "transport_files")
-
     @router.get("/alerts")
     def list_alerts(who: ReviewScope) -> JSONResponse:
-        alert_http()
         return json_response(
             {
                 "items": alerts.bodies(device_id=who.device.device_id),
@@ -419,7 +409,6 @@ def create_app(
 
     @router.get("/alerts/{alert_id}")
     def get_alert(alert_id: str, _who: ReviewScope) -> JSONResponse:
-        alert_http()
         try:
             alert = alerts.body(alert_id)
         except AlertBodyExpired:
@@ -434,12 +423,11 @@ def create_app(
     def ack_alert(
         alert_id: str, who: ReviewScope, occurrences: int | None = None
     ) -> JSONResponse:
-        alert_http()
         try:
             received = alerts.ack(
                 who.device.device_id,
                 alert_id,
-                (clock or (lambda: datetime.now(UTC)))(),
+                clock(),
                 occurrences,
             )
         except AlertBodyExpired:
@@ -452,7 +440,6 @@ def create_app(
 
     @router.put("/alerts/{alert_id}/seen")
     def seen_alert(alert_id: str, who: ReviewScope, occurrences: int) -> JSONResponse:
-        alert_http()
         if not alerts.see_wiki(alert_id, occurrences):
             raise ApiError(409, "alert_revision_changed")
         return json_response({"alert_id": alert_id, "state": "seen"})
@@ -468,14 +455,14 @@ def create_app(
 
     @router.get("/actions")
     def list_actions(_who: Executor) -> JSONResponse:
-        if actions is None or mobile.transport_for("action") != "http":
-            raise ApiError(409, "transport_files")
+        if actions is None:
+            raise ApiError(503, "actions_unavailable", retryable=True)
         return json_response({"items": actions.dispatchable(), "next_cursor": None})
 
     @router.get("/actions/{action_id}")
     def get_action(action_id: str, _who: Executor) -> JSONResponse:
-        if actions is None or mobile.transport_for("action") != "http":
-            raise ApiError(409, "transport_files")
+        if actions is None:
+            raise ApiError(503, "actions_unavailable", retryable=True)
         action = actions.dispatchable_one(action_id)
         if action is None:
             raise ApiError(404, "action_not_found")
@@ -488,27 +475,7 @@ def create_app(
         if actions is None:
             raise ApiError(503, "actions_unavailable", retryable=True)
         raw = await _body(request, MAX_JSON_BYTES)
-        try:
-            result = ActionResult.model_validate_json(raw)
-        except ValidationError:
-            raise ApiError(422, "invalid_result") from None
-        if result.action_id != action_id:
-            raise ApiError(422, "id_mismatch")
-        record = actions.outbox.get(action_id)
-        if record is None:
-            raise ApiError(404, "unknown_action")
-        digest = content_hash(canonical(result.model_dump(mode="json")))
-        operation, _created = store.enqueue(
-            "action_result",
-            who.device.device_id,
-            action_id,
-            digest,
-            action_id,
-            None,
-            result.model_dump_json(),
-        )
-        if operation.content_hash != digest:
-            raise ApiError(409, "result_conflict")
+        operation = submit_result(store, actions, who.device.device_id, action_id, raw)
         return json_response(
             operation_body(operation),
             202,
@@ -789,17 +756,12 @@ def create_app(
             }
         )
 
-    def pipeline_http() -> None:
-        if mobile.transport_for("pipeline") != "http":
-            raise ApiError(409, "transport_files")
-
     @router.get("/read/pipeline")
     def read_pipeline(
         _who: ReadScope,
         cursor: str | None = None,
         limit: Annotated[int, Query(ge=1, le=500)] = 500,
     ) -> JSONResponse:
-        pipeline_http()
         return json_response(pipeline.page(cursor, limit))
 
     @router.get("/pipeline")
@@ -810,14 +772,12 @@ def create_app(
     ) -> JSONResponse:
         # APKs before the feed client pull the same list from here (review scope,
         # as their file route was); the body is identical to /read/pipeline.
-        pipeline_http()
         return json_response(pipeline.page(cursor, limit))
 
     @router.get("/read/pipeline/{source_id}")
     def read_pipeline_item(
         source_id: str, request: Request, _who: ReadScope
     ) -> Response:
-        pipeline_http()
         entry = pipeline.get(source_id)
         tag = f'"{entry.etag}"'
         if request.headers.get("if-none-match") == tag:

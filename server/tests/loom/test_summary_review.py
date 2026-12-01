@@ -260,7 +260,6 @@ def test_edit_reject_and_replay(tmp_path: Path, database) -> None:
             tmp_path / "archive",
             database=database,
             state_root=tmp_path / "state",
-            proposals=tmp_path / "proposals",
         )
 
     sink = FakeSink()
@@ -278,10 +277,7 @@ def test_edit_reject_and_replay(tmp_path: Path, database) -> None:
     summary = make().apply(package(), "원문", edit, now=NOW)
     assert summary.body == "사람이 수정한 본문"
     assert sink.drafts[0].actor == "human"
-    published = ReviewPackage.model_validate_json(
-        (tmp_path / "proposals/pkg.r1.json").read_text()
-    )
-    assert published.stage == "반영" and "반영" in published.stage_times
+    assert make().state.review("pkg", 1).stage == "APPLIED"
     other = package().model_copy(update={"package_id": "other"})
     rejection = Verdict.model_validate(
         base | {"package_id": "other", "action": "reject"}
@@ -623,9 +619,8 @@ def test_unverified_corrections_are_dropped_not_fatal(tmp_path: Path, database) 
     assert context.candidates("원문에 없음") == []
 
 
-@pytest.mark.parametrize("projection", ["enabled", "disabled", "io_error"])
 def test_prepared_legacy_feedback_is_recovered_without_llm(
-    database, tmp_path: Path, monkeypatch, projection
+    database, tmp_path: Path
 ) -> None:
     import json
 
@@ -644,7 +639,6 @@ def test_prepared_legacy_feedback_is_recovered_without_llm(
         tmp_path / "archive",
         database=database,
         state_root=tmp_path / "state",
-        publish_files=projection != "disabled",
     )
     old = package()
     revised = old.model_copy(update={"revision": 2, "draft_body": "수정된 본문"})
@@ -664,34 +658,14 @@ def test_prepared_legacy_feedback_is_recovered_without_llm(
         "applied_at": NOW.isoformat(),
     }
     review.state.prepare_review("pkg", 1, json.dumps(verdict), json.dumps(prepared))
-    if projection == "io_error":
-
-        def fail(*args):
-            raise OSError("synthetic projection failure")
-
-        monkeypatch.setattr("weaver.loom.projection.write_bytes_atomic", fail)
-        monkeypatch.setattr("weaver.loom.projection.write_json_atomic", fail)
     ReviewAdapter(review, None)  # type: ignore[arg-type]
     assert review.state.load_package("pkg", 2) == (revised, "원문")
-    if projection == "enabled":
-        assert (review.proposals / "pkg.r2.diff").read_text() == "diff"
-    else:
-        assert not (review.proposals / "pkg.r2.diff").exists()
-    # HTTP's full revision body is independent of the optional legacy diff.
+    # The phone reads the full revision body over HTTP.
     from weaver.mobile.reviews import ReviewService
     from weaver.mobile.store import MobileStore
 
     service = ReviewService(review.state, MobileStore(database))
     assert service.package("pkg", 2) == revised
-    monkeypatch.undo()
-    service.republish(review.proposals)
-    assert (review.proposals / "pkg.r2.diff").read_text() == "diff"
-    assert (
-        ReviewPackage.model_validate_json(
-            (review.proposals / "pkg.r2.json").read_bytes()
-        )
-        == revised
-    )
     assert review.state.review("pkg", 1).stage == "APPLIED"
 
 

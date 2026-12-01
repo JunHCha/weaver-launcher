@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from weaver.context import ContextDictionary
 from weaver.loom.call import GalaxyCallParser
 from weaver.loom.summary import SummaryDrafts
-from weaver.schema import Question, ReviewPackage, Script, Source
+from weaver.schema import Question, Script, Source
 
 
 class FakeLlm:
@@ -41,12 +41,11 @@ class FakeLlm:
         return "긴 원문의 윤문"
 
 
-def test_draft_limits_questions_and_publishes(tmp_path: Path, database) -> None:
+def test_draft_limits_questions_and_is_stored(tmp_path: Path, database) -> None:
     llm = FakeLlm(4)
     service = SummaryDrafts(
         llm,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path / "state",
     )
@@ -63,12 +62,7 @@ def test_draft_limits_questions_and_publishes(tmp_path: Path, database) -> None:
     assert package.stage == "검토"
     assert "홍길동" in llm.calls[0][1]
     assert len(llm.calls) == 1
-    assert (
-        ReviewPackage.model_validate_json(
-            (tmp_path / "proposals" / "pkg.r1.json").read_text()
-        )
-        == package
-    )
+    assert service.state.load_package("pkg", 1) == (package, script)
 
 
 def test_response_requires_three_choices() -> None:
@@ -84,7 +78,6 @@ def test_long_script_has_separate_revision_pass(tmp_path: Path, database) -> Non
     service = SummaryDrafts(
         llm,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path / "state",
         revision_threshold=3,
@@ -99,7 +92,6 @@ def test_draft_is_available_after_restart(tmp_path: Path, database) -> None:
     service = SummaryDrafts(
         FakeLlm(0),
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=state_root,
     )
@@ -109,7 +101,6 @@ def test_draft_is_available_after_restart(tmp_path: Path, database) -> None:
     restored = SummaryDrafts(
         FakeLlm(0),
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=state_root,
     )
@@ -121,7 +112,6 @@ def test_original_source_and_topic_survive_polish(tmp_path: Path, database) -> N
     service = SummaryDrafts(
         llm,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path / "state",
         revision_threshold=3,
@@ -189,7 +179,6 @@ def drafts(database, tmp_path: Path, llm, threshold: int = 30000) -> SummaryDraf
     return SummaryDrafts(
         llm,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path / "state",
         revision_threshold=threshold,
@@ -276,37 +265,18 @@ def test_already_revised_long_script_skips_polish(tmp_path: Path, database) -> N
     assert [call[0] for call in llm.calls] == ["loom.summary"]
 
 
-@pytest.mark.parametrize("publish_files", [False, True])
-def test_durable_draft_survives_projection_failure_and_recovers(
-    tmp_path, monkeypatch, publish_files, database
-):
-    from weaver.loom.projection import ReviewProjection
+def test_a_created_draft_is_durable_across_restart(tmp_path, database):
     from weaver.loom.summary_state import SummaryState
 
-    proposals = tmp_path / "proposals"
     service = SummaryDrafts(
         FakeLlm(0),
         ContextDictionary(database, archive=None),
-        proposals,
         database=database,
         state_root=tmp_path / "state",
-        publish_files=publish_files,
     )
-
-    def fail(*args):
-        raise OSError("synthetic projection failure")
-
-    monkeypatch.setattr("weaver.loom.projection.write_json_atomic", fail)
     package, script = service.create(
         "src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "원문", package_id="pkg"
     )
     restarted = SummaryState(database, tmp_path / "state", spinner=None)
     assert restarted.load_package("pkg", 1) == (package, script)
-    assert not (proposals / "pkg.r1.json").exists()
-    monkeypatch.undo()
-    assert ReviewProjection(proposals).recover(restarted) == ["pkg.r1.json"]
-    assert (
-        ReviewPackage.model_validate_json((proposals / "pkg.r1.json").read_bytes())
-        == package
-    )
-    assert ReviewProjection(proposals).recover(restarted) == []
+    assert restarted.open_packages() == [package]

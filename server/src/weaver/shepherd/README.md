@@ -103,9 +103,8 @@ summarizes received rows; `--all` also lists their IDs. After diagnosis:
 - `shepherd outbox discard INSTANCE ID` explicitly deletes that local copy and keeps
   an ID tombstone; it never deletes the user's source or unblocks corrections.
 
-This library does not start Webex polling, set account request budgets, define
-correction-review grouping, or remove the rollback file Courier. The parallel
-Archive Receipt/Loom/progress projection change owns those server projections.
+This library does not start Webex polling, set account request budgets or define
+correction-review grouping.
 
 The default web UI port 8765 is reserved against a Shepherd listener collision.
 A custom `web --port ...` rejects overlap with the configured Shepherd/mobile

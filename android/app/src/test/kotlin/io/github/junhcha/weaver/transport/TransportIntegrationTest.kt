@@ -57,9 +57,12 @@ class TransportIntegrationTest {
         assertEquals("the phone sent what the fixtures expect", emptyList<String>(), (server.mismatches + extra.flatMap { it.mismatches }).toList())
     }
 
-    /** Pairs and lets the server's capabilities decide the routes, exactly as the worker does. */
+    /**
+     * Pairs with a server from before the files transport was removed (only [transports] offered, mixed routes)
+     * and lets its capabilities decide the routes, exactly as the worker does.
+     */
     private fun pairFollowing(transports: Map<String, String> = captureOnly, features: Map<String, Boolean> = emptyMap(), on: FakeMobileServer = server) {
-        on.capabilities(transports, features)
+        on.olderServer(transports, features)
         TransportRuntime.pair(context, FakeMobileServer.code(on))
         TransportRuntime.refresh(context)
     }
@@ -114,8 +117,13 @@ class TransportIntegrationTest {
 
 
     @Test fun pairingStartsFromTheServersTransportsAndRefreshFollowsEveryChange() {
-        server.capabilities(allHttp)
+        // Today's server: every feature over http, alerts and the map included.
         TransportRuntime.pair(context, FakeMobileServer.code(server))
+        TransportFeature.entries.forEach { assertEquals(TransportRoute.HTTP, TransportRuntime.settings(context).route(it)) }
+        assertTrue(TransportRuntime.settings(context).feature(ServerFeature.ALERTS))
+        // An older server that kept alerts on Syncthing.
+        server.olderServer(allHttp)
+        TransportRuntime.refresh(context)
         TransportFeature.entries.filter { it != TransportFeature.ALERT }.forEach { assertEquals(TransportRoute.HTTP, TransportRuntime.settings(context).route(it)) }
         assertEquals(TransportRoute.FILES, TransportRuntime.settings(context).route(TransportFeature.ALERT))
         server.capabilities(mapOf("capture" to "files", "review" to "http", "action" to "files"))
@@ -235,7 +243,7 @@ class TransportIntegrationTest {
         run()
         assertEquals(1, TransportRuntime.queue(context).captures)
         val second = FakeMobileServer().also { extra += it }
-        second.capabilities(captureOnly, serverId = "srv_second")
+        second.olderServer(captureOnly); second.capabilities(serverId = "srv_second")
         val result = TransportRuntime.pair(context, FakeMobileServer.code(second, serverId = "srv_second"))
         assertEquals("srv_second", result.serverId)
         assertEquals(1, result.otherServerQueued)

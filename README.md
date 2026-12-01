@@ -287,10 +287,10 @@ port = 8787
 whois = "cli"                # 기본: `tailscale whois --json`(App Store판 앱 번들 CLI 자동 사용). "localapi"는 소켓이 있는 배포판용
 # tailscale_cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 # whois_socket = "/var/run/tailscaled.socket"   # localapi일 때
-transport = "files"          # 기본값: Syncthing 경로 유지. "http"면 폰 HTTP 경로
-[mobile.features]            # 선택: 기능별로 덮어쓰기 (capture, review, action)
-# action = "http"
 ```
+
+폰과 서버 사이의 전송은 이 API 하나다. 예전 `transport = "http"` 설정은 그대로 받지만
+`transport = "files"`(또는 `[mobile.features]`의 `files`)는 설정 오류이고, 남은 `sync_root`는 경고와 함께 무시한다.
 
 tailnet ACL에서 폰 → 서버 `tcp:8787`만 허용한다. tailscaled가 꺼졌거나 주소가 바뀌면
 리스너는 시작하지 않고(닫힌 채 실패) 와일드카드로 대체하지 않는다.
@@ -325,25 +325,9 @@ review edit`, `--executor`면 `action` 추가). QR에는 서버 주소, token, �
 peer를 확인해 등록된 node와 대조하고(확인 불가면 거부), (2) 그 node에 묶인 앱 토큰을
 확인한다. 브라우저 `Origin`, 다른 `Host`, CORS, 쿠키는 허용하지 않는다.
 
-**4. 전송 경로와 복귀.** `transport`(또는 `[mobile.features]`)가 기능별 쓰기 경로를
-고른다. 설정을 바꾼 뒤 데몬을 재시작하면(또는 `mobile reconcile`) 적용된다.
-
-- `capture`: 폰이 업로드한 capture는 파일 경로와 같은 archive에 들어간다. 어느 경로로
-  보내든 늦게 도착한 재전송은 같은 capture ID·sha로 흡수된다.
-- `review`: HTTP로 온 Verdict는 파일 경로와 같은 결정 journal로 한 번만 적용된다.
-- `action`: `http`일 때만 `GET /actions`가 Action을 내려 주고 `actions/` 폴더는 비워 둔다
-  (실행기 두 대가 같은 Action을 받지 않게 하려는 것이다). `files`로 돌아오면 outbox의
-  미결 Action을 폴더에 다시 게시한다. 이미 보낸 결과는 어느 경로로 늦게 와도 한 번만
-  반영된다.
-
-`http → files` 복귀 절차: ① `transport = "files"`(또는 기능별 값)로 바꾸고 ② 데몬을
-재시작하거나 `mobile reconcile`을 실행한다. 미결 검토 패키지는 `proposals/`에, 미결
-Action은 `actions/`에 다시 게시된다. ③ 폰 앱도 파일 경로로 바꾼다. 폰이 보낸 뒤 응답을 받지
-못한 capture·Verdict·결과는 원래 ID로 다시 보내도 공통 journal이 중복을 막는다.
-`mobile status`가 기능별 설정값·기록값과 미결 작업 수를 보여 준다.
-
-**재시작 순서.** 설정을 바꾼 뒤 `files → http`는 데몬 → `mobile serve`, `http → files`는 `mobile serve` → 데몬 순으로
-재시작한다(실행기 중복 방지; 이유는 mobile README의 "전송 전환 시 재시작 순서").
+**4. 한 번만 반영.** 폰이 응답을 받지 못한 capture·Verdict·Action 결과는 원래 ID로 다시
+보내도 공통 journal이 중복을 막는다. `GET /actions`가 Action을 내려 주는 실행 폰은 한 대다.
+`mobile status`가 미결 작업 수를 보여 준다.
 
 로그에는 불투명 ID와 오류 코드만 남긴다. 계약 상세와 한계는
 [`server/src/weaver/mobile/README.md`](server/src/weaver/mobile/README.md)에 있다.

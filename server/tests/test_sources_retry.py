@@ -50,8 +50,7 @@ def data(tmp_path, database, monkeypatch):
     config = tmp_path / "config.toml"
     config.write_text(
         "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
+            f'{key}_root = "{key}"' for key in ("archive", "vault", "state", "log")
         )
     )
     settings = load_config(config, init_directories=True)
@@ -339,7 +338,6 @@ def test_backlog_arrival_order_daily_cap_and_new_source(
 
     runtime = Runtime(
         state_root=settings.state_root,
-        scanner=SimpleNamespace(),
         sources=archive,
         decode=lambda raw: SimpleNamespace(**json.loads(raw)),
         processor=Processor(),

@@ -158,7 +158,7 @@ def test_settings_and_cli_private_registration(
             "register",
             "one",
             "--token-file",
-            str(config.sync_root / "secret"),
+            str(config.vault_root / "secret"),
             "--config",
             str(config_file),
         ],

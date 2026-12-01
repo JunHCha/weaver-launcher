@@ -1,22 +1,21 @@
 """capture upload: payload, then manifest, then a durable Receipt.
 
 A payload PUT only stages bytes in private storage; it is not a Receipt. The
-manifest PUT hands the staged body to the same ``ArchiveStore`` the file path
-uses, so its capture/sha rules (and its Receipt) are the shared journal.
+manifest PUT hands the staged body to ``ArchiveStore.commit``, whose
+capture/sha rules (and its Receipt) are the journal.
 """
 
 import hashlib
 import logging
 import os
 import re
-import time
 from collections.abc import AsyncIterator
+from datetime import UTC, timedelta
 from pathlib import Path
 
 from pydantic import ValidationError
 
-from weaver.archive import ArchiveStore, PayloadMismatch
-from weaver.courier.ports import CaptureConflict
+from weaver.archive import ArchiveStore, CaptureConflict, PayloadMismatch
 from weaver.fsio import fsync_directory
 from weaver.schema import Manifest, Receipt
 from weaver.schema.models import ULID
@@ -172,14 +171,17 @@ class CaptureService:
         self.store.unstage(capture_id)
         self._path(capture_id).unlink(missing_ok=True)
 
-    def collect_garbage(self, now: float | None = None) -> list[str]:
-        """Drop uncommitted staging older than ``staging_days``; archives stay."""
-        from datetime import UTC, datetime, timedelta
+    def collect_garbage(self) -> list[str]:
+        """Drop uncommitted staging older than ``staging_days``; archives stay.
 
+        Age is measured on the store's clock, the same clock that stamped the
+        staging rows.
+        """
         cutoff = (
-            datetime.fromtimestamp(now or time.time(), UTC)
-            - timedelta(days=self.staging_days)
-        ).isoformat(timespec="microseconds")
+            (self.store.clock() - timedelta(days=self.staging_days))
+            .astimezone(UTC)
+            .isoformat(timespec="microseconds")
+        )
         removed = []
         for capture_id in self.store.expired_staged(cutoff):
             if self.archive.stored_capture(capture_id) is None:

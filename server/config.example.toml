@@ -1,7 +1,6 @@
 # Copy to ~/.config/weaver/config.toml, or choose a file with --config.
 # Data paths are relative to this file's resolved parent, independent of cwd.
 # This example contains no user paths or credential values.
-sync_root = "data/sync"
 archive_root = "data/archive"
 vault_root = "data/vault"
 state_root = "data/state"
@@ -58,8 +57,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 # for the rest of the local day. Source calls can still use the remaining cap.
 
 # Private roots must exist (or be initialized explicitly).
-# File mode also requires sync/{outbox,receipts,proposals,decisions}; when all
-# mobile transports are HTTP, shared Courier folders are optional and not created.
+# A leftover sync_root (the removed files transport) is ignored with a warning.
 # To create missing directories explicitly (existing data is preserved):
 # uv run --project server python -m weaver.app run --config <file> --init-directories
 # Temporarily override the configured backend (also works with --check-config):
@@ -76,10 +74,9 @@ api_key_env = "ANTHROPIC_API_KEY"
 # Empty WEAVER_CONFIG is an error; empty XDG_CONFIG_HOME uses the HOME fallback.
 # Relative XDG_CONFIG_HOME is rejected rather than ignored.
 # ~ and ~/ require HOME; ~other-user is unsupported. XDG_CONFIG_HOME is absolute.
-# Sync and vault must be disjoint from each other and from all private roots.
+# The vault must be disjoint from all private roots.
 # Private roots (archive/state/log) may nest. Symlinks are resolved first;
 # existing root/ancestor identities also detect case and macOS firmlink aliases.
-# Courier child directories must stay at their fixed locations within sync.
 
 [time]
 # Shared IANA timezone for local source timestamps (Kakao, etc.).
@@ -103,8 +100,9 @@ max_backoff_seconds = 4
 # settle_seconds = 1800      # a human-edited page waits this long before rewrite
 # interval_seconds = 60
 
-# Same Verdict + same error: 5 attempts, exponential backoff, then stop.
-# Restarting resets this in-memory limit so fixes recover existing decisions.
+# Applying a phone Verdict: same Verdict + same error: 5 attempts, exponential
+# backoff, then stop. Restarting resets this in-memory limit so fixes recover
+# existing decisions.
 [courier]
 max_attempts = 5
 backoff_seconds = 30
@@ -115,14 +113,12 @@ max_backoff_seconds = 1800
 # bind = "100.106.199.83"   # this server's tailnet IP; wildcard/LAN addresses are rejected
 # port = 8787
 # whois = "cli"            # default: tailscale whois --json (app-bundle CLI auto-detected); "localapi" needs a socket
-# transport = "files"       # "http" moves capture/review/action to the phone API
 # alert_body_days = 30       # days after all active review devices durably ack; unreceived bodies stay
-# [mobile.features]
-# action = "http"
-# alert = "http"            # enable only after the phone InboxDatabase ledger APK is installed
+# Every feature uses this API. A leftover transport = "http" (or [mobile.features]
+# entries set to "http") is accepted; "files" was removed and is a config error.
 
 # Webex OAuth/poller setup (start explicitly). Keep secret values out of TOML.
-# Paths below are relative to this TOML, outside sync/vault and backup folders.
+# Paths below are relative to this TOML, outside the vault and backup folders.
 # The private directory is created 0700 and credential files use 0600.
 # [shepherds.webex]
 # enabled = true

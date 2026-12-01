@@ -124,12 +124,6 @@ def read_oracle(files: Files) -> Oracle:
         "SELECT device_id, epoch, seq FROM checkpoints",
     )
     put(
-        "mobile.transports",
-        "mobile.sqlite3",
-        "transports",
-        "SELECT feature, transport FROM transports",
-    )
-    put(
         "wiki.pages",
         "wiki.sqlite3",
         "pages",
@@ -239,11 +233,6 @@ def read_oracle(files: Files) -> Oracle:
                 "summary_superseded_source",
                 "superseded",
                 "SELECT source_id, by_source_id FROM superseded",
-            ),
-            (
-                "summary_pending_projection",
-                "pending_projections",
-                "SELECT id, revision, package FROM pending_projections",
             ),
         ):
             put(f"summary.{key}", "summary.sqlite3", table, query)
@@ -389,11 +378,6 @@ def compare(uow: UnitOfWork, oracle: Oracle, *, backfilled: int) -> list[str]:
                 mobile.checkpoint(device) == (epoch, seq),
                 "mobile: a checkpoint differs",
             )
-        for feature, transport in v.get("mobile.transports", []):
-            check(
-                mobile.recorded_transport(feature) == transport,
-                "mobile: a transport differs",
-            )
     if "wiki.pages" in v:
         from weaver.wiki.store import WikiPages
 
@@ -496,7 +480,6 @@ def compare(uow: UnitOfWork, oracle: Oracle, *, backfilled: int) -> list[str]:
             "summary_contact",
             "summary_review",
             "summary_superseded_source",
-            "summary_pending_projection",
         ):
             old_rows = [
                 tuple(

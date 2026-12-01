@@ -1,7 +1,6 @@
 """Review packages, If-Match verdicts, the 202/operation split and idempotency."""
 
 import json
-from pathlib import Path
 
 from .helpers import Harness, record_review, verdict
 
@@ -104,11 +103,11 @@ def test_other_decision_for_the_same_revision_is_a_conflict(databases, tmp_path)
     assert [v.action for v in h.decisions.applied] == ["approve"]
 
 
-def test_decision_already_recorded_over_files_conflicts_or_dedups(databases, tmp_path):
+def test_a_different_decision_already_recorded_is_a_conflict(databases, tmp_path):
     h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
-    # A different verdict arrived via files.
+    # A different verdict is already in the decision journal.
     record_review(
         h.database, "pkg_a", 1, json.dumps(verdict(action="reject")), "PREPARED"
     )
@@ -204,17 +203,18 @@ def test_applier_waits_while_the_llm_gate_is_closed(databases, tmp_path):
     assert operation(h, headers, first)["state"] == "applied"
 
 
-def test_verdict_applied_over_files_is_not_applied_twice(databases, tmp_path):
+def test_a_decision_already_applied_in_the_journal_is_not_applied_again(
+    databases, tmp_path
+):
     h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
+    record_review(h.database, "pkg_a", 1, json.dumps(verdict()))
     first = submit(h, headers)
-    # The same decision also arrives through the Syncthing folder first.
-    (h.config.courier.decisions / "pkg_a.r1.json").write_text(json.dumps(verdict()))
-    assert h.courier.scan_once().applied == [("pkg_a", 1)]
+    assert first.status_code == 202
     h.applier.run()
     assert operation(h, headers, first)["state"] == "applied"
-    assert len(h.decisions.applied) == 1
+    assert h.decisions.applied == []
 
 
 def test_crash_after_apply_before_journal_update_does_not_apply_again(
@@ -246,15 +246,3 @@ def test_stale_decision_after_new_revision_is_reported_stale(databases, tmp_path
     h.applier.run()
     assert operation(h, headers, first)["state"] == "rejected"
     assert h.decisions.applied == []
-
-
-def test_republish_writes_unfinished_packages_back_to_the_folder(databases, tmp_path):
-    h = Harness(databases, tmp_path)
-    h.add_package("pkg_a")
-    h.add_package("pkg_b")
-    proposals = Path(h.config.courier.proposals)
-    written = h.reviews.republish(proposals)
-    assert sorted(written) == ["pkg_a.r1.json", "pkg_b.r1.json"]
-    assert h.reviews.republish(proposals) == []  # already identical
-    (proposals / "pkg_a.r1.json").unlink()
-    assert h.reviews.republish(proposals) == ["pkg_a.r1.json"]

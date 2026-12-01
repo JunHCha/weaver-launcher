@@ -103,7 +103,6 @@ def run(
     drafts = SummaryDrafts(
         llm,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path / "state",
         revision_threshold=threshold,
@@ -111,8 +110,8 @@ def run(
     gate = LlmGate(lambda: LlmStatus(True, "ok"))
     outcome = SummaryProcessor(spinner, drafts, gate).process(src, threading.Event())
     assert outcome == "done"
-    package = next(iter(drafts.proposals.glob("*.r1.json")))
-    return src, spinner, json.loads(package.read_text())
+    (package,) = drafts.state.first_revisions()
+    return src, spinner, package.model_dump(mode="json")
 
 
 def test_short_call_uses_one_call_and_preserves_corrected_script(database, tmp_path):
@@ -164,7 +163,6 @@ def test_batch_preflight_excludes_policy_denial_and_long_script(database, tmp_pa
     drafts = SummaryDrafts(
         llm,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path / "state",
         revision_threshold=10,
@@ -222,7 +220,6 @@ def test_batch_preflight_policy_excludes_only_closed_source(database, tmp_path):
     drafts = SummaryDrafts(
         llm,
         ContextDictionary(database, archive=None),
-        tmp_path / "proposals",
         database=database,
         state_root=tmp_path / "state",
     )

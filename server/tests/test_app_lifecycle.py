@@ -42,24 +42,22 @@ class FakeSource:
 
 
 @dataclass
-class FakeScanner:
-    scans: int = 0
-    on_scan: list = field(default_factory=list)
-
-    def scan_once(self) -> None:
-        self.scans += 1
-        for hook in self.on_scan:
-            hook(self.scans)
-
-
-@dataclass
 class FakeSources:
+    """The archive's Source rows; every tick reads them once (a rescan)."""
+
     items: list = field(default_factory=list)
     raw: dict = field(default_factory=dict)  # source_id -> damaged JSON
     excluded: list = field(default_factory=list)
+    on_scan: list = field(default_factory=list)
+
+    @property
+    def scans(self) -> int:
+        return len(self.excluded)
 
     def source_rows(self, exclude=()):
         self.excluded.append(set(exclude))
+        for hook in self.on_scan:
+            hook(self.scans)
         rows = [(s.source_id, json.dumps(asdict(s))) for s in self.items]
         rows += list(self.raw.items())
         return [row for row in rows if row[0] not in exclude]
@@ -114,15 +112,12 @@ def gate(available=True, reason="configured"):
     return LlmGate(lambda: LlmStatus(available, reason))
 
 
-def make(
-    database, tmp_path, *, scanner=None, sources=None, processor=None, waits=1, **kw
-):
+def make(database, tmp_path, *, sources=None, processor=None, waits=1, **kw):
     clock = Clock()
     stop = threading.Event()
     waiter = Waiter(clock, stop, waits)
     runtime = Runtime(
         state_root=tmp_path,
-        scanner=scanner or FakeScanner(),
         sources=sources or FakeSources(),
         decode=decode,
         processor=processor or FakeProcessor(),
@@ -143,19 +138,17 @@ def counts(database):
 def test_startup_rescans_backlog_and_never_reprocesses_done(databases, tmp_path):
     sources = FakeSources([FakeSource("src_a"), FakeSource("src_b")])
     processor = FakeProcessor()
-    scanner = FakeScanner()
     runtime, stop, _, _ = make(
         databases(tmp_path),
         tmp_path,
-        scanner=scanner,
         sources=sources,
         processor=processor,
         waits=2,
     )
     runtime.run(stop)
-    # Startup scan handles files that arrived while the process was down,
+    # Startup scan handles captures that arrived while the process was down,
     # then every interval rescans; completed sources are not handed out twice.
-    assert scanner.scans == 2
+    assert sources.scans == 2
     assert processor.seen == ["src_a", "src_b"]
     # done IDs are excluded in the archive query, not after reading rows.
     assert sources.excluded[-1] == {"src_a", "src_b"}
@@ -172,11 +165,9 @@ def test_startup_rescans_backlog_and_never_reprocesses_done(databases, tmp_path)
 def test_resume_after_sleep_gap_is_detected_and_rescanned(databases, tmp_path, caplog):
     sources = FakeSources()
     processor = FakeProcessor()
-    scanner = FakeScanner()
     runtime, stop, waiter, _ = make(
         databases(tmp_path),
         tmp_path,
-        scanner=scanner,
         sources=sources,
         processor=processor,
         waits=3,
@@ -186,10 +177,10 @@ def test_resume_after_sleep_gap_is_detected_and_rescanned(databases, tmp_path, c
         if n == 2:
             waiter.next_gap = 3600.0  # the machine sleeps after this tick
         if n == 3:
-            # Files synced while asleep are found by the first post-wake rescan.
+            # Captures that arrived while asleep are found by the first rescan.
             sources.items.append(FakeSource("src_sleep"))
 
-    scanner.on_scan.append(arrive_while_asleep)
+    sources.on_scan.append(arrive_while_asleep)
     with caplog.at_level(logging.INFO, logger="weaver.runtime"):
         runtime.run(stop)
     assert processor.seen == ["src_sleep"]
@@ -202,7 +193,6 @@ def test_resume_after_sleep_gap_is_detected_and_rescanned(databases, tmp_path, c
 
 def test_sigterm_stops_between_sources_then_exits(databases, tmp_path):
     sources = FakeSources([FakeSource("src_a"), FakeSource("src_b")])
-    scanner = FakeScanner()
 
     class Terminating(FakeProcessor):
         def process(self, source, stop):
@@ -213,7 +203,6 @@ def test_sigterm_stops_between_sources_then_exits(databases, tmp_path):
     processor = Terminating()
     runtime = Runtime(
         state_root=tmp_path,
-        scanner=scanner,
         sources=sources,
         decode=decode,
         processor=processor,
@@ -227,7 +216,7 @@ def test_sigterm_stops_between_sources_then_exits(databases, tmp_path):
     assert code == 0
     # The in-flight source completed durably; the next one was not started.
     assert processor.seen == ["src_a"]
-    assert scanner.scans == 1
+    assert sources.scans == 1
     assert counts(databases(tmp_path)) == {"done": 1}
     assert signal.getsignal(signal.SIGTERM) == previous
     assert json.loads((tmp_path / "runtime-status.json").read_text())["state"] == (
@@ -410,11 +399,11 @@ def test_waiting_llm_sources_resume_when_llm_available(databases, tmp_path):
 
 def test_tick_failure_backs_off_without_crashing(databases, tmp_path):
     class Broken:
-        def scan_once(self):
+        def source_rows(self, exclude=()):
             raise RuntimeError("boom with 원문")
 
     runtime, stop, waiter, _ = make(
-        databases(tmp_path), tmp_path, scanner=Broken(), waits=4
+        databases(tmp_path), tmp_path, sources=Broken(), waits=4
     )
     runtime.run(stop)
     assert waiter.gaps == [10.0, 20.0, 40.0, 80.0]
@@ -760,14 +749,15 @@ def test_limit_during_verdict_apply_is_reported(databases, tmp_path, error):
     llm = gate()
     client = GatedLlm(ScriptedLlm(error), llm)
 
-    def apply(_scans):
+    def apply():
         with contextlib.suppress(type(error)):  # VerdictIngest handles it
             client.generate_text("loom.reextract", "s", "u")
 
     runtime, stop, _, clock = make(
         databases(tmp_path),
         tmp_path,
-        scanner=FakeScanner(on_scan=[apply]),
+        # The phone's verdicts are applied by the mobile maintenance task.
+        maintenance=[MaintenanceTask("mobile", 0, apply)],
         gate=llm,
         llm_backend="claude_cli",
     )

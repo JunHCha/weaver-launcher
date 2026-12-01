@@ -2,11 +2,9 @@
 
 An approval writes, in order and each in its own transaction: the review
 decision (PREPARED), the summary archive file, new dictionary entries, the
-Fabric Threads, learned corrections, location proposals, and the APPLIED stage
-with its pending review-file projection. A process that
-dies after any of them leaves a PREPARED review; applying the same Verdict
-again (with the next projection retry) finishes it without another model
-call, appends each fact exactly once and ends in the same state as an
+Fabric Threads, learned corrections, location proposals, and the APPLIED
+stage. A process that dies after any of them leaves a PREPARED review;
+applying the same Verdict again finishes it without another model call, appends each fact exactly once and ends in the same state as an
 uninterrupted approval.
 """
 
@@ -61,7 +59,6 @@ def review(database, root: Path) -> SummaryReview:
         root / "archive",
         database=database,
         state_root=root / "state",
-        proposals=root / "proposals",
         location_proposals=LocationProposals(database),
     )
 
@@ -80,10 +77,6 @@ def outcome(database, root: Path) -> dict[str, object]:
     threads = FabricStore(database).entries(ThreadQuery(include_executions=True))
     entry = ContextDictionary(database, archive=None).resolve("홍길동")
     review = SummaryJournal(database).review("pkg", 1)
-    with database.connection() as conn:
-        pending = conn.execute(
-            "SELECT id, revision FROM summary_pending_projection"
-        ).fetchall()
     return {
         "threads": [(t.seq, t.thread_id, t.content, tuple(t.tags)) for t in threads],
         "entry": None if entry is None else (entry.name, entry.misrecognitions),
@@ -93,8 +86,6 @@ def outcome(database, root: Path) -> dict[str, object]:
             (p.path, tuple(p.thread_ids), p.status)
             for p in LocationProposals(database).list()
         ],
-        "pending_projections": [tuple(row.values()) for row in pending],
-        "review_files": sorted(p.name for p in (root / "proposals").glob("*")),
     }
 
 
@@ -146,12 +137,10 @@ def test_an_interrupted_approval_finishes_once_on_the_next_apply(
     with pytest.raises(Crash):
         approve(database, root)
     approve(database, root)
-    # The runtime's review-projection task retries file projections each tick.
-    review(database, root).republish()
     assert CountingLlm.calls == 1
     assert outcome(database, root) == expected
     assert expected["stage"] == "APPLIED" and len(expected["threads"]) == 1
-    assert len(expected["proposals"]) == 1 and expected["review_files"]
+    assert len(expected["proposals"]) == 1
 
 
 def test_a_replay_after_the_applied_stage_changes_nothing(databases, tmp_path):

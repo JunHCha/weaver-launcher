@@ -12,8 +12,7 @@ import pytest
 
 from weaver.config import ConfigError, DatabaseSettings, load_config
 
-ROOTS = ("sync_root", "archive_root", "vault_root", "state_root", "log_root")
-CHANNELS = ("outbox", "receipts", "proposals", "decisions")
+ROOTS = ("archive_root", "vault_root", "state_root", "log_root")
 FILE_URL = "postgresql://weaver:file-secret@127.0.0.1:5432/weaver"
 ENV_URL = "postgresql://weaver:env-secret@db.internal/weaver"
 
@@ -21,8 +20,6 @@ ENV_URL = "postgresql://weaver:env-secret@db.internal/weaver"
 def write_config(tmp_path: Path, extra: str = "") -> Path:
     for key in ROOTS:
         (tmp_path / key).mkdir(exist_ok=True)
-    for channel in CHANNELS:
-        (tmp_path / "sync_root" / channel).mkdir(exist_ok=True)
     config = tmp_path / "config.toml"
     config.write_text("\n".join(f'{key} = "{key}"' for key in ROOTS) + "\n" + extra)
     return config

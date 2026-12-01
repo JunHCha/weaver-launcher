@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from pathlib import Path
 
-from weaver.action import ActionCourier, ActionEngine, ActionJob, ActionOutbox
+from weaver.action import ActionDispatch, ActionEngine, ActionJob, ActionOutbox
 from weaver.action.outbox import ActionRecord
 from weaver.fabric import FabricStore
 from weaver.schema import ActionResult, ThreadDraft
@@ -68,7 +68,7 @@ def retraction(key: str, target: str) -> ThreadDraft:
 
 
 class Rig:
-    """Courier root in a temporary directory; Fabric and outbox in PostgreSQL."""
+    """Fabric and outbox in PostgreSQL; ``root`` is a scratch directory."""
 
     def __init__(self, tmp_path, database):
         self.tmp_path = tmp_path
@@ -82,8 +82,8 @@ class Rig:
         """Reopen every store, as a restart does."""
         self.outbox = ActionOutbox(self.database)
         self.engine = ActionEngine(self.fabric, self.outbox)
-        self.courier = ActionCourier(self.root, self.outbox, self.fabric)
-        self.job = ActionJob(self.fabric, self.outbox, self.courier)
+        self.dispatch = ActionDispatch(self.outbox, self.fabric)
+        self.job = ActionJob(self.fabric, self.outbox)
 
     def add(self, *drafts: ThreadDraft) -> None:
         self.fabric.append(list(drafts))
@@ -95,6 +95,14 @@ class Rig:
         return [a.kind for a in self.actions()]
 
     def report(
+        self, record: ActionRecord, *args: object, **kwargs: object
+    ) -> ActionResult:
+        """The phone reports a result; it is applied as the phone API's worker does."""
+        result = self.result(record, *args, **kwargs)  # type: ignore[arg-type]
+        self.dispatch.apply_result(result)
+        return result
+
+    def result(
         self,
         record: ActionRecord,
         outcome: str = "completed",
@@ -103,7 +111,7 @@ class Rig:
         error: str | None = None,
         finished: str = "2026-11-07T15:45:00+09:00",
     ) -> ActionResult:
-        """Write the result file the phone would sync back."""
+        """The result the phone would report."""
         if outcome == "failed":
             external_id, error = None, error or "provider_error"
         result = ActionResult.model_validate(
@@ -116,9 +124,5 @@ class Rig:
                 "finished_at": finished,
                 "error": error,
             }
-        )
-        self.courier.results.mkdir(parents=True, exist_ok=True)
-        (self.courier.results / f"{record.action_id}.json").write_text(
-            result.model_dump_json()
         )
         return result

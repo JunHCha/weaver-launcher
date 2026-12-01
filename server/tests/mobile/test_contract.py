@@ -185,15 +185,19 @@ def test_dictionary_read_endpoint(databases, tmp_path):
     assert by_name["Beta"]["kind"] == "person"
 
 
-def test_capabilities_features_flag_alerts_and_pipeline_as_files_only(
-    databases, tmp_path
-):
+def test_capabilities_name_http_for_every_feature(databases, tmp_path):
     h = Harness(databases, tmp_path)
     headers = h.pair("read")
-    features = h.client.get("/mobile/v1/capabilities", headers=headers).json()[
-        "features"
-    ]
-    assert features["alerts"] is False and features["pipeline"] is False
+    caps = h.client.get("/mobile/v1/capabilities", headers=headers).json()
+    assert caps["transports"] == {
+        "capture": "http",
+        "review": "http",
+        "action": "http",
+        "alert": "http",
+        "pipeline": "http",
+    }
+    features = caps["features"]
+    assert features["alerts"] is True and features["pipeline"] is True
     assert features["capture"] and features["review"] and features["action"]
     assert features["read"] and features["dictionary"] and features["edits"]
 
@@ -347,8 +351,8 @@ def test_pair_prints_a_qr_only_unless_print_json_is_given(
 def test_single_action_lookup_does_not_scan_every_lineage(databases, tmp_path):
     from weaver.action import ActionJob
 
-    h = Harness(databases, tmp_path, 'transport = "http"\n')
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+    h = Harness(databases, tmp_path)
+    job = ActionJob(h.fabric, h.outbox)
     h.fabric.append([schedule("s1"), schedule("s2", tags=("다른 사람",))])
     job.run()
     fold = h.pair("read", "action", executor=True)
@@ -369,8 +373,8 @@ def test_single_action_lookup_does_not_scan_every_lineage(databases, tmp_path):
 def test_a_later_action_in_a_lineage_is_not_offered_individually(databases, tmp_path):
     from weaver.action import ActionJob
 
-    h = Harness(databases, tmp_path, 'transport = "http"\n')
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+    h = Harness(databases, tmp_path)
+    job = ActionJob(h.fabric, h.outbox)
     h.fabric.append([schedule("s1")])
     job.run()
     h.fabric.append(
@@ -520,8 +524,8 @@ def test_retry_after_the_503_response_of_a_result_put_is_the_same_operation(
 ):
     from weaver.action import ActionJob
 
-    h = Harness(databases, tmp_path, 'transport = "http"\n')
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+    h = Harness(databases, tmp_path)
+    job = ActionJob(h.fabric, h.outbox)
     h.fabric.append([schedule("s1")])
     job.run()
     fold = h.pair("read", "action", executor=True)
