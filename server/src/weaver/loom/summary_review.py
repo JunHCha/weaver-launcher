@@ -19,12 +19,12 @@ from weaver.context.proposals import (
 )
 from weaver.context.tree import UNCLASSIFIED, root_of
 from weaver.db.database import Database, UnitOfWork
-from weaver.fabric import ThreadQuery
+from weaver.fabric import FabricStore, ThreadQuery
 from weaver.fsio import write_json_atomic
 from weaver.llm.policy import ScopedClient
 from weaver.llm.types import LlmClient
 from weaver.loom.schedules import schedule_title, valid_title
-from weaver.loom.summary_state import SpinnerSources, SummaryState
+from weaver.loom.summary_state import SpinnerSources, SummaryJournal, SummaryState
 from weaver.loom.tagging import (
     FACT_RULES,
     MAX_NEW_ENTRIES,
@@ -145,9 +145,11 @@ class ApprovedResponse(BaseModel):
 
 
 class Prepared(BaseModel):
-    """Stable side-effect payload retained across retries."""
+    """What applying a Verdict wrote (``received_at`` alone while received)."""
 
     summary: EventSummary | None = None
+    #: When the Verdict was received: the person's approval time.
+    received_at: datetime | None = None
     package: ReviewPackage | None = None
     diff: str = ""
     applied_at: datetime | None = None
@@ -422,8 +424,8 @@ class ApprovalExtractor:
             "thr_" + hashlib.sha256(f"{digest}:{index}".encode()).hexdigest()
             for index in range(len(response.threads))
         ]
-        # Validate proposals without mutating the real dictionary until PREPARED
-        # is durable. First declaration owns a spelling; existing names win.
+        # Validate proposals without mutating the real dictionary until the
+        # approval commits. First declaration owns a spelling; existing names win.
         new_entries, proposed_names = proposals(full_dictionary, response.new_entries)
         feedback_origins: list[bool] = []
         seen_feedback = False
@@ -450,7 +452,7 @@ class ApprovalExtractor:
             for thread in response.threads
         ]
         validated_tags = [decision.tags for decision in decisions]
-        # Only drafted here; SummaryReview.apply writes them after the Fabric append.
+        # Only drafted here; SummaryReview.commit writes them after the Fabric append.
         drafted: dict[str, ProposalDraft] = {}
         for position, decision in enumerate(decisions):
             for unknown in decision.unknown_paths:
@@ -690,8 +692,103 @@ class ApprovalExtractor:
         )
 
 
+#: Store locks of a Unit of Work that applies an approval (name order).
+REVIEW_LOCKS = ("context", "fabric", "proposals", "summary")
+
+
+def check_verdict(package: ReviewPackage, verdict: Verdict) -> None:
+    """A Verdict that can never apply to this package (``ValueError``)."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", package.package_id):
+        raise ValueError("invalid package id")
+    if (package.package_id, package.revision) != (
+        verdict.package_id,
+        verdict.revision,
+    ):
+        raise ValueError("verdict does not match this revision")
+    if verdict.action == "approve" and len(verdict.answers) != len(package.questions):
+        raise ValueError("answers must include one nonblank answer for each question")
+    if len(verdict.answers) > len(package.questions):
+        raise ValueError("too many answers")
+
+
+def rejection(package: ReviewPackage, now: datetime) -> Prepared:
+    """What a rejection writes: one ``거절`` Thread with a deterministic ID."""
+    key = hashlib.sha256(
+        f"{package.package_id}:{package.revision}:reject".encode()
+    ).hexdigest()
+    return Prepared(
+        applied_at=now,
+        threads=[
+            ThreadDraft(
+                thread_id=f"thr_{key}",
+                kind="거절",
+                content=None,
+                occurred_at=now,
+                recorded_at=now,
+                tags=[],
+                field=None,
+                value=None,
+                source_id=package.source_id,
+                actor="human",
+                direction=None,
+                resolves=None,
+                retracts=None,
+                correction=None,
+            )
+        ],
+    )
+
+
+def summary_file(archive: Path, summary: EventSummary) -> Path:
+    return archive / summary.summary_id[:2] / f"{summary.summary_id}.json"
+
+
+def write_summary(archive: Path, summary: EventSummary) -> bool:
+    """Write the approved summary's content-addressed file once; True if written.
+
+    Called only after the review is committed APPLIED, so no file exists for
+    a summary that was never approved (``SummaryLookup`` reads these files).
+    """
+    target = summary_file(archive, summary)
+    if target.exists():
+        if EventSummary.model_validate_json(target.read_bytes()) != summary:
+            raise ValueError("summary archive conflict")
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_json_atomic(target, summary)
+    return True
+
+
+def restore_summaries(journal: SummaryJournal, archive: Path) -> int:
+    """Write the file of every applied summary that has none (a process that
+    died between the commit and the file write); how many were written."""
+    written = 0
+    for review in journal.applied_reviews():
+        prepared = Prepared.model_validate_json(review.prepared)
+        if prepared.summary is not None and write_summary(archive, prepared.summary):
+            written += 1
+    if written:
+        logger.warning("restored approved summary files: %d", written)
+    return written
+
+
 class SummaryReview(ApprovalExtractor):
-    """Approve one package using the model and a ThreadSink boundary."""
+    """Approve one package using the model and a ThreadSink boundary.
+
+    Applying a Verdict is two steps:
+
+    - ``prepare_review`` (no transaction, no writes): the approval extraction
+      by the model, or the rejection Thread;
+    - ``commit(uow, ...)``: in the caller's Unit of Work, which holds the
+      ``REVIEW_LOCKS`` (and whatever else it writes): the new dictionary
+      entries, the Fabric Threads, the learned corrections, the location
+      proposals (a savepoint: their failure is logged, never fatal) and the
+      review row ``APPLIED``. The summary file is written after the commit.
+
+    ``apply`` runs both for callers without a job (evaluations, tests). A
+    Verdict that was not committed leaves nothing: running it again calls the
+    model again.
+    """
 
     def __init__(
         self,
@@ -701,7 +798,7 @@ class SummaryReview(ApprovalExtractor):
         archive: Path,
         *,
         database: Database | UnitOfWork,
-        state_root: Path,
+        state_root: Path | None = None,
         timezone: str = "Asia/Seoul",
         default_sphere: str = "회사",
         location_proposals: LocationProposals | None = None,
@@ -713,6 +810,7 @@ class SummaryReview(ApprovalExtractor):
         self.location_proposals = location_proposals
         self.context: ContextDictionary = context
         self.archive = archive
+        self.database = database
         self.state = SummaryState(database, state_root, spinner=spinner)
 
     def approve(
@@ -740,132 +838,128 @@ class SummaryReview(ApprovalExtractor):
         now: datetime | None = None,
         replaces: str | None = None,
     ) -> EventSummary | ReviewPackage | None:
-        """Apply one verdict, replaying durable side effects safely after interruption."""
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", package.package_id):
-            raise ValueError("invalid package id")
-        if (package.package_id, package.revision) != (
-            verdict.package_id,
-            verdict.revision,
-        ):
-            raise ValueError("verdict does not match this revision")
-        if verdict.action == "approve" and len(verdict.answers) != len(
-            package.questions
-        ):
-            raise ValueError(
-                "answers must include one nonblank answer for each question"
-            )
-        if len(verdict.answers) > len(package.questions):
-            raise ValueError("too many answers")
-        # Each step below commits on its own and is idempotent: a crash at any
-        # point leaves a PREPARED review that a later apply replays to the same
-        # result (recorded Thread IDs, existing-entry no-ops, upserts).
-        with self.state.lock():
-            self.state.save_package(package, script)
-            record = self.state.review(package.package_id, package.revision)
-            if record is not None:
-                if json.loads(record.verdict) != verdict.model_dump(mode="json"):
-                    raise ValueError("conflicting verdict")
-                prepared = Prepared.model_validate_json(record.prepared)
-                if record.stage == "APPLIED":
-                    return prepared.summary or prepared.package
-            else:
-                timestamp = now or datetime.now(UTC)
-                prepared = self._prepare_action(
-                    package, script, verdict, timestamp, replaces
-                )
-                prepared.applied_at = timestamp
-                self.state.prepare_review(
-                    package.package_id,
-                    package.revision,
-                    verdict.model_dump_json(),
-                    prepared.model_dump_json(),
-                )
-            if prepared.summary is not None:
-                target = (
-                    self.archive
-                    / prepared.summary.summary_id[:2]
-                    / f"{prepared.summary.summary_id}.json"
-                )
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                if target.exists():
-                    if (
-                        EventSummary.model_validate_json(target.read_bytes())
-                        != prepared.summary
-                    ):
-                        raise ValueError("summary archive conflict")
-                else:
-                    write_json_atomic(target, prepared.summary)
-            for entry in prepared.new_entries:
-                self.context.add_entry(
-                    entry.name,
-                    entry.kind,
-                    tuple(entry.aliases),
-                    human_edited=False,
-                    drop_conflicting_aliases=True,
-                    source_ids=(package.source_id,),
-                )
-            if prepared.threads:
-                self.sink.append(prepared.threads)
-            for correction in prepared.corrections:
-                self.context.learn(
-                    correction.observed,
-                    correction.canonical,
-                    correction.kind,
-                    source_ids=(package.source_id,),
-                )
-            if self.location_proposals is not None:
-                # Proposals are advisory: a failure must not undo dictionary
-                # learning or leave the review unapplied.
-                try:
-                    for draft in prepared.location_proposals:
-                        self.location_proposals.propose(
-                            **draft.model_dump(),
-                            now=prepared.applied_at or datetime.now(UTC),
-                        )
-                except Exception:
-                    logger.exception("location proposal write failed; continuing")
-            if prepared.package is not None:
-                self.state.save_package(prepared.package, script)
-            self.state.finish_review(package.package_id, package.revision)
-        return prepared.summary or prepared.package
+        """Prepare and commit one Verdict; an applied revision returns its result."""
+        check_verdict(package, verdict)
+        self.state.save_package(package, script)  # a conflicting snapshot raises
+        record = self.state.review(package.package_id, package.revision)
+        if record is not None:
+            if json.loads(record.verdict) != verdict.model_dump(mode="json"):
+                raise ValueError("conflicting verdict")
+            if record.stage == "APPLIED":
+                done = Prepared.model_validate_json(record.prepared)
+                return done.summary or done.package
+        timestamp = now or datetime.now(UTC)
+        prepared = self.prepare_review(
+            package, script, verdict, now=timestamp, replaces=replaces
+        )
+        if isinstance(self.database, UnitOfWork):
+            self.database.lock_stores(*REVIEW_LOCKS)
+            return self.commit(self.database, package, script, verdict, prepared)
+        with self.database.uow() as uow:
+            uow.lock_stores(*REVIEW_LOCKS)
+            return self.commit(uow, package, script, verdict, prepared)
 
-    def _prepare_action(
+    def prepare_review(
         self,
         package: ReviewPackage,
         script: str,
         verdict: Verdict,
-        now: datetime | None,
-        replaces: str | None,
+        *,
+        now: datetime,
+        approved_at: datetime | None = None,
+        replaces: str | None = None,
     ) -> Prepared:
-        timestamp = now or datetime.now(UTC)
+        """What applying ``verdict`` writes (the model call for approvals).
+
+        ``approved_at`` is when the person decided (the reception of the
+        Verdict); without it the approval clock is ``now``.
+        """
+        check_verdict(package, verdict)
         if verdict.action == "reject":
-            key = hashlib.sha256(
-                f"{package.package_id}:{package.revision}:reject".encode()
-            ).hexdigest()
-            return Prepared(
-                threads=[
-                    ThreadDraft(
-                        thread_id=f"thr_{key}",
-                        kind="거절",
-                        content=None,
-                        occurred_at=timestamp,
-                        recorded_at=timestamp,
-                        tags=[],
-                        field=None,
-                        value=None,
-                        source_id=package.source_id,
-                        actor="human",
-                        direction=None,
-                        resolves=None,
-                        retracts=None,
-                        correction=None,
-                    )
-                ]
-            )
+            return rejection(package, now)
         self.contact_name = self.state.contact_name(
             package.package_id, package.source_id
         )
         reference = self.state.source_reference(package)
         self.source_occurred_at = reference.occurred_at
         self.source_time_is_fallback = reference.is_fallback
-        return self._prepare(package, script, verdict, timestamp, replaces)
+        self.approved_at = approved_at
+        prepared = self._prepare(package, script, verdict, now, replaces)
+        prepared.applied_at = now
+        return prepared
+
+    def commit(
+        self,
+        uow: UnitOfWork,
+        package: ReviewPackage,
+        script: str,
+        verdict: Verdict,
+        prepared: Prepared,
+    ) -> EventSummary | ReviewPackage | None:
+        """Write ``prepared`` in ``uow`` (which holds ``REVIEW_LOCKS``).
+
+        The review must be unrecorded or ``RECEIVED`` with the same Verdict; an
+        applied one returns its result and writes nothing. ``ValueError`` on a
+        conflicting Verdict. The summary file follows the commit.
+        """
+        journal = SummaryJournal(uow)
+        raw = verdict.model_dump_json()
+        record = journal.review(package.package_id, package.revision)
+        if record is not None:
+            if json.loads(record.verdict) != verdict.model_dump(mode="json"):
+                raise ValueError("conflicting verdict")
+            if record.stage == "APPLIED":
+                done = Prepared.model_validate_json(record.prepared)
+                return done.summary or done.package
+            received = Prepared.model_validate_json(record.prepared).received_at
+            if prepared.received_at is None:
+                prepared = prepared.model_copy(update={"received_at": received})
+            raw = record.verdict
+        context = self.context.bound(uow)
+        for entry in prepared.new_entries:
+            # Idempotent; an entry added meanwhile is kept and only gains the
+            # Source, a racing alias is dropped instead of failing the approval.
+            context.add_entry(
+                entry.name,
+                entry.kind,
+                tuple(entry.aliases),
+                human_edited=False,
+                drop_conflicting_aliases=True,
+                source_ids=(package.source_id,),
+            )
+        if prepared.threads:
+            self._sink(uow).append(prepared.threads)
+        for correction in prepared.corrections:
+            context.learn(
+                correction.observed,
+                correction.canonical,
+                correction.kind,
+                source_ids=(package.source_id,),
+            )
+        if self.location_proposals is not None and prepared.location_proposals:
+            proposals = LocationProposals(uow)
+            # Proposals are advisory: a failure must not undo dictionary
+            # learning or leave the review unapplied.
+            try:
+                with uow.savepoint():
+                    for draft in prepared.location_proposals:
+                        proposals.propose(
+                            **draft.model_dump(),
+                            now=prepared.applied_at or uow.clock(),
+                        )
+            except Exception:
+                logger.exception("location proposal write failed; continuing")
+        journal.record_applied(
+            package.package_id, package.revision, raw, prepared.model_dump_json()
+        )
+        summary = prepared.summary
+        if summary is not None:
+            archive = self.archive
+            uow.after_commit(lambda: write_summary(archive, summary))
+        return prepared.summary or prepared.package
+
+    def _sink(self, uow: UnitOfWork) -> ThreadSink:
+        """The Fabric of ``uow`` (another sink, a test's, is used as given)."""
+        if isinstance(self.sink, FabricStore):
+            return FabricStore(uow)
+        return self.sink

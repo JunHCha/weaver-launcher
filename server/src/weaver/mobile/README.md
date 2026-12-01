@@ -247,7 +247,7 @@ tombstone은 리소스 제거(review/action 종료, 만료된 Alert 본문, 사�
 | 쓰기 | 키 | 공통 journal |
 |---|---|---|
 | capture | `capture_id` + sha | `ArchiveStore.captures` |
-| Verdict | `(package_id, revision)` + 정규화 JSON 해시 | 결정 journal(`VerdictIngest` 적용 경로) + operations |
+| Verdict | `(package_id, revision)` + 정규화 JSON 해시 | 결정 journal(`summary_review`) + operations |
 | ActionResult | `action_id` | `ActionOutbox` + operations |
 | 편집 | `client_id` + 내용 해시 | operations(결정적 Thread ID) |
 
@@ -258,9 +258,13 @@ lock이 30초 안에 풀리지 않으면 503(`retryable: true`; 편집은 `dicti
 ActionResult는 그래서 202 본문이 이미 `applied`다(폰은 지금처럼 operation을 조회하면 된다). Fabric 기록이
 실패하면 503 `fabric_failed`(retryable)이고 아무것도 남지 않는다.
 
-Verdict만 HTTP 요청이 durable inbox(operations)를 커밋하고 202를 답한 뒤, 데몬의 `mobile` 유지보수 작업이
-`VerdictIngest.apply`(`verdicts.py`: 도메인 적용·재시도·backoff·`apply_stopped`)로 적용한다. 재시작하면 중지된
-Verdict를 다시 시도한다. capture는 본문 파일을 트랜잭션 밖에서 먼저 보관하고, 인덱스와 staging 정리를 한
+Verdict는 요청 하나가 Unit of Work 하나로 판정을 기록한다(`weaver.work.reviews`). 거절은 요청 안에서 끝나
+202 본문이 이미 `applied`다. 승인·편집은 LLM 추출이 필요해 검토를 `RECEIVED`로 기록하고 worker의 `review.apply`
+작업을 등록한 뒤 202 `queued`를 답한다. 작업이 사전·Fabric·검토·operation·진행 표시를 한 트랜잭션으로
+반영하면 operation이 `applied`가 된다. 기다리는 동안 operation의 `code`는 작업 상태에서 나온다(게이트·정책
+보류는 `apply_waiting`, 실패 뒤 재시도 대기는 `apply_failed`). `[courier] max_attempts`번 실패하면 `failed`
+`apply_stopped`이고 저절로 다시 시도하지 않는다(`weaver jobs retry <작업 ID>`). 검토는 반영(거절은 기록)될 때
+`/reviews`와 `/changes`에서 빠진다. capture는 본문 파일을 트랜잭션 밖에서 먼저 보관하고, 인덱스와 staging 정리를 한
 Unit of Work로 커밋한 뒤 journal의 최초 Receipt를 반환한다.
 
 ## 인증 (서버 설정)

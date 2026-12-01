@@ -38,6 +38,28 @@ class AnyOrigin:
         return ("share_text", None)
 
 
+class ClosedOriginPolicy(LlmPolicy):
+    """The real policy with its backlog; ``closed`` makes every origin an
+    excluded Webex Space (a Source the policy refuses)."""
+
+    def __init__(self, database: Database) -> None:
+        from weaver.llm.policy import LedgerBacklog
+
+        self.closed = False
+        policy = self
+
+        class Origin:
+            def resolve(self, source_id: str) -> tuple[str, str | None]:
+                return ("webex", None) if policy.closed else ("share_text", None)
+
+        super().__init__(
+            Origin(),
+            shared_sources=lambda: (),
+            webex_present=lambda: False,
+            backlog=LedgerBacklog(Ledger(database)),
+        )
+
+
 def open_policy() -> LlmPolicy:
     """The real policy over an allow-all resolver (no Webex in these Sources)."""
     return LlmPolicy(
@@ -106,6 +128,8 @@ class ScriptedLlm:
             if schema is None:
                 return json.loads(user).get("script", "")
             payload = json.loads(user)
+            if task == "loom.approve":
+                return schema.model_validate(self.approval(payload))
             if task.startswith("loom.summary_batch"):
                 return schema.model_validate({"items": self._items(payload)})
             return schema.model_validate(
@@ -114,6 +138,31 @@ class ScriptedLlm:
         finally:
             with self.lock:
                 self.active -= 1
+
+    def approval(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """``loom.approve``: the body, a new area and organization and one
+        decision tagged with both."""
+        return {
+            "body": "합성 승인 요약: 검색 시안 검토",
+            "new_entries": [
+                {"name": "업무 운영", "kind": "area", "aliases": []},
+                {"name": "합성상사", "kind": "organization", "aliases": []},
+            ],
+            "corrections": [],
+            "threads": [
+                {
+                    "kind": "결정",
+                    "content": "검색 시안을 금요일에 검토한다",
+                    "occurred_at": payload["source_occurred_at"],
+                    "tags": ["업무 운영", "합성상사"],
+                    "field": None,
+                    "value": None,
+                    "direction": None,
+                    "resolves": None,
+                    "retracts": None,
+                }
+            ],
+        }
 
     def _items(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         members = [source["source_id"] for source in payload["sources"]]

@@ -244,6 +244,14 @@ class ContextDictionary(Store):
         super().__init__(source)
         self._archive = archive
 
+    def bound(self, uow: UnitOfWork) -> "ContextDictionary":
+        """This dictionary inside ``uow`` (its archive binding read there too)."""
+        if self._archive is None:
+            return ContextDictionary(uow, archive=None)
+        from weaver.archive import ArchiveIndex
+
+        return ContextDictionary(uow, archive=ArchiveIndex(uow))
+
     @contextmanager
     def _write(self) -> Iterator[Conn]:
         # Every write bumps the revision readers cache their snapshot by.

@@ -307,7 +307,7 @@ def test_a_batch_call_cut_short_by_the_stop_is_not_a_batch_failure(database, tmp
     ids = summaries(config, database, server, 5)
     llm.during = server.worker.stop
     llm.fail(LlmError())
-    server.worker.run_once()
+    server.worker.run_once("llm")
     assert llm.calls == [BATCH]
     assert RuntimeLedger(database).batch_fallback_ids() == set()
     assert {(j["state"], j["attempts"]) for j in jobs(database, SUMMARIZE)} == {

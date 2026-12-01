@@ -204,6 +204,33 @@ def test_a_job_that_used_every_attempt_stays_failed(database, db_clock):
     assert claim(database) is None
 
 
+def test_an_operator_retry_queues_a_failed_job_with_every_attempt(database):
+    registered = enqueue(database, max_attempts=1, dedupe_key="apply:pkg")
+    claim(database)
+    with database.uow() as uow:
+        uow.jobs.fail(registered.id, "w1", "boom")
+        retried = uow.jobs.retry(registered.id)
+    assert (retried.state, retried.attempts, retried.last_error) == (
+        "queued",
+        0,
+        None,
+    )
+    assert claim(database).id == registered.id
+
+
+def test_only_a_failed_job_without_an_unfinished_twin_is_retried(database):
+    queued = enqueue(database)
+    with pytest.raises(ValueError, match="only a failed job"), database.uow() as uow:
+        uow.jobs.retry(queued.id)
+    first = enqueue(database, kind="apply", max_attempts=1, dedupe_key="apply:pkg")
+    claim(database, kinds=["apply"])
+    with database.uow() as uow:
+        uow.jobs.fail(first.id, "w1", "boom")
+    enqueue(database, kind="apply", dedupe_key="apply:pkg")  # registered again
+    with pytest.raises(ValueError, match="same key"), database.uow() as uow:
+        uow.jobs.retry(first.id)
+
+
 def test_a_permanent_failure_is_not_retried(database):
     registered = enqueue(database, max_attempts=5)
     claim(database)

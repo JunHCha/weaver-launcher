@@ -59,8 +59,7 @@ lane before it claims; once it reports the worker lock lost, the worker stops
 the same way and ``lost_ownership`` is set. A lane thread that dies (an error
 outside any job) stops the worker too, with ``lane_failed`` set, so its
 supervisor restarts the process instead of leaving a lane silently idle.
-Threads given to ``supervise`` (the worker process's ``LegacyTick``) are
-watched the same way. ``watchers`` (conditions such as the closed LLM gate's
+``watchers`` (conditions such as the closed LLM gate's
 due probe: the same functions the scheduler runs) also run on the
 supervising loop every ``watch_interval`` seconds; their jobs are
 deduplicated, so running them in both processes registers nothing twice.
@@ -216,7 +215,6 @@ class Worker:
         self.watchers = list(watchers)
         self.watch_interval = watch_interval
         self._watched_at: float | None = None
-        self._companions: list[threading.Thread] = []
         self._stopping = threading.Event()
         self._lost_ownership = False
         self._lane_failed = False
@@ -251,11 +249,6 @@ class Worker:
         """True once a lane thread died; the process should exit non-zero."""
         return self._lane_failed
 
-    def supervise(self, thread: threading.Thread) -> None:
-        """Watch another thread of this process like a lane: if it dies while
-        the worker runs, the worker stops with ``lane_failed`` set."""
-        self._companions.append(thread)
-
     def install_signal_handlers(self) -> None:
         """SIGTERM/SIGINT request a graceful stop (main thread only)."""
         install_stop_signals(self.stop, f"worker {self.worker_id}")
@@ -277,7 +270,7 @@ class Worker:
         try:
             while not self._stopping.is_set():
                 self._check_owner()
-                self._check_lanes(threads + self._companions)
+                self._check_lanes(threads)
                 if self._stopping.is_set():
                     break
                 try:

@@ -303,7 +303,7 @@ def test_the_first_start_after_a_real_sized_import_drafts_nothing(database, tmp_
                 (source.source_id, floor),
             )
     # The worker's first start (start-up repair), then the first pass of the
-    # scheduler, the worker and LegacyTick.
+    # scheduler and the worker.
     restarted = start(config, database, Plugins(client=llm, policy=open_policy()))
     restarted.tick()
     assert [job for job in jobs(database) if job["kind"].startswith("source.")] == []

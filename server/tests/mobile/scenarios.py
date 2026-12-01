@@ -326,7 +326,7 @@ def reviews(databases, tmp: Path) -> Recorder:
     )
     op = f"{BASE}/operations/{first.json()['operation_id']}"
     r.call("operation_queued", "GET", op, headers=headers)
-    h.decisions.fail = RuntimeError("x")
+    h.llm.fail = RuntimeError("x")
     h.tick()
     r.call(
         "operation_waiting",
@@ -335,7 +335,7 @@ def reviews(databases, tmp: Path) -> Recorder:
         headers=headers,
         note="state stays queued while code says why it waits (apply_waiting, apply_failed, ...).",
     )
-    h.decisions.fail = None
+    h.llm.fail = None
     h.tick(10)
     r.call("operation_applied", "GET", op, headers=headers)
     h.add_package("pkg_b")
@@ -393,7 +393,7 @@ def actions(databases, tmp: Path) -> Recorder:
         headers=fold,
         json_body=result(action_id, "failed"),
     )
-    h.applier.run()
+    h.tick()
     r.call(
         "operation_applied",
         "GET",
@@ -457,7 +457,7 @@ def changes(databases, tmp: Path) -> Recorder:
         json=verdict(),
         headers=auth(headers, **{"If-Match": etag}),
     )
-    h.applier.run()
+    h.tick()
     r.call(
         "tombstone",
         "GET",

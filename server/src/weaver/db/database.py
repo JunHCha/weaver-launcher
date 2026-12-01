@@ -18,6 +18,17 @@ A Unit of Work that writes several stores takes their store locks first, all at
 once and in name order, with ``uow.lock_stores(...)``; two units asking for
 overlapping stores in different orders then cannot deadlock.
 
+Two hooks let work follow a commit without being part of it:
+
+- ``uow.after_commit(callback)`` runs ``callback`` once the transaction has
+  committed and its connection is back in the pool (for a file that must only
+  exist when the rows that describe it do). A callback that raises is logged;
+  it cannot undo the commit, so whatever it writes must be repairable later.
+- ``Database.on_write(store, hook)``: a store write (``Store._write``) marks
+  the unit as having written that store; just before COMMIT each hook of a
+  written store runs once with the unit (for example to register the jobs
+  that follow every Fabric change, whichever request or job made it).
+
 Everything inside a Unit of Work uses its connection. Opening another Unit of
 Work of the same ``Database`` on the same thread (``database.uow()``, or a store
 built from the ``Database`` writing) takes a second pooled connection while the
@@ -40,7 +51,7 @@ instance they belong to: a unit opened on another thread, or through another
 import logging
 import sys
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from types import TracebackType
 from typing import Literal, Self
@@ -130,17 +141,59 @@ def allow_nested_uow() -> Iterator[None]:
 LOCK_TIMEOUT_SECONDS = 30.0
 
 
+#: Runs with the unit, before COMMIT, when the unit wrote the hook's store.
+WriteHook = Callable[["UnitOfWork"], None]
+
+logger_after = logging.getLogger("weaver.db.after_commit")
+
+
 class UnitOfWork:
     """Handle for the open transaction; valid only inside ``Database.uow()``."""
 
     def __init__(
-        self, conn: Conn, clock: Clock, *, lock_timeout: float = LOCK_TIMEOUT_SECONDS
+        self,
+        conn: Conn,
+        clock: Clock,
+        *,
+        lock_timeout: float = LOCK_TIMEOUT_SECONDS,
+        write_hooks: Mapping[str, list[WriteHook]] | None = None,
     ) -> None:
         self.conn = conn
         self.clock = clock
         self.lock_timeout = lock_timeout
         self.jobs = JobQueue(conn, clock)
         self._events: list[NewEvent] = []
+        self._after: list[Callable[[], object]] = []
+        self._written: set[str] = set()
+        self._write_hooks = write_hooks or {}
+
+    def after_commit(self, callback: Callable[[], object]) -> None:
+        """Run ``callback`` after this unit commits (never if it rolls back)."""
+        self._after.append(callback)
+
+    def mark_written(self, store: str) -> None:
+        """Record that this unit wrote ``store`` (``Store._write`` does it)."""
+        self._written.add(store)
+
+    @property
+    def written(self) -> frozenset[str]:
+        return frozenset(self._written)
+
+    def _before_commit(self) -> None:
+        done: set[str] = set()
+        # A hook may write another store whose hooks then run too (once each).
+        while pending := sorted(self._written - done):
+            for store in pending:
+                done.add(store)
+                for hook in self._write_hooks.get(store, ()):
+                    hook(self)
+
+    def _run_after_commit(self) -> None:
+        for callback in self._after:
+            try:
+                callback()
+            except Exception as error:
+                logger_after.error("after-commit step failed: %s", type(error).__name__)
 
     def publish(
         self,
@@ -210,6 +263,7 @@ class Database:
         self.nested_uow = nested_uow
         self.nested_read = nested_read
         self._open_units = _Depth()
+        self._write_hooks: dict[str, list[WriteHook]] = {}
         configure = None
         if idle_in_transaction_timeout is not None:
             if idle_in_transaction_timeout < 0:
@@ -256,6 +310,12 @@ class Database:
     ) -> None:
         self.close()
 
+    def on_write(self, store: str, hook: WriteHook) -> None:
+        """Run ``hook`` in every unit of this database that writes ``store``."""
+        hooks = self._write_hooks.setdefault(store, [])
+        if hook not in hooks:
+            hooks.append(hook)
+
     def in_unit_of_work(self) -> bool:
         """Whether this thread has a Unit of Work of this Database open."""
         return bool(self._open_units.depth)
@@ -275,13 +335,20 @@ class Database:
         if depth:
             self._nested()
         with self.pool.connection() as conn, conn.transaction():
-            work = UnitOfWork(conn, self.clock, lock_timeout=self.lock_timeout)
+            work = UnitOfWork(
+                conn,
+                self.clock,
+                lock_timeout=self.lock_timeout,
+                write_hooks=self._write_hooks,
+            )
             self._open_units.depth = depth + 1
             try:
                 yield work
+                work._before_commit()
             finally:
                 self._open_units.depth = depth
             work._flush()
+        work._run_after_commit()
 
     def _nested(self, *, read: bool = False) -> None:
         if read:

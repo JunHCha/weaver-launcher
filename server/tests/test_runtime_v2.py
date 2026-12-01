@@ -1,8 +1,8 @@
 """Worker integration of review, summary lookup, schedules and alerts.
 
 Captures arrive committed in the archive and verdicts and Action results
-journaled, as the phone API leaves them; the worker's jobs and its LegacyTick
-turn them into reviews, Fabric facts, Actions and alerts. Nothing in a leftover shared folder
+recorded, as the phone API leaves them; the worker's jobs turn them into
+reviews, Fabric facts, the Wiki, Actions and alerts. Nothing in a leftover shared folder
 of the removed files transport is read or changed.
 """
 
@@ -64,11 +64,13 @@ def test_runtime_processes_a_capture_without_any_shared_folder(database, tmp_pat
     config = write_config(tmp_path)
     plugins = Plugins(client=FakeLlm(), policy=open_policy())
     runtime = start(config, database, plugins)
-    assert [task.name for task in runtime.legacy.tasks] == [
-        "actions",
-        "mobile",
-        "action-results",
-    ]
+    assert {
+        "review.apply",
+        "wiki.compile",
+        "action.derive",
+        "alert.detect",
+        "alert.retention",
+    } <= set(runtime.worker.registrations)
     data = b"synthetic text"
     source = capture(
         config, database, manifest("cap_01ARZ3NDEKTSV4RRFFQ69G5FAV", data), data
@@ -221,7 +223,7 @@ def test_wiki_configuration_and_runtime_wiring(database, tmp_path):
     runtime = start(config, database, Plugins(client=FakeLlm(), policy=open_policy()))
     assert config.wiki.enabled
     assert config.wiki.timezone == "UTC"
-    assert any(task.name == "wiki" for task in runtime.legacy.tasks)
+    assert runtime.services.wiki.wiki is not None
     runtime.tick()
     assert (config.vault_root / "Notes/Wiki/열린 요청.md").exists()
 
@@ -332,18 +334,17 @@ def test_capture_to_wiki_and_human_feedback(database, tmp_path, monkeypatch):
     (package,) = open_packages(config, database)
     operation = decide(config, database, package)
     runtime = start(config, database, plugins)
-    step(runtime)  # the verdict is applied after this pass's Wiki task...
+    step(runtime)  # the approval, then the Wiki pass it registered
     assert operation_state(database, operation) == "applied"
-    step(runtime)  # ...which copies its summary on the next pass
+    step(runtime)
     assert len(list((config.archive_root / "summaries").glob("*/*.json"))) == 1
     fabric = FabricStore(database)
     assert len(fabric.entries(ThreadQuery())) == 1
     root = config.vault_root / "Weaver"
     copy = next((root / "summaries").glob("*.md"))
     assert "요약" in copy.read_text()
-    job = next(
-        task.run.__self__ for task in runtime.legacy.tasks if task.name == "wiki"
-    )
+    job = runtime.services.wiki.wiki
+    assert job is not None
     job.store.clock = lambda: now[0]
     # Setup can take more than a second under the full suite. Start the quiet
     # period at the actual latest write, rather than the pre-setup frozen clock.
@@ -547,7 +548,7 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(
 
     from jsonschema import Draft202012Validator, FormatChecker
 
-    from weaver.alert import AlertHistory, ScheduleAlertDetector
+    from weaver.alert import AlertHistory
     from weaver.schema import Alert
 
     class MovingLlm(FakeLlm):
@@ -584,15 +585,9 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(
 
     config = write_config(tmp_path)
     llm = MovingLlm()
-    runtime = start(config, database, Plugins(client=llm, policy=open_policy()))
     zone = ZoneInfo("Asia/Seoul")
-    detector = ScheduleAlertDetector(
-        AlertHistory(database),
-        timezone=zone,
-        clock=lambda: datetime(2026, 1, 1, 12, 0, tzinfo=zone),
-    )
-    publisher = runtime.legacy.publisher
-    publisher.alerts = (detector, publisher.alerts[1])
+    database.clock.now = datetime(2026, 1, 1, 12, 0, tzinfo=zone)  # detection time
+    runtime = start(config, database, Plugins(client=llm, policy=open_policy()))
 
     def approve(source, start):
         llm.start = start
@@ -602,8 +597,7 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(
             source_occurred_at=datetime(2026, 1, 1, tzinfo=ZoneInfo("UTC")),
         )
         decide(config, database, package)
-        step(runtime)  # the verdict is applied at the end of the pass...
-        step(runtime)  # ...and the next pass detects the moved schedule
+        step(runtime)  # the approval, then its alert.detect
         return package
 
     def alerts():

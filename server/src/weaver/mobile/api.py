@@ -4,9 +4,10 @@
 puts it behind the tailnet listener (``AuthMiddleware`` with whois) and the
 Shepherd loopback listener (capture-only credential), never behind the web
 UI's. Writes that finish inside the request (edits, Action results, alert
-receipts, checkpoints, capture index) are one Unit of Work each; a verdict is
-journaled here and applied by the resident runtime. Success of a write means
-only that the step named in the contract is durable.
+receipts, checkpoints, capture index, rejections) are one Unit of Work each;
+an approval or edit is recorded here and applied by the worker's
+``review.apply`` job (``weaver.work.reviews``). Success of a write means only
+that the step named in the contract is durable.
 """
 
 import hashlib
@@ -164,7 +165,12 @@ def create_phone_app(
     )
     alerts = AlertHistory(database)
     pipeline = PipelineReadModel(database)
-    reviews = ReviewService(summary, store)
+    reviews = ReviewService(
+        summary,
+        store,
+        database=database,
+        failure_limit=config.courier_settings.max_attempts,
+    )
     actions = ActionDispatch(ActionOutbox(database), FabricStore(database))
     captures = CaptureService(
         database,
@@ -401,7 +407,7 @@ def create_phone_app(
 
     @router.get("/operations/{operation_id}")
     def get_operation(operation_id: str, who: Anyone) -> JSONResponse:
-        operation = store.operation(operation_id)
+        operation = reviews.operation(operation_id)
         if operation is None or operation.device_id != who.device.device_id:
             raise ApiError(404, "operation_not_found")
         return json_response(operation_body(operation))

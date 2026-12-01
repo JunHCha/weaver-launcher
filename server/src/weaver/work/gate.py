@@ -1,16 +1,16 @@
 """The one place an LLM call is decided, and the gate's recovery (ADR-046/054).
 
-Every LLM call of the worker process (Source work, the Wiki and approvals of
-``LegacyTick``) goes through one ``GatedLlm``. Just before the call it:
+Every LLM call of the worker process (Source work, approvals, the Wiki) goes
+through one ``GatedLlm``. Just before the call it:
 
 1. prepares the input under the LLM policy (``PolicyBlocked`` wins over a
    closed gate: a refused Source is held for the policy, never for the gate);
 2. reads ``llm_gate``: while it is closed nothing is called
    (``LlmUnavailable``). Claims read the gate without a lock, so a job taken
    just before the gate closed is stopped here;
-3. takes the process LLM mutex, so the ``llm`` lane and ``LegacyTick`` never
-   call at the same time (the subscription CLI is one call at a time), and
-   reads the gate again;
+3. takes the process LLM mutex, so the ``llm`` and ``wiki`` lanes never call
+   at the same time (the subscription CLI is one call at a time), and reads
+   the gate again;
 4. calls, and classifies a failure: an authentication or budget error closes
    the gate for ``LLM_RECHECK_SECONDS``, missing credit or an exhausted
    allowance (the daily cap included) for ``CREDIT_RECHECK_SECONDS``, and a

@@ -11,9 +11,11 @@ while the scheduler is down).
 
 Both processes open their pool with ``idle_in_transaction_session_timeout`` at
 60 s, so a transaction left open by a stuck thread is ended by the server
-rather than holding its locks. The worker's pool has a connection for every
-lane thread and its heartbeat (``worker.pool_size``), plus two for
-``LegacyTick`` (it and the reads of its stores).
+rather than holding its locks. Every thread of the worker uses at most one
+pooled connection at a time (a handler's stores take turns; a Unit of Work
+uses only its own), so the pool is the number of threads that can hold one at
+once (``worker.pool_size``): each lane thread and its running job's
+heartbeat, the supervising thread (reclaims, watchers) and one spare.
 """
 
 import logging
@@ -36,13 +38,12 @@ logger = logging.getLogger(__name__)
 
 IDLE_IN_TRANSACTION_SECONDS = 60.0
 SCHEDULER_POOL_SIZE = 2
-LEGACY_CONNECTIONS = 2
 OUTBOX_PRUNE = "outbox.prune"
 OUTBOX_PRUNE_AT = time(3, 30)
 
 
 def worker_pool_size(lanes: Mapping[str, int] = LANES) -> int:
-    return pool_size(lanes) + LEGACY_CONNECTIONS
+    return pool_size(lanes)
 
 
 def outbox_prune(retention: timedelta) -> Handler:
@@ -61,7 +62,7 @@ def outbox_prune(retention: timedelta) -> Handler:
 
 @dataclass
 class WorkerProcess:
-    """A worker with every handler, and its domain services (``LegacyTick``)."""
+    """A worker with every handler, and its domain services."""
 
     worker: Worker
     services: "Services"

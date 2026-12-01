@@ -56,7 +56,7 @@ def tick(database, config, client):
     policy = LlmPolicy(
         _AnyOrigin(), shared_sources=lambda: (), webex_present=lambda: False
     )
-    # A worker start: start-up repair, then every ready job and one LegacyTick.
+    # A worker start: start-up repair, then every ready job.
     start(config, database, Plugins(client=client, policy=policy)).tick()
 
 

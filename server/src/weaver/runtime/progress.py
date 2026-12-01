@@ -9,7 +9,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -21,7 +22,7 @@ from weaver.archive import ArchiveIndex
 from weaver.context import ContextDictionary, DictionarySnapshot
 from weaver.db.database import Database, UnitOfWork
 from weaver.db.store import Store
-from weaver.fabric import Fabric, ThreadQuery
+from weaver.fabric import Fabric, FabricStore, ThreadQuery
 from weaver.loom.summary_review import Prepared
 from weaver.loom.summary_state import SummaryJournal
 from weaver.schema import (
@@ -139,6 +140,16 @@ class PipelineJournal(Store):
         if failure_limit < 1:
             raise ValueError("pipeline failure limit must be positive")
         self.failure_limit = failure_limit
+
+    @contextmanager
+    def atomically(self) -> Iterator[None]:
+        """Inside a Unit of Work: a savepoint around several steps, so a failed
+        one leaves the unit usable. Otherwise each step is its own transaction."""
+        if isinstance(self._source, Database):
+            yield
+            return
+        with self._source.savepoint():
+            yield
 
     def get(self, source_id: str) -> PipelineItem:
         with self._read() as conn:
@@ -294,7 +305,15 @@ class PipelineJournal(Store):
 
 
 class PipelinePublisher:
-    """Recover observations from journals, then reconcile committed wiki outputs."""
+    """The phone's progress items, from the journals and the committed Wiki.
+
+    Each step's Unit of Work writes its own change (``begin``, ``organized``,
+    ``observe_package``, ``decided``, ``stopped``); these writes are
+    observations whose failure is logged, not raised. ``reconcile`` (run by
+    ``pipeline.reconcile`` for every Source) recomputes an item from the
+    journals and links the published Wiki pages, which repairs a swallowed
+    write; an unchanged item is not written again.
+    """
 
     def __init__(
         self,
@@ -352,52 +371,48 @@ class PipelinePublisher:
         )
 
     @observation
-    def applying(self, verdict: Verdict) -> None:
-        package, _ = self.state.load_package(verdict.package_id, verdict.revision)
-        try:
-            self.receive(self.archive.get(package.source_id))
-        except LookupError:
-            return
-        current = self.journal.get(package.source_id)
-        if (
-            current.status == "apply_stopped"
-            and current.package_revision == package.revision
-        ):
-            return  # retrying/restarting is not evidence of recovery
-        self.journal.update(package.source_id, location="loom", status="applying")
+    def stopped(self, verdict: Verdict) -> None:
+        """Applying the Verdict stopped after its last attempt."""
+        with self.journal.atomically():
+            package, _ = self.state.load_package(verdict.package_id, verdict.revision)
+            try:
+                self.receive(self.archive.get(package.source_id))
+            except LookupError:
+                return
+            self.journal.update(
+                package.source_id,
+                location="loom",
+                status="apply_stopped",
+                apply_failure_limit=self.journal.failure_limit,
+            )
 
     @observation
-    def stopped(self, verdict: Verdict) -> None:
-        package, _ = self.state.load_package(verdict.package_id, verdict.revision)
-        try:
-            self.receive(self.archive.get(package.source_id))
-        except LookupError:
-            return
-        self.journal.update(
-            package.source_id,
-            location="loom",
-            status="apply_stopped",
-            apply_failure_limit=self.journal.failure_limit,
-        )
+    def decided(self, package: ReviewPackage) -> None:
+        """The item of a package whose Verdict was just received or applied
+        (in the Unit of Work that recorded it, as a savepoint: a failure is
+        logged and ``pipeline.reconcile`` repairs the item later)."""
+        with self.journal.atomically():
+            try:
+                source = self.archive.get(package.source_id)
+            except LookupError:
+                return  # old/manual packages may not have an indexed capture
+            self.reconcile(source)
 
     def publish(self) -> None:
+        """Every Source's item brought in line (only differences are written)."""
         for sid, raw in self.archive.source_rows():
             try:
-                source = Source.model_validate_json(raw)
-                self.receive(source)
-                self._reconcile(source)
+                self.reconcile(Source.model_validate_json(raw))
             except (ValueError, LookupError, OSError, psycopg.Error):
                 logger.warning("pipeline observation unavailable: %s", sid)
 
+    def reconcile(self, source: Source) -> None:
+        """Recompute one Source's item from the journals and the Wiki."""
+        self.receive(source)
+        self._reconcile(source)
+
     def _reconcile(self, source: Source) -> None:
-        package = next(
-            (
-                p
-                for p in self.state.packages_newest_first()
-                if p.source_id == source.source_id
-            ),
-            None,
-        )
+        package = self.state.latest_package_for(source.source_id)
         if package is None:
             if source.source_id in self.state.superseded_sources():
                 self.journal.update(
@@ -472,13 +487,17 @@ class PipelinePublisher:
             and current.package_revision == package.revision
         ):
             pass  # restarting is not evidence of recovery; only a successful apply clears it
-        elif review is not None and review.stage == "PREPARED":
+        elif review is not None and review.stage == "RECEIVED":
             values.update(location="loom", status="applying")
         else:
             values.update(location="user", status="review")
         self.journal.update(source.source_id, **values)
         if review is not None and review.stage == "APPLIED":
             self._pages(source.source_id)
+
+    def link_pages(self, source_id: str) -> None:
+        """Record the published Wiki pages (and Digest) that cite the Source."""
+        self._pages(source_id)
 
     def _pages(self, source_id: str) -> None:
         if self.wiki is None or self.vault is None:
@@ -530,3 +549,17 @@ class PipelinePublisher:
             location="wiki",
             stage_times=item.stage_times | {"wiki갱신": latest},
         )
+
+
+def publisher_in(
+    uow: UnitOfWork, *, failure_limit: int = 5, dictionary: bool = False
+) -> PipelinePublisher:
+    """A publisher whose reads and writes join ``uow`` (no Wiki pages: those
+    are linked by ``pipeline.reconcile`` outside a transaction's hot path)."""
+    return PipelinePublisher(
+        PipelineJournal(uow, failure_limit=failure_limit),
+        ArchiveIndex(uow),
+        SummaryJournal(uow),
+        FabricStore(uow),
+        context=ContextDictionary(uow, archive=None) if dictionary else None,
+    )

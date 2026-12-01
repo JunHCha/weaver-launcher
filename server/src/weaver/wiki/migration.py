@@ -1,6 +1,5 @@
 """Explicit reviewed migration: immutable preview, external backup, then apply."""
 
-import fcntl
 import json
 import shutil
 import subprocess
@@ -214,86 +213,81 @@ class WikiMigration:
             raise ValueError(
                 "review the preview and explicitly confirm before applying"
             )
-        # Use the same lock as the resident compiler, not a separate migration lock.
-        with (self.store.state_root / "wiki-compiler.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            current = self.preview()
-            blocked = (
-                {
-                    str(item["path"])
-                    for item in current["skipped"]
-                    if isinstance(item, dict)
-                }
-                if isinstance(current["skipped"], list)
-                else set()
+        # The worker (the only compiler) is stopped: `wiki-migrate` holds
+        # `server_stopped`.
+        current = self.preview()
+        blocked = (
+            {str(item["path"]) for item in current["skipped"] if isinstance(item, dict)}
+            if isinstance(current["skipped"], list)
+            else set()
+        )
+        compared = dict(plan)
+        plan_changes = compared.get("changes")
+        if isinstance(plan_changes, list):
+            compared["changes"] = [
+                item
+                for item in plan_changes
+                if isinstance(item, dict) and str(item["path"]) not in blocked
+            ]
+        compared["skipped"] = current["skipped"]
+        if compared != current:
+            raise ValueError("migration preview is stale; preview again")
+        plan = current
+        self.last_report = current
+        root = backup.resolve()
+        if root.is_relative_to(self.store.vault.resolve()) or root.is_relative_to(
+            self.store.state_root.resolve()
+        ):
+            raise ValueError("backup must be outside the vault and server state")
+        if backup.exists():
+            raise ValueError("backup destination must not exist")
+        changes = plan["changes"]
+        assert isinstance(changes, list)
+        if not changes:
+            return 0
+        # Preflight every page before starting either backup or publication.
+        for item in changes:
+            assert isinstance(item, dict)
+            self.store.check_write(str(item["path"]), str(item["before"]))
+        backup.mkdir(parents=True)
+        shutil.copytree(self.store.git_dir, backup / "wiki.git", symlinks=True)
+        self.store.pages.dump(backup / "postgres")
+        (backup / "plan.json").write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2)
+        )
+        for item in changes:
+            assert isinstance(item, dict)
+            path = str(item["path"])
+            original = self.store._path(path)
+            copy = backup / "files" / path
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original, copy)
+            if _hash(copy.read_bytes()) != item["before"]:
+                raise HumanEditPending(path)
+        for item in changes:
+            assert isinstance(item, dict)
+            path = str(item["path"])
+            props, body, base = self.store.read(path)
+            if base != item["before"]:
+                raise HumanEditPending(path)
+            written = self.store.write(
+                path,
+                props,
+                body,
+                base,
+                readonly=bool(item["readonly"]),
+                metadata="migrate wiki document",
             )
-            compared = dict(plan)
-            plan_changes = compared.get("changes")
-            if isinstance(plan_changes, list):
-                compared["changes"] = [
-                    item
-                    for item in plan_changes
-                    if isinstance(item, dict) and str(item["path"]) not in blocked
-                ]
-            compared["skipped"] = current["skipped"]
-            if compared != current:
-                raise ValueError("migration preview is stale; preview again")
-            plan = current
-            self.last_report = current
-            root = backup.resolve()
-            if root.is_relative_to(self.store.vault.resolve()) or root.is_relative_to(
-                self.store.state_root.resolve()
-            ):
-                raise ValueError("backup must be outside the vault and server state")
-            if backup.exists():
-                raise ValueError("backup destination must not exist")
-            changes = plan["changes"]
-            assert isinstance(changes, list)
-            if not changes:
-                return 0
-            # Preflight every page before starting either backup or publication.
-            for item in changes:
-                assert isinstance(item, dict)
-                self.store.check_write(str(item["path"]), str(item["before"]))
-            backup.mkdir(parents=True)
-            shutil.copytree(self.store.git_dir, backup / "wiki.git", symlinks=True)
-            self.store.pages.dump(backup / "postgres")
-            (backup / "plan.json").write_text(
-                json.dumps(plan, ensure_ascii=False, indent=2)
-            )
-            for item in changes:
-                assert isinstance(item, dict)
-                path = str(item["path"])
-                original = self.store._path(path)
-                copy = backup / "files" / path
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(original, copy)
-                if _hash(copy.read_bytes()) != item["before"]:
-                    raise HumanEditPending(path)
-            for item in changes:
-                assert isinstance(item, dict)
-                path = str(item["path"])
-                props, body, base = self.store.read(path)
-                if base != item["before"]:
-                    raise HumanEditPending(path)
-                written = self.store.write(
+            if written != item["after"]:
+                raise ValueError("migration output differs from preview")
+            metadata = item["metadata"]
+            if path.startswith("pages/") and isinstance(metadata, dict):
+                self.store.write_metadata(
                     path,
-                    props,
-                    body,
-                    base,
-                    readonly=bool(item["readonly"]),
-                    metadata="migrate wiki document",
+                    {
+                        key: value
+                        for key, value in metadata.items()
+                        if key not in ("hash", "id", "path")
+                    },
                 )
-                if written != item["after"]:
-                    raise ValueError("migration output differs from preview")
-                metadata = item["metadata"]
-                if path.startswith("pages/") and isinstance(metadata, dict):
-                    self.store.write_metadata(
-                        path,
-                        {
-                            key: value
-                            for key, value in metadata.items()
-                            if key not in ("hash", "id", "path")
-                        },
-                    )
-            return len(changes)
+        return len(changes)

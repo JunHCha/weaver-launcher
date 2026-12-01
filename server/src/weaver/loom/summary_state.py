@@ -1,18 +1,15 @@
-"""Durable journal for summary drafts and review side effects (``summary_*``).
+"""Durable journal for summary drafts and review decisions (``summary_*``).
 
 The journal lives in PostgreSQL. Each method is its own transaction (or joins
-a Unit of Work); writes hold the ``summary`` store lock. ``SummaryState`` adds
-the ``summary.lock`` file lock that serializes whole review operations, which
-include LLM calls and file writes and therefore never run inside a database
-transaction.
+a Unit of Work); writes hold the ``summary`` store lock. A review row is
+``RECEIVED`` once the person's Verdict is recorded and ``APPLIED`` once its
+dictionary entries, Fabric Threads and summary were written in the same Unit
+of Work as the row (``weaver.work.reviews``); nothing is half applied.
 """
 
-import fcntl
 import json
 import logging
-import os
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -28,9 +25,7 @@ from weaver.schema.models import Timestamp
 
 logger = logging.getLogger(__name__)
 
-LOCK_NAME = "summary.lock"
-
-type Stage = Literal["PREPARED", "APPLIED"]
+type Stage = Literal["RECEIVED", "APPLIED"]
 
 
 @dataclass(frozen=True)
@@ -41,7 +36,8 @@ class SourceReference:
 
 @dataclass(frozen=True)
 class ReviewRecord:
-    """A received Verdict and its prepared side effects (serialized JSON)."""
+    """A received Verdict and what applying it wrote (serialized ``Prepared``:
+    only the reception time while ``RECEIVED``)."""
 
     package_id: str
     revision: int
@@ -73,7 +69,7 @@ def _review(row: Mapping[str, Any]) -> ReviewRecord:
         int(row["revision"]),
         str(row["verdict"]),
         str(row["prepared"]),
-        "APPLIED" if row["stage"] == "APPLIED" else "PREPARED",
+        "APPLIED" if row["stage"] == "APPLIED" else "RECEIVED",
     )
 
 
@@ -180,6 +176,20 @@ class SummaryJournal(Store):
             ).fetchall()
         return [ReviewPackage.model_validate_json(row["package"]) for row in rows]
 
+    def latest_package_for(self, source_id: str) -> ReviewPackage | None:
+        """The highest revision of the Source's package (the first package
+        saved for it when several exist)."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT package FROM summary_package"
+                " WHERE (package::jsonb ->> 'source_id') = %s"
+                " ORDER BY revision DESC, row_id LIMIT 1",
+                (source_id,),
+            ).fetchone()
+        return (
+            None if row is None else ReviewPackage.model_validate_json(row["package"])
+        )
+
     def package_rows(self) -> list[tuple[int, str]]:
         """(row_id, package JSON) of every revision, unvalidated, in save order.
 
@@ -192,7 +202,12 @@ class SummaryJournal(Store):
         return [(int(row["row_id"]), str(row["package"])) for row in rows]
 
     def open_packages(self) -> list[ReviewPackage]:
-        """Latest revision of each package whose review is not yet applied."""
+        """Latest revision of each package whose review is not yet applied.
+
+        A received (not yet applied) review stays listed, as it always did
+        until its side effects were written: the phone's list and its change
+        feed drop a review when it is applied (a rejection: at once).
+        """
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT p.package FROM summary_package p"
@@ -250,23 +265,43 @@ class SummaryJournal(Store):
             ).fetchall()
         return [_review(row) for row in rows]
 
-    def prepare_review(
+    def receive_review(
         self, package_id: str, revision: int, verdict: str, prepared: str
     ) -> None:
-        """Record a Verdict and its side-effect payload (stage PREPARED)."""
+        """Record a Verdict (stage RECEIVED); ``prepared`` holds its reception time."""
         with self._write() as conn:
             conn.execute(
                 "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
-                " VALUES (%s, %s, %s, %s, 'PREPARED')",
+                " VALUES (%s, %s, %s, %s, 'RECEIVED')",
                 (package_id, revision, verdict, prepared),
             )
 
-    def finish_review(self, package_id: str, revision: int) -> None:
-        """Mark a review APPLIED."""
+    def forget_received(self, package_id: str, revision: int) -> bool:
+        """Drop a RECEIVED Verdict whose revision was replaced before it was
+        applied (the phone reviews the new revision); True if one was dropped."""
+        with self._write() as conn:
+            return (
+                conn.execute(
+                    "DELETE FROM summary_review WHERE id=%s AND revision=%s"
+                    " AND stage='RECEIVED'",
+                    (package_id, revision),
+                ).rowcount
+                > 0
+            )
+
+    def record_applied(
+        self, package_id: str, revision: int, verdict: str, prepared: str
+    ) -> None:
+        """Mark a review APPLIED with what applying it wrote (inserting the row
+        when the Verdict was never received separately, as a rejection)."""
         with self._write() as conn:
             conn.execute(
-                "UPDATE summary_review SET stage='APPLIED' WHERE id=%s AND revision=%s",
-                (package_id, revision),
+                "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+                " VALUES (%s, %s, %s, %s, 'APPLIED') ON CONFLICT (id, revision)"
+                " DO UPDATE SET prepared=excluded.prepared, stage='APPLIED'"
+                " WHERE summary_review.stage = 'RECEIVED'"
+                " AND summary_review.verdict = excluded.verdict",
+                (package_id, revision, verdict, prepared),
             )
 
     def review_received(self, source_id: str) -> bool:
@@ -275,14 +310,14 @@ class SummaryJournal(Store):
             return _review_received(conn, source_id)
 
     def approved_packages(self) -> list[ReviewPackage]:
-        """Packages of prepared or applied reviews whose Verdict approves or
+        """Packages of received or applied reviews whose Verdict approves or
         edits them. Only those packages are parsed: a damaged rejected
         package is ignored, a damaged approved one (or Verdict) raises."""
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT p.package, r.verdict FROM summary_package p"
                 " JOIN summary_review r ON p.id=r.id AND p.revision=r.revision"
-                " WHERE r.stage IN ('PREPARED', 'APPLIED') ORDER BY r.row_id"
+                " WHERE r.stage IN ('RECEIVED', 'APPLIED') ORDER BY r.row_id"
             ).fetchall()
         return [
             ReviewPackage.model_validate_json(row["package"])
@@ -373,49 +408,34 @@ def _review_received(conn: Conn, source_id: str) -> bool:
 
 
 class SummaryState(SummaryJournal):
-    """Serialize review operations and persist their inputs and prepared outputs.
+    """The journal with the Spinner fallbacks of legacy packages.
 
-    ``root`` holds ``summary.lock``. ``spinner`` lets legacy packages recover
-    the archived hint and source time that Spinner recorded; ``None`` consults
-    only this journal.
+    ``spinner`` lets legacy packages recover the archived hint and source time
+    that Spinner recorded; ``None`` consults only this journal. ``root`` (the
+    state directory) is created when given, as it always was.
     """
 
     def __init__(
         self,
         source: Database | UnitOfWork,
-        root: Path,
+        root: Path | None = None,
         *,
         spinner: SpinnerSources | None,
     ) -> None:
         super().__init__(source)
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.root = root
+        if root is not None:
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.spinner = spinner
-
-    @contextmanager
-    def lock(self) -> Iterator[None]:
-        """Serialize whole review operations across processes.
-
-        They call the LLM and write files, so a file lock (never a database
-        transaction or pooled connection) is held while they run. flock is not
-        reentrant: never call a lock-taking helper under this lock.
-        """
-        fd = os.open(self.root / LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
 
     def supersede(self, source_id: str, by_source_id: str) -> bool:
         """Take a not-yet-decided review out of the waiting list.
 
         Refused (False) once a Verdict was received, so an approved or in-flight
         review is never replaced. Idempotent; the Source, its package and the
-        archive stay untouched.
+        archive stay untouched. The check and the write share one transaction
+        under the ``summary`` lock, as recording a Verdict does.
         """
-        with self.lock():
-            return self._supersede(source_id, by_source_id)
+        return self._supersede(source_id, by_source_id)
 
     def contact_name(self, package_id: str, source_id: str) -> str | None:
         return read_contact_name(

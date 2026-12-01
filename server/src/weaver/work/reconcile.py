@@ -8,6 +8,12 @@ indexed before captures started their own job, after ``sources retry`` or
 final state the import brought over (``done``/``failed``) is never queued
 again, so no review is drafted twice.
 
+It brings every Source's progress item in line with the journals and the
+published Wiki (``PipelinePublisher.reconcile``, one short unit per Source
+under the ``pipeline`` and ``summary`` locks, so it never races an approval's
+commit; an unchanged item is not written). That repairs an item whose write a
+step's unit swallowed, and links Wiki pages written later.
+
 It also settles Source jobs that failed without their ``on_exhausted``
 callback (``JobQueue.unhandled_exhaustions``): unless a newer job of the same
 Source exists, the Source is final already or its ``runtime_source`` row was
@@ -16,11 +22,18 @@ callback would have.
 """
 
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 
-from weaver.db.database import UnitOfWork
+from weaver.archive import ArchiveIndex
+from weaver.db.database import Database, UnitOfWork
 from weaver.jobs.queue import Job, JobQueue
 from weaver.jobs.worker import Commit, Handler
+from weaver.runtime.progress import publisher_in
+from weaver.schema import Source
 from weaver.tracking.stages import StageRuns
+from weaver.wiki.store import WikiStore
 
 from .sources import SOURCE_KINDS, SourceWork, enqueue_interpret
 
@@ -69,8 +82,43 @@ def unsettled_failures(uow: UnitOfWork) -> list[Job]:
     return found
 
 
-def reconcile(work: SourceWork) -> Handler:
+@dataclass
+class ProgressRepair:
+    """Recompute every Source's progress item (``pipeline.reconcile``)."""
+
+    database: Database
+    failure_limit: int = 5
+    wiki: WikiStore | None = None
+    vault: Path | None = None
+
+    def __call__(self) -> int:
+        """Repair every item; how many Sources could not be read."""
+        failed = 0
+        for sid, raw in ArchiveIndex(self.database).source_rows():
+            try:
+                source = Source.model_validate_json(raw)
+                with self.database.uow() as uow:
+                    uow.lock_stores("pipeline", "summary")
+                    publisher = publisher_in(
+                        uow, failure_limit=self.failure_limit, dictionary=True
+                    )
+                    publisher.wiki, publisher.vault = self.wiki, self.vault
+                    publisher.reconcile(source)
+            except Exception as error:
+                failed += 1
+                logger.warning(
+                    "pipeline observation unavailable: %s %s",
+                    sid,
+                    type(error).__name__,
+                )
+        return failed
+
+
+def reconcile(work: SourceWork, repair: Callable[[], object] | None = None) -> Handler:
     def handle(job: Job) -> Commit:
+        if repair is not None:
+            repair()
+
         def commit(uow: UnitOfWork) -> None:
             uow.lock_stores("runtime")
             failures = unsettled_failures(uow)

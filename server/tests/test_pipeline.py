@@ -73,20 +73,35 @@ def test_feedback_history_and_stopped_do_not_become_done_on_restart(database):
 
 
 def start(config, database, llm):
-    """The worker process with a test clock driving LegacyTick's tasks."""
+    """The worker process; ``publisher.progress`` is its progress publisher."""
+    from types import SimpleNamespace
+
     from server.tests.harness.loop import start as start_worker
 
     from weaver.work.assemble import Plugins
 
     runtime = start_worker(config, database, Plugins(client=llm))
-    runtime.publisher = runtime.legacy.publisher  # type: ignore[attr-defined]
+    runtime.publisher = SimpleNamespace(progress=runtime.services.progress)  # type: ignore[attr-defined]
     return runtime
 
 
 def step(runtime):
-    """The worker until idle and one LegacyTick pass, after every backoff."""
-    runtime.now[0] += 10000
+    """Past every job backoff, then the scheduler and the worker until idle."""
+    runtime.database.clock.advance(seconds=10000)
     runtime.tick()
+
+
+def retry_stopped(database):
+    """``weaver jobs retry`` of the stopped approval."""
+    from weaver.work.reviews import APPLY, reopen
+
+    with database.uow() as uow:
+        [row] = uow.conn.execute(
+            "SELECT id FROM job WHERE kind = %s AND state = 'failed'", (APPLY,)
+        ).fetchall()
+        job = uow.jobs.get(row["id"])
+        reopen(uow, job)
+        uow.jobs.retry(job.id)
 
 
 def open_package(runtime):
@@ -213,8 +228,10 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(database, tmp_path, ca
     assert still_stopped.status == "apply_stopped"
     assert still_stopped.revision == stopped_revision
     llm.failing = False
-    step(restarted)  # the verdict is applied at the end of this pass...
-    step(restarted)  # ...and the next pass observes the committed review
+    step(restarted)  # nothing retries a stopped approval by itself
+    assert wire(restarted, package.source_id)[0].status == "apply_stopped"
+    retry_stopped(database)
+    step(restarted)
     observed, capture_wire = wire(restarted, package.source_id)
     assert observed.location == "fabric" and observed.status == "done"
     assert "wiki_edit" not in capture_wire
@@ -433,7 +450,7 @@ def test_observation_write_failure_does_not_repeat_paid_summary(
     def broken(self):
         raise OSError("synthetic publication failure")
 
-    # Every progress write fails, in the job's own unit and in LegacyTick.
+    # Every progress write fails, in the job's own unit and in the repair.
     monkeypatch.setattr(PipelineJournal, "_write", broken)
     step(runtime)
     package = open_package(runtime)

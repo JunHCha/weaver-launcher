@@ -136,7 +136,8 @@ Merged implementation:
 
 - Server processes `python -m weaver.app api` (phone API, web UI, collector),
   `worker` (one per database: the capture → interpret → summarize job chain,
-  the LLM gate, repair) and `scheduler` (periodic jobs), with launchd
+  approvals, the Wiki, Actions and alerts, the LLM gate, repair) and
+  `scheduler` (periodic jobs), with launchd
   management via `install-agent` (one agent per process), `uninstall-agent`
   and `status` (read from the database); SourceStore archiving.
 - Spinner text parsing, Galaxy call revision, persistent checkpoints and retries;
@@ -245,7 +246,8 @@ interval_seconds = 60
 ```
 
 The settle period protects recent human edits; pending pages are retried on a
-later wiki interval. Keep the state directory outside the wiki vault.
+later wiki pass. A pass also runs right after every approval or edit, and at
+00:01 in the wiki timezone so date-dependent pages follow the date. Keep the state directory outside the wiki vault.
 
 Start at `Weaver/index.md`. Wiki generation reads the complete Fabric snapshot and
 approved summaries in one structured LLM call, organizing pages around projects,
@@ -301,9 +303,12 @@ tailnet ACL에서 폰 → 서버 `tcp:8787`만 허용한다. tailscaled가 꺼�
 리스너는 시작하지 않고(닫힌 채 실패) 와일드카드로 대체하지 않는다.
 
 **2. 실행.** `api`, `worker`, `scheduler` 세 프로세스를 띄운다. 편집·실행 결과·알림
-수신은 요청 안에서 반영되고, 캡처의 해석·요약과 접수된 Verdict의 적용은 worker가 하므로
-api와 worker가 함께 떠 있어야 한다. scheduler는 주기 작업(파이프라인 수리, LLM 게이트
-재확인 등)을 등록한다. worker는 DB 하나에 하나만 뜬다(두 번째는 코드 3으로 끝난다).
+수신·거절은 요청 안에서 반영되고, 캡처의 해석·요약, 승인·편집의 반영(LLM 추출), Wiki,
+Action과 알림은 worker가 하므로 api와 worker가 함께 떠 있어야 한다. 승인은 접수 즉시
+기록되고 worker가 사전·Fabric·검토를 한 트랜잭션으로 반영한다. 반영이 `[courier]
+max_attempts`번 실패하면 멈추고(폰에 `apply_stopped`) 저절로 다시 시도하지 않는다.
+원인을 고친 뒤 `weaver jobs retry <작업 ID>`로 다시 시도한다. scheduler는 주기 작업
+(Wiki, 파이프라인 수리, LLM 게이트 재확인, 알림 보존 정리 등)을 등록한다. worker는 DB 하나에 하나만 뜬다(두 번째는 코드 3으로 끝난다).
 리스너 하나라도 시작하지 못하면(포트 사용 중, tailnet 주소 없음) 아무것도 띄우지 않고
 0이 아닌 코드로 끝난다. SIGTERM·SIGINT 한 번이면 진행 중 요청을 끝낸 뒤 모두 내려간다.
 

@@ -550,6 +550,28 @@ def test_refuses_a_review_stage_the_new_schema_rejects(database_url, legacy):
     assert "APPLYING" not in output
 
 
+def test_refuses_a_review_the_old_server_left_half_applied(database_url, legacy):
+    """A PREPARED review must be applied by the old server before the switch."""
+    (legacy.state / "summary.sqlite3").unlink()
+    legacy.write(
+        "summary.sqlite3",
+        {
+            "reviews": [
+                {
+                    "id": "p",
+                    "revision": 1,
+                    "verdict": "{}",
+                    "prepared": "{}",
+                    "stage": "PREPARED",
+                }
+            ]
+        },
+    )
+    assert_refused(
+        database_url, legacy, "summary.sqlite3:reviews rowid=1: stage is outside"
+    )
+
+
 # --- rollback, dry run and the start guard --------------------------------------
 
 

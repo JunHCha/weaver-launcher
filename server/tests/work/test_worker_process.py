@@ -218,31 +218,6 @@ def test_status_warns_when_the_gate_is_overdue_or_the_scheduler_is_quiet(
     assert any("scheduler registered no scheduled job" in w for w in report["warnings"])
 
 
-def test_a_dead_legacy_tick_stops_the_worker_like_a_dead_lane(database, tmp_path):
-    import threading
-
-    from weaver.jobs.worker import Worker
-
-    config, server, llm = rig(database, tmp_path)
-
-    class Broken(BaseException):
-        pass
-
-    def publish():
-        raise Broken()  # not an Exception: the tick's own handling misses it
-
-    server.legacy.publisher.publish = publish  # type: ignore[method-assign]
-    worker = Worker(database, poll_interval=0.05, worker_id="supervised")
-    server.services.register(worker)
-    stop = threading.Event()
-    worker.supervise(server.legacy.start(stop))
-    runner = threading.Thread(target=worker.run, daemon=True)
-    runner.start()
-    runner.join(10)
-    assert not runner.is_alive()
-    assert worker.lane_failed
-
-
 def test_a_worker_refuses_to_start_beside_an_old_weaver_run(database, tmp_path):
     config = write_cli_config(tmp_path, database.url)
     with InstanceLock(tmp_path / "state_root" / "weaver.lock"):

@@ -61,13 +61,13 @@ def test_operation_shape_and_states(databases, tmp_path):
         1,
     )
     assert Z.match(queued["updated_at"])
-    h.decisions.fail = RuntimeError("x")
+    h.llm.fail = RuntimeError("x")
     h.tick()
     waiting = h.client.get(
         f"/mobile/v1/operations/{queued['operation_id']}", headers=headers
     ).json()
     assert (waiting["state"], waiting["code"]) == ("queued", "apply_failed")
-    h.decisions.fail = None
+    h.llm.fail = None
     h.tick(10)
     done = h.client.get(
         f"/mobile/v1/operations/{queued['operation_id']}", headers=headers
@@ -88,7 +88,7 @@ def test_refused_and_stopped_operations_have_distinct_states(databases, tmp_path
         headers={**headers, "If-Match": etag},
     ).json()
     h.add_package("pkg_a", 2)
-    h.applier.run()  # a newer revision arrived before the decision was applied
+    h.tick()  # a newer revision arrived before the decision was applied
     refused = h.client.get(
         f"/mobile/v1/operations/{first['operation_id']}", headers=headers
     ).json()

@@ -105,7 +105,12 @@ def build_api(
     max_subscribers: int = MAX_SUBSCRIBERS,
 ) -> Api:
     """Both applications over ``database``. Setting ``stopping`` ends event
-    streams (the server is shutting down)."""
+    streams (the server is shutting down). Every unit of ``database`` that
+    writes the Fabric (edits, results, rejections) registers the jobs that
+    follow it (``weaver.work.followups``)."""
+    from weaver.work.followups import install_followups
+
+    install_followups(database)
     store = store or MobileStore(database)
     phone = create_phone_app(
         config,
