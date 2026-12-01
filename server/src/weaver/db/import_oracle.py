@@ -150,7 +150,34 @@ def read_oracle(files: Files) -> Oracle:
     put(
         "llm.ids", "llm.sqlite3", "llm_calls", "SELECT id FROM llm_calls ORDER BY rowid"
     )
-    put("llm.daily", "llm.sqlite3", "cli_daily", "SELECT day, calls FROM cli_daily")
+    if "llm.sqlite3" in files and "cli_daily" in files["llm.sqlite3"][1]:
+        # A file without the table predates the subscription CLI: nothing to
+        # compare (the import then keeps the slots its calls took).
+        put("llm.daily", "llm.sqlite3", "cli_daily", "SELECT day, calls FROM cli_daily")
+    put(
+        "llm.timeouts",
+        "llm.sqlite3",
+        "cli_timeouts",
+        "SELECT day, calls FROM cli_timeouts",
+    )
+    if "llm.timeouts" in v and "llm.ids" in v:
+        conn, tables = files["llm.sqlite3"]
+        if "cli_timeouts" not in tables:
+            # The old Ledger built the table from the calls on first open.
+            v["llm.timeouts"] = [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT date(json_extract(record, '$.started_at'), 'localtime'),"
+                    " COUNT(*) FROM llm_calls WHERE json_valid(record)"
+                    " AND json_extract(record, '$.status') = 'timeout'"
+                    " AND json_extract(record, '$.backend')"
+                    " IN ('claude_cli', 'codex_cli')"
+                    " AND json_extract(record, '$.attempts') > 0"
+                    " AND date(json_extract(record, '$.started_at'), 'localtime')"
+                    " IS NOT NULL"
+                    " GROUP BY 1"
+                )
+            ]
     put("action.meta", "action-outbox.sqlite3", "meta", "SELECT key, value FROM meta")
     put(
         "action.ids",
@@ -321,6 +348,11 @@ def compare(uow: UnitOfWork, oracle: Oracle, *, backfilled: int) -> list[str]:
         found = int(row["n"]) if row else 0
         if spec.new == "context_entry_origin":
             found -= backfilled
+        if spec.new == "llm_call":
+            found -= _sql(
+                conn,
+                "SELECT count(*) FROM llm_call WHERE purpose LIKE 'legacy.%'",
+            )[0][0]
         check(
             found == oracle.counts[key],
             f"{spec.new}: {found} rows, the old file has {oracle.counts[key]}",
@@ -400,25 +432,45 @@ def compare(uow: UnitOfWork, oracle: Oracle, *, backfilled: int) -> list[str]:
     if "llm.months" in v:
         from weaver.llm.ledger import Ledger
 
+        ledger = Ledger(uow)
         for month, total in v["llm.months"]:
             check(
-                Ledger._reservation_total(conn, month) == total,
+                ledger.month_total(month) == total,
                 f"LLM: monthly total differs for {month}",
             )
         check(
-            _sql(conn, "SELECT id FROM llm_ledger_call ORDER BY row_id")
+            _sql(
+                conn,
+                "SELECT detail -> 'legacy_import' ->> 'id' FROM llm_call"
+                " WHERE purpose NOT LIKE 'legacy.%' ORDER BY id",
+            )
             == v["llm.ids"],
             "LLM: call order differs",
         )
         check(
-            len(Ledger(uow).records()) == len(v["llm.ids"]),
+            sum(not r["task"].startswith("legacy.") for r in ledger.records())
+            == len(v["llm.ids"]),
             "LLM: record count differs",
         )
-        check(
-            sorted(_sql(conn, "SELECT day, calls FROM llm_ledger_cli_daily"))
-            == sorted(v.get("llm.daily", [])),
-            "LLM: daily CLI counts differ",
-        )
+        recorded_days = [
+            str(day)
+            for (day,) in _sql(
+                conn,
+                "SELECT DISTINCT cli_day FROM llm_call WHERE cli_day IS NOT NULL",
+            )
+        ]
+        for key, count, label in (
+            ("llm.daily", ledger.daily_calls, "daily CLI calls"),
+            ("llm.timeouts", ledger.daily_timeouts, "CLI timeouts"),
+        ):
+            if key not in v:
+                continue
+            expected = {str(day): calls for day, calls in v[key]}
+            for day in sorted(set(expected) | set(recorded_days)):
+                check(
+                    count(day) == expected.get(day, 0),
+                    f"LLM: {label} differ for {day}",
+                )
     if "action.meta" in v:
         from weaver.action.outbox import ActionOutbox
 

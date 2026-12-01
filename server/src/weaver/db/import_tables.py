@@ -11,6 +11,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from weaver.db.legacy import ARCHIVE_LEGACY_FILES, LEGACY_FILES
@@ -154,25 +155,231 @@ def blob(name: str, old: str | None = "", **options: Any) -> Column:
 # --- row hooks --------------------------------------------------------------
 
 
-def _cli_timeouts_backfill(
-    conn: sqlite3.Connection,
-) -> tuple[list[dict[str, Any]], list[str]]:
+def _cli_timeouts_backfill(conn: sqlite3.Connection) -> dict[str, int]:
     """The old Ledger's upgrade rule for files made before ``cli_timeouts``:
     timed-out subscription CLI calls counted on their local start day."""
     rows = conn.execute(
         "SELECT date(json_extract(record, '$.started_at'), 'localtime') AS day,"
         " COUNT(*) AS calls FROM llm_calls"
-        " WHERE json_extract(record, '$.status')='timeout'"
+        " WHERE json_valid(record) AND json_extract(record, '$.status')='timeout'"
         " AND json_extract(record, '$.backend') IN ('claude_cli', 'codex_cli')"
         " AND json_extract(record, '$.attempts') > 0"
         " AND date(json_extract(record, '$.started_at'), 'localtime') IS NOT NULL"
         " GROUP BY date(json_extract(record, '$.started_at'), 'localtime')"
         " ORDER BY day"
     ).fetchall()
-    return [
-        {"__rowid": number, "day": row[0], "calls": row[1]}
-        for number, row in enumerate(rows, 1)
-    ], []
+    return {str(day): int(calls) for day, calls in rows}
+
+
+#: Purpose prefix of the rows the import adds to match the old day counters.
+LEGACY_ADJUSTMENT = "legacy."
+_CLI_BACKENDS = ("claude_cli", "codex_cli")
+_SLOT_RETURNED = ("rate_limited", "usage_limited")
+
+
+def _day_counters(
+    conn: sqlite3.Connection, tables: set[str], table: str
+) -> dict[str, int] | None:
+    if table not in tables:
+        return None
+    return {
+        str(day): int(calls)
+        for day, calls in conn.execute(f'SELECT day, calls FROM "{table}"')
+        if isinstance(day, str) and type(calls) is int
+    }
+
+
+def _local_midnight(day: str) -> datetime:
+    from datetime import date, time
+
+    try:
+        return datetime.combine(date.fromisoformat(day), time()).astimezone()
+    except ValueError:
+        return datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _llm_calls(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], list[str]]:
+    """``llm_calls`` as ``llm_call`` rows whose limits equal the old counters.
+
+    Each old call keeps its month and charge; its record is split into
+    columns and ``detail`` exactly as the new Ledger writes it, with the old
+    id in ``detail.legacy_import.id``. A subscription CLI call made before
+    records carried ``cli_day`` (it took a slot when ``attempts`` > 0) gets the
+    local day of its start, the old counters' own upgrade rule. A day whose
+    old ``cli_timeouts`` or ``cli_daily`` counter still differs from the rows
+    (refunds before they were recorded, corrections) is matched with added
+    ``legacy.*`` rows, or by taking the slot off its newest calls; the
+    differences are reported.
+    """
+    from weaver.llm.ledger import call_row
+    from weaver.tracking.llm import budget_month
+
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "llm_calls" not in tables:
+        return [], []
+    rows: list[dict[str, Any]] = []
+    notes: list[str] = []
+    inferred = undated = 0
+    for rowid, old_id, month, charged, text_record in conn.execute(
+        "SELECT rowid, id, month, charged_nano, record FROM llm_calls ORDER BY rowid"
+    ):
+        row: dict[str, Any] = {
+            "__rowid": rowid,
+            "id": rowid,
+            "month": month,
+            "charged_nano": charged,
+        }
+        try:
+            record = json.loads(text_record) if isinstance(text_record, str) else None
+        except ValueError:
+            record = None
+        if not isinstance(record, dict):
+            # Reported by the column conversion (rowid, never the content).
+            row.update(
+                dict.fromkeys(
+                    ("purpose", "backend", "outcome", "model", "cli_day"), None
+                )
+            )
+            row.update(
+                started_at=None,
+                input_tokens=None,
+                output_tokens=None,
+                duration_ms=None,
+                detail=text_record,
+            )
+            rows.append(row)
+            continue
+        started = _instant(record.get("started_at"))
+        if started is None:
+            undated += 1
+            started = _instant(f"{month}-01T00:00:00+00:00") or _local_midnight("")
+        columns = call_row(record, started)
+        legacy: dict[str, Any] = {"id": old_id}
+        attempts = record.get("attempts")
+        if (
+            columns["cli_day"] is None
+            and columns["backend"] in _CLI_BACKENDS
+            and isinstance(attempts, int | float)
+            and not isinstance(attempts, bool)
+            and attempts > 0
+        ):
+            columns["cli_day"] = started.astimezone().date().isoformat()
+            legacy["cli_day"] = "local day of started_at"
+            inferred += 1
+        columns["detail"]["legacy_import"] = legacy
+        columns["started_at"] = started.isoformat()
+        columns["detail"] = json.dumps(columns["detail"], allow_nan=True)
+        row.update(columns)
+        rows.append(row)
+    if inferred:
+        notes.append(
+            f"llm_calls: {inferred} CLI call(s) recorded before cli_day: slot day "
+            "taken from started_at (local time)"
+        )
+    if undated:
+        notes.append(
+            f"llm_calls: {undated} call(s) without a readable started_at: dated "
+            "to the first of their month"
+        )
+    next_id = max((int(row["id"]) for row in rows), default=0) + 1
+
+    def counted(day: str, timeouts: bool) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in rows
+            if row.get("cli_day") == day
+            and (
+                row["outcome"] == "timeout"
+                if timeouts
+                else row["outcome"] not in _SLOT_RETURNED
+            )
+        ]
+
+    def adjust(expected: dict[str, int], timeouts: bool) -> None:
+        nonlocal next_id
+        name = "cli_timeouts" if timeouts else "cli_daily"
+        days = sorted(
+            set(expected) | {str(r["cli_day"]) for r in rows if r.get("cli_day")}
+        )
+        differing = added = uncounted = unmatched = 0
+        for day in days:
+            have = counted(day, timeouts)
+            difference = expected.get(day, 0) - len(have)
+            if not difference:
+                continue
+            differing += 1
+            if difference > 0:
+                started = _local_midnight(day)
+                for _ in range(difference):
+                    rows.append(
+                        {
+                            "__rowid": next_id,
+                            "id": next_id,
+                            "purpose": f"{LEGACY_ADJUSTMENT}{name}",
+                            "backend": "legacy",
+                            "model": None,
+                            "outcome": "timeout" if timeouts else "legacy_adjustment",
+                            "started_at": started.isoformat(),
+                            "month": budget_month(started),
+                            "charged_nano": 0,
+                            "cli_day": day,
+                            "input_tokens": None,
+                            "output_tokens": None,
+                            "duration_ms": None,
+                            "detail": json.dumps(
+                                {"legacy_import": {"adjusts": name, "day": day}}
+                            ),
+                        }
+                    )
+                    next_id += 1
+                    added += 1
+                continue
+            # Newest first; the day counter cannot take back a timeout.
+            candidates = [
+                row for row in reversed(have) if timeouts or row["outcome"] != "timeout"
+            ]
+            for row in candidates[:-difference]:
+                detail = json.loads(row["detail"])
+                detail["legacy_import"]["uncounted_cli_day"] = day
+                row["detail"] = json.dumps(detail, allow_nan=True)
+                row["cli_day"] = None
+                uncounted += 1
+            unmatched += max(0, -difference - len(candidates))
+        if differing:
+            notes.append(
+                f"{name}: {differing} day(s) differ from the calls; {added} "
+                f"adjustment row(s) added, {uncounted} call(s) no longer counted"
+                + (f", {unmatched} not matched" if unmatched else "")
+            )
+
+    timeouts = _day_counters(conn, tables, "cli_timeouts")
+    if timeouts is None:
+        timeouts = _cli_timeouts_backfill(conn)
+        notes.append("cli_timeouts absent: counted from timed-out CLI calls")
+    adjust(timeouts, True)
+    daily = _day_counters(conn, tables, "cli_daily")
+    if daily is not None:
+        adjust(daily, False)
+    return rows, notes
+
+
+def _count_llm_calls(conn: sqlite3.Connection, tables: set[str]) -> int:
+    if "llm_calls" not in tables:
+        return 0
+    return int(conn.execute("SELECT count(*) FROM llm_calls").fetchone()[0])
+
+
+def _instant(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 def _revision_floors(
@@ -375,33 +582,30 @@ def _compiler_tables(area: str, scope: str) -> list[TableSpec]:
 
 
 TABLES: tuple[TableSpec, ...] = (
-    # llm.sqlite3
+    # llm.sqlite3: calls and their day counters become llm_call rows.
     TableSpec(
         "llm",
-        "llm_calls",
-        "llm_ledger_call",
-        (text("id"), text("month"), integer("charged_nano"), document("record")),
+        "llm_calls+cli_daily+cli_timeouts",
+        "llm_call",
+        (
+            integer("id"),
+            text("purpose"),
+            text("backend"),
+            text("model", nullable=True),
+            text("outcome"),
+            instant("started_at"),
+            text("month"),
+            integer("charged_nano"),
+            text("cli_day", nullable=True),
+            int4("input_tokens", nullable=True),
+            int4("output_tokens", nullable=True),
+            int4("duration_ms", nullable=True),
+            document("detail"),
+        ),
         ("id",),
-        row_id=True,
-    ),
-    TableSpec(
-        "llm",
-        "cli_daily",
-        "llm_ledger_cli_daily",
-        (text("day"), int4("calls", minimum=0)),
-        ("day",),
-    ),
-    TableSpec(
-        "llm",
-        "cli_timeouts",
-        "llm_ledger_cli_timeout",
-        (text("day"), int4("calls", minimum=0)),
-        ("day",),
-        fallback=_cli_timeouts_backfill,
-        fallback_rule="cli_timeouts absent: counted from timed-out CLI calls",
-    ),
-    TableSpec(
-        "llm", "cli_wiki_pauses", "llm_ledger_wiki_pause", (text("day"),), ("day",)
+        identity="id",
+        loader=_llm_calls,
+        count=_count_llm_calls,
     ),
     TableSpec(
         "llm",
@@ -1126,6 +1330,10 @@ HELPER_COLUMNS: Mapping[str, frozenset[str]] = {
 
 #: Old tables left behind on purpose, per file, with the reason.
 DROPPED: Mapping[str, Mapping[str, str]] = {
+    "llm.sqlite3": {
+        "cli_wiki_pauses": "the Wiki pause is derived from timed-out calls; the "
+        "table only kept its warning from repeating",
+    },
     "context.sqlite3": {
         "origin_config": "archive binding comes from the configuration",
         "hidden": "never read",

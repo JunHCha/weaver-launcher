@@ -1,47 +1,180 @@
 """Atomic monthly reservations and redacted call records, shared across clients.
 
+Every call is one ``llm_call`` row (``weaver.tracking.llm``), written in the
+ledger's own transaction: ``reserve`` commits it ``pending`` before anything
+is sent and ``finish`` commits its outcome. A client must build its ``Ledger``
+from the ``Database``, never from a business Unit of Work, so that a rolled
+back unit keeps the record of a call that was made; when the record cannot be
+written the call is not made. The limits are computed from those rows:
+
+- monthly budget: the UTC month's ``charged_nano``; a reservation stays held
+  until ``finish`` replaces it with the charge, and a crash leaves it held;
+- subscription CLI daily cap: ``take_daily_call`` gives the call a slot of the
+  caller's local day (``cli_day``); a call the provider refused for a limit
+  (``rate_limited``, ``usage_limited``) gives it back;
+- CLI timeouts: the day's ``timeout`` rows; once they reach half the cap, Wiki
+  calls pause for the day. The warning is logged once, when the timeout that
+  crosses half the cap is recorded.
+
 Integers are nano-USD so reservations never lose cents to float rounding.
-A crash leaves its reservation intact. Unknown billed usage is never zeroed.
-Tables: ``llm_ledger_*`` and ``llm_policy_backlog`` (migration 0002).
+Unknown billed usage is never zeroed. The policy backlog (``llm_policy_backlog``)
+lives here as well, so a dry run shadows it together with the calls.
 """
 
 import logging
+import time as monotonic_time
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from threading import RLock
 from typing import Any
-from uuid import uuid4
 
 import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 
 from weaver.db.conn import Conn
 from weaver.db.database import Database, UnitOfWork
 from weaver.db.store import Store, storable
+from weaver.tracking.llm import (
+    PENDING,
+    UNTRACKED,
+    LlmCall,
+    LlmCalls,
+    PromptVersions,
+    budget_month,
+    current_call_context,
+)
 
 from .errors import BudgetExceeded, WikiTimeoutBudgetExceeded
+from .prompts import PromptRef
+
+
+class CallInsideTransaction(RuntimeError):
+    """An LLM call was started while this thread holds a Unit of Work.
+
+    The call is not made: it would hold the transaction (and its store locks)
+    while waiting on the model, and its record could not outlive a rollback.
+    Call the LLM before opening the unit that stores the result.
+    """
+
 
 logger = logging.getLogger(__name__)
 NANO_USD = 1_000_000_000
-_TABLES = (
-    "llm_ledger_call",
-    "llm_ledger_cli_daily",
-    "llm_ledger_cli_timeout",
-    "llm_ledger_wiki_pause",
-    "llm_policy_backlog",
-)
+UNKNOWN = "unknown"
+_TABLES = ("llm_call", "prompt_version", "llm_policy_backlog")
+_ID_SEQUENCE_TABLES = ("llm_call",)
 
 
-def _jsonb(record: dict[str, Any]) -> Jsonb:
-    return Jsonb(storable(record))
+def _instant(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _spelled(at: datetime) -> str:
+    return at.astimezone(UTC).isoformat()
+
+
+def _tokens(usage: object, name: str) -> int | None:
+    if not isinstance(usage, list) or not usage:
+        return None
+    total = 0
+    for item in usage:
+        value = item.get(name, 0) if isinstance(item, dict) else None
+        if type(value) is not int:
+            return None
+        total += value
+    return total if total < 2**31 else None
+
+
+def _duration_ms(elapsed: object) -> int | None:
+    if type(elapsed) not in (int, float):
+        return None
+    assert isinstance(elapsed, int | float)
+    if not 0 <= elapsed < 2**31 / 1000:
+        return None
+    return round(elapsed * 1000)
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def call_row(record: dict[str, Any], started_at: datetime) -> dict[str, Any]:
+    """A call record's columns, and its ``detail``: every field no column holds.
+
+    A field moves into a column only when ``record_of`` gives it back exactly.
+    """
+    detail = dict(record)
+    columns: dict[str, Any] = {
+        "purpose": _text(record.get("task")) or UNKNOWN,
+        "backend": _text(record.get("backend")) or UNKNOWN,
+        "model": _text(record.get("model")),
+        "outcome": _text(record.get("status")) or UNKNOWN,
+        "cli_day": _text(record.get("cli_day")),
+        "started_at": started_at,
+        "input_tokens": _tokens(record.get("usage"), "input_tokens"),
+        "output_tokens": _tokens(record.get("usage"), "output_tokens"),
+        "duration_ms": _duration_ms(record.get("elapsed_seconds")),
+    }
+    for key, column in (
+        ("task", "purpose"),
+        ("backend", "backend"),
+        ("model", "model"),
+        ("status", "outcome"),
+        ("cli_day", "cli_day"),
+    ):
+        if key in record and record[key] == columns[column]:
+            del detail[key]
+    if "started_at" in record and record["started_at"] == _spelled(started_at):
+        del detail["started_at"]
+    columns["detail"] = detail
+    return columns
+
+
+def record_of(call: LlmCall) -> dict[str, Any]:
+    """The call record as the clients wrote it (``detail`` plus the columns)."""
+    record: dict[str, Any] = {
+        "task": call.purpose,
+        "backend": call.backend,
+        "status": call.outcome,
+        "started_at": _spelled(call.started_at),
+    }
+    if call.model is not None:
+        record["model"] = call.model
+    if call.cli_day is not None:
+        record["cli_day"] = call.cli_day
+    record.update(call.detail)
+    return record
+
+
+#: Slack over a call's own deadline: process kill, reader joins, the record.
+CALL_SLACK = timedelta(minutes=1)
+#: ``AnthropicClient`` refuses a deadline above 120 s for both attempts.
+API_DEADLINE = timedelta(seconds=120)
+
+
+def longest_call(cli_max_runtime_seconds: float) -> timedelta:
+    """How long one call can stay pending while its process lives.
+
+    A CLI call is killed at ``LlmConfig.cli_max_runtime_seconds`` from its
+    start (``weaver.llm.cli`` binds that overall deadline; the idle timeout is
+    shorter), an API call at ``API_DEADLINE`` (both attempts and backoff).
+    No caller retries inside one record.
+    """
+    return max(timedelta(seconds=cli_max_runtime_seconds), API_DEADLINE) + CALL_SLACK
 
 
 class Ledger(Store):
     lock_name = "llm_ledger"
+    #: Pauses before retrying a failed ``finish`` (seconds); then it gives up.
+    finish_retry_delays: tuple[float, ...] = (0.1, 0.5)
 
     def __init__(
         self,
@@ -55,6 +188,8 @@ class Ledger(Store):
         super().__init__(source)
         self.warn_usd = warn_usd
         self.stop_usd = stop_usd
+
+    # --- policy backlog -----------------------------------------------------------
 
     def policy_block(self, source_ids: frozenset[str]) -> None:
         blocked_at = self.clock().astimezone(UTC)
@@ -94,30 +229,54 @@ class Ledger(Store):
                     [(sid,) for sid, _ in reviewed],
                 )
 
-    @staticmethod
-    def _reservation_total(conn: Conn, month: str) -> int:
-        row = conn.execute(
-            "SELECT COALESCE(SUM(charged_nano), 0) AS total FROM llm_ledger_call"
-            " WHERE month=%s",
-            (month,),
-        ).fetchone()
-        assert row is not None
-        return int(row["total"])
+    # --- calls --------------------------------------------------------------------
 
-    def reserve(self, record: dict[str, Any], amount: int) -> str:
-        call_id = uuid4().hex
-        month = self.clock().astimezone(UTC).strftime("%Y-%m")
+    def reserve(
+        self,
+        record: dict[str, Any],
+        amount: int,
+        *,
+        prompt: PromptRef | None = None,
+    ) -> int:
+        """Record the call (normally ``pending``) holding ``amount``; its id.
+
+        Refused with ``CallInsideTransaction`` when this thread holds a Unit
+        of Work, whatever the nested-unit guard policy says.
+        """
+        self._refuse_inside_transaction()
+        now = self.clock()
+        month = budget_month(now)
+        context = current_call_context()
         with self._write() as conn:
-            total = self._reservation_total(conn, month)
+            calls = LlmCalls(conn)
+            total = calls.charged_in(month)
             blocked = total + amount > round(self.stop_usd * NANO_USD)
             if blocked:
                 record["status"] = BudgetExceeded.code
             held = 0 if blocked else amount
             record["budget_held_usd"] = held / NANO_USD
-            conn.execute(
-                "INSERT INTO llm_ledger_call (id, month, charged_nano, record)"
-                " VALUES (%s, %s, %s, %s)",
-                (call_id, month, held, _jsonb(record)),
+            if prompt is not None:
+                PromptVersions(conn, self.clock).add(
+                    prompt.prompt_id,
+                    prompt.version,
+                    path=prompt.path,
+                    symbol=prompt.symbol,
+                    inputs=prompt.inputs,
+                )
+            columns = call_row(record, _instant(record.get("started_at")) or now)
+            columns["detail"] = storable(columns["detail"])
+            call_id = calls.start(
+                LlmCall(
+                    **columns,
+                    job_id=context.job_id,
+                    source_id=context.source_id,
+                    stage=context.stage,
+                    prompt_id=prompt.prompt_id if prompt else None,
+                    prompt_version=prompt.version if prompt else None,
+                    month=month,
+                    charged_nano=held,
+                    finished_at=None if columns["outcome"] == PENDING else now,
+                )
             )
         if record["status"] != "pending":
             self._log_call(record)
@@ -128,83 +287,143 @@ class Ledger(Store):
             logger.warning("LLM monthly budget warning threshold reached")
         return call_id
 
-    def wiki_available(self, day: str, limit: int) -> bool:
-        """Check before reservations; persist warning deduplication across restarts."""
-        with self._write() as conn:
-            row = conn.execute(
-                "SELECT calls FROM llm_ledger_cli_timeout WHERE day=%s", (day,)
-            ).fetchone()
-            if not row or int(row["calls"]) * 2 < limit:
-                return True
-            first = (
-                conn.execute(
-                    "INSERT INTO llm_ledger_wiki_pause (day) VALUES (%s)"
-                    " ON CONFLICT (day) DO NOTHING",
-                    (day,),
-                ).rowcount
-                == 1
-            )
-        if first:
-            logger.warning("Wiki CLI paused: daily timeout allowance reached")
-        return False
+    def _refuse_inside_transaction(self) -> None:
+        source = self._source
+        if isinstance(source, Database):
+            if source.in_unit_of_work():
+                raise CallInsideTransaction()
+        else:
+            # A ledger built from a unit would write the record into it.
+            raise CallInsideTransaction()
 
-    def take_daily_call(self, day: str, limit: int, *, wiki: bool = False) -> bool:
-        """Atomically count one subscription CLI call; False once at the cap."""
+    def take_daily_call(
+        self,
+        day: str,
+        limit: int,
+        *,
+        wiki: bool = False,
+        call_id: int | None = None,
+    ) -> bool:
+        """Atomically give call ``call_id`` a slot of ``day``; False at the cap.
+
+        Without ``call_id`` the slot is recorded as its own ``untracked`` row.
+        """
         with self._write() as conn:
-            if wiki:
-                timeouts = conn.execute(
-                    "SELECT calls FROM llm_ledger_cli_timeout WHERE day=%s", (day,)
-                ).fetchone()
-                if timeouts and int(timeouts["calls"]) * 2 >= limit:
-                    raise WikiTimeoutBudgetExceeded()
-            row = conn.execute(
-                "SELECT calls FROM llm_ledger_cli_daily WHERE day=%s", (day,)
-            ).fetchone()
-            calls = int(row["calls"]) if row else 0
-            if calls >= limit:
+            calls = LlmCalls(conn)
+            if wiki and calls.cli_timeouts_on(day) * 2 >= limit:
+                raise WikiTimeoutBudgetExceeded()
+            if calls.cli_calls_on(day) >= limit:
                 return False
-            conn.execute(
-                "INSERT INTO llm_ledger_cli_daily (day, calls) VALUES (%s, 1)"
-                " ON CONFLICT (day) DO UPDATE"
-                " SET calls = llm_ledger_cli_daily.calls + 1",
-                (day,),
-            )
+            if call_id is not None:
+                calls.take_slot(call_id, day)
+            else:
+                now = self.clock()
+                calls.start(
+                    LlmCall(
+                        purpose=UNKNOWN,
+                        backend=UNKNOWN,
+                        outcome=UNTRACKED,
+                        started_at=now,
+                        cli_day=day,
+                        finished_at=now,
+                    )
+                )
         return True
 
-    def refund_daily_call(self, day: str) -> None:
-        """Return one rejected subscription call to its original day."""
-        with self._write() as conn:
-            conn.execute(
-                "UPDATE llm_ledger_cli_daily SET calls = GREATEST(calls - 1, 0)"
-                " WHERE day=%s",
-                (day,),
-            )
+    def wiki_available(self, day: str, limit: int) -> bool:
+        """Whether Wiki may call the CLI today (timeouts below half the cap)."""
+        return self.daily_timeouts(day) * 2 < limit
 
-    def finish(self, call_id: str, record: dict[str, Any], charge: int) -> None:
+    def finish(self, call_id: int, record: dict[str, Any], charge: int) -> None:
         record["budget_held_usd"] = charge / NANO_USD
+        now = self.clock()
+        crossed = False
         with self._write() as conn:
+            calls = LlmCalls(conn)
             previous = conn.execute(
-                "SELECT record->>'status' AS status FROM llm_ledger_call WHERE id=%s",
-                (call_id,),
+                "SELECT outcome, started_at FROM llm_call WHERE id = %s", (call_id,)
             ).fetchone()
-            if (
-                record.get("status") == "timeout"
-                and record.get("cli_day")
-                and previous
-                and previous["status"] == "pending"
-            ):
-                conn.execute(
-                    "INSERT INTO llm_ledger_cli_timeout (day, calls) VALUES (%s, 1)"
-                    " ON CONFLICT (day) DO UPDATE"
-                    " SET calls = llm_ledger_cli_timeout.calls + 1",
-                    (record["cli_day"],),
-                )
-            conn.execute(
-                "UPDATE llm_ledger_call SET charged_nano=%s, record=%s WHERE id=%s",
-                (charge, _jsonb(record), call_id),
+            started_at = previous["started_at"] if previous else now
+            columns = call_row(record, _instant(record.get("started_at")) or started_at)
+            calls.finish(
+                call_id,
+                outcome=columns["outcome"],
+                charged_nano=charge,
+                finished_at=now,
+                detail=storable(columns["detail"]),
+                model=columns["model"],
+                cli_day=columns["cli_day"],
+                input_tokens=columns["input_tokens"],
+                output_tokens=columns["output_tokens"],
+                duration_ms=columns["duration_ms"],
             )
-
+            limit = record.get("daily_cap")
+            day = columns["cli_day"]
+            if (
+                columns["outcome"] == "timeout"
+                and day is not None
+                and type(limit) is int
+                and previous is not None
+                and previous["outcome"] in (PENDING, "abandoned")
+            ):
+                timeouts = calls.cli_timeouts_on(day)
+                crossed = (timeouts - 1) * 2 < limit <= timeouts * 2
+        if crossed:
+            logger.warning("Wiki CLI paused: daily timeout allowance reached")
         self._log_call(record)
+
+    def settle(self, call_id: int, record: dict[str, Any], charge: int) -> None:
+        """``finish``, retried briefly; never raises an unavailable database.
+
+        The call already happened: its result must reach the caller even when
+        the record cannot be completed. The row then stays ``pending`` and
+        counts as it is (reservation held, daily slot used, no refund).
+        """
+        for delay in (*self.finish_retry_delays, None):
+            try:
+                self.finish(call_id, record, charge)
+                return
+            except psycopg.OperationalError as error:
+                if delay is None:
+                    logger.error(
+                        "LLM call record left pending: %s", type(error).__name__
+                    )
+                    return
+                monotonic_time.sleep(delay)
+
+    def close_abandoned(self, older_than: timedelta = timedelta(0)) -> int:
+        """Mark ``pending`` calls started over ``older_than`` ago ``abandoned``.
+
+        Run at startup with ``longest_call(...)``: a younger pending call may
+        still run in another live process, and is left for a later start.
+        Closed calls keep their reservation and daily slot.
+        """
+        now = self.clock()
+        with self._write() as conn:
+            closed = LlmCalls(conn).close_abandoned(now - older_than, now)
+        if closed:
+            logger.warning("LLM calls left pending by a previous run: %d", closed)
+        return closed
+
+    # --- totals -------------------------------------------------------------------
+
+    def month_total(self, month: str) -> int:
+        """Charges and held reservations of a UTC ``YYYY-MM``, in nano-USD."""
+        with self._read() as conn:
+            return LlmCalls(conn).charged_in(month)
+
+    def daily_calls(self, day: str) -> int:
+        with self._read() as conn:
+            return LlmCalls(conn).cli_calls_on(day)
+
+    def daily_timeouts(self, day: str) -> int:
+        with self._read() as conn:
+            return LlmCalls(conn).cli_timeouts_on(day)
+
+    def records(self) -> list[dict[str, Any]]:
+        with self._read() as conn:
+            calls = LlmCalls(conn).all()
+        return [record_of(call) for call in calls]
 
     def _log_call(self, record: dict[str, Any]) -> None:
         if not logger.isEnabledFor(logging.INFO):
@@ -222,24 +441,16 @@ class Ledger(Store):
             .date()
             .isoformat()
         )
-        with self._read() as conn:
-            row = conn.execute(
-                "SELECT calls FROM llm_ledger_cli_daily WHERE day=%s", (day,)
-            ).fetchone()
-        today = int(row["calls"]) if row else 0
         if record["backend"] == "anthropic":
             # API calls retain their monetary budget; the CLI cap does not apply.
-            today = sum(
-                1
-                for item in self.records()
-                if item.get("backend") == "anthropic"
-                and item.get("attempts", 0) > 0
-                and datetime.fromisoformat(item["started_at"])
-                .astimezone()
-                .date()
-                .isoformat()
-                == day
-            )
+            start = datetime.combine(date.fromisoformat(day), time()).astimezone()
+            end = datetime.combine(
+                date.fromisoformat(day) + timedelta(days=1), time()
+            ).astimezone()
+            with self._read() as conn:
+                today = LlmCalls(conn).attempted_between("anthropic", start, end)
+        else:
+            today = self.daily_calls(day)
         usage = record.get("usage", [])
 
         def tokens(name: str) -> str:
@@ -260,21 +471,14 @@ class Ledger(Store):
             record.get("daily_cap", "-"),
         )
 
-    def records(self) -> list[dict[str, Any]]:
-        with self._read() as conn:
-            rows = conn.execute(
-                "SELECT record FROM llm_ledger_call ORDER BY row_id"
-            ).fetchall()
-        return [dict(row["record"]) for row in rows]
-
 
 class MemoryLedger(Ledger):
     """Dry-run accounting with existing budget/cap reservations copied read-only.
 
     New calls still obey the configured caps during this invocation, but never
-    update the persistent ledger: a dedicated session copies the ledger tables
-    into temporary tables, which shadow the real ones for that session only and
-    disappear with it.
+    update the persistent ledger: a dedicated session copies the call, prompt
+    version and policy backlog tables into temporary tables, which shadow the
+    real ones for that session only and disappear with it.
     """
 
     def __init__(self, database: Database) -> None:
@@ -291,6 +495,9 @@ class MemoryLedger(Ledger):
 
     def close(self) -> None:
         self._closer()
+
+    def _refuse_inside_transaction(self) -> None:
+        """Its own session, never a business unit: records nothing lasting."""
 
     @contextmanager
     def _tx(self) -> Iterator[Conn]:
@@ -309,7 +516,10 @@ class MemoryLedger(Ledger):
 
 
 def _shadow_tables(conn: Conn) -> None:
-    """Session-private copies; unqualified names then resolve to ``pg_temp``."""
+    """Session-private copies; unqualified names then resolve to ``pg_temp``.
+
+    ``LIKE`` copies no foreign keys, so the copies stand alone.
+    """
     row = conn.execute("SELECT current_schema() AS name").fetchone()
     assert row is not None
     schema = sql.Identifier(row["name"])
@@ -327,9 +537,11 @@ def _shadow_tables(conn: Conn) -> None:
                     "INSERT INTO pg_temp.{} OVERRIDING SYSTEM VALUE SELECT * FROM {}.{}"
                 ).format(table, schema, table)
             )
-        conn.execute(
-            "SELECT setval(pg_get_serial_sequence('pg_temp.llm_ledger_call', 'row_id'),"
-            " COALESCE((SELECT max(row_id) FROM pg_temp.llm_ledger_call), 0) + 1,"
-            " false)"
-        )
+        for name in _ID_SEQUENCE_TABLES:
+            conn.execute(
+                sql.SQL(
+                    "SELECT setval(pg_get_serial_sequence({}, 'id'),"
+                    " COALESCE((SELECT max(id) FROM pg_temp.{}), 0) + 1, false)"
+                ).format(sql.Literal(f"pg_temp.{name}"), sql.Identifier(name))
+            )
     conn.isolation_level = None

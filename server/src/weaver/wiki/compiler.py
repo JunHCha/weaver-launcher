@@ -72,6 +72,7 @@ from weaver.wiki.store import HumanEdit, HumanEditPending, WikiStore, normalize_
 
 logger = logging.getLogger(__name__)
 FIELD_THREAD_PREFIX = "wiki-field:"
+COMPILE_PROMPT = "Update the page using the evidence; preserve human edits."
 MAX_EDIT_CONTRACT_FAILURES = 3
 
 
@@ -1168,7 +1169,7 @@ class Compiler:
                 partial(
                     self.llm.generate_text,
                     "wiki.compile",
-                    "Update the page using the evidence; preserve human edits.",
+                    COMPILE_PROMPT,
                     payload,
                 ),
             )

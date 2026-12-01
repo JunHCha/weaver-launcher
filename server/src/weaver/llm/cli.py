@@ -45,6 +45,7 @@ from .errors import (
 )
 from .ledger import Ledger
 from .policy import LlmPolicy
+from .prompts import identify
 from .types import TokenUsage
 
 logger = logging.getLogger(__name__)
@@ -435,7 +436,9 @@ class ClaudeCliClient:
         # Re-check just before spending anything; a closed gate reserves nothing.
         self.policy.check(prepared.provenance)
         # Subscription calls carry no dollar charge: the month budget gets 0.
-        call_id = self.ledger.reserve(record, 0)
+        # The record is committed before anything is sent; no record, no call.
+        call_id = self.ledger.reserve(record, 0, prompt=identify(task, system))
+        record["call_id"] = call_id
         runtime_token = _runtime_deadline.set(
             started + self.config.cli_max_runtime_seconds
         )
@@ -447,8 +450,7 @@ class ClaudeCliClient:
             record["status"] = "interrupted"
             raise
         except LlmError as exc:
-            if isinstance(exc, (RateLimited, UsageLimited)) and "daily_day" in record:
-                self.ledger.refund_daily_call(record.pop("daily_day"))
+            # A rate_limited/usage_limited outcome returns the daily slot.
             record["status"] = exc.code
             raise
         except Exception:
@@ -456,9 +458,9 @@ class ClaudeCliClient:
             raise LlmError() from None
         finally:
             _runtime_deadline.reset(runtime_token)
-            record.pop("daily_day", None)
+            record.pop("call_id", None)
             record["elapsed_seconds"] = time.monotonic() - started
-            self.ledger.finish(call_id, record, 0)
+            self.ledger.settle(call_id, record, 0)
 
     def _run[T: BaseModel](
         self,
@@ -479,10 +481,10 @@ class ClaudeCliClient:
             day,
             self.config.max_cli_calls_per_day,
             wiki=record["task"].startswith("wiki."),
+            call_id=record["call_id"],
         ):
             logger.warning("Claude CLI daily call cap reached; call refused")
             raise UsageLimited()
-        record["daily_day"] = day
         record["cli_day"] = day
         self.workdir.mkdir(mode=0o700, exist_ok=True)
         record["attempts"] = 1

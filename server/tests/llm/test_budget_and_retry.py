@@ -203,8 +203,8 @@ def test_preparation_consumes_deadline_without_dispatch(
     client, transport, ledger = make_client(database, tmp_path, BackendReply("never"))
     original = ledger.reserve
 
-    def slow_reserve(record, amount):
-        result = original(record, amount)
+    def slow_reserve(record, amount, **options):
+        result = original(record, amount, **options)
         time.sleep(0.02)
         return result
 

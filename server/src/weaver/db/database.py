@@ -24,8 +24,10 @@ built from the ``Database`` writing) takes a second pooled connection while the
 first waits: with a small pool and a few threads doing it at once, every
 connection ends up waiting for another. ``NESTED_UOW_POLICY`` makes that
 mistake visible: ``raise`` (tests) fails at once with ``NestedUnitOfWork``,
-``warn`` logs it, ``off`` (the default) allows it. ``allow_nested_uow()`` marks
-a known path that still does it.
+``warn`` logs it once per calling line, ``off`` (the default) allows it.
+``allow_nested_uow()`` marks a known path that still does it. Tests set
+``raise``; the server processes raise ``off`` to ``warn``
+(``warn_nested_units``).
 
 ``NESTED_READ_POLICY`` does the same for ``database.connection()`` (an
 autocommit read, e.g. ``Store(database)._read()``) on a thread inside a unit:
@@ -36,6 +38,7 @@ instance they belong to: a unit opened on another thread, or through another
 """
 
 import logging
+import sys
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -74,6 +77,37 @@ class _Depth(threading.local):
 
 
 _allowed = _Depth()
+
+
+_warned_sites: set[tuple[str, int]] = set()
+_warned_lock = threading.Lock()
+_GUARD_FILES = ("weaver/db/database.py", "weaver/db/store.py", "contextlib.py")
+
+
+def warn_nested_units() -> None:
+    """Server processes: log nested units instead of allowing them silently.
+
+    Only ``off`` is raised to ``warn``; a stricter setting (tests) is kept.
+    Not ``raise``: a path no test reached yet would then fail a real phone or
+    worker request instead of leaving a log line to fix it from.
+    """
+    global NESTED_UOW_POLICY, NESTED_READ_POLICY
+    if NESTED_UOW_POLICY == "off":
+        NESTED_UOW_POLICY = "warn"
+    if NESTED_READ_POLICY == "off":
+        NESTED_READ_POLICY = "warn"
+
+
+def _call_site() -> tuple[str, int]:
+    """The first frame outside the pool/store plumbing (file and line only)."""
+    frame = sys._getframe(2)
+    while frame is not None and frame.f_code.co_filename.replace("\\", "/").endswith(
+        _GUARD_FILES
+    ):
+        frame = frame.f_back  # type: ignore[assignment]
+    if frame is None:
+        return ("?", 0)
+    return (frame.f_code.co_filename, frame.f_lineno)
 
 
 class NestedUnitOfWork(RuntimeError):
@@ -209,6 +243,10 @@ class Database:
     ) -> None:
         self.close()
 
+    def in_unit_of_work(self) -> bool:
+        """Whether this thread has a Unit of Work of this Database open."""
+        return bool(self._open_units.depth)
+
     @contextmanager
     def connection(self) -> Iterator[Conn]:
         """An autocommit connection for reads that need no transaction."""
@@ -246,4 +284,10 @@ class Database:
         )
         if policy == "raise":
             raise NestedUnitOfWork(message)
-        logger.warning("%s", message)
+        site = _call_site()
+        with _warned_lock:
+            if site in _warned_sites:
+                return
+            _warned_sites.add(site)
+        # The code location only; never a value of the request.
+        logger.warning("%s (at %s:%d)", message, *site)

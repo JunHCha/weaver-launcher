@@ -3,7 +3,8 @@
 A prompt's version is the hash of its body: registering the same body again
 keeps one version and its first sighting, editing the body adds a new one. A
 call record must name a registered version. The daily cap counts the calls
-started within the local day. Closing the LLM gate stops the jobs that call the
+that took a slot of the caller's local day, except the ones refused for a
+limit. The gate backoff counts the rate limits since the last success. Closing the LLM gate stops the jobs that call the
 LLM (``llm`` and ``wiki`` lanes) from being claimed while other lanes keep
 running. Reopening it requeues the jobs held for the gate, and only those: a
 job the LLM policy refused stays held, so a reopened gate never sends input the
@@ -11,8 +12,7 @@ policy blocked.
 """
 
 import hashlib
-from datetime import UTC, date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import UTC, datetime, timedelta
 
 import psycopg
 import pytest
@@ -82,7 +82,7 @@ def test_a_call_is_recorded_with_its_source_stage_and_prompt_version(database):
     version = register(database)
     with database.uow() as uow:
         job_id = uow.jobs.enqueue("summarize", lane="llm", source_id="src-1").id
-        LlmCalls(uow.conn).record(
+        LlmCalls(uow.conn).start(
             call(
                 job_id=job_id,
                 source_id="src-1",
@@ -99,6 +99,8 @@ def test_a_call_is_recorded_with_its_source_stage_and_prompt_version(database):
     with database.connection() as conn:
         [recorded] = LlmCalls(conn).for_source("src-1")
     assert recorded == call(
+        id=recorded.id,
+        month="2026-11",
         job_id=job_id,
         source_id="src-1",
         stage="summarize",
@@ -113,22 +115,38 @@ def test_a_call_is_recorded_with_its_source_stage_and_prompt_version(database):
 
 def test_a_call_naming_an_unregistered_prompt_version_is_refused(database):
     with pytest.raises(psycopg.errors.ForeignKeyViolation), database.uow() as uow:
-        LlmCalls(uow.conn).record(
+        LlmCalls(uow.conn).start(
             call(prompt_id="loom.summary", prompt_version="not-registered")
         )
 
 
-def test_the_daily_count_uses_the_local_day(database):
-    seoul = ZoneInfo("Asia/Seoul")
+def test_the_daily_count_is_the_slots_of_the_local_day_not_refused(database):
     with database.uow() as uow:
         calls = LlmCalls(uow.conn)
-        # 2026-11-30 in Seoul runs from 11-29 15:00 to 11-30 15:00 UTC.
-        for started in ("2026-11-29T14:59", "2026-11-29T15:00", "2026-11-30T14:59"):
-            calls.record(call(started_at=datetime.fromisoformat(started + "+00:00")))
-        calls.record(call(started_at=datetime(2026, 11, 30, 15, 0, tzinfo=UTC)))
+        for outcome in ("succeeded", "timeout", "pending", "rate_limited"):
+            calls.start(call(outcome=outcome, cli_day="2026-11-30"))
+        calls.start(call(outcome="usage_limited", cli_day="2026-11-30"))
+        calls.start(call(outcome="succeeded", cli_day="2026-12-01"))
+        calls.start(call(outcome="succeeded"))  # an API call takes no slot
 
     with database.connection() as conn:
-        assert LlmCalls(conn).count_on(date(2026, 11, 30), seoul) == 2
+        assert LlmCalls(conn).cli_calls_on("2026-11-30") == 3
+        assert LlmCalls(conn).cli_timeouts_on("2026-11-30") == 1
+
+
+def test_the_backoff_counts_rate_limits_since_the_last_success(database):
+    with database.uow() as uow:
+        calls = LlmCalls(uow.conn)
+        for outcome in ("rate_limited", "succeeded", "rate_limited", "timeout"):
+            calls.start(call(outcome=outcome))
+        calls.start(call(outcome="rate_limited"))
+
+    with database.connection() as conn:
+        assert LlmCalls(conn).rate_limits_since_success() == 2
+    with database.uow() as uow:
+        LlmCalls(uow.conn).start(call(outcome="succeeded"))
+    with database.connection() as conn:
+        assert LlmCalls(conn).rate_limits_since_success() == 0
 
 
 def claim_kinds(database, worker):

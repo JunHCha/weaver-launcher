@@ -18,6 +18,7 @@ from weaver.loom.summary_state import SummaryState
 from weaver.schema import Alert, EventSummary, Source, Thread, Verdict
 from weaver.spinner import Spinner
 from weaver.spinner.webex import WebexProvenanceStore
+from weaver.tracking.llm import call_context
 from weaver.webex.review_rule import (
     REVIEW,
     CorrectionCase,
@@ -314,7 +315,8 @@ class SummaryProcessor:
         if source.channel == "webex":
             # Parse locally first: the private Space ID is saved by the parser
             # and is what the policy resolves. No Loom package is created here.
-            self.spinner.spin(source)
+            with call_context(source_id=source.source_id, stage="interpret"):
+                self.spinner.spin(source)
             if self.progress is not None:
                 self.progress.organized(source)
             if self.policy is None:
@@ -347,7 +349,8 @@ class SummaryProcessor:
             return "waiting_llm"
         if stop.is_set():
             raise Interrupted()
-        script = self.spinner.spin(source)
+        with call_context(source_id=source.source_id, stage="interpret"):
+            script = self.spinner.spin(source)
         if stop.is_set():
             raise Interrupted()
         if self.progress is not None:
@@ -355,18 +358,21 @@ class SummaryProcessor:
         # Short calls are corrected inside the summary call; long ones already
         # were (spinner.revise), so only the former passes its Script to Loom.
         revised = source.channel == "call" and self.spinner.was_revised(source)
-        package, _ = self.drafts.create(
-            source.source_id,
-            script.text,
-            source.hints.counterpart,
-            source_type=source.channel,
-            source_occurred_at=source.occurred_at or source.captured_at,
-            source_time_is_fallback=source.occurred_at is None,
-            call=script if source.channel == "call" and not revised else None,
-            revised=revised,
-            on_revised=lambda corrected: self.spinner.save_revised(source, corrected),
-            title_suffix=self._review_suffix(source),
-        )
+        with call_context(source_id=source.source_id, stage="summarize"):
+            package, _ = self.drafts.create(
+                source.source_id,
+                script.text,
+                source.hints.counterpart,
+                source_type=source.channel,
+                source_occurred_at=source.occurred_at or source.captured_at,
+                source_time_is_fallback=source.occurred_at is None,
+                call=script if source.channel == "call" and not revised else None,
+                revised=revised,
+                on_revised=lambda corrected: self.spinner.save_revised(
+                    source, corrected
+                ),
+                title_suffix=self._review_suffix(source),
+            )
         if self.progress is not None:
             self.progress.observe_package(package)
         self._supersede(decision, source)

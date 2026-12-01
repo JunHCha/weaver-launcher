@@ -10,6 +10,7 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,10 @@ WEBEX_SOURCE = "src_01JWEBEX0000000000000000AA"
 SHARE_SOURCE = "src_01JSHARE0000000000000000AA"
 WEBEX_SHA = "b" * 64
 SHARE_SHA = "c" * 64
+# A subscription CLI call recorded before records carried cli_day: its slot
+# belongs to the local day of its start (the importing machine's zone).
+PRE_CLI_DAY_START = "2026-11-13T03:00:00+00:00"
+PRE_CLI_DAY = datetime.fromisoformat(PRE_CLI_DAY_START).astimezone().date().isoformat()
 PAGE_MTIME = 1764500000.123456789
 PAGE_BYTES = "# 프로젝트\r\n\n본문 줄\n".encode()
 #: The Compiler tables both wiki-compiler and wiki-documents files hold.
@@ -236,8 +241,43 @@ class LegacyServer:
                         "charged_nano": 250_000_000,
                         "record": json.dumps({"task": "wiki", "status": "timeout"}),
                     },
+                    {
+                        "id": "call_b",
+                        "month": "2026-11",
+                        "charged_nano": 0,
+                        "record": json.dumps(
+                            {
+                                "task": "loom.summary",
+                                "backend": "codex_cli",
+                                "status": "succeeded",
+                                "attempts": 1,
+                                "cli_day": "2026-11-30",
+                                "started_at": "2026-11-30T01:00:00+00:00",
+                                "elapsed_seconds": 2.5,
+                                "usage": [{"input_tokens": 1200, "output_tokens": 30}],
+                            }
+                        ),
+                    },
+                    {
+                        # Not refunded: the old code refunded limits only later.
+                        "id": "call_c",
+                        "month": "2026-11",
+                        "charged_nano": 0,
+                        "record": json.dumps(
+                            {
+                                "task": "loom.summary",
+                                "backend": "claude_cli",
+                                "status": "rate_limited",
+                                "attempts": 1,
+                                "started_at": PRE_CLI_DAY_START,
+                            }
+                        ),
+                    },
                 ],
-                "cli_daily": [{"day": "2026-11-30", "calls": 17}],
+                "cli_daily": [
+                    {"day": "2026-11-30", "calls": 17},
+                    {"day": PRE_CLI_DAY, "calls": 1},
+                ],
                 "cli_timeouts": [{"day": "2026-11-30", "calls": 2}],
                 "cli_wiki_pauses": [{"day": "2026-11-29"}],
                 "llm_policy_backlog": [

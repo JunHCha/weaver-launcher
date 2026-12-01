@@ -88,12 +88,11 @@ def test_progress_watchdog_with_real_synthetic_cli(
     elif backend == "claude_cli":
         assert record["usage"][0]["output_tokens"] == 7
     assert "private" not in caplog.text + json.dumps(record)
-    with database.connection() as db:
-        assert db.execute("SELECT calls FROM llm_ledger_cli_daily").fetchall() == [
-            {"calls": 1}
-        ]
-        rows = db.execute("SELECT calls FROM llm_ledger_cli_timeout").fetchall()
-        assert rows == ([] if behavior == "progress" else [{"calls": 1}])
+    accounts = Ledger(database)
+    assert accounts.daily_calls(record["cli_day"]) == 1
+    assert accounts.daily_timeouts(record["cli_day"]) == (
+        0 if behavior == "progress" else 1
+    )
     if backend == "codex_cli":
         assert list((tmp_path / "codex-cli-workdir").iterdir()) == []
 
