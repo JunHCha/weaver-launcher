@@ -37,7 +37,7 @@ def main(config: Annotated[Path, typer.Option()]) -> None:
         )
     if not text or answer.count != 1:
         raise RuntimeError("smoke validation failed")
-    typer.echo("Anthropic text + structured JSON smoke passed; see llm_ledger_call")
+    typer.echo("Anthropic text + structured JSON smoke passed; see llm_call")
 
 
 if __name__ == "__main__":

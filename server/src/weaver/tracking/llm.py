@@ -1,12 +1,29 @@
 """Prompt versions, LLM call records and the LLM gate.
 
-A prompt's version is the SHA-256 of its body, so editing a prompt creates a
-new version and each ``llm_call`` records the version actually sent. The daily
-call cap counts ``llm_call`` rows in the local day.
+A prompt's version is the SHA-256 of its code template (``weaver.llm.prompts``),
+so editing a prompt creates a new version and each ``llm_call`` records the
+version actually sent.
 
-Rule: record an ``llm_call`` in its own Unit of Work committed right after the
-call returns (or fails), never inside the unit that stores the result. A call
-made counts against the cap even when the result unit later rolls back.
+Every LLM call is one ``llm_call`` row, written by ``weaver.llm.ledger.Ledger``
+in its own Unit of Work: ``pending`` just before the call, then its outcome
+right after it returns or fails. A business unit that rolls back never takes
+the record with it, so accounting always matches the calls actually made. The
+limits are computed from these rows:
+
+- the monthly budget is ``SUM(charged_nano)`` over the rows of a UTC month;
+- the subscription CLI daily cap counts the rows whose call took a slot of
+  that local day (``cli_day``), except the ones the provider refused for a
+  limit (``rate_limited``, ``usage_limited``): those return their slot;
+- the day's CLI timeouts are its ``timeout`` rows with a ``cli_day``.
+
+A row still ``pending`` belongs to a call in flight, or to a process that died
+during the call: it keeps its budget reservation and its daily slot (the call
+may have reached the provider), and the next start marks it ``abandoned``,
+which counts the same way.
+
+The call context (``job_id``, ``source_id``, ``stage``) comes from
+``call_context`` scopes set by whoever starts the work; outside any scope the
+columns stay NULL.
 
 The gate is one row: while it is closed the gate-dependent lanes (``llm`` and
 ``wiki``) are not claimed, and reopening it requeues only the jobs held for the
@@ -17,11 +34,12 @@ under the same row lock.
 """
 
 import hashlib
-from collections.abc import Sequence
-from dataclasses import asdict, dataclass
-from datetime import date, datetime, time, timedelta
-from typing import Literal
-from zoneinfo import ZoneInfo
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from psycopg.types.json import Jsonb
 
@@ -30,6 +48,14 @@ from weaver.db.conn import Conn
 from weaver.jobs.queue import JobQueue
 
 GateState = Literal["open", "closed"]
+
+PENDING = "pending"
+ABANDONED = "abandoned"
+SUCCEEDED = "succeeded"
+#: Provider limit refusals: the call returns its daily slot.
+SLOT_RETURNED = ("rate_limited", "usage_limited")
+TIMEOUT = "timeout"
+RATE_LIMITED = "rate_limited"
 
 
 def prompt_version_of(body: str) -> str:
@@ -62,13 +88,25 @@ class PromptVersions:
     ) -> str:
         """Record the body's version once (first sighting wins); return it."""
         version = prompt_version_of(body)
+        self.add(prompt_id, version, path=path, symbol=symbol, inputs=inputs)
+        return version
+
+    def add(
+        self,
+        prompt_id: str,
+        version: str,
+        *,
+        path: str,
+        symbol: str,
+        inputs: Sequence[str] = (),
+    ) -> None:
+        """Record an already computed version once (first sighting wins)."""
         self.conn.execute(
             "INSERT INTO prompt_version (prompt_id, version, path, symbol, inputs,"
             " first_seen_at) VALUES (%s, %s, %s, %s, %s, %s)"
             " ON CONFLICT (prompt_id, version) DO NOTHING",
             (prompt_id, version, path, symbol, Jsonb(list(inputs)), self.clock()),
         )
-        return version
 
     def all(self) -> list[PromptVersion]:
         rows = self.conn.execute(
@@ -76,6 +114,57 @@ class PromptVersions:
             " FROM prompt_version ORDER BY prompt_id, first_seen_at, version"
         ).fetchall()
         return [PromptVersion(**row) for row in rows]
+
+
+# --- call context -------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CallContext:
+    job_id: int | None = None
+    source_id: str | None = None
+    stage: str | None = None
+
+
+_NO_CONTEXT = CallContext()
+_context: ContextVar[CallContext | None] = ContextVar("llm_call_context", default=None)
+
+
+@contextmanager
+def call_context(
+    *,
+    job_id: int | None = None,
+    source_id: str | None = None,
+    stage: str | None = None,
+) -> Iterator[None]:
+    """Attribute the LLM calls made inside to this job, Source and stage.
+
+    Values left None are inherited from an enclosing scope.
+    """
+    parent = current_call_context()
+    token = _context.set(
+        CallContext(
+            job_id if job_id is not None else parent.job_id,
+            source_id if source_id is not None else parent.source_id,
+            stage if stage is not None else parent.stage,
+        )
+    )
+    try:
+        yield
+    finally:
+        _context.reset(token)
+
+
+def current_call_context() -> CallContext:
+    return _context.get() or _NO_CONTEXT
+
+
+# --- call rows ------------------------------------------------------------------
+
+
+def budget_month(at: datetime) -> str:
+    """The monthly budget's key: the UTC calendar month."""
+    return at.astimezone(UTC).strftime("%Y-%m")
 
 
 @dataclass(frozen=True)
@@ -93,49 +182,170 @@ class LlmCall:
     input_tokens: int | None = None
     output_tokens: int | None = None
     duration_ms: int | None = None
+    #: UTC ``YYYY-MM`` the call's charge counts in (default: from started_at).
+    month: str | None = None
+    charged_nano: int = 0
+    #: The local day whose subscription CLI slot the call took, if it took one.
+    cli_day: str | None = None
+    finished_at: datetime | None = None
+    detail: dict[str, Any] = field(default_factory=dict)
+    id: int | None = None
 
 
-_CALL_COLUMNS = (
-    "purpose, backend, outcome, started_at, job_id, source_id, stage, model,"
-    " prompt_id, prompt_version, input_tokens, output_tokens, duration_ms"
+_COLUMNS = (
+    "purpose",
+    "backend",
+    "outcome",
+    "started_at",
+    "job_id",
+    "source_id",
+    "stage",
+    "model",
+    "prompt_id",
+    "prompt_version",
+    "input_tokens",
+    "output_tokens",
+    "duration_ms",
+    "month",
+    "charged_nano",
+    "cli_day",
+    "finished_at",
+    "detail",
 )
+_SELECT = "SELECT id, " + ", ".join(_COLUMNS) + " FROM llm_call"
 
 
 class LlmCalls:
+    """SQL over ``llm_call``; callers decide the transaction."""
+
     def __init__(self, conn: Conn) -> None:
         self.conn = conn
 
-    def record(self, call: LlmCall) -> int:
+    def start(self, call: LlmCall) -> int:
+        """Insert the call's row (normally ``pending``); return its id."""
+        values = asdict(call)
+        values.pop("id")
+        values["month"] = call.month or budget_month(call.started_at)
+        values["detail"] = Jsonb(call.detail)
         row = self.conn.execute(
-            f"INSERT INTO llm_call ({_CALL_COLUMNS}) VALUES"
-            " (%(purpose)s, %(backend)s, %(outcome)s, %(started_at)s, %(job_id)s,"
-            " %(source_id)s, %(stage)s, %(model)s, %(prompt_id)s,"
-            " %(prompt_version)s, %(input_tokens)s, %(output_tokens)s,"
-            " %(duration_ms)s) RETURNING id",
-            asdict(call),
+            f"INSERT INTO llm_call ({', '.join(_COLUMNS)}) VALUES ("
+            + ", ".join(f"%({name})s" for name in _COLUMNS)
+            + ") RETURNING id",
+            values,
         ).fetchone()
         assert row is not None
         return int(row["id"])
 
+    def take_slot(self, call_id: int, day: str) -> None:
+        self.conn.execute(
+            "UPDATE llm_call SET cli_day = %s WHERE id = %s", (day, call_id)
+        )
+
+    def finish(
+        self,
+        call_id: int,
+        *,
+        outcome: str,
+        charged_nano: int,
+        finished_at: datetime,
+        detail: dict[str, Any],
+        model: str | None = None,
+        cli_day: str | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        self.conn.execute(
+            "UPDATE llm_call SET outcome = %s, charged_nano = %s, finished_at = %s,"
+            " detail = %s, model = COALESCE(%s, model),"
+            " cli_day = COALESCE(%s, cli_day), input_tokens = %s,"
+            " output_tokens = %s, duration_ms = %s WHERE id = %s",
+            (
+                outcome,
+                charged_nano,
+                finished_at,
+                Jsonb(detail),
+                model,
+                cli_day,
+                input_tokens,
+                output_tokens,
+                duration_ms,
+                call_id,
+            ),
+        )
+
+    def close_abandoned(self, before: datetime, at: datetime) -> int:
+        """Mark calls still pending from before ``before`` as abandoned."""
+        return self.conn.execute(
+            "UPDATE llm_call SET outcome = %s, finished_at = %s"
+            " WHERE outcome = %s AND started_at < %s",
+            (ABANDONED, at, PENDING, before),
+        ).rowcount
+
+    def all(self) -> list[LlmCall]:
+        rows = self.conn.execute(_SELECT + " ORDER BY id").fetchall()
+        return [LlmCall(**row) for row in rows]
+
     def for_source(self, source_id: str) -> list[LlmCall]:
         rows = self.conn.execute(
-            f"SELECT {_CALL_COLUMNS} FROM llm_call WHERE source_id = %s"
-            " ORDER BY started_at, id",
+            _SELECT + " WHERE source_id = %s ORDER BY started_at, id",
             (source_id,),
         ).fetchall()
         return [LlmCall(**row) for row in rows]
 
-    def count_on(self, day: date, zone: ZoneInfo) -> int:
-        """Calls started during ``day`` in ``zone`` (the daily cap's measure)."""
-        start = datetime.combine(day, time(), zone)
-        end = datetime.combine(day + timedelta(days=1), time(), zone)
+    def charged_in(self, month: str) -> int:
+        """The monthly budget's use: every charge and open reservation."""
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(charged_nano), 0) AS total FROM llm_call"
+            " WHERE month = %s",
+            (month,),
+        ).fetchone()
+        assert row is not None
+        return int(row["total"])
+
+    def cli_calls_on(self, day: str) -> int:
+        """Subscription CLI slots used on ``day`` (the daily cap's measure)."""
         row = self.conn.execute(
             "SELECT count(*) AS n FROM llm_call"
-            " WHERE started_at >= %s AND started_at < %s",
-            (start, end),
+            " WHERE cli_day = %s AND outcome <> ALL(%s)",
+            (day, list(SLOT_RETURNED)),
         ).fetchone()
         assert row is not None
         return int(row["n"])
+
+    def cli_timeouts_on(self, day: str) -> int:
+        """Subscription CLI calls of ``day`` that timed out."""
+        row = self.conn.execute(
+            "SELECT count(*) AS n FROM llm_call WHERE cli_day = %s AND outcome = %s",
+            (day, TIMEOUT),
+        ).fetchone()
+        assert row is not None
+        return int(row["n"])
+
+    def attempted_between(self, backend: str, start: datetime, end: datetime) -> int:
+        """Calls of ``backend`` started in [start, end) that reached the provider."""
+        row = self.conn.execute(
+            "SELECT count(*) AS n FROM llm_call"
+            " WHERE backend = %s AND started_at >= %s AND started_at < %s"
+            " AND jsonb_typeof(detail -> 'attempts') = 'number'"
+            " AND (detail ->> 'attempts')::numeric > 0",
+            (backend, start, end),
+        ).fetchone()
+        assert row is not None
+        return int(row["n"])
+
+    def rate_limits_since_success(self) -> int:
+        """``rate_limited`` calls after the last ``succeeded`` one (gate backoff)."""
+        row = self.conn.execute(
+            "SELECT count(*) AS n FROM llm_call WHERE outcome = %s AND id > COALESCE("
+            "(SELECT max(id) FROM llm_call WHERE outcome = %s), 0)",
+            (RATE_LIMITED, SUCCEEDED),
+        ).fetchone()
+        assert row is not None
+        return int(row["n"])
+
+
+# --- gate -------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)

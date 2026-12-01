@@ -515,9 +515,12 @@ def run(
             InstanceLock(settings.state_root / "weaver.lock"),
             open_database(settings, log=logger) as database,
         ):
+            from weaver.llm.ledger import Ledger
             from weaver.runtime.assemble import build_runtime
 
             try:
+                # Calls a dead run left pending keep their budget and daily slot.
+                Ledger(database).close_abandoned()
                 runtime = build_runtime(settings, database=database, interval=interval)
             except ConfigError as error:
                 logger.critical("runtime setup refused: %s", error)

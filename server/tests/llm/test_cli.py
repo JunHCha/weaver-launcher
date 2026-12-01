@@ -396,10 +396,8 @@ def test_batch_summary_consumes_one_daily_call(
     )
     assert len(result.accepted) == 5
     assert len(runner.calls) == 1
-    with database.connection() as db:
-        assert db.execute("SELECT calls FROM llm_ledger_cli_daily").fetchall() == [
-            {"calls": 1}
-        ]
+    [record] = ledger.records()
+    assert Ledger(database).daily_calls(record["cli_day"]) == 1
 
 
 def test_timeouts_still_retryable_until_cap_then_usage_limited(

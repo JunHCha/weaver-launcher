@@ -260,10 +260,10 @@ class CodexCliClient(ClaudeCliClient):
                 day,
                 self.config.max_cli_calls_per_day,
                 wiki=record["task"].startswith("wiki."),
+                call_id=record["call_id"],
             ):
                 raise UsageLimited()
             record["cli_day"] = day
-            record["daily_day"] = day
             record["attempts"] = 1
             attempt: dict[str, Any] = {"status": "pending", "usage": None}
             record["attempt_records"].append(attempt)

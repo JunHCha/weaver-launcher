@@ -84,7 +84,7 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   where `sqlite3.Error` was caught. Delete file chmod, WAL, `synchronous` and
   `fullfsync` code; there is no dual SQLite support.
 - Tables are `<area>_<singular noun>` (`mobile_device`, `alert_ack`,
-  `llm_ledger_call`); per-file `meta` tables become `<area>_meta`. Migration
+  `llm_call`); per-file `meta` tables become `<area>_meta`. Migration
   numbers: bundle A 0002-0003, B 0004, C 0005, D 0006.
 - Each ported area adds its old file to `weaver.db.legacy.LEGACY_FILES`; servers
   refuse to start while that file exists without a `legacy_import` row, which the
@@ -135,6 +135,20 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   held) and is retried with backoff; after 3 failures the job fails without it
   (`exhaustion_unhandled`, event `job.exhaustion_unhandled`). Closing the LLM gate
   stops the `llm` and `wiki` lanes.
+- LLM calls (ADR-054 stage 3): every call is one `llm_call` row, written only by
+  `weaver.llm.ledger.Ledger` built from the `Database` (its own transaction,
+  never a business UoW): `pending` before anything is sent (no record, no call),
+  then `succeeded` or the error code. Limits are computed from the rows
+  (`weaver.tracking.llm.LlmCalls`): the UTC month's `charged_nano`, the CLI
+  day cap from `cli_day` rows except `rate_limited`/`usage_limited`, the day's
+  `timeout` rows for the Wiki pause. `weaver run` marks rows a dead process left
+  `pending` as `abandoned` (they keep their reservation and slot). Calling the
+  LLM while the thread holds a UoW trips the nested-UoW guard: call outside the
+  transaction. Each purpose's system prompt is declared in
+  `weaver.llm.prompts.REGISTRY` (template with `SLOT` for per-call fragments);
+  a new purpose or prompt constant is added there. The template hash is the
+  `prompt_version`; prompt bodies are never stored. Code that starts work for a
+  Source wraps it in `weaver.tracking.llm.call_context(source_id=, stage=)`.
 - Each process opens one pool: CLIs use `weaver.db.cli.open_database(settings)`
   (refuses missing config, unreachable servers, mismatched schemas and unimported
   SQLite state without printing the URL) and pass the `Database` down. Tests use

@@ -47,6 +47,7 @@ from weaver.schema import (
     Verdict,
 )
 from weaver.schema.models import NonEmpty, Timestamp
+from weaver.tracking.llm import call_context
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,75 @@ class MissingApprovalTime(ValueError):
         super().__init__(
             "원래 승인 시각을 복원할 수 없어 피드백 할 일을 재추출할 수 없습니다"
         )
+
+
+def approve_prompt(action: str, dictionary_rules: str) -> str:
+    """The ``loom.approve`` system prompt; only ``dictionary_rules`` varies per call."""
+    return (
+        "사람이 작성한 본문에 검토 답과 추가 피드백을 반영하고 사실만 추출한다."
+        if action == "edit"
+        else "검토 답과 추가 피드백을 문서에 반영하고 승인된 사실과 명시된 이름 교정만 추출한다."
+    ) + (
+        "\n"
+        + FACT_RULES
+        + "\n"
+        + dictionary_rules
+        + "\n검토 질문과 답은 Thread가 아니지만, feedback의 검토자 본인에게 향한 확인·등록·처리 등 할 일 지시는 예외로 요청 Thread 하나로 만든다."
+        " direction=받음(내가 할 일), from_feedback=true로 쓴다."
+        " content는 출처의 어떤 일을 해야 하는지 알 수 있는 개조식 한 줄이고 태그와 영역은 대상 출처를 따른다."
+        " answers와 일반 의견·감상·사실 교정만인 feedback은 독립 Thread로 만들지 않는다."
+        " 그 외 출처 업무 Thread는 from_feedback=false이다."
+        " 피드백 요청의 occurred_at은 approved_at이다."
+        " 피드백의 오늘·내일 등 상대 날짜는 today가 아닌 approval_today와 timezone을 기준으로 푼다."
+        " approved_at/approval_today가 null이면 승인 날짜를 추측하지 않는다."
+        + "\n기록 주인(화자 본인)은 태그하지 않는다. contact_name은 통화 상대다."
+        + " counterpart는 업무를 주고받은 상대 한 명/조직의 표준 이름 또는 null이다."
+        " 통화 상대(contact_name), 받음 요청의 요청자, 보냄 요청의 수신자를 쓴다."
+        " 목록으로 쓰지 말고 불명확하면 null이다."
+        + (
+            " 오인식은 corrections(observed → canonical)로만 제안한다."
+            " observed는 원문에 실제로 있는 표기이고 canonical은 검토 답 하나와 정확히 일치해야 한다."
+            if action == "approve"
+            else " edit에서는 corrections를 비운다."
+        )
+        + (
+            " 일정은 field=schedule, value={start,end,timezone}으로 추출한다."
+            " 시각은 ISO 8601로 쓰고 종료나 시간대가 없으면 null로 둔다."
+            " 일정 value에는 title(날짜·시각 없는 짧은 명사구, 30자 이하,"
+            " 예: ACME 서버 정기점검 방문)과 description(세부 맥락·근거를"
+            " 개조식 줄 '- '로)을 쓴다. title에는 날짜·시각을 넣지 않는다."
+            " 날짜·시각은 start/end에만 쓴다. 모르면 null로 둔다."
+            " 문서에 요청 완료가 일정의 선행 조건으로 명시된 경우에만"
+            " blocked_by_index에 같은 응답 threads 배열의 요청 인덱스(0부터)를 쓴다."
+            " 의존 관계를 추측하지 말고 없거나 불확실하면 null로 둔다."
+            " 요청에만 direction을 받음/보냄으로 쓰고 나머지는 null로 둔다."
+            " open_requests는 활성 미해결 요청이다. 문서가 해당 요청의 완료·응답·취소를"
+            " 명시한 결정에만 resolves로 그 id를 쓴다. 유사성만으로 연결하지 않는다."
+            " 그 외 resolves는 null로 둔다."
+            " field가 없으면 value도 null이다. deadline/status 값은 문자열,"
+            " assignees 값은 {add: [이름], remove: [이름]} 집합 연산이다."
+            " content, tags 항목, resolves/retracts ID는 공백뿐이면 안 된다."
+            " source_occurred_at은 출처의 발생 시각(없으면 수집·검토 시각의 추정치)이다."
+            " 출처 업무의 occurred_at은 그 사실이 일어난 시각을 시간대 포함 RFC 3339로 쓰며,"
+            " 근거가 없으면 source_occurred_at을 쓰되 서버 현재 시각을 넘지 않는다."
+            " 출처 업무의 오늘·내일·다음 주·18일 등 상대 날짜는 본문의 명시적 날짜와 날짜 머리글을"
+            " source_occurred_at보다 우선하여 해석하고, 그러한 근거가 없으면"
+            " source_occurred_at과 timezone을 기준으로 해석한다. 재처리 날짜를 쓰지 않는다."
+            " source_time_is_fallback=true이면 수집 이전의 과거 이력일 수 있으므로"
+            " 발생·마감·일정을 출처 추정치에 맞춰 옮기지 않는다."
+            " 일정의 예정 시각은 occurred_at이 아니라 schedule 값에 쓴다."
+            " deadline은 ISO 8601 날짜 또는 시각이다."
+            " 일정 start는 유효한 ISO 8601 시각이며 end는 start보다 늦어야 한다."
+            " timezone은 유효한 IANA 이름이나 null이고 null은 설정 시간대를 쓴다."
+            " 해당 시간대에 존재하지 않는 현지 시각을 만들지 않는다."
+            " blocked_by_index는 반드시 이 배열 범위 안의 요청을 가리킨다."
+            " existing_schedules는 이미 승인된 일정이다. 문서가 그중 하나의 변경"
+            "(시각 이동 등)이라고 명시한 일정에만 updates에 그 id를 쓴다."
+            " 제목이나 태그가 비슷하다는 이유로 연결하지 말고, 새 일정이거나"
+            " 불확실하면 null로 둔다. 일정이 아닌 Thread의 updates는 항상 null이다."
+            " 태그정정/거절 Thread는 추출하지 않는다. correction은 서버가 null로 둔다."
+        )
+    )
 
 
 class ApprovalExtractor:
@@ -295,105 +365,43 @@ class ApprovalExtractor:
             shared=True,
             requester=package.source_id,
         )
-        response = llm.generate_json(
-            "loom.approve",
-            (
-                "사람이 작성한 본문에 검토 답과 추가 피드백을 반영하고 사실만 추출한다."
-                if verdict.action == "edit"
-                else "검토 답과 추가 피드백을 문서에 반영하고 승인된 사실과 명시된 이름 교정만 추출한다."
+        with call_context(source_id=package.source_id, stage="approve"):
+            response = llm.generate_json(
+                "loom.approve",
+                approve_prompt(verdict.action, tag_rules(full_dictionary)),
+                json.dumps(
+                    {
+                        **hints,
+                        "contact_name": self.contact_name,
+                        "timezone": self.timezone,
+                        "approved_at": approval.isoformat() if approval else None,
+                        "approval_today": approval.date().isoformat()
+                        if approval
+                        else None,
+                        "source_occurred_at": reference.isoformat(),
+                        "source_time_is_fallback": is_fallback,
+                        "today": reference.date().isoformat(),
+                        "open_requests": open_requests,
+                        "existing_schedules": [
+                            {
+                                "id": t.thread_id,
+                                "title": _hint_title(t),
+                                "value": t.value,
+                                "tags": t.tags,
+                            }
+                            for t in existing_active
+                        ],
+                        "body": verdict.edited_body
+                        if verdict.action == "edit"
+                        else package.draft_body,
+                        "questions": [q.model_dump() for q in package.questions],
+                        "answers": verdict.answers,
+                        "feedback": verdict.feedback,
+                    },
+                    ensure_ascii=False,
+                ),
+                ApprovedResponse,
             )
-            + (
-                "\n"
-                + FACT_RULES
-                + "\n"
-                + tag_rules(full_dictionary)
-                + "\n검토 질문과 답은 Thread가 아니지만, feedback의 검토자 본인에게 향한 확인·등록·처리 등 할 일 지시는 예외로 요청 Thread 하나로 만든다."
-                " direction=받음(내가 할 일), from_feedback=true로 쓴다."
-                " content는 출처의 어떤 일을 해야 하는지 알 수 있는 개조식 한 줄이고 태그와 영역은 대상 출처를 따른다."
-                " answers와 일반 의견·감상·사실 교정만인 feedback은 독립 Thread로 만들지 않는다."
-                " 그 외 출처 업무 Thread는 from_feedback=false이다."
-                " 피드백 요청의 occurred_at은 approved_at이다."
-                " 피드백의 오늘·내일 등 상대 날짜는 today가 아닌 approval_today와 timezone을 기준으로 푼다."
-                " approved_at/approval_today가 null이면 승인 날짜를 추측하지 않는다."
-                + "\n기록 주인(화자 본인)은 태그하지 않는다. contact_name은 통화 상대다."
-                + " counterpart는 업무를 주고받은 상대 한 명/조직의 표준 이름 또는 null이다."
-                " 통화 상대(contact_name), 받음 요청의 요청자, 보냄 요청의 수신자를 쓴다."
-                " 목록으로 쓰지 말고 불명확하면 null이다."
-                + (
-                    " 오인식은 corrections(observed → canonical)로만 제안한다."
-                    " observed는 원문에 실제로 있는 표기이고 canonical은 검토 답 하나와 정확히 일치해야 한다."
-                    if verdict.action == "approve"
-                    else " edit에서는 corrections를 비운다."
-                )
-                + (
-                    " 일정은 field=schedule, value={start,end,timezone}으로 추출한다."
-                    " 시각은 ISO 8601로 쓰고 종료나 시간대가 없으면 null로 둔다."
-                    " 일정 value에는 title(날짜·시각 없는 짧은 명사구, 30자 이하,"
-                    " 예: ACME 서버 정기점검 방문)과 description(세부 맥락·근거를"
-                    " 개조식 줄 '- '로)을 쓴다. title에는 날짜·시각을 넣지 않는다."
-                    " 날짜·시각은 start/end에만 쓴다. 모르면 null로 둔다."
-                    " 문서에 요청 완료가 일정의 선행 조건으로 명시된 경우에만"
-                    " blocked_by_index에 같은 응답 threads 배열의 요청 인덱스(0부터)를 쓴다."
-                    " 의존 관계를 추측하지 말고 없거나 불확실하면 null로 둔다."
-                    " 요청에만 direction을 받음/보냄으로 쓰고 나머지는 null로 둔다."
-                    " open_requests는 활성 미해결 요청이다. 문서가 해당 요청의 완료·응답·취소를"
-                    " 명시한 결정에만 resolves로 그 id를 쓴다. 유사성만으로 연결하지 않는다."
-                    " 그 외 resolves는 null로 둔다."
-                    " field가 없으면 value도 null이다. deadline/status 값은 문자열,"
-                    " assignees 값은 {add: [이름], remove: [이름]} 집합 연산이다."
-                    " content, tags 항목, resolves/retracts ID는 공백뿐이면 안 된다."
-                    " source_occurred_at은 출처의 발생 시각(없으면 수집·검토 시각의 추정치)이다."
-                    " 출처 업무의 occurred_at은 그 사실이 일어난 시각을 시간대 포함 RFC 3339로 쓰며,"
-                    " 근거가 없으면 source_occurred_at을 쓰되 서버 현재 시각을 넘지 않는다."
-                    " 출처 업무의 오늘·내일·다음 주·18일 등 상대 날짜는 본문의 명시적 날짜와 날짜 머리글을"
-                    " source_occurred_at보다 우선하여 해석하고, 그러한 근거가 없으면"
-                    " source_occurred_at과 timezone을 기준으로 해석한다. 재처리 날짜를 쓰지 않는다."
-                    " source_time_is_fallback=true이면 수집 이전의 과거 이력일 수 있으므로"
-                    " 발생·마감·일정을 출처 추정치에 맞춰 옮기지 않는다."
-                    " 일정의 예정 시각은 occurred_at이 아니라 schedule 값에 쓴다."
-                    " deadline은 ISO 8601 날짜 또는 시각이다."
-                    " 일정 start는 유효한 ISO 8601 시각이며 end는 start보다 늦어야 한다."
-                    " timezone은 유효한 IANA 이름이나 null이고 null은 설정 시간대를 쓴다."
-                    " 해당 시간대에 존재하지 않는 현지 시각을 만들지 않는다."
-                    " blocked_by_index는 반드시 이 배열 범위 안의 요청을 가리킨다."
-                    " existing_schedules는 이미 승인된 일정이다. 문서가 그중 하나의 변경"
-                    "(시각 이동 등)이라고 명시한 일정에만 updates에 그 id를 쓴다."
-                    " 제목이나 태그가 비슷하다는 이유로 연결하지 말고, 새 일정이거나"
-                    " 불확실하면 null로 둔다. 일정이 아닌 Thread의 updates는 항상 null이다."
-                    " 태그정정/거절 Thread는 추출하지 않는다. correction은 서버가 null로 둔다."
-                )
-            ),
-            json.dumps(
-                {
-                    **hints,
-                    "contact_name": self.contact_name,
-                    "timezone": self.timezone,
-                    "approved_at": approval.isoformat() if approval else None,
-                    "approval_today": approval.date().isoformat() if approval else None,
-                    "source_occurred_at": reference.isoformat(),
-                    "source_time_is_fallback": is_fallback,
-                    "today": reference.date().isoformat(),
-                    "open_requests": open_requests,
-                    "existing_schedules": [
-                        {
-                            "id": t.thread_id,
-                            "title": _hint_title(t),
-                            "value": t.value,
-                            "tags": t.tags,
-                        }
-                        for t in existing_active
-                    ],
-                    "body": verdict.edited_body
-                    if verdict.action == "edit"
-                    else package.draft_body,
-                    "questions": [q.model_dump() for q in package.questions],
-                    "answers": verdict.answers,
-                    "feedback": verdict.feedback,
-                },
-                ensure_ascii=False,
-            ),
-            ApprovedResponse,
-        )
         fields = {
             "schema_version": 2,
             "source_id": package.source_id,

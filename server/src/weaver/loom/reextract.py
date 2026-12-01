@@ -91,6 +91,22 @@ class _CountingClient:
         return self.inner.generate_text(task, system, user)
 
 
+BOOTSTRAP_PROMPT = (
+    "기존 태그를 프로젝트·사람·조직·주제의 짧은 표준 이름 사전으로 정리한다."
+    " area는 지속 책임 영역이며 topic은 PARA resource다. 영역은 적고 넓게 유지한다."
+    " 새 project는 만들지 않는다. Wiki project는 사람이 편집하기 전까지 태그 후보가 아니다."
+    " TODO/확인 같은 상태는 버린다. wiki 이름과 사람의 편집은 유지한다."
+    " aliases는 실제 다른 호칭(약칭·영문/한글 표기·별명)만이다."
+    " 오타·오인식·띄어쓰기·대소문자 변형은 aliases에 넣지 않고"
+    " tag_corrections의 observed → canonical로만 매핑한다."
+    " 학습된 미편집 사람·조직 이름의 직함·소속·메모를 떼고"
+    " renames의 observed → canonical에 깨끗한 이름을 제안한다."
+    " 기존 학습 표기는 녹취 교정으로만 보존하며 태그 별칭으로 만들지 않는다."
+    " 정리한 결과가 이름이 아니면 entries와 renames에서 제외한다."
+    " entries, renames, tag_corrections를 반환한다."
+)
+
+
 def _signatures(
     database: Database | UnitOfWork, outbox: ActionOutbox, spinner: SpinnerResults
 ) -> dict[str, str]:
@@ -434,20 +450,7 @@ def _bootstrap(
         return []
     response = llm.generate_json(
         "loom.reextract_bootstrap",
-        (
-            "기존 태그를 프로젝트·사람·조직·주제의 짧은 표준 이름 사전으로 정리한다."
-            " area는 지속 책임 영역이며 topic은 PARA resource다. 영역은 적고 넓게 유지한다."
-            " 새 project는 만들지 않는다. Wiki project는 사람이 편집하기 전까지 태그 후보가 아니다."
-            " TODO/확인 같은 상태는 버린다. wiki 이름과 사람의 편집은 유지한다."
-            " aliases는 실제 다른 호칭(약칭·영문/한글 표기·별명)만이다."
-            " 오타·오인식·띄어쓰기·대소문자 변형은 aliases에 넣지 않고"
-            " tag_corrections의 observed → canonical로만 매핑한다."
-            " 학습된 미편집 사람·조직 이름의 직함·소속·메모를 떼고"
-            " renames의 observed → canonical에 깨끗한 이름을 제안한다."
-            " 기존 학습 표기는 녹취 교정으로만 보존하며 태그 별칭으로 만들지 않는다."
-            " 정리한 결과가 이름이 아니면 entries와 renames에서 제외한다."
-            " entries, renames, tag_corrections를 반환한다."
-        ),
+        BOOTSTRAP_PROMPT,
         json.dumps(payload, ensure_ascii=False),
         Bootstrap,
     )

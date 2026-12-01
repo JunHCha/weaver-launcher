@@ -60,6 +60,7 @@ from weaver.llm.errors import (
 )
 from weaver.llm.policy import PolicyBlocked
 from weaver.loom.summary_batch import BatchResult, BatchSource
+from weaver.tracking.llm import call_context
 
 from .gate import Interrupted, LlmGate, LlmUnavailable
 from .ledger import Progress, RuntimeLedger
@@ -426,13 +427,14 @@ class Runtime[S: HasSourceId]:
                     break
                 ids = frozenset(sid for sid, _, _ in group)
                 try:
-                    result = processor.process_batch(
-                        [source for _, source, _ in group],
-                        [prepared for _, _, prepared in group],
-                        stop,
-                        partial(self._record_batch_result, ids),
-                        self.ledger.mark_batch_fallback,
-                    )
+                    with call_context(stage="summarize"):
+                        result = processor.process_batch(
+                            [source for _, source, _ in group],
+                            [prepared for _, _, prepared in group],
+                            stop,
+                            partial(self._record_batch_result, ids),
+                            self.ledger.mark_batch_fallback,
+                        )
                 except Interrupted:
                     return completed | ids
                 except (*_LLM_OFF, RateLimited) as error:
@@ -515,7 +517,8 @@ class Runtime[S: HasSourceId]:
             source = self.decode(raw)
             if source.source_id != sid:
                 raise ValueError("source_id mismatch")
-            outcome = self.processor.process(source, stop)
+            with call_context(source_id=sid):
+                outcome = self.processor.process(source, stop)
         except Interrupted:
             return  # stop requested before the next stage; nothing failed
         except PolicyBlocked:
@@ -657,7 +660,9 @@ class Runtime[S: HasSourceId]:
             if last is not None and now - last < task.interval_seconds:
                 continue
             self._last_run[task.name] = now
-            with self._observing_limits():
+            # Wiki is a pipeline stage; approvals name theirs (loom.summary_review).
+            stage = "wiki" if task.name == "wiki" else None
+            with self._observing_limits(), call_context(stage=stage):
                 try:
                     task.run()
                 except Interrupted:

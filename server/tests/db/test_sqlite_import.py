@@ -46,6 +46,7 @@ from weaver.wiki.store import WikiPages, WikiStore
 from .legacy_sqlite import (
     PAGE_BYTES,
     PAGE_MTIME,
+    PRE_CLI_DAY,
     SHARE_SOURCE,
     WEBEX_SOURCE,
     LegacyServer,
@@ -133,10 +134,29 @@ def test_phone_pairing_and_feed_cursor_stay_valid(database, database_url, legacy
 
 
 def test_llm_caps_and_records_continue(database, database_url, legacy):
-    assert run(database_url, legacy)[0] == 0
+    code, output = run(database_url, legacy)
+    assert code == 0, output
     ledger = Ledger(database)
-    assert [record["task"] for record in ledger.records()] == ["summary", "wiki"]
-    assert ledger.records()[0]["cost"] == 0.1
+    calls = [r for r in ledger.records() if not r["task"].startswith("legacy.")]
+    assert [record["task"] for record in calls] == [
+        "summary",
+        "wiki",
+        "loom.summary",
+        "loom.summary",
+    ]
+    assert calls[0]["cost"] == 0.1
+    assert calls[2]["usage"] == [{"input_tokens": 1200, "output_tokens": 30}]
+    # The totals the old server reported, read through the new Ledger.
+    assert ledger.month_total("2026-10") == 1_500_000_000
+    assert ledger.month_total("2026-11") == 250_000_000
+    assert ledger.daily_calls("2026-11-30") == 17
+    assert ledger.daily_calls(PRE_CLI_DAY) == 1
+    assert ledger.daily_timeouts("2026-11-30") == 2
+    # The counters' differences from the calls are matched and reported.
+    assert "1 CLI call(s) recorded before cli_day" in output
+    assert "cli_timeouts: 1 day(s) differ from the calls; 2 adjustment" in output
+    assert "cli_daily: 2 day(s) differ from the calls; 15 adjustment" in output
+    assert "not imported: llm.sqlite3:cli_wiki_pauses" in output
     assert ledger.policy_backlog() == [
         (WEBEX_SOURCE, "2026-11-30T01:02:03.456789+00:00")
     ]
@@ -268,6 +288,52 @@ def test_entries_of_an_unbound_dictionary_count_as_possibly_webex(
     assert dictionary.policy_origins()[1] is True
 
 
+def test_a_day_counter_below_its_calls_stops_counting_the_newest(
+    database, database_url, legacy
+):
+    (legacy.state / "llm.sqlite3").unlink()
+    record = {
+        "task": "loom.summary",
+        "backend": "codex_cli",
+        "attempts": 1,
+        "cli_day": "2026-11-30",
+        "started_at": "2026-11-30T01:00:00+00:00",
+    }
+    legacy.write(
+        "llm.sqlite3",
+        {
+            "llm_calls": [
+                {
+                    "id": f"c{n}",
+                    "month": "2026-11",
+                    "charged_nano": 0,
+                    "record": json.dumps(record | {"status": status}),
+                }
+                for n, status in enumerate(("timeout", "succeeded", "succeeded"))
+            ],
+            "cli_daily": [{"day": "2026-11-30", "calls": 2}],
+            "cli_timeouts": [{"day": "2026-11-30", "calls": 1}],
+        },
+    )
+
+    code, output = run(database_url, legacy)
+
+    assert code == 0, output
+    ledger = Ledger(database)
+    assert ledger.daily_calls("2026-11-30") == 2
+    assert ledger.daily_timeouts("2026-11-30") == 1
+    assert [r["status"] for r in ledger.records()] == [
+        "timeout",
+        "succeeded",
+        "succeeded",
+    ]
+    assert ledger.records()[2]["legacy_import"]["uncounted_cli_day"] == "2026-11-30"
+    assert (
+        "cli_daily: 1 day(s) differ from the calls; 0 adjustment row(s) added, 1"
+        in (output)
+    )
+
+
 def test_older_files_get_the_old_upgrade_defaults(database, database_url, legacy):
     """Columns and tables that older releases added on upgrade."""
     for name in ("summary.sqlite3", "index.sqlite3", "llm.sqlite3"):
@@ -343,14 +409,12 @@ def test_older_files_get_the_old_upgrade_defaults(database, database_url, legacy
     )
     with database.connection() as conn:
         capture = conn.execute("SELECT capture_host FROM archive_capture").fetchone()
-        timeouts = conn.execute(
-            "SELECT day, calls FROM llm_ledger_cli_timeout"
-        ).fetchall()
     assert capture["capture_host"] is None
     # An unreadable Source may be from Webex: the policy check stays closed.
     assert ArchiveIndex(database).has_webex_source() is True
     local_day = datetime.fromisoformat(started).astimezone().date().isoformat()
-    assert [(row["day"], row["calls"]) for row in timeouts] == [(local_day, 3)]
+    assert Ledger(database).daily_timeouts(local_day) == 3
+    assert Ledger(database).daily_calls(local_day) == 3
     assert "cli_timeouts absent" in output
 
 
