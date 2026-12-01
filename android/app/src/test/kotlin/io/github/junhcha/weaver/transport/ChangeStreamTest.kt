@@ -1,8 +1,9 @@
 /**
  * While the app is in front the phone keeps one change stream open and starts one sync for every burst of `changed`
  * signals. It closes the stream in the background and never opens a second one on rotation. Lost connections are
- * retried from 2 s up to a minute, a busy server is not asked again before its `Retry-After`, a stream ended by its
- * lifetime is reopened at once, and a rejected token stops the stream and asks for a new pairing.
+ * retried from 2 s up to a minute, a busy server is not asked again before its `Retry-After` (also when the app leaves
+ * and comes back), a stream ended by its lifetime is reopened at once, and a rejected token stops the stream and asks
+ * for a new pairing. A stream the server refused for good is not asked again until the app comes back to the front.
  * Time is a virtual clock; the stream is read on its own thread, as in the app.
  */
 package io.github.junhcha.weaver.transport
@@ -226,6 +227,56 @@ class ChangeStreamTest {
         eventually("attempt done") { reader.idle() }
         assertEquals(listOf("scope_denied" to false), refusals.toList())
         assertTrue(timer.delays().isEmpty())
+    }
+
+    @Test fun aRefusedScopeIsNotAskedAgainUntilTheAppComesBackToTheFront() {
+        api.fail(ApiException(403, "scope_denied", false))
+        stream.foreground()
+        eventually("attempt done") { reader.idle() }
+        // Every sync reads the capabilities again; that alone never asks the server again.
+        stream.reconsider(); stream.reconsider()
+        // Nor does a rotation, which never leaves the front.
+        stream.background(); stream.foreground()
+        eventually("attempts done") { reader.idle() }
+        assertEquals(1, api.calls.get())
+        val server = api.stream()
+        stream.background(); timer.advance(ChangeStream.GRACE_MS)
+        stream.foreground(); openedOn(server)
+        assertEquals(2, api.calls.get())
+    }
+
+    @Test fun aBusyServersRetryAfterStillHoldsWhenTheAppLeavesAndComesBack() {
+        api.fail(ApiException(503, "too_many_streams", true, 30))
+        stream.foreground()
+        assertEquals(30_000L, waiting())
+        stream.background(); timer.advance(ChangeStream.GRACE_MS)
+        stream.foreground()
+        assertEquals("only what is left of the wait", 25_000L, waiting())
+        timer.advance(24_999)
+        eventually("still waiting") { reader.idle() }
+        assertEquals(1, api.calls.get())
+        timer.advance(1)
+        assertEquals("the backoff goes on where it was", 4_000L, waiting())
+        assertEquals(2, api.calls.get())
+    }
+
+    @Test fun aStreamClosedOnPurposeDoesNotLengthenTheNextWait() {
+        val first = api.stream()
+        stream.foreground(); openedOn(first)
+        stream.background(); timer.advance(ChangeStream.GRACE_MS)
+        eventually("closed") { reader.idle() }
+        stream.foreground()
+        assertEquals(ChangeStream.MIN_BACKOFF_MS, waiting())
+    }
+
+    @Test fun aStreamStillClosingNeverHoldsUpTheNextOne() {
+        val (_, readers) = ChangeStream.threads()
+        val closing = java.util.concurrent.CountDownLatch(1)
+        val next = java.util.concurrent.CountDownLatch(1)
+        readers.execute { closing.await() }
+        readers.execute { next.countDown() }
+        assertTrue("the next attempt ran while the old one was still stuck", next.await(30, java.util.concurrent.TimeUnit.SECONDS))
+        closing.countDown()
     }
 
     @Test fun theStreamReaderSkipsKeepAlivesAndIdsAndDropsACutOffFrame() {

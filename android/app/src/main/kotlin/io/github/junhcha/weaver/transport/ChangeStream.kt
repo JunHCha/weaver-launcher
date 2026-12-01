@@ -74,9 +74,11 @@ interface StreamTimer {
  *   `features.events`; otherwise nothing is opened.
  * - A stream that lasted [HEALTHY_MS] and ended normally (the server's lifetime) is reopened at once. Lost connections,
  *   early ends and retryable errors wait [MIN_BACKOFF_MS], doubling up to [MAX_BACKOFF_MS]; a 503 waits at least its
- *   `Retry-After`.
+ *   `Retry-After`. Leaving and coming back keeps both: the wait still running is kept and the backoff goes on where it
+ *   was (only a healthy stream or a new pairing starts it over), and a stream closed on purpose does not lengthen it.
  * - A rejected token or node (401, `node_mismatch`) or a refused certificate goes to [refused] with `repair` and is
- *   never retried; other final refusals (403 `scope_denied`, 404) stop the stream until the app comes back to the front.
+ *   never retried; other final refusals (403 `scope_denied`, 404) stop the stream until the app has left the front and
+ *   comes back, or the pairing changes. Reading the capabilities again ([reconsider]) does not ask again.
  */
 class ChangeStream(
     private val connect: () -> MobileApi?,
@@ -94,6 +96,10 @@ class ChangeStream(
     private var stopping: (() -> Unit)? = null
     private var kick: (() -> Unit)? = null
     private var backoff = MIN_BACKOFF_MS
+    /** No attempt before this time (the backoff or `Retry-After` still running when the stream was closed). */
+    private var resumeAt = 0L
+    /** The server refused the stream for good; cleared when the stream is closed (the app left) or the pairing changes. */
+    private var halted = false
 
     /** A stream is open right now (diagnostics and tests). */
     val open: Boolean get() = synchronized(lock) { current != null }
@@ -101,7 +107,7 @@ class ChangeStream(
     fun foreground() = synchronized(lock) {
         visible++
         stopping?.invoke(); stopping = null
-        if (!running) begin()
+        if (!running && !halted) begin()
     }
 
     fun background() = synchronized(lock) {
@@ -112,25 +118,34 @@ class ChangeStream(
         }
     }
 
-    /** The server's capabilities were read again: start if the app is in front and nothing runs (events just turned on). */
-    fun reconsider() = synchronized(lock) { if (visible > 0 && !running) begin() }
+    /**
+     * The server's capabilities were read again: start if the app is in front and nothing runs (events just turned on).
+     * A stream the server refused for good stays stopped.
+     */
+    fun reconsider() = synchronized(lock) { if (visible > 0 && !running && !halted) begin() }
 
     /** Closes the stream for good, whatever is visible (tests; production keeps it for the life of the process). */
     fun close() = synchronized(lock) { visible = 0; stopping?.invoke(); stopping = null; end() }
 
     /** The pairing changed: the open stream belongs to the old one, so it is closed and, in front, opened again. */
-    fun restart() = synchronized(lock) { end(); if (visible > 0) begin() }
+    fun restart() = synchronized(lock) {
+        end()
+        backoff = MIN_BACKOFF_MS; resumeAt = 0L
+        if (visible > 0) begin()
+    }
 
     private fun begin() {
         running = true
-        backoff = MIN_BACKOFF_MS
         val gen = ++generation
-        reader.execute { attempt(gen) }
+        val wait = resumeAt - timer.now()
+        if (wait <= 0) reader.execute { attempt(gen) }
+        else retry = timer.after(wait) { synchronized(lock) { retry = null }; reader.execute { attempt(gen) } }
     }
 
     private fun end() {
         generation++
         running = false
+        halted = false
         retry?.invoke(); retry = null
         current?.let { runCatching { it.close() } }
         current = null
@@ -141,7 +156,7 @@ class ChangeStream(
         val api = try { connect() } catch (_: Exception) { null }
         if (api == null) { synchronized(lock) { if (gen == generation) running = false }; return }
         var opened: Long? = null
-        val wait: Long = try {
+        val wait: Long? = try {
             val stream = api.events()
             synchronized(lock) {
                 if (gen != generation) { runCatching { stream.close() }; return }
@@ -159,34 +174,36 @@ class ChangeStream(
                 synchronized(lock) { if (current === stream) current = null }
                 runCatching { stream.close() }
             }
-            if (healthy(opened)) 0L else grow()
+            if (healthy(opened)) null else BACKOFF
         } catch (error: ApiException) {
             when {
                 error.status == 401 || error.code == "node_mismatch" -> return stop(gen, error.code, true)
-                error.retryable -> maxOf(grow(opened), (error.retryAfterSeconds ?: 0).coerceAtMost(MAX_RETRY_AFTER_S) * 1000)
+                error.retryable -> (error.retryAfterSeconds ?: 0).coerceAtMost(MAX_RETRY_AFTER_S) * 1000
                 else -> return stop(gen, error.code, false)
             }
         } catch (_: PinMismatchException) { return stop(gen, "pin_mismatch", true)
         } catch (_: UnsupportedOperationException) { return stop(gen, null, false)
-        } catch (_: Exception) { grow(opened) }
+        } catch (_: Exception) { BACKOFF }
         synchronized(lock) {
+            // A stream closed on purpose ends with an error too: it belongs to an old generation and changes nothing.
             if (gen != generation) return
-            if (wait == 0L) reader.execute { attempt(gen) }
-            else retry = timer.after(wait) { synchronized(lock) { retry = null }; reader.execute { attempt(gen) } }
+            val delay = if (wait == null) { backoff = MIN_BACKOFF_MS; 0L } else maxOf(grow(opened), wait)
+            resumeAt = timer.now() + delay
+            if (delay == 0L) reader.execute { attempt(gen) }
+            else retry = timer.after(delay) { synchronized(lock) { retry = null }; reader.execute { attempt(gen) } }
         }
     }
 
-    private fun healthy(opened: Long?): Boolean =
-        (opened != null && timer.now() - opened >= HEALTHY_MS).also { if (it) synchronized(lock) { backoff = MIN_BACKOFF_MS } }
+    private fun healthy(opened: Long?): Boolean = opened != null && timer.now() - opened >= HEALTHY_MS
 
-    /** The wait before the next try; a stream that ran for a while starts the backoff over. */
-    private fun grow(opened: Long? = null): Long = synchronized(lock) {
-        if (opened != null && timer.now() - opened >= HEALTHY_MS) backoff = MIN_BACKOFF_MS
-        backoff.also { backoff = minOf(it * 2, MAX_BACKOFF_MS) }
+    /** The backoff wait before the next try (call under [lock]); a stream that ran for a while starts it over. */
+    private fun grow(opened: Long?): Long {
+        if (healthy(opened)) backoff = MIN_BACKOFF_MS
+        return backoff.also { backoff = minOf(it * 2, MAX_BACKOFF_MS) }
     }
 
     private fun stop(gen: Long, code: String?, repair: Boolean) {
-        val mine = synchronized(lock) { (gen == generation).also { if (it) running = false } }
+        val mine = synchronized(lock) { (gen == generation).also { if (it) { running = false; halted = true } } }
         if (mine && code != null) refused(code, repair)
     }
 
@@ -207,8 +224,14 @@ class ChangeStream(
         /** Signals within this time start one sync. */
         const val COALESCE_MS = 500L
         const val MAX_RETRY_AFTER_S = 600L
+        /** A retryable outcome with no wait of its own: only the backoff applies. */
+        private const val BACKOFF = 0L
 
-        /** One daemon thread reads the stream (so there is only ever one), another runs the waits. */
+        /**
+         * Each attempt reads on a new daemon thread and another thread runs the waits. A stream being closed (its socket
+         * may take until the read timeout to let go) never holds up the next one; the generation number keeps the old
+         * one from acting, and attempts of one generation follow each other, so there is still only one live stream.
+         */
         fun threads(): Pair<StreamTimer, Executor> {
             fun daemon(name: String) = java.util.concurrent.ThreadFactory { Thread(it, name).apply { isDaemon = true } }
             val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(daemon("weaver-events-timer"))
@@ -219,7 +242,8 @@ class ChangeStream(
                     return { future.cancel(false) }
                 }
             }
-            return timer to Executors.newSingleThreadExecutor(daemon("weaver-events"))
+            val readers = daemon("weaver-events")
+            return timer to Executor { readers.newThread(it).start() }
         }
     }
 }

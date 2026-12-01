@@ -1,8 +1,8 @@
 /**
  * A paired phone in front reads the server's change stream over the pinned connection and queues a sync when it
  * says `changed`. Without `features.events` (an older server) nothing is opened and the periodic sync is the only
- * path, as before. A busy server is not asked again before its `Retry-After`, and a rejected token stops the stream
- * and shows that the phone must pair again.
+ * path, as before. A busy server is not asked again before its `Retry-After`, a rejected token stops the stream
+ * and shows that the phone must pair again, and a refused scope is not asked again on every capabilities read.
  */
 package io.github.junhcha.weaver.transport
 
@@ -115,6 +115,7 @@ class ChangeStreamSpecificationTest {
         TransportRuntime.foreground(context)
         assertFalse(TransportRuntime.settings(context).needsRepair)
         assertTrue(timer.delays().isEmpty())
-        assertEquals(1, server.count("/events"))
+        TransportRuntime.refresh(context)
+        assertEquals("a sync's capabilities read does not ask again", 1, server.count("/events"))
     }
 }
