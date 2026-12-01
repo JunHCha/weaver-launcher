@@ -1,0 +1,60 @@
+{
+  "contract_version": 1,
+  "group": "events",
+  "description": "Signal to read /changes again (SSE): `event: changed` with `data: {}` and no id, at once and then at most once per second; `: keep-alive` comments while idle. Read scope; one stream per device; ends after 10 minutes.",
+  "cases": [
+    {
+      "name": "stream",
+      "request": {
+        "method": "GET",
+        "path": "/mobile/v1/events",
+        "headers": {
+          "authorization": "Bearer <token>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body_text": "event: changed\ndata: {}\n\n"
+      },
+      "note": "Recorded with the stream's lifetime cut to its first frame. Reconnect when it ends; read /changes after every `changed`."
+    },
+    {
+      "name": "scope_denied",
+      "request": {
+        "method": "GET",
+        "path": "/mobile/v1/events",
+        "headers": {
+          "authorization": "Bearer <token>"
+        }
+      },
+      "response": {
+        "status": 403,
+        "body": {
+          "code": "scope_denied",
+          "retryable": false
+        }
+      }
+    },
+    {
+      "name": "too_many_streams",
+      "request": {
+        "method": "GET",
+        "path": "/mobile/v1/events",
+        "headers": {
+          "authorization": "Bearer <token>"
+        }
+      },
+      "response": {
+        "status": 503,
+        "headers": {
+          "retry-after": "5"
+        },
+        "body": {
+          "code": "too_many_streams",
+          "retryable": true
+        }
+      },
+      "note": "Every place is taken (4 phones, one stream each): retry after Retry-After seconds and poll /changes meanwhile."
+    }
+  ]
+}
