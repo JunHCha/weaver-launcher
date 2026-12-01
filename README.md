@@ -134,9 +134,11 @@ See [the data flow map](docs/pipeline-map.md) for state and synchronization rule
 
 Merged implementation:
 
-- Resident server runtime with restart recovery and launchd management via
-  `python -m weaver.app` subcommands `run`, `install-agent`, `uninstall-agent`,
-  and `status`; Courier file handling and SourceStore archiving.
+- Server processes `python -m weaver.app api` (phone API, web UI, collector),
+  `worker` (one per database: the capture → interpret → summarize job chain,
+  the LLM gate, repair) and `scheduler` (periodic jobs), with launchd
+  management via `install-agent` (one agent per process), `uninstall-agent`
+  and `status` (read from the database); SourceStore archiving.
 - Spinner text parsing, Galaxy call revision, persistent checkpoints and retries;
   Loom event summary drafting with bounded questions, one-time review
   (approve, edit, feedback, reject), content-addressed approved summaries and
@@ -298,13 +300,18 @@ whois = "cli"                # 기본: `tailscale whois --json`(App Store판 앱
 tailnet ACL에서 폰 → 서버 `tcp:8787`만 허용한다. tailscaled가 꺼졌거나 주소가 바뀌면
 리스너는 시작하지 않고(닫힌 채 실패) 와일드카드로 대체하지 않는다.
 
-**2. 실행.** 데몬(`weaver run`)과 별도 프로세스로 API를 띄운다. 편집·실행 결과·알림
-수신은 요청 안에서 반영되고, 접수된 Verdict는 데몬이 적용하므로 둘 다 떠 있어야 한다.
+**2. 실행.** `api`, `worker`, `scheduler` 세 프로세스를 띄운다. 편집·실행 결과·알림
+수신은 요청 안에서 반영되고, 캡처의 해석·요약과 접수된 Verdict의 적용은 worker가 하므로
+api와 worker가 함께 떠 있어야 한다. scheduler는 주기 작업(파이프라인 수리, LLM 게이트
+재확인 등)을 등록한다. worker는 DB 하나에 하나만 뜬다(두 번째는 코드 3으로 끝난다).
 리스너 하나라도 시작하지 못하면(포트 사용 중, tailnet 주소 없음) 아무것도 띄우지 않고
 0이 아닌 코드로 끝난다. SIGTERM·SIGINT 한 번이면 진행 중 요청을 끝낸 뒤 모두 내려간다.
 
 ```sh
 uv run --project server python -m weaver.app api --config server.toml
+uv run --project server python -m weaver.app worker --config server.toml
+uv run --project server python -m weaver.app scheduler --config server.toml
+uv run --project server python -m weaver.app status --config server.toml  # worker·게이트·작업 상태
 ```
 
 첫 실행이나 `pair`가 `state_root/mobile/tls/`에 로컬 CA와 서버 인증서를 만든다

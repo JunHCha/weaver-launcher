@@ -35,8 +35,11 @@ api_key_env = "ANTHROPIC_API_KEY"
 # plugins, apps, hooks and agent tools are disabled. Managed system policy and
 # CLI built-in/model-provided tools can still apply; this is not an OS read jail.
 # Raw prompts/responses are excluded from the ledger and INFO call summary.
-# Recovery batching threshold (0 disables) and maximum Sources per call (2–20).
-# Batch recovery applies to subscription CLI backends only.
+# Summary batching (subscription CLI backends only): once at least
+# batch_summary_min_backlog summaries of one channel wait (0 disables), up to
+# batch_summary_max_sources (2–20) of them share one call and one daily slot.
+# Long calls, policy-refused Sources and Webex corrections not under review go
+# alone; a failed batch sends its Sources alone, and two in a day pause it.
 # batch_summary_min_backlog = 5
 # batch_summary_max_sources = 5
 # Daily call cap protecting the subscription allowance (integer >= 1):
@@ -52,19 +55,20 @@ api_key_env = "ANTHROPIC_API_KEY"
 # refreshes the inactivity timer; stderr diagnostics do not count as progress.
 # The Wiki value applies to all wiki.* calls, including compile_batch/digest.
 # Consecutive timeouts double source/Wiki retry intervals, capped at one hour.
-# Success resets the interval; Wiki backoff is process-local, source retries persist.
+# Success resets the interval; Wiki backoff is process-local (the worker's
+# LegacyTick), source retries and the LLM gate persist in the database.
 # When CLI timeouts consume >= half the daily call cap, Wiki CLI calls stop
 # for the rest of the local day. Source calls can still use the remaining cap.
 
 # Private roots must exist (or be initialized explicitly).
 # A leftover sync_root (the removed files transport) is ignored with a warning.
 # To create missing directories explicitly (existing data is preserved):
-# uv run --project server python -m weaver.app run --config <file> --init-directories
-# Temporarily override the configured backend (also works with --check-config):
-# python -m weaver.app run --config <file> --llm codex_cli
-# install-agent --llm codex_cli persists the override in the generated plist.
+# uv run --project server python -m weaver.app config check --config <file> --init-directories
+# Temporarily override the configured backend (also works with config check):
+# python -m weaver.app worker --config <file> --llm codex_cli
+# install-agent --llm codex_cli persists the override in the worker's plist.
 # To validate without changing files:
-# uv run --project server python -m weaver.app run --config <file> --check-config
+# uv run --project server python -m weaver.app config check --config <file>
 # Add --check-llm to also report whether the LLM backend is usable (key present,
 # CLI logged in) without calling it, and --json for one JSON object on stdout
 # ({"ok": false, "field": ..., "reason": ...} on exit 78), e.g. for setup tools.

@@ -10,7 +10,7 @@ from weaver.alert.history import AlertBodyExpired
 from weaver.api.app import build_api
 from weaver.config import ConfigError, MobileSettings
 from weaver.mobile.maintenance import MobileRuntime
-from weaver.runtime.assemble import build_runtime
+from weaver.work.assemble import build_services
 
 from .helpers import Harness
 
@@ -38,7 +38,7 @@ def test_leftover_alert_files_of_the_removed_files_transport_are_ignored(
     }
     for path, text in files.items():
         path.write_text(text)
-    build_runtime(
+    build_services(
         h.config, database=h.database, environ={}
     )  # construct only; never invoke an LLM
     api = build_api(h.config, h.database)

@@ -220,11 +220,11 @@ def test_cli_check_and_explicit_initialization(
     monkeypatch.setenv("HOME", str(tmp_path))
     path = write_config(tmp_path, create=False)
     with pytest.raises(SystemExit) as error:
-        main(["run", "--config", str(path), "--check-config"])
+        main(["config", "check", "--config", str(path)])
     assert error.value.code == 78  # EX_CONFIG
     assert not (tmp_path / "archive_root").exists()
-    assert main(["run", "--config", str(path), "--init-directories"]) == 0
-    assert main(["run", "--config", str(path), "--check-config"]) == 0
+    assert main(["config", "check", "--config", str(path), "--init-directories"]) == 0
+    assert main(["config", "check", "--config", str(path)]) == 0
     assert "valid" in capsys.readouterr().out
 
 
@@ -464,7 +464,7 @@ def test_spinner_retry_config_and_factory(tmp_path: Path, database) -> None:
     spinner = Spinner.from_config(
         NoReads(), config, database=database, configuration_version="test-v1"
     )
-    assert spinner.lock_path == config.state_root / "spinner.lock"
+    assert spinner.version.startswith("test-v1:")
 
 
 @pytest.mark.parametrize(
@@ -522,9 +522,11 @@ def test_claude_cli_settings_rejected(tmp_path: Path, extra: str) -> None:
         load_config(path, environ={})
 
 
-def test_build_runtime_wires_claude_cli(database, tmp_path: Path) -> None:
+def test_the_worker_wires_claude_cli_and_closes_the_gate_without_login(
+    database, tmp_path: Path
+) -> None:
     from weaver.llm import ClaudeCliClient, create_client
-    from weaver.runtime.assemble import build_runtime
+    from weaver.work.assemble import build_services
 
     fake = tmp_path / "claude"
     fake.write_text("#!/bin/sh\n")
@@ -533,9 +535,13 @@ def test_build_runtime_wires_claude_cli(database, tmp_path: Path) -> None:
         tmp_path, f'[llm]\nbackend = "claude_cli"\nclaude_path = "{fake}"\n'
     )
     config = load_config(path, environ={})
-    runtime = build_runtime(config, database=database, environ={})
-    assert not runtime.gate.available  # the fake binary reports no login
-    assert runtime.gate.status.reason == "claude_not_logged_in"
+    services = build_services(config, database=database, environ={})
+    assert isinstance(services.llm.client, ClaudeCliClient)
+    services.start()
+    with database.connection() as conn:
+        gate = conn.execute("SELECT state, reason FROM llm_gate").fetchone()
+    # The fake binary reports no login.
+    assert (gate["state"], gate["reason"]) == ("closed", "claude_not_logged_in")
     client = create_client(config.llm, state_root=config.state_root, database=database)
     assert isinstance(client, ClaudeCliClient)
 
@@ -613,15 +619,24 @@ def test_llm_option_with_config_check_and_initialization(tmp_path):
     path = write_config(tmp_path, '[llm]\nbackend = "none"', create=False)
     runner = CliRunner()
     result = runner.invoke(
-        cli, ["run", "--config", str(path), "--llm", "codex_cli", "--init-directories"]
+        cli,
+        [
+            "config",
+            "check",
+            "--config",
+            str(path),
+            "--llm",
+            "codex_cli",
+            "--init-directories",
+        ],
     )
     assert result.exit_code == 0, result.output
     result = runner.invoke(
-        cli, ["run", "--config", str(path), "--llm", "claude_cli", "--check-config"]
+        cli, ["config", "check", "--config", str(path), "--llm", "claude_cli"]
     )
     assert result.exit_code == 0, result.output
     result = runner.invoke(
-        cli, ["run", "--config", str(path), "--llm", "bad", "--check-config"]
+        cli, ["config", "check", "--config", str(path), "--llm", "bad"]
     )
     assert result.exit_code == 2
 
@@ -836,7 +851,7 @@ def test_cli_json_reports_field_without_values(
     monkeypatch.setenv("HOME", str(tmp_path))
     path = write_config(tmp_path, create=False)
     with pytest.raises(SystemExit) as error:
-        main(["run", "--config", str(path), "--check-config", "--json"])
+        main(["config", "check", "--config", str(path), "--json"])
     assert error.value.code == 78
     captured = capsys.readouterr()
     report = json.loads(captured.out)
@@ -845,11 +860,14 @@ def test_cli_json_reports_field_without_values(
     assert report["error"] == f"{report['field']}: {report['reason']}"
     assert str(tmp_path) not in captured.out
     assert captured.err == ""
-    assert main(["run", "--config", str(path), "--init-directories", "--json"]) == 0
+    assert (
+        main(["config", "check", "--config", str(path), "--init-directories", "--json"])
+        == 0
+    )
     assert json.loads(capsys.readouterr().out) == {"ok": True}
 
 
-def test_config_check_reports_like_the_run_validation_flags(
+def test_config_check_reports_and_initializes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
@@ -861,10 +879,7 @@ def test_config_check_reports_like_the_run_validation_flags(
     with pytest.raises(SystemExit) as error:
         main(["config", "check", "--config", str(path), "--json"])
     assert error.value.code == 78
-    failed = capsys.readouterr().out
-    with pytest.raises(SystemExit):
-        main(["run", "--config", str(path), "--check-config", "--json"])
-    assert capsys.readouterr().out == failed
+    assert json.loads(capsys.readouterr().out)["ok"] is False
     assert not (tmp_path / "archive_root").exists()
     assert main(["config", "check", "--config", str(path), "--init-directories"]) == 0
     assert capsys.readouterr().out == "Configuration valid.\n"
@@ -895,7 +910,7 @@ def test_cli_check_llm_reports_key_state_without_calling(
     path = write_config(
         tmp_path, '[llm]\nbackend = "anthropic"\napi_key_env = "WEAVER_TEST_KEY"\n'
     )
-    args = ["run", "--config", str(path), "--check-config", "--check-llm"]
+    args = ["config", "check", "--config", str(path), "--check-llm"]
     assert main([*args, "--json"]) == 0
     out = capsys.readouterr().out
     assert json.loads(out) == {
@@ -907,20 +922,6 @@ def test_cli_check_llm_reports_key_state_without_calling(
     text = capsys.readouterr().out
     assert "Configuration valid." in text
     assert reason in text
-
-
-@pytest.mark.parametrize("flag", ["--json", "--check-llm"])
-def test_cli_report_flags_require_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str
-) -> None:
-    from weaver.app import main
-
-    monkeypatch.setenv("HOME", str(tmp_path))
-    path = write_config(tmp_path)
-    with pytest.raises(SystemExit) as error:
-        main(["run", "--config", str(path), flag])
-    assert error.value.code == 2
-    assert not (tmp_path / "log_root" / "weaver.log").exists()
 
 
 def test_batch_summary_settings_defaults_and_overrides(tmp_path):

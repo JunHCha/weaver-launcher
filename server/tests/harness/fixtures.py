@@ -29,7 +29,7 @@ def world_factory(tmp_path, monkeypatch, databases):
     monkeypatch.setattr(socket.socket, "connect", forbidden)
     monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
     monkeypatch.setattr(socket, "create_connection", forbidden)
-    monkeypatch.setattr("weaver.runtime.assemble.create_client", forbidden)
+    monkeypatch.setattr("weaver.work.assemble.create_client", forbidden)
     popen = subprocess.Popen
 
     def local_git_only(args, *positional, **kwargs):

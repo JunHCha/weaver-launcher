@@ -2,10 +2,12 @@
 
 The worker runs queued jobs, at most one worker per database: a second one
 exits at once with a message and status 3, before running anything. The
-scheduler registers its schedules and turns due ones into jobs. So far the
-only work is ``outbox.prune``: every day at 03:30 in the configured timezone
-it deletes outbox events older than ``[database] outbox_retention_days``. Each
-process logs to its own file in ``log_root``.
+scheduler registers its schedules and turns due ones into jobs. Among them
+``outbox.prune``: every day at 03:30 in the configured timezone it deletes
+outbox events older than ``[database] outbox_retention_days``; the Source
+chain's repair runs every five minutes, the capture staging collection daily
+and the abandoned LLM call records are closed hourly. Each process logs to
+its own file in ``log_root``.
 """
 
 import logging
@@ -142,7 +144,16 @@ def test_the_scheduler_registers_its_schedules_until_sigterm(
 
     assert result.exit_code == 0, result.output
     with database.connection() as conn:
-        row = conn.execute("SELECT name, daily_at, timezone FROM schedule").fetchone()
+        row = conn.execute(
+            "SELECT name, daily_at, timezone FROM schedule WHERE name = 'outbox.prune'"
+        ).fetchone()
+        names = {r["name"] for r in conn.execute("SELECT name FROM schedule")}
+    assert names == {
+        "outbox.prune",
+        "pipeline.reconcile",
+        "capture.staging_gc",
+        "llm.close_abandoned",
+    }
     assert row == {
         "name": "outbox.prune",
         "daily_at": clock_time(3, 30),
@@ -160,7 +171,7 @@ def test_outbox_prune_runs_daily_at_half_past_three_in_the_configured_zone(
 ):
     settings = settings_for(tmp_path, "postgresql://localhost/weaver")
 
-    [schedule] = service.build_schedules(settings)
+    schedule = {s.name: s for s in service.build_schedules(settings)}["outbox.prune"]
 
     assert (schedule.name, schedule.kind, schedule.lane) == (
         "outbox.prune",

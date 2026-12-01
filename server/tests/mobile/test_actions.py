@@ -194,10 +194,7 @@ def test_a_queued_result_that_can_never_apply_is_closed_as_failed(
 def test_a_queued_result_that_fails_for_now_stays_queued_and_is_retried(
     databases, tmp_path, monkeypatch
 ):
-    import threading
-
     from weaver.fabric import FabricError, FabricStore
-    from weaver.mobile.actions import retry_pending_results
 
     h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
@@ -217,11 +214,9 @@ def test_a_queued_result_that_fails_for_now_stays_queued_and_is_retried(
     monkeypatch.setattr(FabricStore, "append", flaky)
     assert finish_pending_results(h.database) == PendingResults(remaining=1)
     assert state(h, fold, operation_id)["state"] == "queued"
-    stopping = threading.Event()
-    retrying = retry_pending_results(h.database, stopping, interval=0.05)
-    assert retrying is not None  # the first pass failed again
-    retrying.join(10)
-    assert not retrying.is_alive()  # it ends once nothing remains
+    # The worker's LegacyTick runs another pass every minute (action-results).
+    assert finish_pending_results(h.database) == PendingResults(remaining=1)
+    assert finish_pending_results(h.database) == PendingResults(applied=1)
     assert state(h, fold, operation_id)["state"] == "applied"
     assert len(executions(h)) == 1
 

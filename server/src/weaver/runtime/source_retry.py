@@ -1,7 +1,9 @@
 """Select recovery targets separately from their reset step.
 
-Call reset only while holding the resident server's InstanceLock. Selection
-only reads PostgreSQL: runtime progress, review packages and the archive index.
+Call reset only while holding ``instance_lock.server_stopped`` (no worker
+runs). Selection only reads PostgreSQL: runtime progress, review packages and
+the archive index. The worker's ``pipeline.reconcile`` gives every reset
+Source a new ``source.interpret`` job at its next start.
 """
 
 import json
@@ -118,11 +120,25 @@ def select_targets(
 
 
 def reset_targets(database: Database, targets: list[RetryTarget]) -> int:
-    """Reset runtime state in one transaction; caller holds InstanceLock.
+    """Reset runtime state in one transaction; caller holds ``server_stopped``.
 
     This is the recovery step to extend with explicit artifact cleanup later.
     It deliberately leaves Spinner, pipeline and review artifacts untouched.
+    Their unfinished Source jobs (queued, or held for the gate or the policy)
+    start over with fresh attempts; a policy hold is checked again when it runs.
     """
     if not targets:
         return 0
-    return RuntimeLedger(database).reset([target.source_id for target in targets])
+    ids = [target.source_id for target in targets]
+    with database.uow() as uow:
+        uow.lock_stores("runtime")
+        changed = RuntimeLedger(uow).reset(ids)
+        uow.conn.execute(
+            "UPDATE job SET state = 'queued', hold_reason = NULL, attempts = 0,"
+            " run_after = %s, locked_by = NULL, heartbeat_at = NULL"
+            " WHERE source_id = ANY(%s) AND kind LIKE 'source.%%'"
+            " AND (state = 'queued' OR (state = 'held'"
+            " AND hold_reason IS DISTINCT FROM 'exhaust'))",
+            (uow.clock(), ids),
+        )
+    return changed

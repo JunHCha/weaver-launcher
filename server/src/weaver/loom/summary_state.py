@@ -227,6 +227,10 @@ class SummaryJournal(Store):
 
     # ---- reviews -----------------------------------------------------------------
 
+    def contact_name(self, package_id: str, source_id: str) -> str | None:
+        """The package's recorded contact (``SummaryState`` adds Spinner's)."""
+        return read_contact_name(self._source, package_id, source_id)
+
     def review(self, package_id: str, revision: int) -> ReviewRecord | None:
         with self._read() as conn:
             row = conn.execute(

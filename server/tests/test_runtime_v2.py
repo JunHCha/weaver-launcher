@@ -1,12 +1,11 @@
-"""Runtime integration of review, summary lookup, schedules and alerts.
+"""Worker integration of review, summary lookup, schedules and alerts.
 
 Captures arrive committed in the archive and verdicts and Action results
-journaled, as the phone API leaves them; the resident loop turns them into
-reviews, Fabric facts, Actions and alerts. Nothing in a leftover shared folder
+journaled, as the phone API leaves them; the worker's jobs and its LegacyTick
+turn them into reviews, Fabric facts, Actions and alerts. Nothing in a leftover shared folder
 of the removed files transport is read or changed.
 """
 
-import threading
 from pathlib import Path
 
 import pytest
@@ -25,7 +24,8 @@ from server.tests.harness.loop import (
 
 from weaver.config import load_config
 from weaver.llm.policy import LlmPolicy
-from weaver.runtime.assemble import Plugins, build_runtime
+from weaver.work.assemble import Plugins, build_services
+from weaver.work.gate import gate_is_open
 
 
 class _AnyOrigin:
@@ -38,81 +38,6 @@ def open_policy():
     return LlmPolicy(
         _AnyOrigin(), shared_sources=lambda: (), webex_present=lambda: False
     )
-
-
-@pytest.mark.parametrize(
-    ("count", "batch_calls", "bad_item", "save_failure"),
-    [
-        (5, 1, False, False),
-        (5, 1, True, False),
-        (5, 1, False, True),
-        (37, 8, False, False),
-    ],
-)
-def test_batch_backlog_creates_one_review_per_source(
-    database, tmp_path, count, batch_calls, bad_item, save_failure, monkeypatch
-):
-    import json
-
-    class BatchLlm(FakeLlm):
-        def __init__(self):
-            self.tasks = []
-
-        def generate_json(self, task, system, user, schema):
-            self.tasks.append(task)
-            if task == "loom.summary":
-                return schema.model_validate(
-                    {"script": "정리", "body": "요약", "questions": []}
-                )
-            assert task == "loom.summary_batch"
-            sources = json.loads(user)["sources"]
-            items = [
-                {
-                    "source_id": source["source_id"],
-                    "evidence_quote": source["source_text"],
-                    "script": source["script"],
-                    "body": "요약",
-                    "questions": [],
-                    "segments": [],
-                }
-                for source in sources
-            ]
-            if bad_item:
-                items[0]["evidence_quote"] = "다른 원문의 근거 문장입니다"
-            return schema.model_validate({"items": items})
-
-    config = write_config(tmp_path, '[llm]\nbackend = "claude_cli"\n')
-    llm = BatchLlm()
-    runtime = build_runtime(
-        config, database=database, plugins=Plugins(client=llm, policy=open_policy())
-    )
-    if save_failure:
-        drafts = runtime.processor.drafts
-        save = drafts.save_response
-        pending = [True]
-
-        def fail_once(*args, **kwargs):
-            if pending.pop() if pending else False:
-                raise OSError("synthetic")
-            return save(*args, **kwargs)
-
-        monkeypatch.setattr(drafts, "save_response", fail_once)
-    for i in range(count):
-        cap = "cap_" + str(i).zfill(26)
-        data = f"합성 원문의 구별 가능한 내용 번호 {i:03d}입니다".encode()
-        received = manifest(cap, data, hints={"counterpart": "홍길동"})
-        capture(config, database, received, data)
-    runtime._tick(threading.Event())
-    packages = open_packages(config, database)
-    assert llm.tasks == ["loom.summary_batch"] * batch_calls + (
-        ["loom.summary"] if bad_item or save_failure else []
-    )
-    assert len(packages) == count
-    assert len({package.source_id for package in packages}) == count
-    assert {package.source_text for package in packages} == {
-        f"합성 원문의 구별 가능한 내용 번호 {i:03d}입니다" for i in range(count)
-    }
-    assert len(runtime.ledger.batch_fallback_ids()) == int(bad_item or save_failure)
 
 
 class FakeLlm:
@@ -139,7 +64,11 @@ def test_runtime_processes_a_capture_without_any_shared_folder(database, tmp_pat
     config = write_config(tmp_path)
     plugins = Plugins(client=FakeLlm(), policy=open_policy())
     runtime = start(config, database, plugins)
-    assert [task.name for task in runtime.maintenance] == ["actions", "mobile"]
+    assert [task.name for task in runtime.legacy.tasks] == [
+        "actions",
+        "mobile",
+        "action-results",
+    ]
     data = b"synthetic text"
     source = capture(
         config, database, manifest("cap_01ARZ3NDEKTSV4RRFFQ69G5FAV", data), data
@@ -193,7 +122,7 @@ def test_leftover_files_of_the_removed_files_transport_are_left_alone(
     step(runtime)
     step(runtime)
     assert {p: p.read_bytes() for p in sync.rglob("*") if p.is_file()} == files
-    assert runtime.feed.sources() == []
+    assert runtime.archive.sources() == []
     assert open_packages(config, database) == []
 
 
@@ -236,16 +165,18 @@ def test_review_budget_gate_stops_repeat_calls(database, tmp_path):
     config = write_config(tmp_path)
     client = BudgetClient()
     runtime = start(config, database, Plugins(client=client, policy=open_policy()))
-    package, _ = runtime.processor.drafts.create(
+    package, _ = runtime.services.sources.drafts.create(
         "src_01ARZ3NDEKTSV4RRFFQ69G5FAV", "원문"
     )
     operation = decide(config, database, package)
     step(runtime, 10)
-    assert not runtime.gate.available and client.calls == 1
+    assert not gate_is_open(database) and client.calls == 1
     for _ in range(10):  # within the gate's one-minute recheck
+        database.clock.advance(seconds=5.5)
         step(runtime, 5.5)
     assert client.calls == 1 and operation_state(database, operation) != "applied"
     client.exhausted = False
+    database.clock.advance(seconds=61)
     step(runtime, 61)
     assert client.calls == 2 and operation_state(database, operation) == "applied"
 
@@ -264,7 +195,7 @@ def test_a_replacement_review_replaces_the_earlier_summary(database, tmp_path):
     step(runtime)
     summaries = list((config.archive_root / "summaries").glob("*/*.json"))
     original = EventSummary.model_validate_json(summaries[0].read_bytes())
-    second, _ = runtime.processor.drafts.create(first.source_id, "수정된 원문")
+    second, _ = runtime.services.sources.drafts.create(first.source_id, "수정된 원문")
     decide(config, database, second)
     runtime = start(config, database, plugins)
     step(runtime)
@@ -287,15 +218,11 @@ def test_wiki_configuration_and_runtime_wiring(database, tmp_path):
         tmp_path,
         '\n[wiki]\nenabled = true\nfolder = "Notes/Wiki"\ntimezone = "UTC"\nsettle_seconds = 0\ninterval_seconds = 1\n',
     )
-    runtime = build_runtime(
-        config,
-        database=database,
-        plugins=Plugins(client=FakeLlm(), policy=open_policy()),
-    )
+    runtime = start(config, database, Plugins(client=FakeLlm(), policy=open_policy()))
     assert config.wiki.enabled
     assert config.wiki.timezone == "UTC"
-    assert any(task.name == "wiki" for task in runtime.maintenance)
-    runtime._tick(threading.Event())
+    assert any(task.name == "wiki" for task in runtime.legacy.tasks)
+    runtime.tick()
     assert (config.vault_root / "Notes/Wiki/열린 요청.md").exists()
 
 
@@ -414,7 +341,9 @@ def test_capture_to_wiki_and_human_feedback(database, tmp_path, monkeypatch):
     root = config.vault_root / "Weaver"
     copy = next((root / "summaries").glob("*.md"))
     assert "요약" in copy.read_text()
-    job = next(task.run.__self__ for task in runtime.maintenance if task.name == "wiki")
+    job = next(
+        task.run.__self__ for task in runtime.legacy.tasks if task.name == "wiki"
+    )
     job.store.clock = lambda: now[0]
     # Setup can take more than a second under the full suite. Start the quiet
     # period at the actual latest write, rather than the pre-setup frozen clock.
@@ -520,7 +449,7 @@ def test_runtime_turns_approved_schedules_into_actions_and_records_results(
     plugins = Plugins(client=ScheduleLlm(), policy=open_policy())
     runtime = start(config, database, plugins)
     dispatch = ActionDispatch(ActionOutbox(database), FabricStore(database))
-    package, _ = runtime.processor.drafts.create(
+    package, _ = runtime.services.sources.drafts.create(
         "src_01ARZ3NDEKTSV4RRFFQ69G5FAV",
         "원문",
         source_occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
@@ -662,11 +591,12 @@ def test_runtime_alerts_when_a_new_approval_moves_an_approved_schedule(
         timezone=zone,
         clock=lambda: datetime(2026, 1, 1, 12, 0, tzinfo=zone),
     )
-    runtime.publisher.alerts = (detector, runtime.publisher.alerts[1])
+    publisher = runtime.legacy.publisher
+    publisher.alerts = (detector, publisher.alerts[1])
 
     def approve(source, start):
         llm.start = start
-        package, _ = runtime.processor.drafts.create(
+        package, _ = runtime.services.sources.drafts.create(
             source,
             "원문",
             source_occurred_at=datetime(2026, 1, 1, tzinfo=ZoneInfo("UTC")),
@@ -712,7 +642,7 @@ def test_wiki_refuses_unignored_git_vault(database, tmp_path):
     config_file = config.config_file
     subprocess.run(["git", "init", "-q", str(config.vault_root)], check=True)
     with pytest.raises(VaultNotIgnored):
-        build_runtime(
+        build_services(
             config,
             database=database,
             plugins=Plugins(client=FakeLlm(), policy=open_policy()),
@@ -720,7 +650,7 @@ def test_wiki_refuses_unignored_git_vault(database, tmp_path):
     assert not (config.vault_root / "Weaver").exists()
     result = CliRunner().invoke(
         cli,
-        ["run", "--config", str(config_file)],
+        ["worker", "--config", str(config_file)],
         env={"WEAVER_DATABASE_URL": database.url},
     )
     assert result.exit_code == 78

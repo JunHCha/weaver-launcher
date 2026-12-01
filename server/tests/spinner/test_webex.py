@@ -211,11 +211,14 @@ def test_webex_review_title_has_no_counterpart_or_channel_placeholder():
     assert "알 수 없음" not in title
 
 
-def test_processor_holds_webex_and_never_reaches_drafts(tmp_path):
-    import threading
+def test_webex_is_parsed_but_held_without_a_policy_and_never_reaches_drafts(tmp_path):
+    from datetime import UTC, datetime
     from types import SimpleNamespace
 
-    from weaver.runtime.summary import SummaryProcessor
+    from server.tests.work.helpers import job_for
+
+    from weaver.jobs.worker import HoldJob
+    from weaver.work.sources import INTERPRET, SUMMARIZE, SourceWork
 
     text = FIXTURE.read_text()
     src = source("webex", text)
@@ -226,7 +229,20 @@ def test_processor_holds_webex_and_never_reaches_drafts(tmp_path):
         def state(self):
             raise AssertionError("loom must not be touched for webex")
 
-    spinner = SimpleNamespace(spin=spun.append)
-    processor = SummaryProcessor(spinner, Drafts(), None)  # type: ignore[arg-type]
-    assert processor.process(src, threading.Event()) == "waiting_llm"
+        def draft(self, *args, **kwargs):
+            raise AssertionError("loom must not be touched for webex")
+
+    work = SourceWork(
+        SimpleNamespace(clock=lambda: datetime.now(UTC)),  # type: ignore[arg-type]
+        SimpleNamespace(get=lambda sid: src),  # type: ignore[arg-type]
+        SimpleNamespace(spin=spun.append),  # type: ignore[arg-type]
+        Drafts(),  # type: ignore[arg-type]
+        tmp_path,
+        "anthropic",
+    )
+    work.interpret(job_for(INTERPRET, src.source_id))  # the local parse runs
+    # Without a policy gate a Webex Source fails closed: held for the policy.
+    with pytest.raises(HoldJob) as held:
+        work.summarize(job_for(SUMMARIZE, src.source_id))
+    assert held.value.reason == "policy"
     assert spun == [src]

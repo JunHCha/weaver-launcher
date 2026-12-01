@@ -56,9 +56,11 @@ nor a complete result. A response lost before commit can still require another
 request. Parsing commits with its successful attempt before revision, so failed
 revisions and process restarts reuse that checkpoint. `reprocess=True` clears only the current version's parsed
 and complete values before starting; attempt history and other versions remain.
-A `state_root/spinner.lock` flock (0600) serializes the entire operation,
-including retries and LLM revision, across instances/processes; no database
-transaction stays open while the reviser runs. Readers may inspect attempts while
+Spins run only in the single worker process (ADR-054), one job per Source at
+a time, with LLM calls serialized by the worker's LLM mutex; no file lock is
+taken and no database transaction stays open while the reviser runs. Attempts
+a dead worker left `running` are marked `interrupted` by `recover()` at the next
+worker start. Readers may inspect attempts while
 a stage commits. A missing state root is created with mode 0700. Archived payloads are opened with `O_NOFOLLOW`.
 
 `[spinner]` has `max_attempts=3`, `backoff_seconds=0.25`, and
@@ -69,13 +71,12 @@ No synchronous parser timeout is forced. A subsequent `spin` starts a new bounde
 retry sequence and reuses a successful parsing checkpoint.
 
 The `attempts` table records `parse`, `revise`, per-attempt `total`, and the entire
-`spin` duration (including backoff, excluding flock wait) using an injectable
+`spin` duration (including backoff) using an injectable
 monotonic clock. `spin` uses attempt zero; stage attempts use one-based numbers.
 Durations are nested observations, not additive LLM cost or latency records.
 Control-flow exceptions such as KeyboardInterrupt/SystemExit are interrupted,
-not permanent failures. Orphaned running entries are marked on startup and again
-immediately after each spin acquires flock, including on pre-existing instances;
-elapsed time after a process death is unknown (`NULL`). Adapter ValidationErrors
+not permanent failures. Orphaned running entries are marked when a worker
+starts (`recover()`, before any job is claimed); elapsed time after a process death is unknown (`NULL`). Adapter ValidationErrors
 are replaced by the content-free `SpinnerError("invalid_adapter_thread")`.
 Logs carry identifiers, stage, status and timings, never payloads, counterpart hints or exception messages.
-No scheduler, Courier or launchd integration is included.
+The worker's `source.interpret` job calls `spin` (`weaver.work.sources`).

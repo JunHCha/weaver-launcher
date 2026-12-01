@@ -10,16 +10,18 @@ spending an attempt. A held job keeps its attempt and runs again only when
 resumed; every hold has a reason, and resuming by reason leaves the other
 holds alone. A job held for the LLM gate is never left held once the gate
 reopened. A worker that stops sending heartbeats loses its job to the queue,
-and its late result is refused.
+and its late result is refused. A heartbeat never deadlocks the commit of the
+job it keeps alive.
 """
 
 import threading
+import time
 from datetime import timedelta
 
 import psycopg
 import pytest
 
-from weaver.jobs.queue import JobQueue, LostJob
+from weaver.jobs.queue import JobQueue, LostJob, adopted_owner
 from weaver.tracking.llm import LlmGate
 
 
@@ -323,6 +325,44 @@ def test_a_fresh_heartbeat_keeps_the_job_with_its_worker(database, db_clock):
     with database.uow() as uow:
         assert uow.jobs.reclaim_stale(timedelta(minutes=2)) == []
     assert job(database, registered.id).locked_by == "w1"
+
+
+def wait_until_a_session_waits_for_a_row_lock(conn) -> None:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        row = conn.execute(
+            "SELECT count(*) AS n FROM pg_locks WHERE NOT granted"
+        ).fetchone()
+        if row["n"]:
+            return
+        time.sleep(0.02)
+    raise AssertionError("no session waited for a lock")
+
+
+def test_a_heartbeat_during_the_adopting_jobs_commit_waits_for_it(database):
+    """The commit finishes the adopted jobs, then the adopting one; a heartbeat
+    arriving in between waits instead of deadlocking (and aborting) it."""
+    adopter = enqueue(database, kind="source.summarize")
+    adopted = enqueue(database, kind="source.summarize")
+    claim(database)
+    with database.uow() as uow:
+        uow.jobs.adopt(adopter.id, "w1", "source.summarize", [adopted.id])
+    beats: list[bool] = []
+
+    def beat() -> None:
+        with database.uow() as uow:
+            beats.append(uow.jobs.heartbeat(adopter.id, "w1"))
+
+    with database.uow() as commit:
+        commit.jobs.complete(adopted.id, adopted_owner("w1", adopter.id))
+        beater = threading.Thread(target=beat)
+        beater.start()
+        wait_until_a_session_waits_for_a_row_lock(commit.conn)
+        commit.jobs.complete(adopter.id, "w1")
+    beater.join(timeout=10)
+
+    assert beats == [False]  # the job finished; nothing is left to keep alive
+    assert {job(database, i).state for i in (adopter.id, adopted.id)} == {"succeeded"}
 
 
 def test_a_lost_job_past_its_last_attempt_fails_instead_of_rerunning(

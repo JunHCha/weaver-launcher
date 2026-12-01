@@ -7,7 +7,6 @@ recovers, and pages are linked only once the Wiki committed them.
 """
 
 import json
-import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -74,21 +73,20 @@ def test_feedback_history_and_stopped_do_not_become_done_on_restart(database):
 
 
 def start(config, database, llm):
-    """The resident runtime with a test clock driving its periodic tasks."""
-    from weaver.runtime.assemble import Plugins, build_runtime
+    """The worker process with a test clock driving LegacyTick's tasks."""
+    from server.tests.harness.loop import start as start_worker
 
-    runtime = build_runtime(config, database=database, plugins=Plugins(client=llm))
-    runtime.now = [0.0]
-    runtime.clock = lambda: runtime.now[0]
-    (mobile,) = [t for t in runtime.maintenance if t.name == "mobile"]
-    mobile.run.__self__.applier.ingest._clock = lambda: runtime.now[0]
+    from weaver.work.assemble import Plugins
+
+    runtime = start_worker(config, database, Plugins(client=llm))
+    runtime.publisher = runtime.legacy.publisher  # type: ignore[attr-defined]
     return runtime
 
 
 def step(runtime):
-    """One loop pass, long after every backoff and task interval."""
+    """The worker until idle and one LegacyTick pass, after every backoff."""
     runtime.now[0] += 10000
-    runtime._tick(threading.Event())
+    runtime.tick()
 
 
 def open_package(runtime):
@@ -115,7 +113,11 @@ def runtime_capture(database, tmp_path, failure_limit=5, counterpart=None):
         approved_body = None
         thread_content = "가상 기록"
 
+        def __init__(self):
+            self.calls = []
+
         def generate_json(self, task, system, user, schema):
+            self.calls.append(task)
             if task == "loom.summary":
                 return fixture_response(
                     schema,
@@ -425,19 +427,20 @@ def test_legacy_package_title_skips_metadata_and_formats_readable_excerpt(
 def test_observation_write_failure_does_not_repeat_paid_summary(
     database, tmp_path, monkeypatch
 ):
-    runtime, config, _ = runtime_capture(database, tmp_path)
-    progress = runtime.publisher.progress
-    original = progress.journal._write
+    runtime, config, llm = runtime_capture(database, tmp_path)
+    original = PipelineJournal._write
 
-    def broken(item):
+    def broken(self):
         raise OSError("synthetic publication failure")
 
-    monkeypatch.setattr(progress.journal, "_write", broken)
+    # Every progress write fails, in the job's own unit and in LegacyTick.
+    monkeypatch.setattr(PipelineJournal, "_write", broken)
     step(runtime)
     package = open_package(runtime)
     assert runtime.ledger.counts()["done"] == 1
-    monkeypatch.setattr(progress.journal, "_write", original)
+    monkeypatch.setattr(PipelineJournal, "_write", original)
     step(runtime)
+    assert [call for call in llm.calls if call == "loom.summary"] == ["loom.summary"]
     item, _ = wire(runtime, package.source_id)
     assert item.status == "review"
     assert item.location == "user"
