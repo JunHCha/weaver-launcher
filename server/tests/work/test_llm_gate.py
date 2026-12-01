@@ -342,3 +342,88 @@ def test_a_limit_a_caller_swallows_still_closes_the_gate_for_an_hour(
     current = gate(database)
     assert (current["state"], current["reason"]) == ("closed", "usage_limited")
     assert current["resume_at"] - database.clock() == timedelta(hours=1)
+
+
+def test_a_call_waiting_for_the_mutex_is_not_made_if_the_gate_closed_meanwhile(
+    database, tmp_path
+):
+    from weaver.work.gate import LlmUnavailable
+
+    config, server, llm = rig(database, tmp_path)
+    gated = server.services.llm
+    waiting = threading.Event()
+
+    class Mutex:
+        """The process mutex, telling the test when a caller waits for it."""
+
+        def __init__(self):
+            self.lock = threading.Lock()
+
+        def __enter__(self):
+            waiting.set()
+            self.lock.acquire()
+
+        def __exit__(self, *_):
+            self.lock.release()
+
+    gated.mutex = Mutex()  # type: ignore[assignment]
+    outcome: list[BaseException | str] = []
+
+    def wiki():
+        try:
+            with provenance_scope(["synthetic"]):
+                outcome.append(gated.generate_text("wiki.compile_batch", "s", "{}"))
+        except BaseException as error:
+            outcome.append(error)
+
+    gated.mutex.lock.acquire()  # another call holds the mutex
+    caller = threading.Thread(target=wiki, daemon=True)
+    caller.start()
+    try:
+        assert waiting.wait(10)  # past the first gate read, waiting for the mutex
+        close(database)  # that other call hit the limit
+    finally:
+        gated.mutex.lock.release()
+    caller.join(10)
+    assert len(outcome) == 1 and isinstance(outcome[0], LlmUnavailable)
+    assert llm.calls == []
+
+
+def test_at_the_daily_cap_each_hourly_probe_ends_without_a_provider_call(
+    database, tmp_path
+):
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    llm.cap = 1
+    send(config, database, "첫째 합성", n=1)
+    server.drain()
+    second = send(config, database, "둘째 합성", n=2)
+    server.drain()
+    for _ in range(3):
+        current = gate(database)
+        assert (current["state"], current["reason"]) == ("closed", "usage_limited")
+        assert current["resume_at"] - database.clock() == timedelta(hours=1)
+        advance(database, 3600)
+        # The probe reopens the gate, the held summary tries its call, the
+        # ledger refuses it before the provider and the gate closes again.
+        ran = [job.kind for job in server.tick()]
+        assert ran.count(GATE_PROBE) == 1 and ran.count(SUMMARIZE) == 1
+    assert llm.sent == ["loom.summary"]  # the provider saw the first call only
+    [_, held] = jobs(database, SUMMARIZE)
+    assert (held["state"], held["hold_reason"], held["attempts"]) == ("held", "gate", 0)
+    assert runtime_row(database, second.source_id)["status"] == "waiting_llm"
+
+
+def test_the_worker_reopens_a_due_gate_while_the_scheduler_is_down(database, tmp_path):
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    llm.fail(UsageLimited())
+    source = send(config, database)
+    server.drain()
+    assert gate(database)["state"] == "closed"
+    advance(database, 3600)
+    # No scheduler tick: the worker's supervising loop runs the same watcher.
+    first = server.worker.watch()
+    assert server.worker.watch() == first  # registered once (deduplicated)
+    assert [job["id"] for job in jobs(database, GATE_PROBE)] == first
+    server.drain()
+    assert gate(database)["state"] == "open"
+    assert packages(database, source.source_id) == 1

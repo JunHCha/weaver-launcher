@@ -35,8 +35,11 @@ api_key_env = "ANTHROPIC_API_KEY"
 # plugins, apps, hooks and agent tools are disabled. Managed system policy and
 # CLI built-in/model-provided tools can still apply; this is not an OS read jail.
 # Raw prompts/responses are excluded from the ledger and INFO call summary.
-# Recovery batching threshold (0 disables) and maximum Sources per call (2–20).
-# Batch recovery applies to subscription CLI backends only.
+# Summary batching (subscription CLI backends only): once at least
+# batch_summary_min_backlog summaries of one channel wait (0 disables), up to
+# batch_summary_max_sources (2–20) of them share one call and one daily slot.
+# Long calls, policy-refused Sources and Webex corrections not under review go
+# alone; a failed batch sends its Sources alone, and two in a day pause it.
 # batch_summary_min_backlog = 5
 # batch_summary_max_sources = 5
 # Daily call cap protecting the subscription allowance (integer >= 1):

@@ -3,7 +3,8 @@
 One row per kind of failure at the summary call: what happens to the job
 (state, attempts spent), to the LLM gate (closed, and until when), to the
 Source's ``runtime_source`` row and stages, and to the phone's progress item.
-Unsupported input fails at once; contract violations fail at the third; the
+Unsupported input and a Source missing from the archive fail at once;
+contract violations fail at the third; the
 gate and its causes park the job without spending an attempt; everything
 else retries with a growing delay and fails at the twentieth attempt.
 """
@@ -106,6 +107,8 @@ TABLE = [
     (RateLimited(), "anthropic", "queued", 1, "open", None, "retry", "failed", 10),
     (LlmTimeout(), "claude_cli", "queued", 1, "open", None, "retry", "failed", 10),
     (TransientError(), "anthropic", "queued", 1, "open", None, "retry", "failed", 10),
+    # A lookup fault in the code (not a missing Source) is retried like the rest.
+    (KeyError("합성"), "anthropic", "queued", 1, "open", None, "retry", "failed", 10),
     (
         OSError("합성 비밀"),
         "anthropic",
@@ -289,3 +292,51 @@ def test_a_call_cancelled_by_the_stopping_worker_is_not_a_failure(database, tmp_
     advance(database, 1)
     server.drain()  # the next start picks it up where it was
     assert packages(database, source.source_id) == 1
+
+
+def test_a_source_missing_from_the_archive_fails_at_once(database, tmp_path):
+    from weaver.work.sources import enqueue_interpret
+
+    config, server, llm = rig(database, tmp_path)
+    with database.uow() as uow:
+        enqueue_interpret(uow, "src_missing", "share_text")
+    server.drain()
+    row = runtime_row(database, "src_missing")
+    assert (row["status"], row["error_class"], row["attempts"]) == (
+        "failed",
+        "SourceNotFound",
+        1,
+    )
+    assert llm.calls == []
+
+
+def test_a_failure_settled_without_its_callback_keeps_its_error_type(
+    database, tmp_path
+):
+    from dataclasses import replace
+
+    from weaver.work.reconcile import RECONCILE
+
+    config, server, llm = rig(database, tmp_path)
+    llm.fail(ValueError("합성 비밀"))
+    source = send(config, database)
+    worker = server.worker
+    working = worker.registrations[SUMMARIZE]
+
+    def unavailable(uow, job):
+        raise OSError("callback store unavailable")
+
+    worker.registrations[SUMMARIZE] = replace(working, on_exhausted=unavailable)
+    server.drain()
+    for _ in range(3):
+        advance(database, 3600)
+        worker.settle_exhaustions()
+    [job] = jobs(database, SUMMARIZE)
+    assert job["state"] == "failed"
+    assert runtime_row(database, source.source_id) is None
+    worker.registrations[SUMMARIZE] = working
+    with database.uow() as uow:
+        uow.jobs.enqueue(RECONCILE)
+    server.drain()  # the repair records the failure as the callback would have
+    row = runtime_row(database, source.source_id)
+    assert (row["status"], row["error_class"]) == ("failed", "ValueError")

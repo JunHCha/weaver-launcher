@@ -12,6 +12,9 @@ Life cycle::
                          |      --callback failed too often--> failed (unhandled)
                          \\-heartbeat lost--> queued, or failed past max_attempts
                               (held (exhaust) when the kind has a callback)
+    queued --adopt (by a running job of its kind)--> running under that job
+                         --complete--> succeeded   --release_adopted--> queued
+                         \\-the adopter's heartbeat lost--> as above
 
 ``claim`` increments ``attempts``; holding or deferring a job gives the attempt
 back because waiting (a closed gate, a policy refusal, a person editing) is not
@@ -64,6 +67,11 @@ def _clip(text: str | None) -> str | None:
 
 def _list(values: Collection[str] | None) -> list[str] | None:
     return None if values is None else list(values)
+
+
+def adopted_owner(worker_id: str, job_id: int) -> str:
+    """``locked_by`` of the jobs adopted by running job ``job_id``."""
+    return f"{worker_id}>{job_id}"
 
 
 class LostJob(RuntimeError):
@@ -227,13 +235,77 @@ class JobQueue:
             return Job(**claimed)
 
     def heartbeat(self, job_id: int, worker_id: str) -> bool:
-        """Refresh ownership; False once the job was reclaimed or finished."""
-        row = self.conn.execute(
-            "UPDATE job SET heartbeat_at = %s"
-            " WHERE id = %s AND state = 'running' AND locked_by = %s RETURNING id",
-            (self.clock(), job_id, worker_id),
-        ).fetchone()
-        return row is not None
+        """Refresh ownership (and that of the jobs it adopted); False once the
+        job was reclaimed or finished."""
+        rows = self.conn.execute(
+            "UPDATE job SET heartbeat_at = %s WHERE state = 'running'"
+            " AND ((id = %s AND locked_by = %s) OR locked_by = %s) RETURNING id",
+            (self.clock(), job_id, worker_id, adopted_owner(worker_id, job_id)),
+        ).fetchall()
+        return any(int(row["id"]) == job_id for row in rows)
+
+    # ---- adoption: a running job takes over ready jobs of its kind ----------
+    #
+    # A handler that serves several jobs with one piece of work (one summary
+    # call for several Sources) adopts them: they run under
+    # ``adopted_owner(worker, job)``, share the adopting job's heartbeat (so a
+    # dead worker's adoptions go stale and are reclaimed with it) and are
+    # finished with ``complete(id, adopted_owner(...))`` in the adopting job's
+    # Unit of Work, or handed back with ``release_adopted``.
+
+    def adopt(
+        self, job_id: int, worker_id: str, kind: str, ids: Collection[int]
+    ) -> list[Job]:
+        """Take the ready ``queued`` jobs among ``ids`` (of ``kind``) for the
+        running job ``job_id``; jobs claimed or held meanwhile are skipped.
+        Each adopted job spends an attempt, as a claim does."""
+        self._owned(job_id, worker_id)
+        now = self.clock()
+        rows = self.conn.execute(
+            "UPDATE job SET state = 'running', attempts = attempts + 1,"
+            " locked_by = %(owner)s, heartbeat_at = %(now)s"
+            " WHERE id IN (SELECT id FROM job WHERE id = ANY(%(ids)s)"
+            "   AND id <> %(id)s AND kind = %(kind)s AND state = 'queued'"
+            "   AND run_after <= %(now)s FOR UPDATE SKIP LOCKED)"
+            " RETURNING *",
+            {
+                "owner": adopted_owner(worker_id, job_id),
+                "now": now,
+                "ids": sorted(ids),
+                "id": job_id,
+                "kind": kind,
+            },
+        ).fetchall()
+        adopted = {int(row["id"]): Job(**row) for row in rows}
+        return [adopted[i] for i in ids if i in adopted]
+
+    def release_adopted(
+        self, job_id: int, worker_id: str, ids: Collection[int] | None = None
+    ) -> int:
+        """Requeue jobs adopted by ``job_id`` (all, or ``ids``) at once, with
+        their attempt given back; return how many."""
+        cursor = self.conn.execute(
+            "UPDATE job SET state = 'queued', attempts = attempts - 1,"
+            " run_after = %s, locked_by = NULL, heartbeat_at = NULL"
+            " WHERE state = 'running' AND locked_by = %s"
+            " AND (%s::bigint[] IS NULL OR id = ANY(%s))",
+            (
+                self.clock(),
+                adopted_owner(worker_id, job_id),
+                None if ids is None else sorted(ids),
+                None if ids is None else sorted(ids),
+            ),
+        )
+        return cursor.rowcount
+
+    def annotate(self, ids: Collection[int], values: Mapping[str, object]) -> int:
+        """Merge ``values`` into the payload of the ``queued`` jobs among ``ids``."""
+        cursor = self.conn.execute(
+            "UPDATE job SET payload = payload || %s"
+            " WHERE id = ANY(%s) AND state = 'queued'",
+            (Jsonb(dict(values)), sorted(ids)),
+        )
+        return cursor.rowcount
 
     def complete(self, job_id: int, worker_id: str) -> None:
         self._finish_owned(

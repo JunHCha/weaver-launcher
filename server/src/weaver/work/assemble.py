@@ -10,7 +10,7 @@ kind                      lane     registered by
 ========================  =======  ===========================================
 ``source.interpret``      llm*     the capture unit, ``pipeline.reconcile``
 ``source.summarize``      llm      ``source.interpret``'s commit
-``llm.gate_probe``        default  the scheduler (closed gate, ``resume_at``)
+``llm.gate_probe``        default  scheduler and worker (closed, ``resume_at``)
 ``pipeline.reconcile``    default  schedule (5 minutes), each worker start
 ``capture.staging_gc``    default  schedule (daily 04:00)
 ``llm.close_abandoned``   default  schedule (hourly), each worker start
@@ -266,6 +266,9 @@ def build_services(
         webex=webex,
         failure_limit=failure_limit,
         stop=stop,
+        batch_min_backlog=config.llm.batch_summary_min_backlog,
+        batch_max_sources=config.llm.batch_summary_max_sources,
+        timezone=config.time.zone,
     )
 
     tasks = list(plugins.maintenance)

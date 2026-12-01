@@ -191,3 +191,62 @@ def test_capture_staging_is_collected_by_its_daily_job(database, tmp_path):
         uow.jobs.enqueue("capture.staging_gc")
     server.drain()
     assert not stale.exists()
+
+
+def test_status_warns_when_the_gate_is_overdue_or_the_scheduler_is_quiet(
+    database, tmp_path
+):
+    from weaver.tracking.llm import LlmGate
+
+    config, server, llm = rig(database, tmp_path)
+    report = status_report(database)
+    assert report["scheduler_last_run"] is None
+    assert any("scheduler has never" in w for w in report["warnings"])
+    server.scheduler.tick()
+    report = status_report(database)
+    assert report["scheduler_last_run"] is not None
+    assert report["warnings"] == []
+    with database.uow() as uow:
+        LlmGate(uow.conn, uow.clock).close(
+            "rate_limited", resume_at=uow.clock() + timedelta(minutes=5)
+        )
+    assert status_report(database)["llm_gate"]["resume_due"] is False
+    advance(database, timedelta(minutes=20).total_seconds())
+    report = status_report(database)
+    assert report["llm_gate"]["resume_due"] is True
+    assert any("probe is overdue" in w for w in report["warnings"])
+    assert any("scheduler registered no scheduled job" in w for w in report["warnings"])
+
+
+def test_a_dead_legacy_tick_stops_the_worker_like_a_dead_lane(database, tmp_path):
+    import threading
+
+    from weaver.jobs.worker import Worker
+
+    config, server, llm = rig(database, tmp_path)
+
+    class Broken(BaseException):
+        pass
+
+    def publish():
+        raise Broken()  # not an Exception: the tick's own handling misses it
+
+    server.legacy.publisher.publish = publish  # type: ignore[method-assign]
+    worker = Worker(database, poll_interval=0.05, worker_id="supervised")
+    server.services.register(worker)
+    stop = threading.Event()
+    worker.supervise(server.legacy.start(stop))
+    runner = threading.Thread(target=worker.run, daemon=True)
+    runner.start()
+    runner.join(10)
+    assert not runner.is_alive()
+    assert worker.lane_failed
+
+
+def test_a_worker_refuses_to_start_beside_an_old_weaver_run(database, tmp_path):
+    config = write_cli_config(tmp_path, database.url)
+    with InstanceLock(tmp_path / "state_root" / "weaver.lock"):
+        result = CliRunner().invoke(cli, ["worker", "--config", str(config)])
+    assert result.exit_code == 3, result.output
+    assert "weaver.lock" in result.output
+    assert not worker_running(database)  # the worker lock was let go

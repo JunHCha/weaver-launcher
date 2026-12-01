@@ -9,6 +9,11 @@ while they change data the server works on: ``weaver.lock`` (an older
 release's ``weaver run`` holds it) and the database's worker lock (a running
 ``weaver worker`` holds it, see ``weaver.jobs.worker.WorkerLock``). Holding
 both also keeps a worker from starting meanwhile.
+
+``refuse_legacy_run`` is what ``weaver worker`` checks once at start: while an
+older ``weaver run`` is still alive (it holds ``weaver.lock``) both would
+process the same Sources, each behind a lock the other cannot see. The worker
+only tries the lock and lets it go; it never holds it.
 """
 
 import fcntl
@@ -49,6 +54,19 @@ def server_stopped(state_root: Path, database_url: str | None) -> Iterator[None]
             yield
         finally:
             lock.release()
+
+
+class LegacyRunActive(AlreadyRunning):
+    """``weaver.lock`` is held: an older ``weaver run`` (or an offline command)."""
+
+
+def refuse_legacy_run(state_root: Path) -> None:
+    """Raise ``LegacyRunActive`` while another process holds ``weaver.lock``."""
+    try:
+        with InstanceLock(state_root / LEGACY_LOCK_NAME):
+            pass
+    except AlreadyRunning:
+        raise LegacyRunActive() from None
 
 
 class InstanceLock:

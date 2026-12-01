@@ -57,6 +57,11 @@ lane before it claims; once it reports the worker lock lost, the worker stops
 the same way and ``lost_ownership`` is set. A lane thread that dies (an error
 outside any job) stops the worker too, with ``lane_failed`` set, so its
 supervisor restarts the process instead of leaving a lane silently idle.
+Threads given to ``supervise`` (the worker process's ``LegacyTick``) are
+watched the same way. ``watchers`` (conditions such as the closed LLM gate's
+due probe: the same functions the scheduler runs) also run on the
+supervising loop every ``watch_interval`` seconds; their jobs are
+deduplicated, so running them in both processes registers nothing twice.
 """
 
 import logging
@@ -66,7 +71,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -93,6 +98,9 @@ MAX_EXHAUST_FAILURES = 3
 #: Deferrals in a row before a job counts as failed once.
 MAX_DEFERS = 1000
 EXHAUSTION_UNHANDLED = "job.exhaustion_unhandled"
+#: How often the supervising loop runs ``watchers`` (the scheduler's
+#: conditions, so a dead scheduler cannot leave the LLM gate closed forever).
+WATCH_SECONDS = 30.0
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +182,8 @@ class Worker:
         max_defers: int = MAX_DEFERS,
         max_exhaust_failures: int = MAX_EXHAUST_FAILURES,
         exhaust_backoff: timedelta = timedelta(seconds=30),
+        watchers: Sequence[Callable[[UnitOfWork], list[int]]] = (),
+        watch_interval: float = WATCH_SECONDS,
     ) -> None:
         if stale_after.total_seconds() <= heartbeat_interval:
             raise ValueError("stale_after must exceed heartbeat_interval")
@@ -201,6 +211,10 @@ class Worker:
         self.max_defers = max_defers
         self.max_exhaust_failures = max_exhaust_failures
         self.exhaust_backoff = exhaust_backoff
+        self.watchers = list(watchers)
+        self.watch_interval = watch_interval
+        self._watched_at: float | None = None
+        self._companions: list[threading.Thread] = []
         self._stopping = threading.Event()
         self._lost_ownership = False
         self._lane_failed = False
@@ -235,6 +249,11 @@ class Worker:
         """True once a lane thread died; the process should exit non-zero."""
         return self._lane_failed
 
+    def supervise(self, thread: threading.Thread) -> None:
+        """Watch another thread of this process like a lane: if it dies while
+        the worker runs, the worker stops with ``lane_failed`` set."""
+        self._companions.append(thread)
+
     def install_signal_handlers(self) -> None:
         """SIGTERM/SIGINT request a graceful stop (main thread only)."""
         install_stop_signals(self.stop, f"worker {self.worker_id}")
@@ -256,7 +275,7 @@ class Worker:
         try:
             while not self._stopping.is_set():
                 self._check_owner()
-                self._check_lanes(threads)
+                self._check_lanes(threads + self._companions)
                 if self._stopping.is_set():
                     break
                 try:
@@ -264,6 +283,7 @@ class Worker:
                     self.settle_exhaustions()
                 except Exception as error:
                     logger.warning("worker reclaim failed: %s", type(error).__name__)
+                self._watch_if_due()
                 self._stopping.wait(self.poll_interval)
         finally:
             self._stopping.set()
@@ -295,6 +315,28 @@ class Worker:
         if reclaimed:
             logger.warning("reclaimed jobs with lost heartbeat: %s", reclaimed)
         return reclaimed
+
+    def watch(self) -> list[int]:
+        """Run the watchers once (in one Unit of Work); the jobs they registered."""
+        job_ids: list[int] = []
+        with self.database.uow() as uow:
+            for watcher in self.watchers:
+                job_ids.extend(watcher(uow))
+        return job_ids
+
+    def _watch_if_due(self) -> None:
+        if not self.watchers:
+            return
+        now = time.monotonic()
+        if self._watched_at is not None and now - self._watched_at < (
+            self.watch_interval
+        ):
+            return
+        self._watched_at = now
+        try:
+            self.watch()
+        except Exception as error:
+            logger.warning("worker watcher failed: %s", type(error).__name__)
 
     def settle_exhaustions(self) -> None:
         """Retry the on_exhausted callbacks that are due (parked jobs)."""

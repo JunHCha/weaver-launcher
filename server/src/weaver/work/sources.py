@@ -18,10 +18,31 @@ person), the stages (``summarize`` done, ``review`` waiting), the Source's
 legacy ``runtime_source`` row (``done``) and the ``review.created`` event.
 Nothing follows: the person decides next.
 
+Batching (subscription CLI backends only, as the old loop's backlog recovery):
+when a ``source.summarize`` job is about to draft and ``llm.batch_summary_min_backlog``
+is not 0, the gate is open and the day's batching is not paused (two whole
+batch failures in a row pause it until local midnight), the handler looks at
+the other ready ``source.summarize`` jobs (queued, due, not held) of the same
+channel. A Source may join when it is not on the individual path
+(``runtime_batch_fallback``), has no package yet, fits a single pass (no long
+call), is a Webex correction only when the rule says ``review``, and passes the
+policy. With at least ``batch_min_backlog`` such Sources (this one included),
+the job adopts up to ``batch_max_sources - 1`` of them (``JobQueue.adopt``:
+they run under this job, share its heartbeat and go back to the queue if it
+dies), flags the rest of that backlog so its leftovers batch with each other
+(``BATCH_BACKLOG``, at least two), and makes one ``loom.summary_batch`` call
+(one ``llm_call`` row, one daily slot). The commit stores every accepted
+member's package, stages, progress item and ``runtime_source`` and completes
+the adopted jobs in the same unit. Members the call rejected, and every
+member after a contract violation or other failure of the whole call, go back
+to the individual path for good; a limit or authentication error closes the
+gate and every member waits for it.
+
 Failures keep the old loop's rules (``FAILURES``):
 
-- ``ValueError`` (unsupported or damaged input, ``SpinnerError``) or an unknown
-  Source: failed at once.
+- ``ValueError`` (unsupported or damaged input, ``SpinnerError``) or a Source
+  missing from the archive (``SourceNotFound``): failed at once. Any other
+  ``LookupError`` (a fault in the code, ``StageNotOpen``) is retried.
 - LLM contract violations (``InvalidJson``, ``SchemaMismatch``,
   ``MissingOutput``, ``Refusal``): retried, failed once this job's
   ``llm_call`` rows hold ``MAX_CONTRACT_FAILURES`` of them.
@@ -45,18 +66,19 @@ commands and ``/api/sources`` keep working.
 """
 
 import logging
+import re
 import threading
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Literal
 
-from weaver.archive import ArchiveIndex, ArchiveStore
+from weaver.archive import ArchiveIndex, ArchiveStore, SourceNotFound
 from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import FabricStore
-from weaver.jobs.queue import Job
+from weaver.jobs.queue import Job, adopted_owner
 from weaver.jobs.worker import (
     Commit,
     Defer,
@@ -71,6 +93,7 @@ from weaver.llm.errors import (
     BudgetExceeded,
     InsufficientCredit,
     InvalidJson,
+    LlmError,
     LlmInterrupted,
     MissingOutput,
     RateLimited,
@@ -78,13 +101,20 @@ from weaver.llm.errors import (
     SchemaMismatch,
     UsageLimited,
 )
-from weaver.llm.policy import Backlog, LlmPolicy, PolicyBlocked, Provenance
+from weaver.llm.policy import (
+    Backlog,
+    LlmPolicy,
+    PolicyBlocked,
+    Provenance,
+    provenance_scope,
+)
 from weaver.loom.summary import Draft, SummaryDrafts
+from weaver.loom.summary_batch import BatchItem, BatchSource, generate_batch
 from weaver.loom.summary_state import SummaryJournal
 from weaver.runtime.ledger import RuntimeLedger, Status
 from weaver.runtime.progress import PipelineJournal, PipelinePublisher
 from weaver.runtime.summary import SummaryCorrectionLedger
-from weaver.schema import ReviewPackage, Source
+from weaver.schema import ReviewPackage, Script, Source
 from weaver.spinner import Spinner
 from weaver.spinner.pipeline import SpinnerResults
 from weaver.spinner.webex import WebexProvenanceStore
@@ -99,7 +129,7 @@ from weaver.webex.review_rule import (
     SupersedeUnreviewedCorrections,
 )
 
-from .gate import SUBSCRIPTION_BACKENDS, LlmUnavailable, error_code
+from .gate import SUBSCRIPTION_BACKENDS, LlmUnavailable, error_code, gate_is_open
 
 logger = logging.getLogger("weaver.runtime")
 
@@ -113,6 +143,9 @@ MAX_RETRY_SECONDS = 3600.0
 POLICY_RECHECK_SECONDS = 60.0
 SKIP_RECHECK_SECONDS = 60.0
 REVIEW_CREATED = "review.created"
+#: Payload flag of a ``source.summarize`` job left over from a batched backlog.
+BATCH_BACKLOG = "batch_backlog"
+BATCH_PURPOSE = "loom.summary_batch"
 SOURCE_INTERPRETED = "source.interpreted"
 
 CONTRACT = (InvalidJson, SchemaMismatch, MissingOutput, Refusal)
@@ -127,7 +160,7 @@ GATE_CLOSING = (
 )
 #: What the old loop did with each failure, and what the job does now.
 FAILURES: dict[str, str] = {
-    "ValueError": "failed at once (PermanentJobError)",
+    "ValueError/SourceNotFound": "failed at once (PermanentJobError)",
     "InvalidJson/SchemaMismatch/MissingOutput/Refusal": "retry; failed at the 3rd",
     "Authentication/Budget/Credit/UsageLimited": "gate closed; held (gate)",
     "RateLimited (subscription CLI)": "gate closed; held (gate)",
@@ -135,6 +168,16 @@ FAILURES: dict[str, str] = {
     "PolicyBlocked": "held (policy) while in the backlog",
     "other": "retry with backoff; failed at the 20th attempt",
 }
+
+
+@dataclass(frozen=True)
+class _Member:
+    """One Source of a summary batch: its job, input and correction decision."""
+
+    job: Job
+    source: Source
+    prepared: BatchSource
+    decision: ReviewDecision
 
 
 def lane_for(channel: str | None) -> Literal["llm", "default"]:
@@ -203,11 +246,16 @@ def hold_stage(stages: StageRuns, source_id: str, stage: Stage, code: str) -> No
         stages.held(source_id, stage, code=code)
 
 
+#: ``Worker`` prefixes the error of a job failed without its on_exhausted.
+_ABANDONED = re.compile(r"^on_exhausted failed \d+ times; failed without it: ")
+
+
 def _error_class(job: Job) -> str | None:
     """The failure's exception type, as the old loop recorded it."""
     if not job.last_error:
         return None
-    head, _, rest = job.last_error.partition(": ")
+    text = _ABANDONED.sub("", job.last_error)
+    head, _, rest = text.partition(": ")
     if head in ("PermanentJobError", "RetryAt") and rest:
         head = rest.split(":", 1)[0]
     return head.strip() or None
@@ -228,6 +276,10 @@ class SourceWork:
     correction_rule: CorrectionReviewRule | None = None
     failure_limit: int = 5
     stop: threading.Event | None = None
+    #: Summary batching (subscription CLI only): ``llm.batch_summary_*``.
+    batch_min_backlog: int = 0
+    batch_max_sources: int = 5
+    timezone: tzinfo = field(default=UTC)
 
     def __post_init__(self) -> None:
         if self.correction_rule is None:
@@ -305,6 +357,9 @@ class SourceWork:
             return partial_commit(
                 self._commit_package, job, source, decision, existing, None
             )
+        batched = self._batch(job, source, decision)
+        if batched is not None:
+            return batched
         script = self.spinner.spin(source)
         # Short calls are corrected inside the summary call; long ones already
         # were (Spinner's revision), so only the former passes its Script.
@@ -382,6 +437,273 @@ class SourceWork:
             stages.waiting(sid, "review")
         self._runtime(uow, sid, "done", job)
 
+    # ---- batching -------------------------------------------------------------------
+
+    def _batch(
+        self, job: Job, source: Source, decision: ReviewDecision
+    ) -> Commit | None:
+        """One summary call for this Source and its ready siblings, or None
+        (the Source takes the individual path; see the module docstring)."""
+        if job.locked_by is None or not self._batching():
+            return None
+        ledger = RuntimeLedger(self.database)
+        excluded = ledger.batch_fallback_ids()
+        summarized = {p.source_id for p in self.drafts.state.first_revisions()}
+        if source.source_id in excluded:
+            return None
+        own = self._prepare(source, decision, summarized)
+        if own is None:
+            return None
+        candidates: list[_Member] = []
+        for sibling in self._ready_siblings(job):
+            sid = sibling.source_id
+            if sid is None or sid in excluded or sid == source.source_id:
+                continue
+            try:
+                other = self.archive.get(sid)
+                if other.channel != source.channel:
+                    continue
+                other_decision = self._decision(other)
+            except Exception as error:
+                logger.warning(
+                    "batch preparation failed source=%s reason=%s",
+                    sid,
+                    type(error).__name__,
+                )
+                continue  # its own job reports the error
+            prepared = self._prepare(other, other_decision, summarized)
+            if prepared is not None:
+                candidates.append(_Member(sibling, other, prepared, other_decision))
+        # A Source left over from a backlog that reached the threshold batches
+        # with any other leftover, as the old loop's chunks did.
+        threshold = 2 if job.payload.get(BATCH_BACKLOG) else self.batch_min_backlog
+        if 1 + len(candidates) < max(threshold, 2):
+            return None
+        chosen = candidates[: self.batch_max_sources - 1]
+        rest = candidates[len(chosen) :]
+        with self.database.uow() as uow:
+            adopted = {
+                adopted.id: adopted
+                for adopted in uow.jobs.adopt(
+                    job.id, job.locked_by, SUMMARIZE, [m.job.id for m in chosen]
+                )
+            }
+            if rest:
+                uow.jobs.annotate([m.job.id for m in rest], {BATCH_BACKLOG: True})
+        if not adopted:
+            return None
+        members = [_Member(job, source, own, decision)] + [
+            replace(m, job=adopted[m.job.id]) for m in chosen if m.job.id in adopted
+        ]
+        try:
+            return self._run_batch(job, members, ledger)
+        except BaseException:
+            self._release(job)
+            raise
+
+    def _run_batch(
+        self, job: Job, members: list["_Member"], ledger: RuntimeLedger
+    ) -> Commit | None:
+        ids = frozenset(m.source.source_id for m in members)
+        siblings = members[1:]
+        try:
+            result = generate_batch(
+                self.drafts.llm, self.drafts.context, [m.prepared for m in members]
+            )
+        except PolicyBlocked:
+            logger.warning("batch blocked count=%d reason=policy_blocked", len(ids))
+            for sid in sorted(ids):
+                ledger.mark_batch_fallback(sid)
+            self._release(job)
+            return None
+        except GATE_CLOSING + (RateLimited,) as error:
+            # The gate closed (by GatedLlm); every member waits for it.
+            for m in siblings:
+                self._observe(
+                    m.job, m.source.source_id, "summarize", "waiting_llm", error
+                )
+            raise
+        except (LlmError, OSError, ValueError) as error:
+            ledger.record_batch_result(self._day(), ids, whole_failure=True)
+            logger.warning(
+                "batch failed count=%d reason=%s", len(ids), type(error).__name__
+            )
+            self._release(job)
+            return None
+        # Until each one commits, every member stays on the individual path
+        # (a crash before the commit never batches the same Sources again).
+        ledger.record_batch_result(
+            self._day(),
+            result.failed,
+            whole_failure=result.whole_failure,
+            pending=ids,
+        )
+        drafts: dict[str, Draft] = {}
+        for m in members:
+            response = result.accepted.get(m.source.source_id)
+            if response is None:
+                continue
+            try:
+                drafts[m.source.source_id] = self._batch_draft(m, response)
+            except Exception as error:
+                logger.warning(
+                    "batch save failed source=%s reason=%s",
+                    m.source.source_id,
+                    type(error).__name__,
+                )
+        accepted = [m for m in siblings if m.source.source_id in drafts]
+        rejected = [m.job.id for m in siblings if m.source.source_id not in drafts]
+        if rejected:
+            self._release(job, rejected)
+        sid = members[0].source.source_id
+        if sid in drafts:
+            own = drafts[sid]
+
+            def commit(uow: UnitOfWork) -> None:
+                self._commit_package(
+                    job, members[0].source, members[0].decision, own.package, own, uow
+                )
+                RuntimeLedger(uow).clear_batch_fallback(frozenset({sid}))
+                self._commit_members(job, accepted, drafts, uow)
+
+            return commit
+        # This Source failed in the batch: store the others now, then take
+        # the individual path.
+        if accepted:
+            try:
+                with self.database.uow() as uow:
+                    self._commit_members(job, accepted, drafts, uow)
+            except Exception as error:
+                logger.warning("batch commit failed: %s", type(error).__name__)
+                self._release(job)
+        return None
+
+    def _commit_members(
+        self,
+        job: Job,
+        members: list["_Member"],
+        drafts: dict[str, Draft],
+        uow: UnitOfWork,
+    ) -> None:
+        """Store adopted siblings' packages and finish their jobs (one savepoint
+        each: a member that cannot be stored goes back to the queue)."""
+        assert job.locked_by is not None
+        owner = adopted_owner(job.locked_by, job.id)
+        uow.lock_stores("pipeline", "runtime", "spinner", "summary")
+        for m in members:
+            sid = m.source.source_id
+            draft = drafts[sid]
+            try:
+                with uow.conn.transaction():
+                    self._commit_package(
+                        m.job, m.source, m.decision, draft.package, draft, uow
+                    )
+                    uow.jobs.complete(m.job.id, owner)
+                    RuntimeLedger(uow).clear_batch_fallback(frozenset({sid}))
+            except Exception as error:
+                # Reclaimed meanwhile (LostJob) or not storable: it runs alone.
+                logger.warning(
+                    "batch save failed source=%s reason=%s", sid, type(error).__name__
+                )
+                uow.jobs.release_adopted(job.id, job.locked_by, [m.job.id])
+
+    def _batch_draft(self, member: "_Member", response: BatchItem) -> Draft:
+        source = member.source
+        script = self.spinner.spin(source)
+        source_text = script.text
+        corrected: list[Script] = []
+        if member.prepared.call is not None:
+            source_text = SummaryDrafts._apply_revision(
+                script, response, corrected.append, source_text
+            )
+        draft = self.drafts.build_response(
+            source.source_id,
+            source_text,
+            response,
+            source.hints.counterpart,
+            source_type=source.channel,
+            source_occurred_at=source.occurred_at or source.captured_at,
+            source_time_is_fallback=source.occurred_at is None,
+            title_suffix=self._review_suffix(source),
+        )
+        return replace(draft, corrected=corrected[0] if corrected else None)
+
+    def _batching(self) -> bool:
+        if (
+            self.backend not in SUBSCRIPTION_BACKENDS
+            or self.batch_min_backlog <= 0
+            or self.policy is None
+        ):
+            return False
+        try:
+            return gate_is_open(self.database) and not RuntimeLedger(
+                self.database
+            ).batch_paused(self._day())
+        except Exception as error:
+            logger.warning("batch check failed: %s", type(error).__name__)
+            return False
+
+    def _prepare(
+        self, source: Source, decision: ReviewDecision, summarized: set[str]
+    ) -> BatchSource | None:
+        """Whether ``source`` may join a batch, checked locally (no LLM call)."""
+        assert self.policy is not None
+        try:
+            if source.source_id in summarized:
+                return None
+            if source.channel == "webex" and decision.action != "review":
+                return None
+            # Webex parsing records the private Space provenance the policy reads.
+            script = self.spinner.parse_for_batch(source)
+            if len(script.text) > self.drafts.revision_threshold:
+                return None  # a long call is revised and summarized on its own
+            candidates = self.drafts.context.candidates(
+                script.text, source.hints.counterpart
+            )
+            with provenance_scope(
+                [source.source_id],
+                shared=any(entry.source != "contact" for entry in candidates),
+                requester=source.source_id,
+            ):
+                self.policy.prepare("", "")
+            return BatchSource(
+                source.source_id,
+                script.text,
+                source.hints.counterpart,
+                script if source.channel == "call" else None,
+            )
+        except (PolicyBlocked, ValueError, OSError) as error:
+            logger.warning(
+                "batch ineligible source=%s reason=%s",
+                source.source_id,
+                type(error).__name__,
+            )
+            return None
+
+    def _ready_siblings(self, job: Job) -> list[Job]:
+        """Ready ``source.summarize`` jobs other than ``job``, oldest first."""
+        with self.database.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM job WHERE kind = %s AND state = 'queued'"
+                " AND run_after <= %s AND id <> %s ORDER BY run_after, id",
+                (SUMMARIZE, self.database.clock(), job.id),
+            ).fetchall()
+        return [Job(**row) for row in rows]
+
+    def _release(self, job: Job, ids: list[int] | None = None) -> None:
+        """Hand adopted siblings back to the queue (best effort: otherwise
+        they go stale with this job's heartbeat and are reclaimed)."""
+        if job.locked_by is None:
+            return
+        try:
+            with self.database.uow() as uow:
+                uow.jobs.release_adopted(job.id, job.locked_by, ids)
+        except Exception as error:
+            logger.warning("batch release failed: %s", type(error).__name__)
+
+    def _day(self) -> str:
+        return self.database.clock().astimezone(self.timezone).date().isoformat()
+
     # ---- failures -------------------------------------------------------------------
 
     def on_exhausted(self, uow: UnitOfWork, job: Job) -> None:
@@ -427,7 +749,8 @@ class SourceWork:
         if isinstance(error, CONTRACT):
             if self._contract_failures(job) >= MAX_CONTRACT_FAILURES:
                 return PermanentJobError(type(error).__name__)
-        elif isinstance(error, ValueError | LookupError):
+        elif isinstance(error, ValueError | SourceNotFound):
+            # Other LookupErrors (a code fault, StageNotOpen) are retried.
             return PermanentJobError(type(error).__name__)
         elif not isinstance(error, Exception):
             return error  # KeyboardInterrupt, SystemExit: the worker handles them
@@ -495,10 +818,13 @@ class SourceWork:
         )
 
     def _contract_failures(self, job: Job, *, conn: UnitOfWork | None = None) -> int:
+        # A failed batch call is the batch's failure, not this Source's: the
+        # Source goes on alone with its allowance intact (as before).
         query = (
-            "SELECT count(*) AS n FROM llm_call WHERE job_id = %s AND outcome = ANY(%s)"
+            "SELECT count(*) AS n FROM llm_call WHERE job_id = %s"
+            " AND outcome = ANY(%s) AND purpose NOT LIKE %s"
         )
-        params = (job.id, list(CONTRACT_CODES))
+        params = (job.id, list(CONTRACT_CODES), BATCH_PURPOSE + "%")
         if conn is not None:
             row = conn.conn.execute(query, params).fetchone()
         else:

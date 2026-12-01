@@ -5,7 +5,9 @@ This is where job kinds get their handlers and schedules get their times:
 deletes outbox events older than ``[database] outbox_retention_days``; the
 Source chain, the LLM gate probe, the pipeline repair and the other domain
 jobs come from ``weaver.work.assemble`` (see its table), whose scheduler
-watcher registers ``llm.gate_probe`` when the closed gate is due.
+watcher registers ``llm.gate_probe`` when the closed gate is due (the
+worker's supervising loop runs the same watcher, so the gate reopens even
+while the scheduler is down).
 
 Both processes open their pool with ``idle_in_transaction_session_timeout`` at
 60 s, so a transaction left open by a stuck thread is ended by the server
@@ -76,7 +78,7 @@ def build_worker_process(
     plugins: "Plugins | None" = None,
     environ: Mapping[str, str] | None = None,
 ) -> WorkerProcess:
-    from weaver.work.assemble import build_services
+    from weaver.work.assemble import build_services, watchers
 
     worker = Worker(
         database,
@@ -84,6 +86,7 @@ def build_worker_process(
         owner=owner,
         worker_id=worker_id,
         poll_interval=poll_interval,
+        watchers=watchers(),
     )
     worker.register(
         OUTBOX_PRUNE,

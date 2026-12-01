@@ -282,3 +282,32 @@ def test_progress_payload_is_the_phone_wire_form(database, tmp_path):
         ).fetchall()
     payload = json.loads(row["payload"])
     assert payload["history"] == ["spinner", "loom", "user"]
+
+
+def test_the_first_start_after_a_real_sized_import_drafts_nothing(database, tmp_path):
+    """What the import of the server in use leaves: 94 archived Sources, 93
+    done and 1 failed, no jobs, stage runs or progress items, and the
+    discarded items' revisions kept as floors."""
+    config, server, llm = rig(database, tmp_path)
+    sources = [send(config, database, f"합성 메모 {n}", n=n) for n in range(94)]
+    floor = 40
+    with database.uow() as uow:
+        for table in ("job", "pipeline_stage_run", "pipeline_item"):
+            uow.conn.execute(f"DELETE FROM {table}")
+        for index, source in enumerate(sources):
+            RuntimeLedger(uow).record(
+                source.source_id, "failed" if index == 0 else "done"
+            )
+            uow.conn.execute(
+                "INSERT INTO pipeline_revision_floor VALUES (%s, %s)",
+                (source.source_id, floor),
+            )
+    # The worker's first start (start-up repair), then the first pass of the
+    # scheduler, the worker and LegacyTick.
+    restarted = start(config, database, Plugins(client=llm, policy=open_policy()))
+    restarted.tick()
+    assert [job for job in jobs(database) if job["kind"].startswith("source.")] == []
+    assert llm.calls == []
+    journal = PipelineJournal(database)
+    revisions = [journal.get(source.source_id).revision for source in sources]
+    assert min(revisions) > floor  # every Source has an item, above its floor

@@ -4,7 +4,9 @@
 it records each call in ``llm_call`` through the real ``Ledger`` (pending, then
 its outcome), so the limits and the gate's rate-limit backoff are computed from
 real rows. Each call answers ``loom.summary`` with a valid draft unless the
-script says to raise.
+script says to raise; a ``loom.summary_batch`` call answers one item per
+Source (quoting its whole text as the evidence), except for the Source IDs in
+``drop``.
 """
 
 import hashlib
@@ -21,6 +23,7 @@ from weaver.config import ServerConfig
 from weaver.db.database import Database
 from weaver.jobs.queue import Job
 from weaver.jobs.worker import Worker
+from weaver.llm.errors import UsageLimited
 from weaver.llm.ledger import Ledger
 from weaver.llm.policy import LlmPolicy
 from weaver.schema import Source
@@ -48,6 +51,14 @@ class ScriptedLlm:
         self.backend = backend
         self.script: list[BaseException | None] = []
         self.calls: list[str] = []
+        #: Batch members (by Source ID) each call of a batch carried.
+        self.batches: list[list[str]] = []
+        self.drop: set[str] = set()
+        #: The subscription CLI's daily call cap (None: no cap). A call over
+        #: it is refused before the provider, as ``ClaudeCliClient`` does.
+        self.cap: int | None = None
+        #: Calls that reached the provider.
+        self.sent: list[str] = []
         self.during: Callable[[], None] | None = None
         self.lock = threading.Lock()
         self.active = 0
@@ -78,6 +89,13 @@ class ScriptedLlm:
             call_id = ledger.reserve(record, 0)
             if self.during is not None:
                 self.during()
+            if self.cap is not None and not ledger.take_daily_call(
+                self.database.clock().date().isoformat(), self.cap, call_id=call_id
+            ):
+                record["status"] = UsageLimited.code
+                ledger.settle(call_id, record, 0)
+                raise UsageLimited()
+            self.sent.append(task)
             outcome = self.script.pop(0) if self.script else None
             if outcome is not None:
                 record["status"] = getattr(outcome, "code", "backend_error")
@@ -88,12 +106,30 @@ class ScriptedLlm:
             if schema is None:
                 return json.loads(user).get("script", "")
             payload = json.loads(user)
+            if task.startswith("loom.summary_batch"):
+                return schema.model_validate({"items": self._items(payload)})
             return schema.model_validate(
                 {"script": payload["script"], "body": "합성 요약", "questions": []}
             )
         finally:
             with self.lock:
                 self.active -= 1
+
+    def _items(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        members = [source["source_id"] for source in payload["sources"]]
+        self.batches.append(members)
+        return [
+            {
+                "source_id": source["source_id"],
+                "script": source["script"],
+                "body": "합성 요약",
+                "questions": [],
+                "segments": [],
+                "evidence_quote": source["script"],
+            }
+            for source in payload["sources"]
+            if source["source_id"] not in self.drop
+        ]
 
 
 def rig(

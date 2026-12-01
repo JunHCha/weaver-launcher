@@ -21,10 +21,12 @@ Every LLM call of the worker process (Source work, the Wiki and approvals of
 The daily cap and the timeout allowance stay in ``Ledger``/``LlmCalls`` (slot
 and record in one ``llm_ledger`` transaction); the gate never counts calls.
 
-Recovery: the scheduler's ``gate_watcher`` registers ``llm.gate_probe`` once
-``resume_at`` passed; the probe (``llm_status``: configuration and login only,
-no model call) reopens the gate, which requeues only the jobs held for it, or
-closes it again for another minute. A worker start runs the same probe at once
+Recovery: ``gate_watcher`` registers ``llm.gate_probe`` once ``resume_at``
+passed (the scheduler runs it every tick and the worker's supervising loop
+every ``WATCH_SECONDS``, so either process alone reopens the gate); the probe
+(``llm_status``: configuration and login only, no model call) reopens the
+gate, which requeues only the jobs held for it, or closes it again for
+another minute. A worker start runs the same probe at once
 (a restart retries immediately, as the old loop did).
 """
 

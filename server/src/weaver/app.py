@@ -469,7 +469,11 @@ def worker(
 
     from weaver.config import ConfigError
     from weaver.db.cli import open_database
-    from weaver.instance_lock import EXIT_ALREADY_RUNNING
+    from weaver.instance_lock import (
+        EXIT_ALREADY_RUNNING,
+        LegacyRunActive,
+        refuse_legacy_run,
+    )
     from weaver.jobs import service
     from weaver.jobs.worker import WorkerAlreadyRunning, WorkerLock
     from weaver.runtime.logs import configure_logging
@@ -499,6 +503,18 @@ def worker(
             raise typer.Exit(code=1) from None
         try:
             try:
+                refuse_legacy_run(settings.state_root)
+            except LegacyRunActive:
+                logger.error("weaver.lock is held (an older `weaver run`?); exiting")
+                typer.echo(
+                    "Error: another process holds weaver.lock: an older "
+                    "`weaver run` or an offline command. Stop it (`weaver "
+                    "uninstall-agent` removes the old agent) before starting "
+                    "the worker.",
+                    err=True,
+                )
+                raise typer.Exit(code=EXIT_ALREADY_RUNNING) from None
+            try:
                 process = service.build_worker_process(
                     database, settings, owner=lock.held
                 )
@@ -519,7 +535,8 @@ def worker(
             runner = process.worker
             runner.install_signal_handlers()
             legacy = process.services.legacy
-            legacy.start(runner.stop_event)
+            # A dead LegacyTick stops the worker like a dead lane does.
+            runner.supervise(legacy.start(runner.stop_event))
             logger.info("worker %s started", runner.worker_id)
             runner.run()
             if not legacy.join(runner.shutdown_grace):
@@ -531,7 +548,7 @@ def worker(
         typer.echo("Error: the worker lost its database lock and stopped", err=True)
         raise typer.Exit(code=1)
     if runner.lane_failed:
-        typer.echo("Error: a worker lane stopped unexpectedly; see the log", err=True)
+        typer.echo("Error: a worker thread stopped unexpectedly; see the log", err=True)
         raise typer.Exit(code=1)
 
 

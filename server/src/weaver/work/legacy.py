@@ -154,10 +154,15 @@ class LegacyTick:
         return not self._thread.is_alive()
 
     def run(self, stop: threading.Event) -> None:
-        while not stop.is_set():
-            with cancel_cli_on_stop(stop):
-                delay = self.tick(stop)
-            stop.wait(delay)
+        try:
+            while not stop.is_set():
+                with cancel_cli_on_stop(stop):
+                    delay = self.tick(stop)
+                stop.wait(delay)
+        except BaseException as error:
+            # The thread ends here; the worker supervising it stops the process
+            # (``Worker.supervise``) so the agent restarts it.
+            logger.error("legacy tick died: %s", type(error).__name__)
 
     # ---- one pass -----------------------------------------------------------------
 

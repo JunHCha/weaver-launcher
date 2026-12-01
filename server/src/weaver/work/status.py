@@ -3,8 +3,14 @@
 Whether a worker holds the database's worker lock, the LLM gate, job counts
 by state (held jobs by reason), the latest failed jobs (kind, Source and
 error type only, never a message) and the legacy per-Source counts.
+
+``warnings`` names what needs a look: a gate still closed after its
+``resume_at`` (its probe is overdue), and a scheduler that registered no
+scheduled job for ``SCHEDULER_STALE`` (``pipeline.reconcile`` is registered
+every 5 minutes, so a live scheduler is never that quiet) or never did.
 """
 
+from datetime import timedelta
 from typing import Any
 
 from weaver.db import locks
@@ -13,6 +19,10 @@ from weaver.runtime.ledger import RuntimeLedger
 from weaver.tracking.llm import LlmGate
 
 RECENT_FAILURES = 10
+#: Three reconcile intervals without any scheduled registration.
+SCHEDULER_STALE = timedelta(minutes=15)
+#: A closed gate's probe normally runs within a minute of ``resume_at``.
+GATE_OVERDUE = timedelta(minutes=2)
 
 
 def worker_running(database: Database) -> bool:
@@ -46,6 +56,29 @@ def status_report(database: Database) -> dict[str, Any]:
             " LIMIT %s",
             (RECENT_FAILURES,),
         ).fetchall()
+        scheduled = conn.execute(
+            "SELECT max(last_enqueued_at) AS at FROM schedule"
+        ).fetchone()
+    now = database.clock()
+    scheduler_at = scheduled["at"] if scheduled is not None else None
+    warnings: list[str] = []
+    if (
+        gate.state == "closed"
+        and gate.resume_at is not None
+        and now - gate.resume_at > GATE_OVERDUE
+    ):
+        warnings.append(
+            "llm gate closed past resume_at: its probe is overdue"
+            " (is the worker or the scheduler running?)"
+        )
+    if scheduler_at is None:
+        warnings.append("scheduler has never registered a scheduled job")
+    elif now - scheduler_at > SCHEDULER_STALE:
+        warnings.append(
+            "scheduler registered no scheduled job since "
+            + scheduler_at.isoformat()
+            + " (is it running?)"
+        )
     jobs: dict[str, Any] = {"queued": 0, "running": 0, "held": {}}
     for row in counts:
         if row["state"] == "held":
@@ -58,7 +91,12 @@ def status_report(database: Database) -> dict[str, Any]:
             "state": gate.state,
             "reason": gate.reason,
             "resume_at": gate.resume_at.isoformat() if gate.resume_at else None,
+            # Closed although resume_at passed: waiting for its probe.
+            "resume_due": gate.state == "closed"
+            and gate.resume_at is not None
+            and gate.resume_at <= now,
         },
+        "scheduler_last_run": scheduler_at.isoformat() if scheduler_at else None,
         "jobs": jobs,
         "recent_failures": [
             {
@@ -73,4 +111,5 @@ def status_report(database: Database) -> dict[str, Any]:
             for row in failed
         ],
         "sources": RuntimeLedger(database).counts(),
+        "warnings": warnings,
     }
