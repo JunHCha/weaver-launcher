@@ -10,6 +10,10 @@ When events the client asked for were pruned, the stream first sends one
 ``truncated`` event without an ``id`` (so ``Last-Event-ID`` is unchanged) whose
 data names the gap: ``{"after_seq": n, "pruned_through": m}``. The client has
 missed events ``n + 1`` to ``m`` and should reload its state.
+
+``StoppableFeed`` ends a stream soon after its server starts shutting down
+(within ``poll_seconds``), so open streams never hold up a graceful shutdown;
+the client reconnects later with ``Last-Event-ID``.
 """
 
 import json
@@ -31,6 +35,42 @@ class Feed(Protocol):
     def follow(
         self, after_seq: int | None, *, idle_timeout: float
     ) -> AsyncGenerator[Event | Truncated | None]: ...
+
+
+class StoppableFeed:
+    """A feed whose subscriptions end once ``stopping()`` turns true.
+
+    The inner feed is asked to wake every ``poll_seconds``; those wake-ups are
+    hidden from the caller, who still sees ``None`` only after its own
+    ``idle_timeout``.
+    """
+
+    def __init__(
+        self,
+        feed: Feed,
+        stopping: Callable[[], bool],
+        *,
+        poll_seconds: float = 0.5,
+    ) -> None:
+        self.feed = feed
+        self.stopping = stopping
+        self.poll_seconds = poll_seconds
+
+    async def follow(
+        self, after_seq: int | None, *, idle_timeout: float
+    ) -> AsyncGenerator[Event | Truncated | None]:
+        poll = min(self.poll_seconds, idle_timeout)
+        idle = 0.0
+        async with aclosing(self.feed.follow(after_seq, idle_timeout=poll)) as events:
+            async for item in events:
+                if self.stopping():
+                    return
+                if item is None:
+                    idle += poll
+                    if idle < idle_timeout:
+                        continue
+                idle = 0.0
+                yield item
 
 
 def parse_last_event_id(value: str | None) -> int | None:

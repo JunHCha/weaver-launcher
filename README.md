@@ -264,17 +264,20 @@ checks arrival in the phone's synchronized vault before opening a result.
 ### 서버 웹 UI
 
 `pnpm --dir web install --frozen-lockfile && pnpm --dir web build` 후
-`uv run --project server python -m weaver.app web --config /path/to/config.toml`을
-실행하면 `http://127.0.0.1:8765`에서 Fabric·Spinner·Loom을 읽기 전용으로
-확인할 수 있습니다. `weaver web`은 loopback 호스트만 허용하며 쓰기 API가
-없습니다. `--port`, `--static-dir` 또는 `WEAVER_WEB_DIR`로 포트와 정적 파일
-위치를 지정할 수 있고, 빌드가 없으면 경고와 함께 API만 제공합니다.
+`uv run --project server python -m weaver.app api --config /path/to/config.toml`을
+실행하면 `http://127.0.0.1:8765`에서 Fabric·Spinner·Loom을 확인할 수 있습니다.
+`weaver api` 한 프로세스가 폰 API(아래), 웹 UI, 수집기 캡처 리스너를 함께 띄웁니다.
+웹 UI 리스너는 loopback 주소와 loopback 접속만 받고 `/mobile/v1`은 없습니다.
+쓰기(태그·사전 편집)는 세션 토큰이 필요합니다. `--web-port`, `--web-host`,
+`--static-dir` 또는 `WEAVER_WEB_DIR`로 포트와 정적 파일 위치를 지정할 수 있고,
+빌드가 없으면 경고와 함께 API만 제공합니다.
 
 ### 폰 전용 HTTPS API (Tailscale)
 
 폰이 Syncthing 없이 Mac(또는 개인 서버)에 직접 접속하는 `/mobile/v1` API다
 ([ADR-040](docs/domain/decisions/040-tailscale-courier-http-transport.md)).
-`weaver web`(loopback)과 별개의 리스너·앱이며 세션 토큰을 공유하지 않는다.
+`weaver api`가 웹 UI와 같은 프로세스에서 따로 띄우는 리스너이며, 이 리스너에는
+`/mobile/v1` 밖의 경로(웹 UI, `/api`, 정적 파일)가 없고 세션 토큰을 공유하지 않는다.
 서버 위치는 Mac이든 개인 클라우드든 상관없고, 폰에는 서버 주소 하나만 설정한다.
 
 **1. 설정.** `[mobile]`에 이 서버의 tailnet 주소를 적는다. 와일드카드(`0.0.0.0`, `::`)와
@@ -295,11 +298,13 @@ whois = "cli"                # 기본: `tailscale whois --json`(App Store판 앱
 tailnet ACL에서 폰 → 서버 `tcp:8787`만 허용한다. tailscaled가 꺼졌거나 주소가 바뀌면
 리스너는 시작하지 않고(닫힌 채 실패) 와일드카드로 대체하지 않는다.
 
-**2. 실행.** 데몬(`weaver run`)과 별도 프로세스로 API를 띄운다. 데몬은 접수된
-Verdict·ActionResult를 기존 도메인 journal로 적용하므로 둘 다 떠 있어야 한다.
+**2. 실행.** 데몬(`weaver run`)과 별도 프로세스로 API를 띄운다. 편집·실행 결과·알림
+수신은 요청 안에서 반영되고, 접수된 Verdict는 데몬이 적용하므로 둘 다 떠 있어야 한다.
+리스너 하나라도 시작하지 못하면(포트 사용 중, tailnet 주소 없음) 아무것도 띄우지 않고
+0이 아닌 코드로 끝난다. SIGTERM·SIGINT 한 번이면 진행 중 요청을 끝낸 뒤 모두 내려간다.
 
 ```sh
-uv run --project server python -m weaver.app mobile serve --config server.toml
+uv run --project server python -m weaver.app api --config server.toml
 ```
 
 첫 실행이나 `pair`가 `state_root/mobile/tls/`에 로컬 CA와 서버 인증서를 만든다

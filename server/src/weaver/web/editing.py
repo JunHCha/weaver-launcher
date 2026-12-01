@@ -1,8 +1,15 @@
-"""Authenticated loopback edits using the existing transactional stores."""
+"""Authenticated loopback edits, each one Unit of Work.
+
+Every write takes the store locks it needs first (in name order), then writes
+through stores on the unit: a failure at any point leaves nothing behind, and a
+busy store (``StoreBusy``) answers 503 with ``Retry-After`` so the same request
+can simply be sent again.
+"""
 
 import secrets
 import unicodedata
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -13,6 +20,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
+from weaver.archive import ArchiveIndex
 from weaver.context import (
     ContextDictionary,
     DictionarySnapshot,
@@ -392,9 +400,23 @@ def dictionary_entries(database: Database | UnitOfWork) -> list[dict[str, object
     ]
 
 
-def editing_router(database: Database, archive: WebexPresence) -> APIRouter:
+#: Store locks of each web write.
+TAG_LOCKS = ("context", "fabric")
+UNDO_LOCKS = ("fabric",)
+DICTIONARY_LOCKS = ("context",)
+
+
+def editing_router(database: Database, *, archive: bool = True) -> APIRouter:
+    """``archive=False`` gives dictionary writes no archive binding (unknown
+    lineage is then treated as possibly Webex, fail-closed)."""
     router = APIRouter(route_class=EditRoute)
     token = secrets.token_urlsafe(32)
+
+    @contextmanager
+    def unit(*locks: str) -> Iterator[tuple[UnitOfWork, WebexPresence | None]]:
+        with database.uow() as uow:
+            uow.lock_stores(*locks)
+            yield uow, ArchiveIndex(uow) if archive else None
 
     def authorize(request: Request) -> None:
         supplied = request.headers.get("x-weaver-token", "")
@@ -457,21 +479,23 @@ def editing_router(database: Database, archive: WebexPresence) -> APIRouter:
 
     @router.post("/api/threads/tags/batch", dependencies=writes)
     def batch_tags(edit: BatchTagEdit) -> dict[str, object]:
-        return apply_tags(database, edit.thread_ids, edit, archive=archive)
+        with unit(*TAG_LOCKS) as (uow, webex):
+            return apply_tags(uow, edit.thread_ids, edit, archive=webex)
 
     @router.post("/api/threads/{thread_id}/tags", dependencies=writes)
     def edit_tags(thread_id: str, edit: TagEdit) -> Thread:
-        result = apply_tags(database, [thread_id], edit, archive=archive)
-        corrections = result["corrections"]
-        assert isinstance(corrections, list)
-        if corrections:
-            correction = corrections[0]
-            assert isinstance(correction, Thread)
-            return correction
-        rows = FabricStore(database).entries(ThreadQuery(include_executions=True))
-        return canonical_threads(
-            database, [next(t for t in rows if t.thread_id == thread_id)]
-        )[0]
+        with unit(*TAG_LOCKS) as (uow, webex):
+            result = apply_tags(uow, [thread_id], edit, archive=webex)
+            corrections = result["corrections"]
+            assert isinstance(corrections, list)
+            if corrections:
+                correction = corrections[0]
+                assert isinstance(correction, Thread)
+                return correction
+            rows = FabricStore(uow).entries(ThreadQuery(include_executions=True))
+            return canonical_threads(
+                uow, [next(t for t in rows if t.thread_id == thread_id)]
+            )[0]
 
     @router.post("/api/corrections/{thread_id}/undo", dependencies=writes)
     def undo_tags(thread_id: str) -> Thread:
@@ -509,7 +533,8 @@ def editing_router(database: Database, archive: WebexPresence) -> APIRouter:
                 )
             ]
 
-        result = FabricStore(database).web_edit(build)
+        with unit(*UNDO_LOCKS) as (uow, _webex):
+            result = FabricStore(uow).web_edit(build)
         if previous:
             return previous
         return result[0]
@@ -520,23 +545,28 @@ def editing_router(database: Database, archive: WebexPresence) -> APIRouter:
 
     @router.post("/api/dictionary/dismissed", dependencies=writes)
     def dismiss(edit: DismissPair) -> dict[str, bool]:
-        ContextDictionary(database, archive=archive).dismiss_pair(edit.a, edit.b)
+        with unit(*DICTIONARY_LOCKS) as (uow, webex):
+            ContextDictionary(uow, archive=webex).dismiss_pair(edit.a, edit.b)
         return {"dismissed": True}
 
     @router.patch("/api/dictionary", dependencies=writes)
     def patch_entry(edit: EntryEdit) -> dict[str, str]:
-        return edit_entry(database, edit, archive=archive)
+        with unit(*DICTIONARY_LOCKS) as (uow, webex):
+            return edit_entry(uow, edit, archive=webex)
 
     @router.post("/api/dictionary/aliases", dependencies=writes)
     def post_alias(edit: AliasEdit) -> dict[str, str]:
-        return add_alias(database, edit, archive=archive)
+        with unit(*DICTIONARY_LOCKS) as (uow, webex):
+            return add_alias(uow, edit, archive=webex)
 
     @router.delete("/api/dictionary/aliases", dependencies=writes)
     def delete_alias(edit: AliasEdit) -> dict[str, str]:
-        return remove_alias(database, edit, archive=archive)
+        with unit(*DICTIONARY_LOCKS) as (uow, webex):
+            return remove_alias(uow, edit, archive=webex)
 
     @router.post("/api/dictionary/merge", dependencies=writes)
     def post_merge(edit: MergeEdit) -> dict[str, str]:
-        return merge(database, edit, archive=archive)
+        with unit(*DICTIONARY_LOCKS) as (uow, webex):
+            return merge(uow, edit, archive=webex)
 
     return router

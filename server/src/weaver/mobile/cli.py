@@ -1,4 +1,4 @@
-"""``weaver mobile``: serve the phone API and manage paired devices (Typer)."""
+"""``weaver mobile``: pair and manage phones (Typer). ``weaver api`` serves them."""
 
 import base64
 import json
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 mobile_cli = typer.Typer(
     add_completion=False,
     pretty_exceptions_enable=False,
-    help="Phone HTTPS API over Tailscale (ADR-040).",
+    help="Paired phones of the HTTPS API over Tailscale (ADR-040).",
 )
 ConfigOption = Annotated[
     str | None, typer.Option("--config", help="TOML file (overrides WEAVER_CONFIG)")
@@ -37,46 +37,6 @@ def build_whois(settings: "ServerConfig") -> "Whois":
     if mobile.whois == "cli":
         return CachedWhois(CliWhois(mobile.tailscale_cli))
     return CachedWhois(LocalApiWhois(mobile.whois_socket))
-
-
-@mobile_cli.command()
-def serve(config: ConfigOption = None) -> None:
-    """Listen on the configured tailnet address only, over HTTPS.
-
-    Fails closed: if the address is not assigned (tailscaled down or the
-    address changed) the listener does not start; there is no wildcard fallback.
-    """
-    import os
-
-    os.umask(0o077)
-    import uvicorn
-
-    from weaver.action import ActionDispatch, ActionOutbox
-    from weaver.db.cli import open_database
-    from weaver.fabric import FabricStore
-    from weaver.mobile.api import create_app
-    from weaver.mobile.tls import ensure_certificates
-
-    settings = _settings(config)
-    mobile = settings.mobile
-    assert mobile.bind is not None
-    files = ensure_certificates(settings.state_root / "mobile" / "tls", mobile.bind)
-    whois = build_whois(settings)
-    with open_database(settings) as database:
-        actions = ActionDispatch(ActionOutbox(database), FabricStore(database))
-        app = create_app(settings, whois, database=database, actions=actions)
-        uvicorn.run(
-            app,
-            host=mobile.bind,
-            port=mobile.port,
-            ssl_certfile=str(files.server_cert),
-            ssl_keyfile=str(files.server_key),
-            proxy_headers=False,
-            server_header=False,
-            access_log=False,
-            log_level="warning",
-            ws="none",
-        )
 
 
 @mobile_cli.command()

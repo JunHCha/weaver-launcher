@@ -160,8 +160,10 @@ pnpm --dir web test
 pnpm --dir web build
 ```
 
-Run the read-only UI with `pnpm --dir web build && uv run --project server python -m weaver.app web`.
-For development, start the server and `pnpm --dir web dev` (API proxy to loopback).
+Run the UI with `pnpm --dir web build && uv run --project server python -m weaver.app api`
+(one process: phone API on `[mobile] bind`, web UI on 127.0.0.1:8765, collector
+capture listener on `[shepherds.courier]`). For development, start the server and
+`pnpm --dir web dev` (API proxy to the loopback UI listener).
 
 ## Android
 

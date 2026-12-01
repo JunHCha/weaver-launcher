@@ -7,8 +7,8 @@ from server.tests.alert.test_delivery import alert
 
 from weaver.alert import AlertHistory
 from weaver.alert.history import AlertBodyExpired
+from weaver.api.app import build_api
 from weaver.config import ConfigError, MobileSettings
-from weaver.mobile.api import create_app
 from weaver.mobile.maintenance import MobileRuntime
 from weaver.runtime.assemble import build_runtime
 
@@ -41,8 +41,9 @@ def test_leftover_alert_files_of_the_removed_files_transport_are_ignored(
     build_runtime(
         h.config, database=h.database, environ={}
     )  # construct only; never invoke an LLM
-    create_app(h.config, h.whois, database=h.database)
-    create_app(h.config, None, database=h.database, local_bind=("127.0.0.1", 8788))
+    api = build_api(h.config, h.database)
+    api.tailnet(h.whois)
+    api.collector(("127.0.0.1", 8788))
     MobileRuntime(h.config, h.store, h.applier, AlertHistory(h.database)).run()
     assert {path: path.read_text() for path in folder.iterdir()} == files
     headers = h.pair("review")

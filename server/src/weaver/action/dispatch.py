@@ -6,9 +6,6 @@ updates the outbox; replaying the same report is a no-op, so a crash between
 the two steps only repeats idempotent work.
 """
 
-import time
-from collections.abc import Callable
-
 from weaver.fabric import Fabric
 from weaver.schema import Action, ActionResult, ExecutionValue, ThreadDraft
 
@@ -26,22 +23,15 @@ class ActionResultRejected(Exception):
 class ActionDispatch:
     """Dispatchable Actions as sent to the executor, and its reported results."""
 
-    def __init__(
-        self,
-        outbox: ActionOutbox,
-        fabric: Fabric,
-        *,
-        clock: Callable[[], float] = time.time,
-    ) -> None:
+    def __init__(self, outbox: ActionOutbox, fabric: Fabric) -> None:
         self.outbox = outbox
         self.fabric = fabric
-        self.clock = clock
 
     def dispatchable(self) -> list[Action]:
         """Actions the executor may run now, in ``seq`` order, as sent over HTTP."""
         return [
             to_wire(record, external_id)
-            for record, external_id in self.outbox.dispatchable(self.clock())
+            for record, external_id in self.outbox.dispatchable()
         ]
 
     def dispatchable_one(self, action_id: str) -> Action | None:
@@ -49,9 +39,7 @@ class ActionDispatch:
         record = self.outbox.get(action_id)
         if record is None:
             return None
-        for offered, external_id in self.outbox.dispatchable(
-            self.clock(), lineage=record.lineage
-        ):
+        for offered, external_id in self.outbox.dispatchable(lineage=record.lineage):
             if offered.action_id == action_id:
                 return to_wire(offered, external_id)
         return None
@@ -71,8 +59,6 @@ class ActionDispatch:
             ):
                 return  # the same report again
             raise ActionResultRejected("result_conflict")
-        if record.next_attempt_at is not None and record.next_attempt_at > self.clock():
-            raise ActionResultRejected("apply_backoff")
         self.fabric.append([execution_draft(record, result)])
         self.outbox.finish(
             result.action_id,

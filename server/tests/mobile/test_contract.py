@@ -408,7 +408,7 @@ def test_a_later_action_in_a_lineage_is_not_offered_individually(databases, tmp_
 # ---- retries after 5xx never duplicate Fabric rows ----------------------------
 
 
-def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
+def test_tag_edit_failing_after_its_fabric_write_keeps_nothing_and_retries_once(
     databases, tmp_path, monkeypatch
 ):
     h = Harness(databases, tmp_path)
@@ -418,10 +418,10 @@ def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
     attempts = []
 
     def commit_then_fail(*args, **kwargs):
-        done = real(*args, **kwargs)  # Fabric rows are written...
+        done = real(*args, **kwargs)  # Fabric rows are written in the unit...
         if not attempts:
             attempts.append(1)
-            raise StoreBusy("busy")  # ...but the answer is lost
+            raise StoreBusy("busy")  # ...which then fails before it commits
         return done
 
     monkeypatch.setattr(edits_module, "apply_tags", commit_then_fail)
@@ -435,7 +435,7 @@ def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
         503,
         {"code": "dictionary_busy", "retryable": True},
     )
-    assert len(corrections(h)) == 2  # committed once already
+    assert corrections(h) == []  # the unit rolled back as a whole
     for _ in range(3):  # the phone keeps retrying the same request
         retry = h.client.post("/mobile/v1/edits/tags", json=body, headers=headers)
         assert retry.status_code == 200 and retry.json()["state"] == "applied"
@@ -447,22 +447,24 @@ def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
     )  # 3 seed + 2
 
 
-def test_tag_edit_retry_after_an_unhandled_502_style_failure_never_duplicates(
+def test_tag_edit_failing_before_its_journal_result_keeps_nothing_and_retries_once(
     databases, tmp_path, monkeypatch
 ):
+    from weaver.mobile.store import MobileStore
+
     h = Harness(databases, tmp_path)
     seed_edits(h)
     headers = h.pair("edit")
-    real_update = h.store.update_operation
+    real_update = MobileStore.update_operation
     failed = []
 
-    def lose_the_journal_once(*args, **kwargs):
+    def lose_the_journal_once(self, *args, **kwargs):
         if not failed and kwargs.get("result"):
             failed.append(1)
-            raise RuntimeError("process died after the Fabric commit")
-        return real_update(*args, **kwargs)
+            raise RuntimeError("failed after the Fabric write")
+        return real_update(self, *args, **kwargs)
 
-    monkeypatch.setattr(h.store, "update_operation", lose_the_journal_once)
+    monkeypatch.setattr(MobileStore, "update_operation", lose_the_journal_once)
     body = {"client_id": "client-502-0001", "thread_ids": ["record"], "add": ["Beta"]}
     from fastapi.testclient import TestClient
 
@@ -474,7 +476,7 @@ def test_tag_edit_retry_after_an_unhandled_502_style_failure_never_duplicates(
     )
     boom = quiet.post("/mobile/v1/edits/tags", json=body, headers=headers)
     assert boom.status_code == 500 and boom.json()["retryable"] is True
-    assert len(corrections(h)) == 1
+    assert corrections(h) == []
     retry = h.client.post("/mobile/v1/edits/tags", json=body, headers=headers)
     assert retry.status_code == 200 and retry.json()["state"] == "applied"
     assert len(corrections(h)) == 1
@@ -537,7 +539,6 @@ def test_retry_after_the_503_response_of_a_result_put_is_the_same_operation(
         ]
         for _ in range(3)
     }
-    h.applier.run()
     ids |= {
         h.client.put(url, json=result(record.action_id), headers=fold).json()[
             "operation_id"

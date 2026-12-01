@@ -190,8 +190,8 @@ def test_unfinished_staging_expires_but_committed_archives_do_not(databases, tmp
     headers = h.pair()
     upload(h, headers)  # never gets a manifest
     service = CaptureService(
+        h.database,
         h.archive,
-        h.store,
         h.config.state_root / "mobile" / "staging",
         max_payload_bytes=10**6,
         staging_days=1,

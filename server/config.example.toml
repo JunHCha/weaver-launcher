@@ -144,7 +144,7 @@ max_backoff_seconds = 1800
 # Run `python -m weaver.app webex configure --config ...`, then `webex consent`.
 # `webex revoke` removes local tokens; revoke the remote grant in Authorized Apps.
 
-# Separate Mac Shepherd capture listener (start with `weaver shepherd serve`).
+# Separate Mac Shepherd capture listener (served by `weaver api`).
 # Neither this listener nor its local token bypasses the phone listener's whois.
 # Limits combine pending captures, open buffers and quarantine in each spool.
 # Reaching a limit stops collection/cursor advancement; nothing is auto-deleted.

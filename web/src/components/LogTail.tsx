@@ -70,7 +70,7 @@ export function LogTail({
       >
         {error ? (
           <span role="alert">
-            서버 연결을 확인하세요. python -m weaver.app web
+            서버 연결을 확인하세요. python -m weaver.app api
           </span>
         ) : logs.length ? (
           logs.map((line, i) => (

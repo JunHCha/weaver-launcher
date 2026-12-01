@@ -849,6 +849,29 @@ def test_cli_json_reports_field_without_values(
     assert json.loads(capsys.readouterr().out) == {"ok": True}
 
 
+def test_config_check_reports_like_the_run_validation_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from weaver.app import main
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = write_config(tmp_path, create=False)
+    with pytest.raises(SystemExit) as error:
+        main(["config", "check", "--config", str(path), "--json"])
+    assert error.value.code == 78
+    failed = capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main(["run", "--config", str(path), "--check-config", "--json"])
+    assert capsys.readouterr().out == failed
+    assert not (tmp_path / "archive_root").exists()
+    assert main(["config", "check", "--config", str(path), "--init-directories"]) == 0
+    assert capsys.readouterr().out == "Configuration valid.\n"
+    assert main(["config", "check", "--config", str(path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+
+
 @pytest.mark.parametrize(
     ("env", "available", "reason"),
     [({}, False, "api_key_missing"), ({"WEAVER_TEST_KEY": "k"}, True, "configured")],

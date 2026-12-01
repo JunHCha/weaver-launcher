@@ -1,29 +1,37 @@
-"""Local HTTP views and authenticated human tag edits.
+"""Local HTTP views, authenticated human edits and the event stream.
 
-GETs only read PostgreSQL (and log files). The web command sets umask 077,
-including for files created by explicit writes.
+GETs only read PostgreSQL (and log files); each write is one Unit of Work
+(``weaver.web.editing``). ``GET /api/events`` streams outbox events as SSE.
+``weaver api`` serves this app on its loopback listener only and sets umask
+077, including for files created by explicit writes.
 """
 
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
 import psycopg
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, JsonValue, ValidationError
 from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import Scope
 
-from weaver.archive import ArchiveIndex
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
 from weaver.db.database import Database
+from weaver.events.feed import EventFeed
+from weaver.events.sse import Feed, StoppableFeed, sse_response
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.fabric.requests import request_values
 from weaver.fabric.state import project
@@ -219,8 +227,18 @@ class ExportFiles(StaticFiles):
 
 
 def create_app(
-    config: ServerConfig, database: Database, static_dir: Path | None = None
+    config: ServerConfig,
+    database: Database,
+    static_dir: Path | None = None,
+    *,
+    events: Feed | None = None,
+    stopping: Callable[[], bool] = lambda: False,
+    keepalive_seconds: float = 15.0,
 ) -> FastAPI:
+    """``events`` defaults to the outbox feed on its own LISTEN connection
+    (outside the pool); streams end once ``stopping()`` is true, so an open
+    browser tab never holds up a shutdown."""
+    feed = StoppableFeed(events or EventFeed(database.url), stopping)
     app = FastAPI(title="weaver", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         TrustedHostMiddleware,
@@ -333,7 +351,11 @@ def create_app(
             }
         return result
 
-    app.include_router(editing_router(database, ArchiveIndex(database)))
+    @app.get("/api/events")
+    async def event_stream(request: Request) -> StreamingResponse:
+        return sse_response(request, feed, keepalive_seconds=keepalive_seconds)
+
+    app.include_router(editing_router(database))
 
     if static_dir is not None:
         app.mount("/", ExportFiles(directory=static_dir, html=True))

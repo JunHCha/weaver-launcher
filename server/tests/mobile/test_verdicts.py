@@ -78,7 +78,7 @@ def wire_domain(h, llm):
     adapter = ReviewAdapter(
         review, SummaryLookup(h.config.archive_root / "summaries", h.archive)
     )
-    applier = MobileApplier(h.store, VerdictIngest(adapter, adapter), h.actions)
+    applier = MobileApplier(h.store, VerdictIngest(adapter, adapter))
     return adapter, applier
 
 

@@ -48,7 +48,7 @@ def test_deadline_timestamp_is_preserved_in_read_contract(generated):
 
 
 def test_every_endpoint_and_error_class_is_covered(databases, generated, tmp_path):
-    app = Harness(databases, tmp_path).app
+    app = Harness(databases, tmp_path).api.phone
     routes = [
         r for r in app.routes if isinstance(r, APIRoute) and r.path.startswith(PREFIX)
     ]

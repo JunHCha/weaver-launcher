@@ -37,7 +37,9 @@ class EventFeed:
         conn: AsyncConn = await psycopg.AsyncConnection.connect(
             self.url, autocommit=True, row_factory=dict_row
         )
-        async with conn:
+        # Closed without first awaiting a rollback: a cancelled subscriber (a
+        # dropped client) must still release its connection at once.
+        try:
             await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(CHANNEL)))
             last = await self._head(conn) if after_seq is None else after_seq
             pruned = await self._pruned_through(conn)
@@ -60,6 +62,8 @@ class EventFeed:
                     woke = True
                 if not woke:
                     yield None
+        finally:
+            await conn.close()
 
     async def _head(self, conn: AsyncConn) -> int:
         cursor = await conn.execute("SELECT last_seq FROM outbox_sequence")
