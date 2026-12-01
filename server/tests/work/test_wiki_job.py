@@ -11,6 +11,9 @@ closes the gate for 5 minutes doubling per rate limit since the last success,
 the day's timeout allowance or the CLI's Wiki pause defers it to the next
 local midnight, and a page a person is editing defers it to when the page
 settles. A summary file an approval's crash left unwritten is written first.
+An approved Source's ``wiki`` stage is done only after a pass that wrote the
+Wiki: a pass the policy refused or one that left a page a person is editing
+unwritten keeps it waiting, and with the Wiki disabled no stage waits at all.
 """
 
 from dataclasses import replace
@@ -18,12 +21,12 @@ from datetime import datetime, time, timedelta
 
 import pytest
 from server.tests.harness.loop import decide, open_packages
-from server.tests.work.helpers import advance, gate, jobs, rig, send
+from server.tests.work.helpers import advance, gate, jobs, rig, send, stages
 
 from weaver.fabric import FabricStore
 from weaver.jobs.scheduler import Scheduler
 from weaver.llm.errors import LlmTimeout, RateLimited, WikiTimeoutBudgetExceeded
-from weaver.llm.policy import provenance_scope
+from weaver.llm.policy import PolicyBlocked, provenance_scope
 from weaver.schema import ThreadDraft
 from weaver.tracking.llm import LlmGate
 from weaver.work.assemble import schedules
@@ -47,11 +50,15 @@ class Wiki:
     def settles_at(self):
         return self.ready
 
+    def deferred(self):
+        return self.ready is not None
+
 
 def wired(database, tmp_path, body=None, **options):
     config, server, llm = rig(database, tmp_path, **options)
     wiki = Wiki(body)
     server.services.wiki.wiki = wiki
+    server.services.reviews.wiki = True  # as with [wiki] enabled
     server.drain()  # the worker start's own registration
     wiki.runs = 0
     return config, server, llm, wiki
@@ -274,3 +281,56 @@ def test_a_lost_summary_file_is_written_before_the_pass(
     assert list(archive.glob("*/*.json")) == []
     server.drain()
     assert len(list(archive.glob("*/*.json"))) == 1 and wiki.runs == 1
+
+
+def approved(config, database, server):
+    """One Source approved and applied; its ``wiki`` stage is then decided."""
+    source = send(config, database)
+    server.drain()
+    [package] = open_packages(config, database)
+    decide(config, database, package)
+    server.drain()
+    return source
+
+
+def wiki_stage(database, source):
+    return dict(stages(database, source.source_id)).get("wiki")
+
+
+def test_a_pass_the_policy_refused_keeps_the_wiki_stage_waiting(database, tmp_path):
+    def refused(wiki):
+        raise PolicyBlocked()  # e.g. a page of an excluded Space
+
+    config, server, llm, wiki = wired(database, tmp_path, refused)
+    source = approved(config, database, server)
+    assert wiki.runs == 1 and wiki_stage(database, source) == "waiting"
+    wiki.body = None
+    compile_now(database, server)
+    assert wiki_stage(database, source) == "done"
+
+
+def test_a_pass_that_left_a_page_unwritten_keeps_the_wiki_stage_waiting(
+    database, tmp_path
+):
+    def editing(wiki):
+        wiki.ready = (database.clock() + timedelta(seconds=10)).timestamp()
+
+    config, server, llm, wiki = wired(database, tmp_path, editing)
+    source = approved(config, database, server)
+    assert wiki_stage(database, source) == "waiting"
+
+    def written(wiki):
+        wiki.ready = None
+
+    wiki.body = written
+    advance(database, 11)
+    server.drain()
+    assert wiki_stage(database, source) == "done"
+
+
+def test_with_the_wiki_disabled_no_wiki_stage_waits(database, tmp_path):
+    config, server, llm = rig(database, tmp_path)  # [wiki] is disabled by default
+    assert server.services.wiki.wiki is None
+    source = approved(config, database, server)
+    assert ("approve", "done") in stages(database, source.source_id)
+    assert wiki_stage(database, source) is None

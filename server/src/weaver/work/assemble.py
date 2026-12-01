@@ -153,7 +153,7 @@ class Services:
             alert_retention(self.database, self.config.mobile.alert_body_days),
         )
         worker.register(GATE_PROBE, gate_probe(self.probe))
-        worker.register(RECONCILE, reconcile(self.sources, self.repair))
+        worker.register(RECONCILE, reconcile(self.sources, self.repair, self.reviews))
         worker.register(STAGING_GC, self._staging_gc)
         worker.register(CLOSE_ABANDONED, self._close_abandoned)
         for kind, handler in self.extra.items():
@@ -166,7 +166,10 @@ class Services:
         """
         self.spinner.results.recover()
         self.archive.sweep_temporaries()
-        restore_summaries(SummaryJournal(self.database), self.summaries.archive)
+        try:
+            restore_summaries(SummaryJournal(self.database), self.summaries.archive)
+        except Exception as error:  # the next wiki.compile tries again
+            logger.error("summary file repair failed: %s", type(error).__name__)
         self._close_abandoned(None)
         # Requests an older server journaled for its resident loop.
         adopt_journaled(
@@ -334,6 +337,7 @@ def build_services(
         retry=config.courier_settings,
         failure_limit=failure_limit,
         stop=stop,
+        wiki=config.wiki.enabled,
     )
     repair = ProgressRepair(database, failure_limit=failure_limit)
     wiki_job: WikiJob | None = None

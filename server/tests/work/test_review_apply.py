@@ -1,6 +1,11 @@
 """An approval is written once and completely by the worker's ``review.apply``.
 
-The phone's Verdict is recorded at once; the worker extracts the approval with
+The phone's Verdict is recorded at once, in one Unit of Work: the review
+``RECEIVED``, its operation, the ``review.apply`` job, the stages and the event
+are all written or, when any write fails, none of them, and the phone's retry
+records it once. Two phones sending the same Verdict at once get one operation
+and one job; an approval and a rejection of the same revision at once leave
+one decision and a conflict. The worker extracts the approval with
 the model outside any transaction, then writes in one Unit of Work the new
 dictionary entry, the Fabric Thread, the review (``APPLIED``), the phone's
 operation (``applied``), the stages, the progress item and the jobs that
@@ -12,8 +17,10 @@ a rolled-back attempt leaves none, and one lost after the commit is written
 again. Approvals and phone or web tag edits take their store locks in one
 order, so they wait for each other instead of deadlocking. The gate holds an
 approval without a call, the policy holds it until the backlog is resumed,
-and the last failed attempt stops it visibly. Real PostgreSQL stores, a
-scripted model at the provider boundary.
+and the last failed attempt stops it visibly, even when recording the stop
+fails: the phone sees it stopped and the reconcile records it. A summary file
+that cannot be restored neither stops the worker's start nor the others.
+Real PostgreSQL stores, a scripted model at the provider boundary.
 """
 
 import threading
@@ -23,6 +30,7 @@ import pytest
 from server.tests.harness.loop import (
     decide,
     device,
+    etag,
     open_packages,
     operation_state,
     start,
@@ -140,6 +148,8 @@ WRITES = [
     ("weaver.loom.summary_state.SummaryJournal", "record_applied"),
     ("weaver.mobile.store.MobileStore", "update_operation"),
     ("weaver.tracking.stages.StageRuns", "done"),
+    ("weaver.tracking.stages.StageRuns", "waiting"),
+    ("weaver.db.database.UnitOfWork", "after_commit"),
     ("weaver.work.reviews", "enqueue_alerts"),
     ("weaver.work.reviews", "fabric_changed"),
     ("weaver.db.database.UnitOfWork", "publish"),
@@ -151,6 +161,7 @@ def test_a_failed_write_leaves_nothing_and_the_retry_writes_everything_once(
     database, tmp_path, monkeypatch, owner, name
 ):
     config, server, llm, source, package = reviewed(database, tmp_path)
+    server.services.reviews.wiki = True  # the wiki stage waits, as with [wiki]
     op = decide(config, database, package)
 
     def fail(*args, **kwargs):
@@ -450,3 +461,243 @@ def stage_rows(database, source_id):
 def test_retry_settings_reject_invalid_values(values):
     with pytest.raises(ConfigError, match="courier"):
         CourierSettings(**values)
+
+
+# ---- recording the Verdict (the request's Unit of Work) ---------------------------
+
+RECEIVE_WRITES = [
+    ("weaver.mobile.store.MobileStore", "enqueue"),
+    ("weaver.loom.summary_state.SummaryJournal", "receive_review"),
+    ("weaver.work.reviews", "enqueue_apply"),
+    ("weaver.tracking.stages.StageRuns", "done"),
+    ("weaver.tracking.stages.StageRuns", "waiting"),
+    ("weaver.db.database.UnitOfWork", "publish"),
+]
+
+
+def recorded(database, package):
+    """What recording a Verdict writes, as rows to compare."""
+    from weaver.mobile.store import MobileStore
+
+    operation = MobileStore(database).find_operation(
+        "verdict", f"{package.package_id}:{package.revision}"
+    )
+    review = SummaryJournal(database).review(package.package_id, package.revision)
+    return (
+        operation is not None,
+        review.stage if review is not None else None,
+        len(jobs(database, APPLY)),
+        stages(database, package.source_id),
+        item_status(database, package.source_id),
+        events(database, "review.decided"),
+    )
+
+
+@pytest.mark.parametrize(("owner", "name"), RECEIVE_WRITES)
+def test_a_failed_write_while_recording_leaves_nothing_and_the_retry_records_once(
+    database, tmp_path, monkeypatch, owner, name
+):
+    config, server, llm, source, package = reviewed(database, tmp_path)
+    before = recorded(database, package)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f"{owner}.{name}", fail)
+        with pytest.raises(RuntimeError, match="injected"):
+            decide(config, database, package)
+    assert recorded(database, package) == before
+    op = decide(config, database, package)  # the phone sends it again
+    assert recorded(database, package)[:3] == (True, "RECEIVED", 1)
+    assert events(database, "review.decided") == 1
+    server.drain()
+    assert_applied_once(config, database, source, package, op)
+
+
+def put_verdict(config, database, package, device_id, action="approve"):
+    """``PUT …/verdict`` from one phone; returns (operation ID, created)."""
+    from weaver.loom.summary_state import SummaryState
+    from weaver.mobile.reviews import ReviewService
+    from weaver.mobile.store import MobileStore
+    from weaver.schema import Verdict
+
+    service = ReviewService(
+        SummaryState(database, config.state_root, spinner=None),
+        MobileStore(database),
+        database=database,
+        failure_limit=config.courier_settings.max_attempts,
+    )
+    verdict = Verdict(
+        schema_version=2,
+        package_id=package.package_id,
+        revision=package.revision,
+        action=action,
+        answers=[],
+        edited_body=None,
+        feedback=None,
+    )
+    operation, created = service.submit(
+        device_id,
+        package.package_id,
+        package.revision,
+        etag(package),
+        verdict.model_dump_json().encode(),
+    )
+    return operation.operation_id, created
+
+
+def phones(database):
+    from weaver.mobile.store import MobileStore
+
+    first = device(database, "review").device_id
+    second, _ = MobileStore(database).create_device(
+        "second phone", "nPHONE2", frozenset({"read", "review"})
+    )
+    return first, second.device_id
+
+
+def concurrently(monkeypatch, first, second):
+    """Run ``first`` until it records the review, start ``second``, check it
+    waits for the first's locks, then let both finish; their outcomes."""
+    inside, release = threading.Event(), threading.Event()
+    receive = SummaryJournal.receive_review
+
+    def held(self, *args, **kwargs):
+        inside.set()
+        assert release.wait(30)
+        return receive(self, *args, **kwargs)
+
+    monkeypatch.setattr(SummaryJournal, "receive_review", held)
+    outcomes: dict[str, object] = {}
+
+    def run(name, function):
+        def body():
+            try:
+                outcomes[name] = function()
+            except BaseException as error:
+                outcomes[name] = error
+
+        thread = threading.Thread(target=body, daemon=True)
+        thread.start()
+        return thread
+
+    a = run("first", first)
+    assert inside.wait(30)
+    b = run("second", second)
+    b.join(0.5)
+    waited = b.is_alive()
+    release.set()
+    a.join(30)
+    b.join(30)
+    assert not a.is_alive() and not b.is_alive()
+    return waited, outcomes["first"], outcomes["second"]
+
+
+def test_two_phones_sending_the_same_verdict_at_once_get_one_operation(
+    database, tmp_path, monkeypatch
+):
+    config, server, llm, source, package = reviewed(database, tmp_path)
+    one, two = phones(database)
+    waited, first, second = concurrently(
+        monkeypatch,
+        lambda: put_verdict(config, database, package, one),
+        lambda: put_verdict(config, database, package, two),
+    )
+    assert waited  # the second request waits for the first's store locks
+    assert first == (first[0], True) and second == (first[0], False)
+    assert len(jobs(database, APPLY)) == 1
+    assert events(database, "review.decided") == 1
+    monkeypatch.undo()
+    server.drain()
+    assert_applied_once(config, database, source, package, first[0])
+    assert approvals(llm) == 1
+
+
+def test_an_approval_and_a_rejection_at_once_leave_one_decision(
+    database, tmp_path, monkeypatch
+):
+    from weaver.mobile.errors import ApiError
+
+    config, server, llm, source, package = reviewed(database, tmp_path)
+    one, two = phones(database)
+    waited, first, second = concurrently(
+        monkeypatch,
+        lambda: put_verdict(config, database, package, one),
+        lambda: put_verdict(config, database, package, two, "reject"),
+    )
+    assert waited
+    assert isinstance(second, ApiError) and second.code == "verdict_conflict"
+    monkeypatch.undo()
+    server.drain()
+    assert_applied_once(config, database, source, package, first[0])
+
+
+# ---- a stop that could not be recorded ---------------------------------------------
+
+
+def test_an_approval_whose_stop_was_not_recorded_still_stops_visibly(
+    database, tmp_path, monkeypatch
+):
+    from weaver.mobile.store import MobileStore
+    from weaver.work.reconcile import RECONCILE
+    from weaver.work.reviews import STOPPED, ReviewWork, verdict_operation
+
+    def broken(self, uow, job):
+        raise RuntimeError("synthetic failure recording the stop")
+
+    monkeypatch.setattr(ReviewWork, "on_exhausted", broken)
+    config, server, llm, source, package = reviewed(database, tmp_path)
+    op = decide(config, database, package)
+    llm.fail(*[RuntimeError("synthetic provider failure")] * 20)
+    for _ in range(20):
+        server.drain()
+        advance(database, 3600)
+    [job] = jobs(database, APPLY)
+    assert job["state"] == "failed"
+    assert operation_state(database, op) == "queued"  # the journal never heard
+    seen = verdict_operation(database, MobileStore(database).operation(op))
+    assert (seen.status, seen.error) == ("failed", STOPPED)  # the phone stops
+    monkeypatch.undo()
+    with database.uow() as uow:
+        uow.jobs.enqueue(RECONCILE)
+    server.drain()
+    assert operation_state(database, op) == "failed"
+    assert ("approve", "failed") in stages(database, source.source_id)
+    assert item_status(database, source.source_id) == "apply_stopped"
+
+
+# ---- summary files that cannot be restored -----------------------------------------
+
+
+def test_a_summary_file_that_cannot_be_restored_stops_neither_start_nor_the_rest(
+    database, tmp_path, monkeypatch
+):
+    from weaver.loom import summary_review
+
+    config, server, llm, source, package = reviewed(database, tmp_path)
+    send(config, database, "둘째 합성 메모", n=2)
+    server.drain()
+    packages = open_packages(config, database)
+    for each in packages:
+        decide(config, database, each)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "weaver.loom.summary_review.write_summary",
+            lambda *args: (_ for _ in ()).throw(OSError("lost")),
+        )
+        for _ in packages:
+            server.worker.run_once(APPLY_LANE)
+    assert summary_files(config) == []
+    write = summary_review.write_summary
+    calls = []
+
+    def conflicting_first(archive, summary):
+        calls.append(summary.summary_id)
+        if len(calls) == 1:
+            raise ValueError("synthetic conflicting summary file")
+        return write(archive, summary)
+
+    monkeypatch.setattr(summary_review, "write_summary", conflicting_first)
+    start(config, database, Plugins(client=llm, policy=llm_policy(server)))
+    assert len(calls) == 2 and len(summary_files(config)) == 1

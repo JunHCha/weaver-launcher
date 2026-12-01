@@ -18,7 +18,11 @@ Fabric head before and after its run and runs again when it moved.
 registered by the approval's commit: change alerts for that package's newly
 approved schedules (``ScheduleAlertDetector``), staged and published in one
 Unit of Work. Approvals committed before this job existed are never looked at
-again, so a server switched over from the old loop sends no alert twice.
+again, so a server switched over from the old loop sends no alert twice. The
+approval registers it once, so it gets ``ALERT_ATTEMPTS`` attempts (the queue's
+backoff doubling from 30 seconds to an hour spreads them over about six hours)
+where the old loop looked at every approval again each tick; detection is
+idempotent through the alert history, so a retry never sends one twice.
 ``alert.retention`` (hourly) ages alert bodies out as the old loop did.
 """
 
@@ -44,6 +48,8 @@ WIKI_COMPILE = "wiki.compile"
 ACTION_DERIVE = "action.derive"
 ALERT_DETECT = "alert.detect"
 ALERT_RETENTION = "alert.retention"
+#: Attempts of one approval's ``alert.detect`` (its only registration).
+ALERT_ATTEMPTS = 12
 
 
 def enqueue_wiki(uow: UnitOfWork) -> int:
@@ -69,6 +75,7 @@ def enqueue_alerts(uow: UnitOfWork, package_id: str) -> int:
     return uow.jobs.enqueue(
         ALERT_DETECT,
         payload={"package_id": package_id},
+        max_attempts=ALERT_ATTEMPTS,
         dedupe_key=f"alert:{package_id}",
     ).id
 

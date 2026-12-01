@@ -25,7 +25,7 @@ Applying (``ReviewWork.apply``, job ``review.apply``):
    Fabric Threads, the learned corrections, the location proposals (a
    savepoint whose failure is only logged), the review ``APPLIED``, the
    operation ``applied``, the stages (``approve``/``fabric`` done, ``wiki``
-   waiting), the progress item ``done``, the jobs ``wiki.compile``,
+   waiting when the Wiki is enabled), the progress item ``done``, the jobs ``wiki.compile``,
    ``action.derive`` and ``alert.detect``, the event ``review.applied`` and the
    job's completion;
 3. after the commit: the summary's content-addressed archive file. A process
@@ -50,7 +50,10 @@ is retried after the ``[courier]`` backoff and after ``[courier]
 max_attempts`` attempts ``on_exhausted`` records, in the unit that fails the
 job, the operation ``failed``/``apply_stopped``, the progress item
 ``apply_stopped`` and the ``approve`` stage failed. Nothing retries a stopped
-approval by itself: ``weaver jobs retry <job id>`` does (``reopen``).
+approval by itself: ``weaver jobs retry <job id>`` does (``reopen``). When the
+callback itself keeps failing the job fails without it: the phone still sees
+``failed``/``apply_stopped`` (``verdict_operation`` reads the failed job) and
+``pipeline.reconcile`` records the rest (``settle_stopped``).
 """
 
 import json
@@ -64,7 +67,7 @@ from functools import partial
 from weaver.config import CourierSettings
 from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import FabricStore
-from weaver.jobs.queue import Job
+from weaver.jobs.queue import Job, JobQueue
 from weaver.jobs.worker import (
     Commit,
     Defer,
@@ -207,7 +210,8 @@ def verdict_operation(database: Database, operation: Operation) -> Operation:
     The journal says ``queued``; the ``review.apply`` job says why it waits:
     ``apply_waiting`` while held (gate or policy) or while the closed gate
     keeps it from starting, ``apply_failed`` after a failed attempt that will
-    be retried. A running or not yet started job has no code.
+    be retried. A running or not yet started job has no code. A failed job
+    (its ``on_exhausted`` never ran) is ``failed``/``apply_stopped`` as if it had.
     """
     if operation.kind != "verdict" or operation.status not in ("queued", "applying"):
         return operation
@@ -222,6 +226,8 @@ def verdict_operation(database: Database, operation: Operation) -> Operation:
         gate = conn.execute("SELECT state FROM llm_gate").fetchone()
     if job is None:
         return operation
+    if job["state"] == "failed":
+        return replace(operation, status="failed", error=STOPPED)
     code: str | None = None
     if job["state"] == "held" and job["hold_reason"] in ("gate", "policy"):
         code = WAITING
@@ -249,6 +255,8 @@ class ReviewWork:
     retry: CourierSettings = field(default_factory=CourierSettings)
     failure_limit: int = 5
     stop: threading.Event | None = None
+    #: False when ``[wiki]`` is disabled: no ``wiki`` stage waits for a pass.
+    wiki: bool = True
 
     # ---- the job ------------------------------------------------------------------
 
@@ -318,7 +326,8 @@ class ReviewWork:
         stages = StageRuns(uow.conn, uow.clock)
         close_stage(stages, sid, "approve", "done")
         close_stage(stages, sid, "fabric", "done")
-        stages.waiting(sid, "wiki")
+        if self.wiki:
+            stages.waiting(sid, "wiki")
         publisher_in(uow, failure_limit=self.failure_limit, dictionary=True).decided(
             package
         )
@@ -450,6 +459,37 @@ class ReviewWork:
 
     def _stoppable(self) -> AbstractContextManager[None]:
         return cancel_cli_on_stop(self.stop or threading.Event())
+
+
+def settle_stopped(work: ReviewWork) -> int:
+    """Record, in one unit, the stop of approvals whose job failed without
+    ``on_exhausted`` (``pipeline.reconcile``): only for the newest job of its
+    key whose operation still waits; how many were settled."""
+    with work.database.uow() as uow:
+        candidates = [
+            job
+            for job in JobQueue(uow.conn, uow.clock).unhandled_exhaustions(APPLY)
+            if uow.conn.execute(
+                "SELECT 1 FROM job WHERE kind = %s AND dedupe_key = %s AND id > %s",
+                (APPLY, job.dedupe_key, job.id),
+            ).fetchone()
+            is None
+        ]
+        if not candidates:
+            return 0
+        uow.lock_stores("mobile", "pipeline", "summary")
+        store = MobileStore(uow)
+        settled = 0
+        for job in candidates:
+            pid, rev = ReviewWork._target(job)
+            operation = store.find_operation("verdict", verdict_key(pid, rev))
+            if operation is None or operation.status not in ("queued", "applying"):
+                continue
+            work.on_exhausted(uow, job)
+            settled += 1
+    if settled:
+        logger.warning("stopped approvals settled: %d", settled)
+    return settled
 
 
 def reopen(uow: UnitOfWork, job: Job) -> None:

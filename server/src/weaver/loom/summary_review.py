@@ -761,14 +761,30 @@ def write_summary(archive: Path, summary: EventSummary) -> bool:
 
 def restore_summaries(journal: SummaryJournal, archive: Path) -> int:
     """Write the file of every applied summary that has none (a process that
-    died between the commit and the file write); how many were written."""
-    written = 0
+    died between the commit and the file write); how many were written.
+
+    A review whose file cannot be written (a conflicting or damaged file, an
+    unreadable row) is logged and skipped; the others are still written.
+    """
+    written = failed = 0
     for review in journal.applied_reviews():
-        prepared = Prepared.model_validate_json(review.prepared)
-        if prepared.summary is not None and write_summary(archive, prepared.summary):
-            written += 1
+        try:
+            prepared = Prepared.model_validate_json(review.prepared)
+            if prepared.summary is not None and write_summary(
+                archive, prepared.summary
+            ):
+                written += 1
+        except Exception as error:
+            failed += 1
+            logger.error(
+                "summary file not restored: %s %s",
+                review.package_id,
+                type(error).__name__,
+            )
     if written:
         logger.warning("restored approved summary files: %d", written)
+    if failed:
+        logger.error("approved summary files left unrestored: %d", failed)
     return written
 
 

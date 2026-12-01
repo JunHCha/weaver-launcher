@@ -18,7 +18,8 @@ It also settles Source jobs that failed without their ``on_exhausted``
 callback (``JobQueue.unhandled_exhaustions``): unless a newer job of the same
 Source exists, the Source is final already or its ``runtime_source`` row was
 reset after the job ended (``sources retry``), the failure is recorded as the
-callback would have.
+callback would have. An approval's ``review.apply`` that failed so is recorded
+as stopped (``weaver.work.reviews.settle_stopped``) in a unit of its own.
 """
 
 import logging
@@ -35,6 +36,7 @@ from weaver.schema import Source
 from weaver.tracking.stages import StageRuns
 from weaver.wiki.store import WikiStore
 
+from .reviews import ReviewWork, settle_stopped
 from .sources import SOURCE_KINDS, SourceWork, enqueue_interpret
 
 logger = logging.getLogger("weaver.runtime")
@@ -114,10 +116,16 @@ class ProgressRepair:
         return failed
 
 
-def reconcile(work: SourceWork, repair: Callable[[], object] | None = None) -> Handler:
+def reconcile(
+    work: SourceWork,
+    repair: Callable[[], object] | None = None,
+    reviews: ReviewWork | None = None,
+) -> Handler:
     def handle(job: Job) -> Commit:
         if repair is not None:
             repair()
+        if reviews is not None:
+            settle_stopped(reviews)
 
         def commit(uow: UnitOfWork) -> None:
             uow.lock_stores("runtime")

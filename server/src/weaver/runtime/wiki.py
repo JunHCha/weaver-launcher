@@ -224,6 +224,10 @@ class WikiJob:
         times = [ready for _, ready in self._waiting.values() if ready is not None]
         return min(times, default=None)
 
+    def deferred(self) -> bool:
+        """Whether the last pass left a page a person is editing unwritten."""
+        return bool(self._waiting)
+
     def run(self) -> None:
         self._feedback_error = None
         try:

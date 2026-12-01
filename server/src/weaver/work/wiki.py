@@ -14,7 +14,9 @@ process that died between an approval's commit and its file), then runs
 not one Unit of Work. A registration that arrives while it runs is merged into
 it, so when the Fabric head moved during the pass it runs once more. Then the
 progress items of the Sources whose ``wiki`` stage waited when it started get
-their published pages and the stage is done.
+their published pages and the stage is done, unless the pass was refused by the
+policy or left a page a person is editing unwritten: then the stage keeps
+waiting for a later pass. With the Wiki disabled no approval opens the stage.
 
 What the old loop's Wiki task did on failure, now in job states:
 
@@ -28,7 +30,8 @@ What the old loop's Wiki task did on failure, now in job states:
   backend's rate limit closes the gate here for 5 minutes doubling up to an
   hour, the doubling counted from ``llm_call`` like the subscription CLI's in
   ``GatedLlm`` (the old loop counted only the Wiki's in memory);
-- ``PolicyBlocked``: logged; the next registration runs it again.
+- ``PolicyBlocked``: logged, the ``wiki`` stage keeps waiting; the next
+  registration runs it again.
 """
 
 import logging
@@ -120,6 +123,7 @@ class WikiWork:
             ) from None
         except PolicyBlocked:
             logger.warning("maintenance waiting: wiki policy_blocked")
+            return  # the Wiki was not updated: the stage keeps waiting
         except RateLimited as error:
             if not self.subscription:
                 # A subscription CLI rate limit closed the gate in GatedLlm.
@@ -127,7 +131,8 @@ class WikiWork:
             raise LlmGateClosed(error_code(error)) from None
         except GATE_CLOSING as error:
             raise LlmGateClosed(error_code(error)) from None
-        self._finish(waiting)
+        if not self.wiki.deferred():
+            self._finish(waiting)
         ready = self._settles_at()
         if ready is not None and now < ready < now + timedelta(seconds=self.interval):
             raise Defer(ready, "a page is being edited")
