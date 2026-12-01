@@ -9,7 +9,8 @@ for good, from its body or from its commit. A job held for a closed LLM gate
 that reopened meanwhile goes back to the queue. When a job fails for good, its
 kind's exhausted callback commits together with the failure or not at all. A
 job that another worker reclaimed while the handler ran keeps none of the late
-result. A database outage pauses the worker loop instead of ending it.
+result. Jobs adopted by a job that does not complete go back to the queue at
+once, with their attempt. A database outage pauses the worker loop instead of ending it.
 
 A running worker gives each lane its own threads, so a long LLM job never
 delays default work. Once stopped it claims nothing new, waits a bounded time
@@ -269,6 +270,43 @@ def test_the_commit_callback_can_hold_or_fail_the_job_like_the_handler(
     [job] = jobs(results)
     assert (job.state, job.attempts) == (state, attempts)
     assert stored(results) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("where", "raised", "state"),
+    [
+        ("handler", RuntimeError("timeout"), "queued"),
+        ("handler", HoldJob("refused", reason="policy"), "held"),
+        ("handler", PermanentJobError("bad input"), "failed"),
+        ("commit", RuntimeError("store busy"), "queued"),
+    ],
+)
+def test_jobs_adopted_by_a_job_that_does_not_complete_return_to_the_queue_at_once(
+    results, where, raised, state
+):
+    """No adopted job waits for the adopting job's heartbeat to go stale."""
+    first = enqueue(results, source_id="src-1", max_attempts=5)
+    others = [enqueue(results, source_id=f"src-{n}") for n in (2, 3)]
+
+    def adopts_then_raises(job):
+        with results.uow() as uow:
+            uow.jobs.adopt(job.id, job.locked_by, "interpret", others)
+        if where == "handler":
+            raise raised
+
+        def commit(uow):
+            raise raised
+
+        return commit
+
+    Worker(results, {"interpret": adopts_then_raises}, worker_id="w1").run_once()
+
+    adopter, *adopted = jobs(results)
+    assert (adopter.id, adopter.state) == (first, state)
+    assert [(j.state, j.attempts, j.locked_by) for j in adopted] == [
+        ("queued", 0, None),
+        ("queued", 0, None),
+    ]
 
 
 def test_a_job_held_for_a_closed_gate_stays_held_while_it_is_closed(results):

@@ -236,13 +236,24 @@ class JobQueue:
 
     def heartbeat(self, job_id: int, worker_id: str) -> bool:
         """Refresh ownership (and that of the jobs it adopted); False once the
-        job was reclaimed or finished."""
-        rows = self.conn.execute(
-            "UPDATE job SET heartbeat_at = %s WHERE state = 'running'"
-            " AND ((id = %s AND locked_by = %s) OR locked_by = %s) RETURNING id",
-            (self.clock(), job_id, worker_id, adopted_owner(worker_id, job_id)),
-        ).fetchall()
-        return any(int(row["id"]) == job_id for row in rows)
+        job was reclaimed or finished.
+
+        Rows are locked in the order the adopting job's commit locks them:
+        the adopted jobs by ascending id first, the adopting job last, so a
+        heartbeat during that commit waits for it instead of deadlocking.
+        """
+        now = self.clock()
+        self.conn.execute(
+            "UPDATE job SET heartbeat_at = %s WHERE id IN (SELECT id FROM job"
+            " WHERE state = 'running' AND locked_by = %s ORDER BY id FOR UPDATE)",
+            (now, adopted_owner(worker_id, job_id)),
+        )
+        row = self.conn.execute(
+            "UPDATE job SET heartbeat_at = %s WHERE id = %s"
+            " AND state = 'running' AND locked_by = %s RETURNING id",
+            (now, job_id, worker_id),
+        ).fetchone()
+        return row is not None
 
     # ---- adoption: a running job takes over ready jobs of its kind ----------
     #
@@ -251,7 +262,11 @@ class JobQueue:
     # ``adopted_owner(worker, job)``, share the adopting job's heartbeat (so a
     # dead worker's adoptions go stale and are reclaimed with it) and are
     # finished with ``complete(id, adopted_owner(...))`` in the adopting job's
-    # Unit of Work, or handed back with ``release_adopted``.
+    # Unit of Work, or handed back with ``release_adopted``. Lock order: a
+    # unit that changes adopted jobs locks their rows by ascending id, and the
+    # adopting job's row (if at all) after them, as ``heartbeat`` does; the
+    # worker hands the adopted jobs back before it settles a failed or held
+    # adopting job.
 
     def adopt(
         self, job_id: int, worker_id: str, kind: str, ids: Collection[int]
@@ -266,7 +281,8 @@ class JobQueue:
             " locked_by = %(owner)s, heartbeat_at = %(now)s"
             " WHERE id IN (SELECT id FROM job WHERE id = ANY(%(ids)s)"
             "   AND id <> %(id)s AND kind = %(kind)s AND state = 'queued'"
-            "   AND run_after <= %(now)s FOR UPDATE SKIP LOCKED)"
+            "   AND run_after <= %(now)s AND attempts < max_attempts"
+            "   ORDER BY id FOR UPDATE SKIP LOCKED)"
             " RETURNING *",
             {
                 "owner": adopted_owner(worker_id, job_id),
@@ -287,8 +303,9 @@ class JobQueue:
         cursor = self.conn.execute(
             "UPDATE job SET state = 'queued', attempts = attempts - 1,"
             " run_after = %s, locked_by = NULL, heartbeat_at = NULL"
-            " WHERE state = 'running' AND locked_by = %s"
-            " AND (%s::bigint[] IS NULL OR id = ANY(%s))",
+            " WHERE id IN (SELECT id FROM job WHERE state = 'running'"
+            "   AND locked_by = %s AND (%s::bigint[] IS NULL OR id = ANY(%s))"
+            "   ORDER BY id FOR UPDATE)",
             (
                 self.clock(),
                 adopted_owner(worker_id, job_id),

@@ -52,7 +52,9 @@ job is claimed; running jobs get ``shutdown_grace`` seconds to finish, after
 which ``run`` returns anyway and their heartbeats end with the process, so a
 later start reclaims them. If a job was reclaimed while its handler ran,
 completing it raises ``LostJob`` and the result is rolled back rather than
-applied twice. ``owner`` (see ``WorkerLock``) is checked every poll and by each
+applied twice. A job that adopted others (``JobQueue.adopt``) and does not
+complete (it fails, is deferred or held, or its commit raises) hands them back
+to the queue before it is settled. ``owner`` (see ``WorkerLock``) is checked every poll and by each
 lane before it claims; once it reports the worker lock lost, the worker stops
 the same way and ``lost_ownership`` is set. A lane thread that dies (an error
 outside any job) stops the worker too, with ``lane_failed`` set, so its
@@ -405,13 +407,19 @@ class Worker:
     def _execute(self, job: Job) -> None:
         registration = self.registrations[job.kind]
         try:
-            # LLM calls made by the handler are recorded against this job.
-            with call_context(job_id=job.id, source_id=job.source_id):
-                commit = registration.handler(job)
-            with self.database.uow() as uow:
-                if commit is not None:
-                    commit(uow)
-                self._queue(uow).complete(job.id, self.worker_id)
+            try:
+                # LLM calls made by the handler are recorded against this job.
+                with call_context(job_id=job.id, source_id=job.source_id):
+                    commit = registration.handler(job)
+                with self.database.uow() as uow:
+                    if commit is not None:
+                        commit(uow)
+                    self._queue(uow).complete(job.id, self.worker_id)
+            except BaseException:
+                # Jobs it adopted go back to the queue now, not when its
+                # heartbeat goes stale (their rows only: the lock order holds).
+                self._release_adopted(job)
+                raise
         except LostJob:
             logger.warning("job %d was reclaimed; result discarded", job.id)
         except Defer as deferred:
@@ -427,6 +435,20 @@ class Worker:
             self.stop()
         except BaseException as error:
             self._fail(job, error, retry=True)
+
+    def _release_adopted(self, job: Job) -> None:
+        """Requeue the jobs ``job`` adopted (best effort: otherwise they go
+        stale with its heartbeat and are reclaimed)."""
+        try:
+            with self.database.uow() as uow:
+                released = self._queue(uow).release_adopted(job.id, self.worker_id)
+        except Exception as error:
+            logger.warning(
+                "job %d: adopted jobs not released: %s", job.id, type(error).__name__
+            )
+            return
+        if released:
+            logger.info("job %d: %d adopted jobs back in the queue", job.id, released)
 
     def _defer(self, job: Job, deferred: Defer, uow: UnitOfWork) -> None:
         if job.defers >= self.max_defers:

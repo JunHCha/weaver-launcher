@@ -33,7 +33,7 @@ from server.tests.work.helpers import (
 )
 
 from weaver.jobs.queue import JobQueue
-from weaver.llm.errors import InvalidJson, RateLimited, UsageLimited
+from weaver.llm.errors import InvalidJson, LlmError, RateLimited, UsageLimited
 from weaver.llm.policy import LlmPolicy
 from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.progress import PipelineJournal
@@ -266,6 +266,54 @@ def test_no_other_lane_or_restarted_worker_takes_an_adopted_source(database, tmp
     server.drain()  # a restarted worker finds nothing left
     assert llm.calls == [BATCH]
     assert_reviewed_once(database, ids)
+
+
+def review_events(database, sid: str) -> int:
+    with database.connection() as conn:
+        row = conn.execute(
+            "SELECT count(*) AS n FROM outbox_event WHERE topic = 'review.created'"
+            " AND payload->>'source_id' = %s",
+            (sid,),
+        ).fetchone()
+    return int(row["n"])
+
+
+def test_a_source_lost_to_the_batch_before_its_commit_is_announced_once(
+    database, tmp_path
+):
+    """An adopted job reclaimed before the commit stores nothing of the batch:
+    no package and no ``review.created``; it is reviewed (and announced) alone."""
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    ids = summaries(config, database, server, 5)
+    job, commit = claim_and_draft(server, database)
+    lost = next(j for j in jobs(database, SUMMARIZE) if j["source_id"] == ids[2])
+    with database.uow() as uow:  # as a reclaim does
+        uow.jobs.release_adopted(job.id, server.worker.worker_id, [lost["id"]])
+    with database.uow() as uow:
+        commit(uow)
+        uow.jobs.complete(job.id, server.worker.worker_id)
+    assert packages(database, ids[2]) == 0
+    assert review_events(database, ids[2]) == 0
+    server.drain()
+    assert llm.calls == [BATCH, SINGLE]
+    assert_reviewed_once(database, ids)
+    assert [review_events(database, sid) for sid in ids] == [1] * 5
+
+
+def test_a_batch_call_cut_short_by_the_stop_is_not_a_batch_failure(database, tmp_path):
+    """Stopping the worker mid-call neither counts toward the day's pause nor
+    sends the Sources one by one; they wait for the restart, attempts intact."""
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    ids = summaries(config, database, server, 5)
+    llm.during = server.worker.stop
+    llm.fail(LlmError())
+    server.worker.run_once()
+    assert llm.calls == [BATCH]
+    assert RuntimeLedger(database).batch_fallback_ids() == set()
+    assert {(j["state"], j["attempts"]) for j in jobs(database, SUMMARIZE)} == {
+        ("queued", 0)
+    }
+    assert all(packages(database, sid) == 0 for sid in ids)
 
 
 @pytest.mark.parametrize(

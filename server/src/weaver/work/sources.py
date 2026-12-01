@@ -26,10 +26,12 @@ the other ready ``source.summarize`` jobs (queued, due, not held) of the same
 channel. A Source may join when it is not on the individual path
 (``runtime_batch_fallback``), has no package yet, fits a single pass (no long
 call), is a Webex correction only when the rule says ``review``, and passes the
-policy. With at least ``batch_min_backlog`` such Sources (this one included),
-the job adopts up to ``batch_max_sources - 1`` of them (``JobQueue.adopt``:
-they run under this job, share its heartbeat and go back to the queue if it
-dies), flags the rest of that backlog so its leftovers batch with each other
+policy. It reads at most ``BATCH_SCAN_LIMIT`` ready jobs and checks only as
+many as the threshold and one batch need. With at least ``batch_min_backlog``
+such Sources (this one included), the job adopts up to
+``batch_max_sources - 1`` of them (``JobQueue.adopt``: they run under this job,
+share its heartbeat and go back to the queue if it dies, fails or waits),
+flags the rest of that channel's backlog so its leftovers batch with each other
 (``BATCH_BACKLOG``, at least two), and makes one ``loom.summary_batch`` call
 (one ``llm_call`` row, one daily slot). The commit stores every accepted
 member's package, stages, progress item and ``runtime_source`` and completes
@@ -145,6 +147,8 @@ SKIP_RECHECK_SECONDS = 60.0
 REVIEW_CREATED = "review.created"
 #: Payload flag of a ``source.summarize`` job left over from a batched backlog.
 BATCH_BACKLOG = "batch_backlog"
+#: Ready siblings one ``source.summarize`` job looks at for a batch.
+BATCH_SCAN_LIMIT = 200
 BATCH_PURPOSE = "loom.summary_batch"
 SOURCE_INTERPRETED = "source.interpreted"
 
@@ -454,14 +458,33 @@ class SourceWork:
         own = self._prepare(source, decision, summarized)
         if own is None:
             return None
+        # A Source left over from a backlog that reached the threshold batches
+        # with any other leftover, as the old loop's chunks did.
+        threshold = max(
+            2, 2 if job.payload.get(BATCH_BACKLOG) else self.batch_min_backlog
+        )
+        size = max(self.batch_max_sources - 1, 1)
+        # Prepared (parsed, policy-checked) siblings: only as many as the
+        # threshold and one batch need. Past that, the rest of the same
+        # channel's backlog is only looked up (no parsing) to be flagged.
+        wanted = max(threshold - 1, size)
         candidates: list[_Member] = []
+        rest: list[int] = []
         for sibling in self._ready_siblings(job):
             sid = sibling.source_id
-            if sid is None or sid in excluded or sid == source.source_id:
+            if (
+                sid is None
+                or sid in excluded
+                or sid in summarized
+                or sid == source.source_id
+            ):
                 continue
             try:
                 other = self.archive.get(sid)
                 if other.channel != source.channel:
+                    continue
+                if len(candidates) >= wanted:
+                    rest.append(sibling.id)
                     continue
                 other_decision = self._decision(other)
             except Exception as error:
@@ -474,13 +497,10 @@ class SourceWork:
             prepared = self._prepare(other, other_decision, summarized)
             if prepared is not None:
                 candidates.append(_Member(sibling, other, prepared, other_decision))
-        # A Source left over from a backlog that reached the threshold batches
-        # with any other leftover, as the old loop's chunks did.
-        threshold = 2 if job.payload.get(BATCH_BACKLOG) else self.batch_min_backlog
-        if 1 + len(candidates) < max(threshold, 2):
+        if 1 + len(candidates) < threshold:
             return None
-        chosen = candidates[: self.batch_max_sources - 1]
-        rest = candidates[len(chosen) :]
+        chosen = candidates[:size]
+        rest = [m.job.id for m in candidates[size:]] + rest
         with self.database.uow() as uow:
             adopted = {
                 adopted.id: adopted
@@ -488,18 +508,16 @@ class SourceWork:
                     job.id, job.locked_by, SUMMARIZE, [m.job.id for m in chosen]
                 )
             }
-            if rest:
-                uow.jobs.annotate([m.job.id for m in rest], {BATCH_BACKLOG: True})
+            if adopted and rest:
+                uow.jobs.annotate(rest, {BATCH_BACKLOG: True})
         if not adopted:
             return None
         members = [_Member(job, source, own, decision)] + [
             replace(m, job=adopted[m.job.id]) for m in chosen if m.job.id in adopted
         ]
-        try:
-            return self._run_batch(job, members, ledger)
-        except BaseException:
-            self._release(job)
-            raise
+        # If this raises, the worker hands the adopted jobs back before it
+        # settles this one (Worker._execute).
+        return self._run_batch(job, members, ledger)
 
     def _run_batch(
         self, job: Job, members: list["_Member"], ledger: RuntimeLedger
@@ -524,6 +542,10 @@ class SourceWork:
                 )
             raise
         except (LlmError, OSError, ValueError) as error:
+            if self.stop is not None and self.stop.is_set():
+                # A call cut short by the stop is not the batch's failure:
+                # nothing is counted and the job runs again after the restart.
+                raise LlmInterrupted() from error
             ledger.record_batch_result(self._day(), ids, whole_failure=True)
             logger.warning(
                 "batch failed count=%d reason=%s", len(ids), type(error).__name__
@@ -586,19 +608,26 @@ class SourceWork:
         uow: UnitOfWork,
     ) -> None:
         """Store adopted siblings' packages and finish their jobs (one savepoint
-        each: a member that cannot be stored goes back to the queue)."""
+        each: a member that cannot be stored goes back to the queue).
+
+        Job rows are locked by ascending id, before the adopting job's own
+        (completed after this), as ``JobQueue.heartbeat`` locks them. Each
+        savepoint completes the job first, so a sibling reclaimed meanwhile
+        (``LostJob``) stores nothing, and a rolled-back savepoint drops its
+        ``review.created`` event with its package.
+        """
         assert job.locked_by is not None
         owner = adopted_owner(job.locked_by, job.id)
         uow.lock_stores("pipeline", "runtime", "spinner", "summary")
-        for m in members:
+        for m in sorted(members, key=lambda member: member.job.id):
             sid = m.source.source_id
             draft = drafts[sid]
             try:
-                with uow.conn.transaction():
+                with uow.savepoint():
+                    uow.jobs.complete(m.job.id, owner)
                     self._commit_package(
                         m.job, m.source, m.decision, draft.package, draft, uow
                     )
-                    uow.jobs.complete(m.job.id, owner)
                     RuntimeLedger(uow).clear_batch_fallback(frozenset({sid}))
             except Exception as error:
                 # Reclaimed meanwhile (LostJob) or not storable: it runs alone.
@@ -681,12 +710,13 @@ class SourceWork:
             return None
 
     def _ready_siblings(self, job: Job) -> list[Job]:
-        """Ready ``source.summarize`` jobs other than ``job``, oldest first."""
+        """Ready ``source.summarize`` jobs other than ``job``, oldest first
+        (at most ``BATCH_SCAN_LIMIT``: one job never reads a whole backlog)."""
         with self.database.connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM job WHERE kind = %s AND state = 'queued'"
-                " AND run_after <= %s AND id <> %s ORDER BY run_after, id",
-                (SUMMARIZE, self.database.clock(), job.id),
+                " AND run_after <= %s AND id <> %s ORDER BY run_after, id LIMIT %s",
+                (SUMMARIZE, self.database.clock(), job.id, BATCH_SCAN_LIMIT),
             ).fetchall()
         return [Job(**row) for row in rows]
 
