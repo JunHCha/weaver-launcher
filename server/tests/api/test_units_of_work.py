@@ -352,7 +352,7 @@ def test_an_action_result_failing_at_any_write_leaves_nothing(
     assert (failed.status_code, failed.json()["retryable"]) == (500, True)
     assert rows(h.database) == before
     applied = h.client.put(url, json=result(action_id), headers=fold)
-    assert applied.status_code == 202 and applied.json()["state"] == "applied"
+    assert applied.status_code == 200 and applied.json()["state"] == "applied"
     assert len(h.fabric.entries(ThreadQuery(kind="실행"))) == 1
 
 
@@ -374,7 +374,7 @@ def test_an_action_result_whose_fabric_write_fails_is_retryable_and_kept_nowhere
         {"code": "fabric_failed", "retryable": True},
     )
     assert rows(h.database) == before
-    assert h.client.put(url, json=result(action_id), headers=fold).status_code == 202
+    assert h.client.put(url, json=result(action_id), headers=fold).status_code == 200
 
 
 # ---- alerts, checkpoints, captures --------------------------------------------
@@ -477,7 +477,7 @@ def test_a_phone_write_behind_a_busy_store_is_a_retryable_503(databases, tmp_pat
         )
         assert busy.headers["retry-after"] == "1"
         applied = client.put(url, json=result(action_id), headers=fold)
-    assert applied.status_code == 202 and applied.json()["state"] == "applied"
+    assert applied.status_code == 200 and applied.json()["state"] == "applied"
 
 
 # ---- web edits -----------------------------------------------------------------

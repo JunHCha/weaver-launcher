@@ -15,6 +15,12 @@ Two budgets keep the pool from running dry:
 for the start-up recovery of pending Action results and the pool's own
 reconnects. With writes queued behind a held lock, reads still get both a
 thread and a connection.
+
+Event streams wait on the event loop, not on threads, and use connections
+outside the pool: one LISTEN connection per web UI subscription
+(``weaver.web.MAX_SUBSCRIBERS``, 8) and one shared by every phone stream
+(``weaver.events.hub.ChangeHub``; at most ``PhoneStreams.capacity`` phones,
+4). The api process therefore opens at most ``POOL_SIZE + 8 + 1`` connections.
 """
 
 import asyncio

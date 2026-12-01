@@ -1,7 +1,8 @@
 """A Verdict is recorded once, in its request; approvals finish on the worker.
 
-``PUT .../verdict`` answers 202 with its operation. A rejection is finished in
-the request (``applied``). An approval or edit is recorded (the decision is
+``PUT .../verdict`` answers with its operation and ``Location``: 200 when the
+operation is already final, 202 while it is ``queued``. A rejection is finished
+in the request (200, ``applied``). An approval or edit is recorded (the decision is
 durable) and its operation stays ``queued`` until the worker's ``review.apply``
 has written it; meanwhile the operation's code says why it waits
 (``apply_waiting`` while the LLM gate is closed, ``apply_failed`` after an
@@ -107,7 +108,7 @@ def test_a_rejection_is_finished_in_the_request(databases, tmp_path):
     headers = h.pair()
     h.add_package()
     response = submit(h, headers, verdict(action="reject"))
-    assert response.status_code == 202
+    assert response.status_code == 200
     assert response.json()["state"] == "applied"
     assert review_stage(h) == "APPLIED" and listed(h, headers) == []
     [thread] = [t for t in fabric_threads(h) if t.kind == "거절"]
@@ -131,7 +132,7 @@ def test_the_same_verdict_sent_again_is_recorded_once(databases, tmp_path):
     h.add_package()
     first = submit(h, headers)
     again = submit(h, headers)  # 202 lost, phone retries identically
-    assert again.status_code == 202
+    assert again.status_code == 202  # still queued
     assert again.json()["operation_id"] == first.json()["operation_id"]
     with h.database.connection() as conn:
         assert conn.execute(
@@ -311,6 +312,55 @@ def test_failed_attempts_are_retried_then_stop_visibly_until_retried(
     assert h.llm.calls == 6
 
 
+def test_a_verdict_sent_again_after_it_was_applied_answers_200(databases, tmp_path):
+    h = Harness(databases, tmp_path)
+    headers = h.pair()
+    h.add_package()
+    first = submit(h, headers)
+    h.tick()
+    again = submit(h, headers)  # the answer to the first one was lost
+    assert again.status_code == 200
+    assert again.json()["operation_id"] == first.json()["operation_id"]
+    assert again.json()["state"] == "applied"
+    assert again.headers["location"] == first.headers["location"]
+
+
+def test_every_answer_keeps_what_older_phones_read(databases, tmp_path):
+    """Phones before the 200 rule take any status below 400 as accepted, read
+    only ``operation_id`` and then poll ``Location``: both stay in every
+    answer, whatever its status."""
+    h = Harness(databases, tmp_path)
+    headers = h.pair()
+    h.add_package("pkg_a")
+    h.add_package("pkg_b")
+    queued = submit(h, headers)
+    rejected = h.client.put(
+        "/mobile/v1/reviews/pkg_b/revisions/1/verdict",
+        json=verdict("pkg_b", action="reject"),
+        headers={
+            **headers,
+            "If-Match": h.client.get(
+                "/mobile/v1/reviews/pkg_b/revisions/1", headers=headers
+            ).headers["etag"],
+        },
+    )
+    assert (queued.status_code, rejected.status_code) == (202, 200)
+    for response in (queued, rejected):
+        body = response.json()
+        assert set(body) == {
+            "operation_id",
+            "state",
+            "kind",
+            "target_id",
+            "target_revision",
+            "updated_at",
+        }
+        assert response.headers["location"] == (
+            f"/mobile/v1/operations/{body['operation_id']}"
+        )
+        assert operation(h, headers, response)["operation_id"] == body["operation_id"]
+
+
 def job_ids(uow):
     return [row["id"] for row in uow.conn.execute("SELECT id FROM job ORDER BY id")]
 
@@ -323,7 +373,7 @@ def test_a_decision_already_applied_in_the_journal_is_not_applied_again(
     h.add_package()
     record_review(h.database, "pkg_a", 1, json.dumps(verdict()))
     first = submit(h, headers)
-    assert first.status_code == 202 and first.json()["state"] == "applied"
+    assert first.status_code == 200 and first.json()["state"] == "applied"
     h.tick()
     assert h.llm.calls == 0
 
