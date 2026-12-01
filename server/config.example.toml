@@ -55,8 +55,8 @@ api_key_env = "ANTHROPIC_API_KEY"
 # refreshes the inactivity timer; stderr diagnostics do not count as progress.
 # The Wiki value applies to all wiki.* calls, including compile_batch/digest.
 # Consecutive timeouts double source/Wiki retry intervals, capped at one hour.
-# Success resets the interval; Wiki backoff is process-local (the worker's
-# LegacyTick), source retries and the LLM gate persist in the database.
+# Success resets the interval; the Wiki backoff, source retries and the LLM
+# gate are kept in the database (job rows and llm_call), across restarts.
 # When CLI timeouts consume >= half the daily call cap, Wiki CLI calls stop
 # for the rest of the local day. Source calls can still use the remaining cap.
 
@@ -104,10 +104,10 @@ max_backoff_seconds = 4
 # settle_seconds = 1800      # a human-edited page waits this long before rewrite
 # interval_seconds = 60
 
-# Applying a phone Verdict: same Verdict + same error: 5 attempts, exponential
-# backoff, then stop. Restarting resets this in-memory limit so fixes recover
-# existing decisions.
-[courier]
+# Applying a phone Verdict (job review.apply): 5 attempts with exponential
+# backoff, then it stops (apply_stopped) until `weaver jobs retry <job id>`.
+# The old table name [courier] is still read, with a warning.
+[review]
 max_attempts = 5
 backoff_seconds = 30
 max_backoff_seconds = 1800

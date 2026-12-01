@@ -20,13 +20,14 @@ from typing import Any
 from server.tests.harness.loop import Server, capture, manifest, start, write_config
 
 from weaver.config import ServerConfig
-from weaver.db.database import Database
+from weaver.db.database import Database, UnitOfWork
 from weaver.jobs.queue import Job
 from weaver.jobs.worker import Worker
 from weaver.llm.errors import UsageLimited
 from weaver.llm.ledger import Ledger
 from weaver.llm.policy import LlmPolicy
 from weaver.schema import Source
+from weaver.tracking.sources import SourceStates
 from weaver.work.assemble import Plugins
 from weaver.work.sources import INTERPRET, SUMMARIZE, SourceWork, enqueue_interpret
 
@@ -36,6 +37,28 @@ TEXT = "합성 회의 메모: 검색 시안을 금요일에 검토하기로 했�
 class AnyOrigin:
     def resolve(self, source_id: str) -> tuple[str, str | None]:
         return ("share_text", None)
+
+
+class ClosedOriginPolicy(LlmPolicy):
+    """The real policy with its backlog; ``closed`` makes every origin an
+    excluded Webex Space (a Source the policy refuses)."""
+
+    def __init__(self, database: Database) -> None:
+        from weaver.llm.policy import LedgerBacklog
+
+        self.closed = False
+        policy = self
+
+        class Origin:
+            def resolve(self, source_id: str) -> tuple[str, str | None]:
+                return ("webex", None) if policy.closed else ("share_text", None)
+
+        super().__init__(
+            Origin(),
+            shared_sources=lambda: (),
+            webex_present=lambda: False,
+            backlog=LedgerBacklog(Ledger(database)),
+        )
 
 
 def open_policy() -> LlmPolicy:
@@ -106,6 +129,8 @@ class ScriptedLlm:
             if schema is None:
                 return json.loads(user).get("script", "")
             payload = json.loads(user)
+            if task == "loom.approve":
+                return schema.model_validate(self.approval(payload))
             if task.startswith("loom.summary_batch"):
                 return schema.model_validate({"items": self._items(payload)})
             return schema.model_validate(
@@ -114,6 +139,31 @@ class ScriptedLlm:
         finally:
             with self.lock:
                 self.active -= 1
+
+    def approval(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """``loom.approve``: the body, a new area and organization and one
+        decision tagged with both."""
+        return {
+            "body": "합성 승인 요약: 검색 시안 검토",
+            "new_entries": [
+                {"name": "업무 운영", "kind": "area", "aliases": []},
+                {"name": "합성상사", "kind": "organization", "aliases": []},
+            ],
+            "corrections": [],
+            "threads": [
+                {
+                    "kind": "결정",
+                    "content": "검색 시안을 금요일에 검토한다",
+                    "occurred_at": payload["source_occurred_at"],
+                    "tags": ["업무 운영", "합성상사"],
+                    "field": None,
+                    "value": None,
+                    "direction": None,
+                    "resolves": None,
+                    "retracts": None,
+                }
+            ],
+        }
 
     def _items(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         members = [source["source_id"] for source in payload["sources"]]
@@ -206,14 +256,37 @@ def stages(database: Database, source_id: str) -> list[tuple[str, str]]:
     return sorted((row["stage"], row["state"]) for row in rows)
 
 
-def runtime_row(database: Database, source_id: str) -> dict[str, Any] | None:
+def source_row(database: Database, source_id: str) -> dict[str, Any] | None:
+    """The Source's state (``SourceStates``), its error type and the attempts
+    of its newest Source job; None while it has neither stage row nor job."""
+    status = SourceStates(database).of([source_id]).get(source_id)
+    if status is None:
+        return None
     with database.connection() as conn:
         row = conn.execute(
-            "SELECT status, attempts, error_class, next_attempt_at"
-            " FROM runtime_source WHERE source_id = %s",
-            (source_id,),
+            "SELECT attempts FROM job WHERE source_id = %s AND kind = ANY(%s)"
+            " ORDER BY id DESC LIMIT 1",
+            (source_id, [INTERPRET, SUMMARIZE]),
         ).fetchone()
-    return None if row is None else dict(row)
+    return {
+        "status": status.state,
+        "error_class": status.error_code,
+        "attempts": int(row["attempts"]) if row is not None else 0,
+    }
+
+
+def imported_final(
+    uow: UnitOfWork, source_id: str, state: str, error_code: str | None = None
+) -> None:
+    """The final ``summarize`` row ``db import-sqlite`` writes for an old
+    server's finished (``done``) or failed Source."""
+    now = uow.clock()
+    uow.conn.execute(
+        "INSERT INTO pipeline_stage_run (source_id, stage, attempt, state,"
+        " finished_at, updated_at, error_code) VALUES (%s, 'summarize', 1, %s,"
+        " %s, %s, %s)",
+        (source_id, state, now, now, error_code),
+    )
 
 
 def packages(database: Database, source_id: str) -> int:
@@ -271,12 +344,12 @@ def chain(database: Database, work: SourceWork) -> Worker:
 
 def process(database: Database, worker: Worker, source: Source) -> str | None:
     """Queue ``source`` (as a capture or the repair would) and run its chain;
-    its ``runtime_source`` status."""
+    its state (``SourceStates``)."""
     with database.uow() as uow:
         enqueue_interpret(uow, source.source_id, source.channel)
     while worker.run_once() is not None:
         pass
-    row = runtime_row(database, source.source_id)
+    row = source_row(database, source.source_id)
     return None if row is None else str(row["status"])
 
 

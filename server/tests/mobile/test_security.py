@@ -142,8 +142,8 @@ def test_revocation_closes_access_and_keeps_queued_work(databases, tmp_path):
     assert h.store.revoke(h.device.device_id)
     response = h.client.get(CAPS, headers=headers)
     assert (response.status_code, response.json()["code"]) == (401, "token_revoked")
-    h.applier.run()  # the already-journaled decision is still applied
-    assert h.decisions.applied
+    h.tick()  # the already-recorded decision is still applied
+    assert h.summary.review("pkg_a", 1).stage == "APPLIED"
     assert not h.store.revoke(h.device.device_id)
 
 

@@ -45,19 +45,26 @@ class Store:
     @contextmanager
     def _tx(self) -> Iterator[Conn]:
         """One transaction (or a savepoint inside the Unit of Work)."""
+        with self._unit() as (_uow, conn):
+            yield conn
+
+    @contextmanager
+    def _unit(self) -> Iterator[tuple[UnitOfWork, Conn]]:
         if isinstance(self._source, Database):
             with self._source.uow() as uow:
-                yield uow.conn
+                yield uow, uow.conn
         else:
             conn = self._source.conn
             with conn.transaction():
-                yield conn
+                yield self._source, conn
 
     @contextmanager
     def _write(self) -> Iterator[Conn]:
-        """A transaction holding this store's write lock until it ends."""
-        with self._tx() as conn:
+        """A transaction holding this store's write lock until it ends; the
+        unit records the write (its ``Database.on_write`` hooks then run)."""
+        with self._unit() as (uow, conn):
             lock(conn, self.lock_name, timeout=self._source.lock_timeout)
+            uow.mark_written(self.lock_name)
             yield conn
 
     @contextmanager

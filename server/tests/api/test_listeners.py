@@ -3,8 +3,9 @@
 The tailnet listener serves only ``/mobile/v1`` to authenticated phones: the
 web UI, its ``/api`` routes, the event stream and static files do not exist
 there. The web UI listener serves ``/api`` and the UI to loopback peers only;
-the phone routes do not exist there. The collector listener accepts only
-capture uploads with a registered capture credential. What a listener reaches
+the phone routes (the phone's change stream included) do not exist there. The
+collector listener accepts only capture uploads with a registered capture
+credential. What a listener reaches
 is fixed when it is built, so a forged Host header or an unusual path spelling
 changes nothing.
 
@@ -190,7 +191,13 @@ def test_the_tailnet_listener_serves_authenticated_phones(setup):
 
 
 @pytest.mark.parametrize(
-    "path", ["/mobile/v1/capabilities", "/mobile/v1", "/mobile/v1/read/now"]
+    "path",
+    [
+        "/mobile/v1/capabilities",
+        "/mobile/v1",
+        "/mobile/v1/read/now",
+        "/mobile/v1/events",
+    ],
 )
 @pytest.mark.parametrize("host", ["127.0.0.1:8765", "127.0.0.1:8787"])
 def test_the_ui_listener_has_no_phone_routes(setup, path, host):
@@ -259,6 +266,17 @@ def test_the_collector_listener_accepts_capture_routes_only(setup):
     assert call(collector, receipt, token=phone, **local)[0] == 403
     forged = {**local, "host": "127.0.0.1:8787"}
     assert call(collector, receipt, token=capture, **forged)[0] == 400
+
+
+def test_the_collector_listener_has_no_phone_event_stream(setup):
+    _, api, _, capture = setup
+    local = {"host": "127.0.0.1:8788", "client": ("127.0.0.1", 1), "server": COLLECTOR}
+    assert call(
+        api.collector(COLLECTOR), "/mobile/v1/events", token=capture, **local
+    ) == (
+        403,
+        b'{"code": "scope_denied", "retryable": false}',
+    )
 
 
 # ---- real sockets, one process --------------------------------------------------

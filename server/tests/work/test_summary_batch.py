@@ -5,7 +5,7 @@ job that finds at least ``llm.batch_summary_min_backlog`` (5) ready summaries
 of its channel takes up to ``llm.batch_summary_max_sources`` (5) of them into
 one ``loom.summary_batch`` call: a backlog of N costs ⌈N/5⌉ calls instead of N.
 Each Source still gets exactly one review package, its own stages, progress
-item and ``runtime_source`` row, and its job ends ``succeeded`` in the unit
+item and final ``summarize`` stage, and its job ends ``succeeded`` in the unit
 that stores it. API backends, a threshold of 0, smaller backlogs and Sources
 that do not fit a batch (a long script, a policy refusal, a package already
 stored) are summarized one by one. A Source the batch call rejects, and every
@@ -27,16 +27,16 @@ from server.tests.work.helpers import (
     jobs,
     packages,
     rig,
-    runtime_row,
     send,
+    source_row,
     stages,
 )
 
 from weaver.jobs.queue import JobQueue
 from weaver.llm.errors import InvalidJson, LlmError, RateLimited, UsageLimited
 from weaver.llm.policy import LlmPolicy
-from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.progress import PipelineJournal
+from weaver.work.batch_state import BatchState
 from weaver.work.sources import SUMMARIZE
 
 BATCH = "loom.summary_batch"
@@ -66,7 +66,7 @@ def batch_rows(database) -> int:
 def assert_reviewed_once(database, ids: list[str]) -> None:
     for sid in ids:
         assert packages(database, sid) == 1
-        assert runtime_row(database, sid)["status"] == "done"
+        assert source_row(database, sid)["status"] == "done"
         assert ("summarize", "done") in stages(database, sid)
         assert PipelineJournal(database).get(sid).status == "review"
     assert {job["state"] for job in jobs(database, SUMMARIZE)} == {"succeeded"}
@@ -174,7 +174,7 @@ def test_a_source_the_batch_rejects_is_summarized_alone_and_never_rebatched(
     server.drain()
     assert llm.calls == [BATCH, SINGLE]
     assert_reviewed_once(database, ids)
-    assert RuntimeLedger(database).batch_fallback_ids() == {ids[rejected]}
+    assert BatchState(database).batch_fallback_ids() == {ids[rejected]}
 
 
 def test_a_failed_batch_goes_one_by_one_and_two_in_a_day_pause_batching(
@@ -187,12 +187,12 @@ def test_a_failed_batch_goes_one_by_one_and_two_in_a_day_pause_batching(
     assert llm.calls.count(BATCH) == 2
     assert llm.calls.count(SINGLE) == 15
     assert_reviewed_once(database, ids)
-    ledger = RuntimeLedger(database)
+    ledger = BatchState(database)
     assert len(ledger.batch_fallback_ids()) == 10
     today = database.clock().astimezone(ZoneInfo("Asia/Seoul")).date().isoformat()
     assert ledger.batch_paused(today)
     # The batch's failure spent none of the Sources' own allowance.
-    assert {runtime_row(database, sid)["attempts"] for sid in ids} == {1}
+    assert {source_row(database, sid)["attempts"] for sid in ids} == {1}
 
 
 def test_the_daily_pause_ends_at_local_midnight(database, tmp_path):
@@ -202,7 +202,7 @@ def test_the_daily_pause_ends_at_local_midnight(database, tmp_path):
     midnight = datetime(now.year, now.month, now.day, tzinfo=seoul) + timedelta(1)
     advance(database, (midnight - now).total_seconds() - 60)  # 23:59
     day = database.clock().astimezone(seoul).date().isoformat()
-    ledger = RuntimeLedger(database)
+    ledger = BatchState(database)
     ledger.record_batch_result(day, frozenset(), whole_failure=True)
     ledger.record_batch_result(day, frozenset(), whole_failure=True)
     backlog(config, database, 5)
@@ -307,9 +307,9 @@ def test_a_batch_call_cut_short_by_the_stop_is_not_a_batch_failure(database, tmp
     ids = summaries(config, database, server, 5)
     llm.during = server.worker.stop
     llm.fail(LlmError())
-    server.worker.run_once()
+    server.worker.run_once("llm")
     assert llm.calls == [BATCH]
-    assert RuntimeLedger(database).batch_fallback_ids() == set()
+    assert BatchState(database).batch_fallback_ids() == set()
     assert {(j["state"], j["attempts"]) for j in jobs(database, SUMMARIZE)} == {
         ("queued", 0)
     }
@@ -333,8 +333,8 @@ def test_a_limited_batch_call_closes_the_gate_and_its_sources_wait(
         ("held", "gate", 0),
         ("queued", None, 0),
     }
-    assert {runtime_row(database, sid)["status"] for sid in ids} == {"waiting_llm"}
-    assert RuntimeLedger(database).batch_fallback_ids() == set()
+    assert {source_row(database, sid)["status"] for sid in ids} == {"waiting_llm"}
+    assert BatchState(database).batch_fallback_ids() == set()
     advance(database, seconds)
     server.tick()  # the probe reopens the gate; the backlog batches again
     assert llm.calls == [BATCH, BATCH]
@@ -369,5 +369,5 @@ def test_the_policy_is_what_the_individual_path_checks_after_a_refused_batch(
     ids = backlog(config, database, 5)
     server.drain()
     assert llm.calls == [SINGLE] * 5
-    assert RuntimeLedger(database).batch_fallback_ids() == set(ids)
+    assert BatchState(database).batch_fallback_ids() == set(ids)
     assert_reviewed_once(database, ids)

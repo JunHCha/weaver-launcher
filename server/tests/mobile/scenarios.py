@@ -326,7 +326,7 @@ def reviews(databases, tmp: Path) -> Recorder:
     )
     op = f"{BASE}/operations/{first.json()['operation_id']}"
     r.call("operation_queued", "GET", op, headers=headers)
-    h.decisions.fail = RuntimeError("x")
+    h.llm.fail = RuntimeError("x")
     h.tick()
     r.call(
         "operation_waiting",
@@ -335,7 +335,7 @@ def reviews(databases, tmp: Path) -> Recorder:
         headers=headers,
         note="state stays queued while code says why it waits (apply_waiting, apply_failed, ...).",
     )
-    h.decisions.fail = None
+    h.llm.fail = None
     h.tick(10)
     r.call("operation_applied", "GET", op, headers=headers)
     h.add_package("pkg_b")
@@ -356,6 +356,26 @@ def reviews(databases, tmp: Path) -> Recorder:
     )
     r.call(
         "operation_not_found", "GET", f"{BASE}/operations/op_missing", headers=headers
+    )
+    r.call(
+        "verdict_resent_after_applied",
+        "PUT",
+        url,
+        headers=auth(headers, **{"If-Match": etag}),
+        json_body=verdict(),
+        note="The operation is final: 200 with the same operation (202 while queued).",
+    )
+    h.add_package("pkg_c")
+    reject_tag = h.client.get(
+        f"{BASE}/reviews/pkg_c/revisions/1", headers=headers
+    ).headers["etag"]
+    r.call(
+        "verdict_rejected",
+        "PUT",
+        f"{BASE}/reviews/pkg_c/revisions/1/verdict",
+        headers=auth(headers, **{"If-Match": reject_tag}),
+        json_body=verdict("pkg_c", action="reject"),
+        note="A rejection is finished in the request: 200, state applied.",
     )
     return r
 
@@ -383,7 +403,8 @@ def actions(databases, tmp: Path) -> Recorder:
         url,
         headers=fold,
         json_body=result(action_id),
-        note="202; ActionResult is final once the operation is applied.",
+        note="200: applied inside the request (state applied, Location kept). "
+        "ActionResult is final once the operation is applied.",
     )
     r.call("result_resent", "PUT", url, headers=fold, json_body=result(action_id))
     r.call(
@@ -393,7 +414,7 @@ def actions(databases, tmp: Path) -> Recorder:
         headers=fold,
         json_body=result(action_id, "failed"),
     )
-    h.applier.run()
+    h.tick()
     r.call(
         "operation_applied",
         "GET",
@@ -457,7 +478,7 @@ def changes(databases, tmp: Path) -> Recorder:
         json=verdict(),
         headers=auth(headers, **{"If-Match": etag}),
     )
-    h.applier.run()
+    h.tick()
     r.call(
         "tombstone",
         "GET",
@@ -1493,6 +1514,55 @@ def pipeline(databases, tmp: Path) -> Recorder:
     return r
 
 
+def events(databases, tmp: Path) -> Recorder:
+    from weaver.mobile.events import PhoneStreams
+
+    # Recorded with a stream that ends right after its first frame; a real one
+    # stays open for lifetime_seconds (10 minutes) with keep-alives.
+    h = Harness(
+        databases,
+        tmp,
+        clock=lambda: NOW,
+        phone_streams=PhoneStreams(lifetime_seconds=0),
+    )
+    r = Recorder(
+        h,
+        "events",
+        "Signal to read /changes again (SSE): `event: changed` with `data: {}` and no "
+        "id, at once and then at most once per second; `: keep-alive` comments while "
+        "idle. Read scope; one stream per device; ends after 10 minutes.",
+    )
+    r.call(
+        "stream",
+        "GET",
+        f"{BASE}/events",
+        headers=h.pair("read", label="reader"),
+        note="Recorded with the stream's lifetime cut to its first frame. Reconnect "
+        "when it ends; read /changes after every `changed`.",
+    )
+    r.call(
+        "scope_denied",
+        "GET",
+        f"{BASE}/events",
+        headers=h.pair("capture", label="collector"),
+    )
+    r.h = Harness(
+        databases,
+        tmp / "full",
+        clock=lambda: NOW,
+        phone_streams=PhoneStreams(capacity=0),
+    )
+    r.call(
+        "too_many_streams",
+        "GET",
+        f"{BASE}/events",
+        headers=r.h.pair("read", label="reader"),
+        note="Every place is taken (4 phones, one stream each): retry after "
+        "Retry-After seconds and poll /changes meanwhile.",
+    )
+    return r
+
+
 GROUPS = [
     alerts,
     request_handling,
@@ -1510,6 +1580,7 @@ GROUPS = [
     edits,
     read_shapes,
     crashes,
+    events,
 ]
 
 

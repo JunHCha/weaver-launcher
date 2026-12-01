@@ -111,8 +111,8 @@ def run(
         max_size=POOL_SIZE,
         idle_in_transaction_timeout=IDLE_IN_TRANSACTION_SECONDS,
     ) as database:
-        # One pass now; whatever stays queued is retried by the worker's
-        # LegacyTick every minute.
+        # Action results an older server journaled for its resident loop: one
+        # pass at each start (a temporary failure waits for the next start).
         try:
             finish_pending_results(database)
         except Exception as error:

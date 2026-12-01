@@ -129,19 +129,36 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   SIGTERM/SIGINT and log to `log_root/weaver-<process>.log` (commands without
   a process name write `weaver.log`). Start a server with `weaver api`,
   `weaver worker` and `weaver scheduler` (`install-agent` installs one
-  LaunchAgent each; `weaver status` reads the worker, the LLM gate and the jobs
-  from the database). There is no `weaver run`. Job kinds and schedules are
+  LaunchAgent each; `weaver status [--json]` reads the worker (from `pg_locks`,
+  never taking the worker lock), the LLM gate, the jobs and the Sources per
+  state from the database). There is no `weaver run`. Job kinds and schedules are
   registered in `weaver.jobs.service` and `weaver.work.assemble`: a stored
   capture registers `source.interpret` in its own unit, which registers
-  `source.summarize`; `pipeline.reconcile` (5 minutes, each worker start) queues
-  Sources neither final in `runtime_source` nor queued; the scheduler's gate
+  `source.summarize`; each handler marks its stage `running` first
+  (`StageRuns.begin`). `pipeline.reconcile` (5 minutes, each worker start)
+  queues Sources that are neither final nor queued nor summarized (final: the
+  newest `interpret`/`summarize` row of `pipeline_stage_run` is `summarize`
+  done, or `failed` with no unfinished `source.*` job;
+  `weaver.tracking.sources`, also the read model of `/api/sources`, `weaver
+  status` and `sources retry/reprocess`). `db import-sqlite` turns the old
+  finished Sources into `summarize` rows (and decided reviews into
+  `review`/`approve`/`fabric` rows), so they are never processed again; the
+  scheduler's gate
   watcher registers `llm.gate_probe`. Every LLM call of the worker goes through
   one `weaver.work.gate.GatedLlm` (policy, then the `llm_gate` row, then the
-  process LLM mutex); the old loop's maintenance (verdicts, Wiki, Actions,
-  alerts) runs on the worker's temporary `LegacyTick` thread
-  (`weaver.work.legacy`, removed by PR-6). Offline commands that change worker
-  data hold `weaver.instance_lock.server_stopped` (refused while a worker or an
-  old `run` is up). Handlers raise `Defer(run_after)` (no attempt spent),
+  process LLM mutex, so the `llm` and `wiki` lanes never call at once). A phone
+  Verdict is recorded in its request (`weaver.work.reviews`): a rejection is
+  finished there, an approval or edit becomes `RECEIVED` plus a `review.apply`
+  job (`llm` lane) that writes the dictionary, Fabric, review `APPLIED`,
+  operation, stages and progress item in one UoW (`APPLY_LOCKS`) and writes
+  the summary file after the commit (`uow.after_commit`; repaired by
+  `restore_summaries`). A stopped approval is retried only by `weaver jobs
+  retry <id>`. Every UoW that writes the Fabric registers `wiki.compile`
+  (`wiki` lane; also every `[wiki] interval_seconds` and daily 00:01) and
+  `action.derive` (`Database.on_write` hook installed by `install_followups`);
+  an approval also registers `alert.detect`; `alert.retention` runs hourly.
+  Offline commands that change worker data (including `wiki-rebind`) hold `weaver.instance_lock.server_stopped` (refused
+  while a worker or an old `run` is up). Handlers raise `Defer(run_after)` (no attempt spent),
   `HoldJob(detail, reason="gate"|"policy"|"manual")` (`LlmGateClosed` is the
   gate hold; reopening the gate releases only gate holds) or
   `PermanentJobError`; `register(kind, handler, on_exhausted=...)` runs a

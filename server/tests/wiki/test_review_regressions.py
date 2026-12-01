@@ -5,75 +5,15 @@ from datetime import UTC, datetime
 
 import pytest
 from server.tests.wiki import test_sections as T
-from server.tests.wiki.sql import rows, run
+from server.tests.wiki.sql import rows
 
 from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.wiki.document import MEMO, expression, readable_links, sections
 from weaver.wiki.measurement import measure
-from weaver.wiki.migration import WikiMigration
 from weaver.wiki.queries import write_pages
 from weaver.wiki.selection import EvidenceIndex, affected, section_map
-from weaver.wiki.store import WikiStore, _render
-
-
-def legacy(store, body="# 운영\n\n## 현재\n원래 문장\n", props=None):
-    props = props or {"state_tag": "네트워크", "thread_ids": ["one", "two"]}
-    data = _render(props, body)
-    file = store._path(T.PATH)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_bytes(data)
-    rev = store._commit(T.PATH, data, "weaver", "legacy baseline")
-    store.pages.put(T.PATH, data, rev, readonly=False)
-    return file, data
-
-
-@pytest.mark.parametrize(
-    "state", ["hash", "candidate", "pending", "human_edits", "legacy_hash"]
-)
-def test_exp1_migration_never_absorbs_unprocessed_human_edits(
-    database, tmp_path, state
-):
-    store = WikiStore(
-        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
-    )
-    file, baseline = legacy(store)
-    if state == "hash":
-        file.write_bytes(baseline.replace("원래".encode(), "사람".encode()))
-    elif state == "candidate":
-        run(database, "UPDATE wiki_page SET candidate='observed'")
-    elif state in ("pending", "human_edits"):
-        table = {"pending": "wiki_pending_edit", "human_edits": "wiki_human_edit"}
-        run(
-            database,
-            f"INSERT INTO {table[state]} (rev, payload) VALUES (%s, %s)",
-            ("human-rev", json.dumps({"path": T.PATH})),
-        )
-    else:
-        bad = baseline.replace("원래".encode(), "수정".encode())
-        file.write_bytes(bad)
-        run(database, "UPDATE wiki_page SET content=%s", (bad,))
-    before = file.read_bytes()
-    migration = WikiMigration(store, [])
-    plan = migration.preview()
-    assert plan["changes"] == []
-    assert plan["skipped"] == [{"path": T.PATH, "reason": "먼저 컴파일러로 처리"}]
-    assert migration.apply(plan, tmp_path / "backup", confirmed=True) == 0
-    assert file.read_bytes() == before
-    assert not (tmp_path / "backup").exists()
-
-
-def test_exp1_apply_rechecks_edits_after_preview(database, tmp_path):
-    store = WikiStore(
-        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
-    )
-    file, before = legacy(store)
-    migration = WikiMigration(store, [])
-    plan = migration.preview()
-    file.write_bytes(before + "사람의 새 문장".encode())
-    assert migration.apply(plan, tmp_path / "backup", confirmed=True) == 0
-    assert migration.last_report["skipped"][0]["reason"] == "먼저 컴파일러로 처리"
-    assert "사람의 새 문장" in file.read_text()
+from weaver.wiki.store import WikiStore
 
 
 def test_exp2_page_move_uses_id_without_model_or_thread(
@@ -225,31 +165,6 @@ def test_unknown_field_scope_stays_pending(database, tmp_path):
     assert store.scan(store.clock() + 2)[0].new_rev == edit.new_rev
     assert not [t for t in fabric.entries(ThreadQuery()) if t.actor == "human"]
     assert model.calls == []
-
-
-def test_migration_reports_parse_errors_and_unmapped_sections(database, tmp_path):
-    store = WikiStore(
-        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
-    )
-    legacy(
-        store,
-        props={
-            "thread_ids": ["one"],
-            "tags": ["읽기"],
-            "cssclasses": ["wide"],
-            "date": "2026-11-19",
-            "custom": "machine",
-        },
-    )
-    (store.root / "pages/bad.md").write_text("---\ninvalid yaml\n---\n")
-    plan = WikiMigration(store, []).preview()
-    assert plan["errors"] == [{"path": "pages/bad.md", "reason": "변환 불가"}]
-    item = plan["changes"][0]
-    assert "custom" in item["moved_keys"] and "tags" not in item["moved_keys"]
-    assert all(
-        data["thread_ids"] == [] and data["status"] == "미분류"
-        for data in item["metadata"]["sections"].values()
-    )
 
 
 def test_formatting_rules_and_fenced_links():
@@ -470,21 +385,6 @@ def test_new_sections_can_be_published_without_rewriting_old_sections(
     assert "## 새 조치" in after and "## 새 조치" in store.metadata(T.PATH)["sections"]
     assert after["## 도구"] == before["## 도구"]
     assert after[MEMO] == before[MEMO]
-
-
-def test_migration_seeds_surviving_human_sentences_from_git(database, tmp_path):
-    store = WikiStore(
-        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
-    )
-    file, baseline = legacy(store)
-    human = _render({"thread_ids": ["one"]}, "# 운영\n\n## 현재\n사람이 남긴 판단\n")
-    file.write_bytes(human)
-    rev = store._commit(T.PATH, human, "human", "processed human edit")
-    run(database, "UPDATE wiki_page SET content=%s, rev=%s", (human, rev))
-    migration = WikiMigration(store, [])
-    plan = migration.preview()
-    spans = plan["changes"][0]["metadata"]["human_spans"]
-    assert any("사람이 남긴 판단" in span["text"] for span in spans)
 
 
 def test_evidence_is_reinserted_but_human_created_evidence_is_not_erased(
@@ -788,23 +688,6 @@ def test_query_and_digest_use_the_same_original_summary_label(database, tmp_path
     builder.apply(targets, entries, 3)
     assert link in store.read(targets[0].path)[1]
     assert link in store.read(T.PATH)[1]
-
-
-def test_migration_does_not_assign_shared_area_to_every_section(database, tmp_path):
-    store = WikiStore(
-        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
-    )
-    legacy(store, body="# 운영\n\n## 첫째\n업무 운영\n\n## 둘째\n업무 운영\n")
-    fabric = FabricStore(database)
-    facts = fabric.append([T.draft("one", "네트워크"), T.draft("two", "도구")])
-    context = ContextDictionary(database, archive=None)
-    context.add_entry("업무 운영", "area")
-    plan = WikiMigration(store, facts, context.snapshot()).preview()
-    mapping = plan["changes"][0]["metadata"]["sections"]
-    assert all(
-        not data["thread_ids"] and data["status"] == "미분류"
-        for data in mapping.values()
-    )
 
 
 def test_page_without_metadata_gets_heading_bootstrap(database, tmp_path):

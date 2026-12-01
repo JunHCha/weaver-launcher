@@ -15,15 +15,18 @@ from weaver.action import ActionDispatch, ActionOutbox
 from weaver.alert.delivery import AlertDelivery
 from weaver.api.app import build_api
 from weaver.archive import ArchiveStore
-from weaver.config import CourierSettings, ServerConfig, load_config
+from weaver.config import ReviewRetrySettings, ServerConfig, load_config
+from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore
+from weaver.jobs.worker import Worker
+from weaver.loom.summary_review import SummaryReview
 from weaver.loom.summary_state import SummaryState
-from weaver.mobile.applier import MobileApplier
 from weaver.mobile.reviews import ReviewService
 from weaver.mobile.store import MobileStore
-from weaver.mobile.verdicts import VerdictIngest
 from weaver.mobile.whois import PeerIdentity, WhoisUnavailable
-from weaver.schema import Manifest, ReviewPackage, ThreadDraft, Verdict
+from weaver.schema import Manifest, ReviewPackage, ThreadDraft
+from weaver.work.gate import GatedLlm
+from weaver.work.reviews import APPLY, ReviewWork
 
 ROOT = Path(__file__).resolve().parents[3]
 SID = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -50,23 +53,24 @@ class FakeWhois:
         return self.identity
 
 
-class Decisions:
-    """The decision journal behind ``VerdictIngest``, on the real review table."""
+class ApprovalLlm:
+    """The approval model at the provider boundary: a summary body and no
+    Thread, or ``fail`` raised (counted in ``calls``)."""
 
-    def __init__(self, summary: SummaryState, database: Any) -> None:
-        self.summary, self.database = summary, database
-        self.applied: list[Verdict] = []
+    def __init__(self) -> None:
         self.fail: Exception | None = None
+        self.calls = 0
 
-    def is_applied(self, package_id: str, rev: int) -> bool:
-        record = self.summary.review(package_id, rev)
-        return record is not None and record.stage == "APPLIED"
-
-    def apply(self, verdict: Verdict) -> None:
+    def generate_json(self, task: str, system: str, user: str, schema: Any) -> Any:
+        self.calls += 1
         if self.fail is not None:
             raise self.fail
-        self.applied.append(verdict)
-        record_review(self.database, verdict.package_id, verdict.revision, verdict)
+        return schema.model_validate(
+            {"body": "합성 승인 요약", "corrections": [], "threads": []}
+        )
+
+    def generate_text(self, task: str, system: str, user: str) -> str:
+        raise AssertionError("unexpected text call")
 
 
 def record_review(
@@ -100,7 +104,12 @@ class Harness:
     """One phone API server; ``databases(tmp_path)`` gives its PostgreSQL state."""
 
     def __init__(
-        self, databases: Any, tmp_path: Path, mobile: str = "", clock: Any = None
+        self,
+        databases: Any,
+        tmp_path: Path,
+        mobile: str = "",
+        clock: Any = None,
+        phone_streams: Any = None,
     ) -> None:
         self.config = write_config(tmp_path, mobile)
         self.database = databases(tmp_path)
@@ -111,19 +120,30 @@ class Harness:
         self.fabric = FabricStore(self.database)
         self.outbox = ActionOutbox(self.database)
         self.actions = ActionDispatch(self.outbox, self.fabric)
-        self.reviews = ReviewService(self.summary, self.store)
+        self.reviews = ReviewService(
+            self.summary, self.store, database=self.database, failure_limit=3
+        )
         self.alerts = AlertDelivery(self.database)
-        self.decisions = Decisions(self.summary, self.database)
-        self.clock = [1000.0]
-        self.ingest = VerdictIngest(
-            self.reviews,
-            self.decisions,
-            retry=CourierSettings(
+        # The worker's review.apply over the real stores; only the model is fake.
+        self.llm = ApprovalLlm()
+        self.worker = Worker(self.database, worker_id="harness")
+        work = ReviewWork(
+            database=self.database,
+            review=SummaryReview(
+                GatedLlm(self.llm, self.database, backend="anthropic"),
+                ContextDictionary(self.database, archive=None),
+                self.fabric,
+                self.config.archive_root / "summaries",
+                database=self.database,
+            ),
+            lookup=None,
+            backend="anthropic",
+            retry=ReviewRetrySettings(
                 max_attempts=3, backoff_seconds=1, max_backoff_seconds=4
             ),
-            clock=lambda: self.clock[0],
+            failure_limit=3,
         )
-        self.applier = MobileApplier(self.store, self.ingest)
+        self.worker.register(APPLY, work.apply, on_exhausted=work.on_exhausted)
         self.api = build_api(
             self.config,
             self.database,
@@ -131,6 +151,7 @@ class Harness:
             archive=self.archive,
             summary=self.summary,
             clock=clock,
+            phone_streams=phone_streams,
         )
         self.app = self.api.tailnet(self.whois)
         self.client = TestClient(
@@ -176,8 +197,11 @@ class Harness:
         return package
 
     def tick(self, seconds: float = 0) -> None:
-        self.clock[0] += seconds
-        self.applier.run()
+        """Move the database clock, then run ``review.apply`` until idle."""
+        if seconds:
+            self.database.clock.advance(seconds=seconds)
+        while self.worker.run_once() is not None:
+            pass
 
 
 def verdict(

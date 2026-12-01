@@ -15,8 +15,8 @@ from weaver.config import load_config
 from weaver.context import ContextDictionary, Page
 from weaver.db.store import lock
 from weaver.fabric import FabricStore, ThreadQuery
-from weaver.runtime.ledger import RuntimeLedger
 from weaver.schema import PipelineItem, ThreadDraft
+from weaver.tracking.stages import StageRuns
 from weaver.web import create_app
 
 SID = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -196,10 +196,15 @@ def test_sources_and_status(database, setup):
     assert client.get("/api/sources?stage=loom").json()[0]["status"] == "검토 대기"
     assert "NEVER" not in client.get("/api/sources?stage=loom").text
     assert client.get("/api/status").json()["loom"]["waiting_review"] == 1
-    ledger = RuntimeLedger(database)
-    ledger.record(SID, "retry")
+    # A failed attempt whose job is queued again is a retry; once no job is
+    # left, the failure is final.
+    with database.uow() as uow:
+        StageRuns(uow.conn, uow.clock).start(SID, "summarize")
+        StageRuns(uow.conn, uow.clock).failed(SID, "summarize", code="TransientError")
+        job = uow.jobs.enqueue("source.summarize", source_id=SID)
     assert client.get("/api/sources?stage=loom").json()[0]["status"] == "재시도 대기"
-    ledger.record(SID, "failed")
+    with database.uow() as uow:
+        uow.conn.execute("UPDATE job SET state = 'failed' WHERE id = %s", (job.id,))
     assert client.get("/api/sources?stage=loom").json()[0]["status"] == "중지됨"
     assert client.get("/api/sources?stage=bad").status_code == 422
 

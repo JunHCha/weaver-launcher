@@ -249,7 +249,7 @@ def test_fresh_tick_after_app_undo_and_rerender_is_recorded(database, tmp_path):
 def test_staged_alert_publisher_reuses_staged_body(database, tmp_path):
     from weaver.alert.history import AlertHistory
     from weaver.schema import Alert
-    from weaver.work.legacy import staged_alert_publisher
+    from weaver.work.assemble import staged_alert_publisher
 
     class Delivery:
         def __init__(self):
@@ -449,7 +449,7 @@ def test_linter_whitespace_does_not_restore_or_alert(database, tmp_path):
 
 def test_real_edits_update_the_unseen_alert_and_restore_the_page(database, tmp_path):
     from weaver.alert.history import AlertHistory
-    from weaver.work.legacy import staged_alert_publisher
+    from weaver.work.assemble import staged_alert_publisher
 
     _, wiki, _, watcher, _ = build(database, tmp_path)
 

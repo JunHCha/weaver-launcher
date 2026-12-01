@@ -153,7 +153,9 @@ def test_the_scheduler_registers_its_schedules_until_sigterm(
         "pipeline.reconcile",
         "capture.staging_gc",
         "llm.close_abandoned",
-    }
+        "action.derive",
+        "alert.retention",
+    }  # wiki.compile (interval and daily) only with [wiki] enabled
     assert row == {
         "name": "outbox.prune",
         "daily_at": clock_time(3, 30),

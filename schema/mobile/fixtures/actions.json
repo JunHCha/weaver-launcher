@@ -122,7 +122,7 @@
         }
       },
       "response": {
-        "status": 202,
+        "status": 200,
         "headers": {
           "location": "/mobile/v1/operations/op_00000000000000000000000000000001"
         },
@@ -135,7 +135,7 @@
           "updated_at": "2026-11-19T00:00:00Z"
         }
       },
-      "note": "202; ActionResult is final once the operation is applied."
+      "note": "200: applied inside the request (state applied, Location kept). ActionResult is final once the operation is applied."
     },
     {
       "name": "result_resent",
@@ -156,7 +156,7 @@
         }
       },
       "response": {
-        "status": 202,
+        "status": 200,
         "headers": {
           "location": "/mobile/v1/operations/op_00000000000000000000000000000001"
         },

@@ -1,4 +1,4 @@
-"""Wire the worker's domain jobs, schedules and ``LegacyTick`` from ServerConfig.
+"""Wire the worker's domain jobs and schedules from ServerConfig.
 
 Nothing here runs on import. ``build_services`` opens no connection of its
 own beyond the stores; ``Services.start`` runs the worker's start-up repair
@@ -10,6 +10,12 @@ kind                      lane     registered by
 ========================  =======  ===========================================
 ``source.interpret``      llm*     the capture unit, ``pipeline.reconcile``
 ``source.summarize``      llm      ``source.interpret``'s commit
+``review.apply``          llm      the verdict request (approve, edit)
+``wiki.compile``          wiki     every Fabric write, schedule (interval,
+                                   daily 00:01 in ``[wiki] timezone``)
+``action.derive``         default  every Fabric write, schedule (5 minutes)
+``alert.detect``          default  ``review.apply``'s commit
+``alert.retention``       default  schedule (hourly)
 ``llm.gate_probe``        default  scheduler and worker (closed, ``resume_at``)
 ``pipeline.reconcile``    default  schedule (5 minutes), each worker start
 ``capture.staging_gc``    default  schedule (daily 04:00)
@@ -22,17 +28,14 @@ kind                      lane     registered by
 import logging
 import os
 import threading
-import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import time as clock_time
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
-from weaver.action import ActionJob, ActionOutbox
-from weaver.alert import ScheduleAlertDetector
 from weaver.alert.delivery import AlertDelivery
-from weaver.alert.history import AlertHistory
+from weaver.alert.history import AlertBodyExpired
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
@@ -49,12 +52,12 @@ from weaver.llm.policy import LedgerBacklog, LlmPolicy
 from weaver.llm.policy_archive import configured_policy
 from weaver.llm.types import LlmClient
 from weaver.loom.summary import SummaryDrafts
-from weaver.loom.summary_review import SummaryReview
-from weaver.mobile.actions import finish_pending_results
-from weaver.mobile.verdicts import VerdictIngest
+from weaver.loom.summary_review import SummaryReview, restore_summaries
+from weaver.loom.summary_state import SummaryJournal
 from weaver.runtime.progress import PipelineJournal, PipelinePublisher
-from weaver.runtime.summary import ObservationPublisher, ReviewAdapter, SummaryLookup
+from weaver.runtime.summary import SummaryLookup
 from weaver.runtime.wiki import WikiJob
+from weaver.schema import Alert
 from weaver.spinner import Spinner
 from weaver.spinner.pipeline import SpinnerResults
 from weaver.spinner.reviser import LlmReviser
@@ -62,38 +65,49 @@ from weaver.spinner.webex import WebexProvenanceStore
 from weaver.wiki.home import check_vault_ignored
 from weaver.wiki.store import WikiStore
 
+from .followups import (
+    ACTION_DERIVE,
+    ALERT_DETECT,
+    ALERT_RETENTION,
+    WIKI_COMPILE,
+    action_derive,
+    alert_detect,
+    alert_retention,
+    fabric_changed,
+    install_followups,
+)
 from .gate import (
     GATE_PROBE,
     GatedLlm,
     LlmStatus,
-    close_gate,
     gate_probe,
     gate_watcher,
     llm_status,
     settle_probe,
 )
-from .legacy import LegacyTick, MaintenanceTask, staged_alert_publisher
-from .reconcile import RECONCILE, reconcile
+from .reconcile import RECONCILE, ProgressRepair, reconcile
+from .reviews import APPLY, ReviewWork, adopt_journaled
 from .sources import INTERPRET, SUMMARIZE, SourceWork
+from .wiki import WikiWork
 
 logger = logging.getLogger("weaver.runtime")
 
 # Part of Spinner's cache key: bump when runtime wiring changes Script output.
 CONFIGURATION_VERSION = "weaver.runtime.v3"
-TICK_SECONDS = 5.0
 STAGING_GC = "capture.staging_gc"
 STAGING_GC_AT = clock_time(4, 0)
 CLOSE_ABANDONED = "llm.close_abandoned"
 RECONCILE_EVERY = timedelta(minutes=5)
 CLOSE_ABANDONED_EVERY = timedelta(hours=1)
-PENDING_RESULTS_SECONDS = 60.0
+ACTIONS_EVERY = timedelta(minutes=5)
+ALERT_RETENTION_EVERY = timedelta(hours=1)
+WIKI_DAILY_AT = clock_time(0, 1)
 
 
 @dataclass
 class Plugins:
     """Overrides for tests and alternative adapters."""
 
-    maintenance: Sequence[MaintenanceTask] = ()
     client: LlmClient | None = None
     # Tests may replace the archive-backed policy; an injected client is still
     # gated by it and by the LLM gate.
@@ -102,17 +116,21 @@ class Plugins:
 
 @dataclass
 class Services:
-    """The worker's domain handlers, start-up repair and ``LegacyTick``."""
+    """The worker's domain handlers and start-up repair."""
 
     config: ServerConfig
     database: Database
     llm: GatedLlm
     probe: Callable[[], LlmStatus]
     sources: SourceWork
-    legacy: LegacyTick
+    reviews: ReviewWork
+    wiki: WikiWork
+    repair: ProgressRepair
+    #: The phone's progress items over the stores (Wiki pages linked when on).
+    progress: PipelinePublisher
     archive: ArchiveStore
     spinner: Spinner
-    ingest: VerdictIngest | None = None
+    summaries: SummaryLookup
     extra: dict[str, Handler] = field(default_factory=dict)
 
     def register(self, worker: Worker) -> None:
@@ -122,8 +140,20 @@ class Services:
         worker.register(
             SUMMARIZE, self.sources.summarize, on_exhausted=self.sources.on_exhausted
         )
+        worker.register(
+            APPLY, self.reviews.apply, on_exhausted=self.reviews.on_exhausted
+        )
+        worker.register(WIKI_COMPILE, self.wiki.compile)
+        worker.register(ACTION_DERIVE, action_derive(self.database))
+        worker.register(
+            ALERT_DETECT, alert_detect(self.database, self.config.time.zone)
+        )
+        worker.register(
+            ALERT_RETENTION,
+            alert_retention(self.database, self.config.mobile.alert_body_days),
+        )
         worker.register(GATE_PROBE, gate_probe(self.probe))
-        worker.register(RECONCILE, reconcile(self.sources))
+        worker.register(RECONCILE, reconcile(self.sources, self.repair, self.reviews))
         worker.register(STAGING_GC, self._staging_gc)
         worker.register(CLOSE_ABANDONED, self._close_abandoned)
         for kind, handler in self.extra.items():
@@ -136,13 +166,23 @@ class Services:
         """
         self.spinner.results.recover()
         self.archive.sweep_temporaries()
+        try:
+            restore_summaries(SummaryJournal(self.database), self.summaries.archive)
+        except Exception as error:  # the next wiki.compile tries again
+            logger.error("summary file repair failed: %s", type(error).__name__)
         self._close_abandoned(None)
+        # Requests an older server journaled for its resident loop.
+        adopt_journaled(
+            self.database, failure_limit=self.config.review_settings.max_attempts
+        )
         status = self.probe()
         if not status.available:
             logger.warning("llm stage skipped: %s", status.reason)
         with self.database.uow() as uow:
             settle_probe(uow, status, startup=True)
             enqueue_reconcile(uow)
+            # Fabric changes made while no worker ran (offline commands).
+            fabric_changed(uow)
 
     def _staging_gc(self, job: Job) -> None:
         from weaver.mobile.captures import CaptureService
@@ -170,11 +210,34 @@ def enqueue_reconcile(uow: UnitOfWork) -> int:
 
 
 def schedules(config: ServerConfig) -> list[Schedule]:
-    return [
+    found = [
         Schedule(RECONCILE, RECONCILE_EVERY, RECONCILE),
         Schedule.daily(STAGING_GC, STAGING_GC_AT, config.time.zone, kind=STAGING_GC),
         Schedule(CLOSE_ABANDONED, CLOSE_ABANDONED_EVERY, CLOSE_ABANDONED),
+        # A safety net: every Fabric write registers it at once.
+        Schedule(ACTION_DERIVE, ACTIONS_EVERY, ACTION_DERIVE, dedupe=ACTION_DERIVE),
+        Schedule(ALERT_RETENTION, ALERT_RETENTION_EVERY, ALERT_RETENTION),
     ]
+    if config.wiki.enabled:
+        found += [
+            Schedule(
+                WIKI_COMPILE,
+                timedelta(seconds=config.wiki.interval_seconds),
+                WIKI_COMPILE,
+                lane="wiki",
+                dedupe=WIKI_COMPILE,
+            ),
+            # Date-dependent pages change with the date alone.
+            Schedule.daily(
+                WIKI_COMPILE + ".daily",
+                WIKI_DAILY_AT,
+                ZoneInfo(config.wiki.timezone),
+                kind=WIKI_COMPILE,
+                lane="wiki",
+                dedupe=WIKI_COMPILE,
+            ),
+        ]
+    return found
 
 
 def watchers() -> list[Watcher]:
@@ -188,12 +251,11 @@ def build_services(
     plugins: Plugins | None = None,
     environ: Mapping[str, str] | None = None,
     stop: threading.Event | None = None,
-    interval: float = TICK_SECONDS,
-    clock: Callable[[], float] = time.monotonic,
     mutex: threading.Lock | None = None,
 ) -> Services:
     plugins = plugins or Plugins()
     env = os.environ if environ is None else environ
+    install_followups(database)
     policy = plugins.policy or configured_policy(config, database)
     policy.backlog = policy.backlog or LedgerBacklog(Ledger(database))
     real: LlmClient | None
@@ -230,19 +292,15 @@ def build_services(
         fabric,
         summaries.archive,
         database=database,
-        state_root=config.state_root,
         timezone=config.time.timezone,
         default_sphere=config.reference.default_sphere,
         location_proposals=location_proposals,
         spinner=SpinnerResults(database),
     )
-    failure_limit = config.courier_settings.max_attempts
+    failure_limit = config.review_settings.max_attempts
+    journal = PipelineJournal(database, failure_limit=failure_limit)
     progress = PipelinePublisher(
-        PipelineJournal(database, failure_limit=failure_limit),
-        archive,
-        review.state,
-        fabric,
-        context=context,
+        journal, archive, review.state, fabric, context=context
     )
     drafts = SummaryDrafts(
         llm, context, database=database, state_root=config.state_root
@@ -270,8 +328,19 @@ def build_services(
         batch_max_sources=config.llm.batch_summary_max_sources,
         timezone=config.time.zone,
     )
-
-    tasks = list(plugins.maintenance)
+    reviews = ReviewWork(
+        database=database,
+        review=review,
+        lookup=summaries,
+        backend=config.llm.backend,
+        policy=policy,
+        retry=config.review_settings,
+        failure_limit=failure_limit,
+        stop=stop,
+        wiki=config.wiki.enabled,
+    )
+    repair = ProgressRepair(database, failure_limit=failure_limit)
+    wiki_job: WikiJob | None = None
     if config.wiki.enabled:
         # Before WikiStore, whose constructor creates the folder.
         check_vault_ignored(
@@ -284,9 +353,9 @@ def build_services(
             wiki_root=config.wiki.folder,
             settle_seconds=config.wiki.settle_seconds,
         )
-        progress.wiki = store
-        progress.vault = config.wiki.vault_root or config.vault_root
-        job = WikiJob(
+        progress.wiki = repair.wiki = store
+        progress.vault = repair.vault = config.wiki.vault_root or config.vault_root
+        wiki_job = WikiJob(
             store,
             fabric,
             context,
@@ -294,72 +363,22 @@ def build_services(
             database,
             ZoneInfo(config.wiki.timezone),
             summaries,
-            journal=progress.journal,
+            journal=journal,
             default_sphere=config.reference.default_sphere,
             location_proposals=location_proposals,
             publish_alert=staged_alert_publisher(AlertDelivery(database)),
         )
-        tasks.append(
-            MaintenanceTask(
-                "wiki",
-                config.wiki.interval_seconds,
-                job.run,
-                allowed=real.wiki_available
-                if isinstance(real, ClaudeCliClient)
-                else None,
-            )
-        )
-    # Calendar commands: derived from Fabric, run by the phone, results come
-    # back as 실행 Threads. Not LLM-gated.
-    actions = ActionJob(fabric, ActionOutbox(database))
-    tasks.append(MaintenanceTask("actions", interval, actions.run))
-    ingest: VerdictIngest | None = None
-    if config.mobile.bind is not None:
-        # Phone verdicts are journaled by `weaver api` and finished here,
-        # through the decision journal (Action results finish in the request).
-        from weaver.mobile.applier import MobileApplier
-        from weaver.mobile.maintenance import MobileRuntime
-        from weaver.mobile.store import MobileStore
-
-        adapter = ReviewAdapter(review, summaries, progress)
-        ingest = VerdictIngest(
-            adapter,
-            adapter,
-            retry=config.courier_settings,
-            can_apply=llm.gate_open,
-            on_apply_stopped=progress.stopped,
-        )
-        mobile_store = MobileStore(database)
-        mobile = MobileRuntime(
-            config,
-            mobile_store,
-            MobileApplier(mobile_store, ingest),
-            AlertHistory(database),
-        )
-        tasks.append(MaintenanceTask("mobile", interval, mobile.run))
-    tasks.append(
-        MaintenanceTask(
-            "action-results",
-            PENDING_RESULTS_SECONDS,
-            lambda: _report_pending(database),
-        )
-    )
-    legacy = LegacyTick(
-        publisher=ObservationPublisher(
-            fabric,
-            review.state,
-            (
-                ScheduleAlertDetector.from_config(config, database),
-                AlertDelivery(database),
-            ),
-            progress,
-        ),
-        tasks=tasks,
-        gate_open=llm.gate_open,
-        close_gate=lambda reason, delay: close_gate(database, reason, delay),
+    wiki = WikiWork(
+        database=database,
+        wiki=wiki_job,
+        fabric=fabric,
+        progress=progress if wiki_job is not None else None,
+        summaries=summaries.archive,
+        interval=config.wiki.interval_seconds,
         subscription=llm.subscription,
-        interval=interval,
-        clock=clock,
+        # The subscription CLI's daily Wiki pause (Ledger rows).
+        available=real.wiki_available if isinstance(real, ClaudeCliClient) else None,
+        stop=stop,
     )
     return Services(
         config=config,
@@ -367,19 +386,38 @@ def build_services(
         llm=llm,
         probe=probe,
         sources=sources,
-        legacy=legacy,
+        reviews=reviews,
+        wiki=wiki,
+        repair=repair,
+        progress=progress,
         archive=archive,
         spinner=spinner,
-        ingest=ingest,
+        summaries=summaries,
     )
 
 
-def _report_pending(database: Database) -> None:
-    outcome = finish_pending_results(database)
-    if outcome.applied or outcome.failed or outcome.remaining:
-        logger.info(
-            "pending action results: applied=%d failed=%d remaining=%d",
-            outcome.applied,
-            outcome.failed,
-            outcome.remaining,
-        )
+def staged_alert_publisher(delivery: AlertDelivery) -> Callable[[Alert], None]:
+    """The Wiki's alerts (checkbox changes, overwritten pages): stage once,
+    then publish the staged body, so a retry never conflicts."""
+
+    def publish(alert: Alert) -> None:
+        if alert.thread_id == "wiki-overwrite":
+            try:
+                merged = delivery.history.stage_wiki(alert)
+            except AlertBodyExpired:
+                # The same event was already delivered and its body aged out.
+                return
+            delivery.publish_alert(merged)
+            delivery.history.projected(merged.alert_id)
+            return
+        try:
+            staged = delivery.history.body(alert.alert_id)
+        except AlertBodyExpired:
+            staged = None
+        if staged is None:
+            # The basis is the page, not a Thread.
+            delivery.history.stage(alert, alert.package_id)
+        delivery.publish_alert(staged or alert)
+        delivery.history.projected(alert.alert_id)
+
+    return publish

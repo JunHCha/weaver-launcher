@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 
 from weaver.db.cli import db_cli
+from weaver.jobs.cli import jobs_cli
 from weaver.mobile.cli import mobile_cli
 from weaver.reference.cli import reference_cli
 from weaver.shepherd.cli import shepherd_cli
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 cli = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 cli.add_typer(db_cli, name="db")
+cli.add_typer(jobs_cli, name="jobs", help="Operator commands over the job queue.")
 cli.add_typer(mobile_cli, name="mobile")
 cli.add_typer(reference_cli, name="reference")
 cli.add_typer(shepherd_cli, name="shepherd")
@@ -290,80 +292,6 @@ def wiki_rebind(
     typer.echo(f"Restore steps: {backup / 'postgres' / 'README.txt'}")
 
 
-@cli.command("wiki-migrate")
-def wiki_migrate(
-    config: ConfigOption = None,
-    preview: Annotated[
-        Path | None, typer.Option("--preview", help="Write a reviewable JSON preview")
-    ] = None,
-    apply: Annotated[
-        Path | None, typer.Option("--apply", help="Apply this reviewed preview")
-    ] = None,
-    backup: Annotated[
-        Path | None,
-        typer.Option("--backup", help="New directory outside vault and state"),
-    ] = None,
-    yes: Annotated[
-        bool, typer.Option("--yes", help="Confirm the reviewed migration")
-    ] = False,
-) -> None:
-    """Separate Wiki metadata; applying requires a preview, backup and confirmation."""
-    from weaver.db.cli import open_database
-
-    if (preview is None) == (apply is None):
-        raise typer.BadParameter("choose exactly one of --preview or --apply")
-    if apply is not None and (backup is None or not yes):
-        raise typer.BadParameter(
-            "--apply requires --backup and --yes after reviewing the preview"
-        )
-    settings = _load(config)
-    _check_wiki_home(settings)
-    with open_database(settings) as database:
-        _wiki_migrate(settings, database, preview, apply, backup, yes)
-
-
-def _wiki_migrate(
-    settings: "ServerConfig",
-    database: "Database",
-    preview: Path | None,
-    apply: Path | None,
-    backup: Path | None,
-    yes: bool,
-) -> None:
-    import json
-
-    from weaver.context import ContextDictionary
-    from weaver.fabric import FabricStore, ThreadQuery
-    from weaver.wiki.migration import WikiMigration
-    from weaver.wiki.store import WikiStore
-
-    store = WikiStore(
-        database,
-        settings.wiki.vault_root or settings.vault_root,
-        settings.state_root,
-        wiki_root=settings.wiki.folder,
-        settle_seconds=settings.wiki.settle_seconds,
-    )
-    threads = FabricStore(database).entries(ThreadQuery())
-    dictionary = ContextDictionary(database, archive=None).snapshot()
-    migration = WikiMigration(store, threads, dictionary)
-    if preview is not None:
-        if preview.resolve().is_relative_to(store.vault.resolve()):
-            raise typer.BadParameter(
-                "preview contains private metadata; save it outside the vault"
-            )
-        plan = migration.preview()
-        preview.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
-        typer.echo(f"Preview saved: {preview}")
-    else:
-        assert apply is not None and backup is not None
-        count = migration.apply(json.loads(apply.read_text()), backup, confirmed=yes)
-        typer.echo(f"Migrated {count} files; backup: {backup}")
-        typer.echo(
-            json.dumps(migration.last_report.get("skipped", []), ensure_ascii=False)
-        )
-
-
 ConsoleOption = Annotated[
     bool | None,
     typer.Option(
@@ -455,10 +383,9 @@ def worker(
 ) -> None:
     """Run queued jobs until SIGTERM; one worker per database (ADR-054).
 
-    The worker processes captured Sources (interpret, summarize), probes the
-    LLM gate and repairs the pipeline. Until approvals become jobs it also
-    runs the old loop's maintenance (verdicts, Wiki, Actions, alerts) on a
-    thread of its own (``LegacyTick``).
+    The worker processes captured Sources (interpret, summarize), applies
+    approvals, compiles the Wiki, derives Actions and alerts, probes the LLM
+    gate and repairs the pipeline (``weaver.work.assemble``).
     """
     settings = _load(config, llm=llm)
     _require_database(settings)
@@ -534,13 +461,8 @@ def worker(
                 raise typer.Exit(code=1) from None
             runner = process.worker
             runner.install_signal_handlers()
-            legacy = process.services.legacy
-            # A dead LegacyTick stops the worker like a dead lane does.
-            runner.supervise(legacy.start(runner.stop_event))
             logger.info("worker %s started", runner.worker_id)
             runner.run()
-            if not legacy.join(runner.shutdown_grace):
-                logger.warning("legacy tick still running at exit")
             logger.info("worker %s stopped", runner.worker_id)
         finally:
             lock.release()
@@ -871,23 +793,37 @@ def uninstall_agent(process: ProcessOption = None) -> None:
 
 
 @cli.command()
-def status(config: ConfigOption = None, llm: LlmOption = None) -> None:
+def status(
+    config: ConfigOption = None,
+    llm: LlmOption = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print one JSON object on stdout")
+    ] = False,
+) -> None:
     """Show the LaunchAgents and, from the database, the worker, the LLM gate,
-    jobs and recent failures."""
+    jobs, recent failures and Sources per state.
+
+    With --json: ``{"launchd": {process: state}, "database": "ok" |
+    "not configured" | "unavailable", "database_error": error type or null,
+    "report": the database report or null, "logs": {process: path},
+    "wiki_home": text or null}``. Reading it never takes the worker lock.
+    """
     import json
 
     from weaver.runtime import launchd
     from weaver.runtime.logs import log_name
 
     settings = _load(config, llm=llm)
-    for name in launchd.PROCESSES:
-        state = launchd.status(
+    agents = {
+        name: launchd.status(
             launchctl=launchd.run_launchctl, label=launchd.label_of(name)
         )
-        typer.echo(f"launchd {name}: {state}")
-    if settings.database.url is None:
-        typer.echo("database: not configured")
-    else:
+        for name in launchd.PROCESSES
+    }
+    database_state = "not configured"
+    database_error: str | None = None
+    report: dict[str, object] | None = None
+    if settings.database.url is not None:
         import psycopg
 
         from weaver.db.cli import open_database
@@ -896,11 +832,11 @@ def status(config: ConfigOption = None, llm: LlmOption = None) -> None:
         try:
             with open_database(settings) as database:
                 report = status_report(database)
-            typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+            database_state = "ok"
         except psycopg.Error as error:
-            typer.echo(f"database: unavailable ({type(error).__name__})")
-    for name in launchd.PROCESSES:
-        typer.echo(f"log {name}: {settings.log_root / log_name(name)}")
+            database_state, database_error = "unavailable", type(error).__name__
+    logs = {name: str(settings.log_root / log_name(name)) for name in agents}
+    wiki_home: str | None = None
     if settings.wiki.enabled:
         from weaver.wiki.home import VaultNotIgnored, check_vault_ignored
 
@@ -908,9 +844,36 @@ def status(config: ConfigOption = None, llm: LlmOption = None) -> None:
             check_vault_ignored(
                 settings.wiki.vault_root or settings.vault_root, settings.wiki.folder
             )
-            typer.echo("wiki home: ignored or not a git vault")
+            wiki_home = "ignored or not a git vault"
         except VaultNotIgnored as error:
-            typer.echo(f"wiki home: {error}")
+            wiki_home = str(error)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "launchd": agents,
+                    "database": database_state,
+                    "database_error": database_error,
+                    "report": report,
+                    "logs": logs,
+                    "wiki_home": wiki_home,
+                },
+                ensure_ascii=True,
+            )
+        )
+        return
+    for name, state in agents.items():
+        typer.echo(f"launchd {name}: {state}")
+    if report is not None:
+        typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+    elif database_error is not None:
+        typer.echo(f"database: unavailable ({database_error})")
+    else:
+        typer.echo("database: not configured")
+    for name, path in logs.items():
+        typer.echo(f"log {name}: {path}")
+    if wiki_home is not None:
+        typer.echo(f"wiki home: {wiki_home}")
 
 
 @cli.command()

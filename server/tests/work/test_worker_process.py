@@ -8,7 +8,9 @@ the same database refuses to start, and so do the offline commands that
 change what the worker works on (``sources retry/reprocess --apply``,
 ``reextract --apply``, ``wiki-rebind``, ``db import-sqlite``) while a worker
 or an older release's ``weaver run`` is up. ``weaver status`` reads the
-worker, the gate and the jobs from the database.
+worker, the gate, the jobs and the Sources from the database without ever
+taking the worker lock (a worker starting meanwhile is never refused), and
+``--json`` prints it as one object.
 """
 
 import json
@@ -178,6 +180,72 @@ def test_status_reports_the_worker_gate_and_jobs_from_the_database(
     assert gate(database)["state"] == "closed"
 
 
+class _WorkerStartsBetweenStatements:
+    """A status read's connection: after each of its statements, a worker
+    starts (and stops) on the same database, as one may at any moment."""
+
+    def __init__(self, conn, url, started):
+        self._conn, self._url, self._started = conn, url, started
+
+    def execute(self, *args, **kwargs):
+        cursor = self._conn.execute(*args, **kwargs)
+        with WorkerLock(self._url):  # refused (WorkerAlreadyRunning) if held
+            self._started.append(True)
+        return cursor
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_status_never_takes_the_worker_lock(database, monkeypatch):
+    from contextlib import contextmanager
+
+    started: list[bool] = []
+    real = type(database).connection
+
+    @contextmanager
+    def watched(self):
+        with real(self) as conn:
+            yield _WorkerStartsBetweenStatements(conn, database.url, started)
+
+    monkeypatch.setattr(type(database), "connection", watched)
+    report = status_report(database)
+    assert report["worker"] == "not running"
+    assert len(started) >= 1  # every start during the read was accepted
+
+
+def test_status_json_is_one_object_for_the_control_panel(
+    database, tmp_path, monkeypatch
+):
+    import subprocess
+
+    from weaver.runtime import launchd
+
+    monkeypatch.setattr(
+        launchd,
+        "run_launchctl",
+        lambda args: subprocess.CompletedProcess(args, 113, "", ""),
+    )
+    path = write_cli_config(tmp_path, database.url)
+    with WorkerLock(database.url):
+        result = CliRunner().invoke(cli, ["status", "--json", "--config", str(path)])
+    assert result.exit_code == 0, result.output
+    printed = json.loads(result.output)
+    assert set(printed) == {
+        "launchd",
+        "database",
+        "database_error",
+        "report",
+        "logs",
+        "wiki_home",
+    }
+    assert printed["launchd"] == dict.fromkeys(launchd.PROCESSES, "not loaded")
+    assert (printed["database"], printed["database_error"]) == ("ok", None)
+    assert printed["report"]["worker"] == "running"
+    assert printed["report"]["sources"] == {}
+    assert printed["logs"]["worker"].endswith("weaver-worker.log")
+
+
 def test_capture_staging_is_collected_by_its_daily_job(database, tmp_path):
     config, server, llm = rig(database, tmp_path)
     staging = config.state_root / "mobile" / "staging"
@@ -216,31 +284,6 @@ def test_status_warns_when_the_gate_is_overdue_or_the_scheduler_is_quiet(
     assert report["llm_gate"]["resume_due"] is True
     assert any("probe is overdue" in w for w in report["warnings"])
     assert any("scheduler registered no scheduled job" in w for w in report["warnings"])
-
-
-def test_a_dead_legacy_tick_stops_the_worker_like_a_dead_lane(database, tmp_path):
-    import threading
-
-    from weaver.jobs.worker import Worker
-
-    config, server, llm = rig(database, tmp_path)
-
-    class Broken(BaseException):
-        pass
-
-    def publish():
-        raise Broken()  # not an Exception: the tick's own handling misses it
-
-    server.legacy.publisher.publish = publish  # type: ignore[method-assign]
-    worker = Worker(database, poll_interval=0.05, worker_id="supervised")
-    server.services.register(worker)
-    stop = threading.Event()
-    worker.supervise(server.legacy.start(stop))
-    runner = threading.Thread(target=worker.run, daemon=True)
-    runner.start()
-    runner.join(10)
-    assert not runner.is_alive()
-    assert worker.lane_failed
 
 
 def test_a_worker_refuses_to_start_beside_an_old_weaver_run(database, tmp_path):

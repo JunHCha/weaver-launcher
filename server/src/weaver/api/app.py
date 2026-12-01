@@ -19,7 +19,10 @@ spelling or ``scope["server"]``):
     write session token.
 
 The phone routes and the web routes are two FastAPI applications built over
-the same ``Database`` and stores. They are separate on purpose: a listener
+the same ``Database`` and stores. The phone's change streams
+(``/mobile/v1/events``) share one ``ChangeHub`` (one LISTEN connection for all
+phones); this process's own writes to the stores the change feed shows wake it
+directly, through a store-write hook. They are separate on purpose: a listener
 holds only the application it may serve, so no path (``/mobile/v1/../x``) can
 fall through from the phone routes into the web UI's static files.
 """
@@ -36,11 +39,13 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
-from weaver.db.database import Database
+from weaver.db.database import Database, UnitOfWork
+from weaver.events.hub import ChangeHub
 from weaver.events.sse import Feed
 from weaver.loom.summary_state import SummaryState
 from weaver.mobile.api import allowed_hosts, create_phone_app
 from weaver.mobile.auth import PREFIX, AuthMiddleware
+from weaver.mobile.events import PHONE_STORES, PHONE_TOPICS, PhoneStreams
 from weaver.mobile.store import MobileStore
 from weaver.mobile.whois import Whois
 from weaver.web import MAX_SUBSCRIBERS
@@ -103,9 +108,30 @@ def build_api(
     stopping: threading.Event | None = None,
     keepalive_seconds: float = 15.0,
     max_subscribers: int = MAX_SUBSCRIBERS,
+    phone_streams: PhoneStreams | None = None,
 ) -> Api:
     """Both applications over ``database``. Setting ``stopping`` ends event
-    streams (the server is shutting down)."""
+    streams (the server is shutting down). Every unit of ``database`` that
+    writes the Fabric (edits, results, rejections) registers the jobs that
+    follow it (``weaver.work.followups``); every unit that writes a store the
+    phone's change feed shows wakes the phone change streams once committed."""
+    from weaver.work.followups import install_followups
+
+    install_followups(database)
+    streams = phone_streams or PhoneStreams(keepalive_seconds=keepalive_seconds)
+    hub = ChangeHub(
+        database.url,
+        topics=PHONE_TOPICS,
+        capacity=streams.capacity,
+        idle_seconds=streams.keepalive_seconds,
+        abandoned_after_seconds=streams.abandoned_after_seconds,
+    )
+
+    def wake_phones(uow: UnitOfWork) -> None:
+        uow.after_commit(hub.poke)
+
+    for name in PHONE_STORES:
+        database.on_write(name, wake_phones)
     store = store or MobileStore(database)
     phone = create_phone_app(
         config,
@@ -114,6 +140,9 @@ def build_api(
         archive=archive,
         summary=summary,
         clock=clock,
+        hub=hub,
+        streams=streams,
+        stopping=stopping,
     )
     web = create_web_app(
         config,

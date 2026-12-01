@@ -2,8 +2,8 @@
 
 Only the executor phone is offered Actions, in lineage order. A reported result
 is applied inside its request: one 실행 Thread, the outbox entry finished and
-the operation applied, all at once, so the 202 answer already says
-``applied``. Sending the same result again changes nothing; a different result
+the operation applied, all at once, so the answer is 200 and already says
+``applied`` (with the operation's ``Location``, which older phones poll). Sending the same result again changes nothing; a different result
 for the same Action, an invalid one or one for an unknown Action is refused.
 A result an older server only journaled is applied when the API starts; one
 that can never apply is closed as failed, and one that fails for now stays
@@ -61,14 +61,17 @@ def test_only_the_executor_phone_is_offered_actions_over_http(databases, tmp_pat
     )
 
 
-def test_a_result_is_applied_within_its_202_answer(databases, tmp_path):
+def test_a_result_is_applied_within_its_200_answer(databases, tmp_path):
     h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
     url = f"/mobile/v1/actions/{record.action_id}/result"
     response = h.client.put(url, json=result(record.action_id), headers=fold)
-    # Still 202 (older phones poll the operation); the body already says applied.
-    assert response.status_code == 202 and response.json()["state"] == "applied"
+    # Final in the request: 200, and the operation stays readable for older phones.
+    assert response.status_code == 200 and response.json()["state"] == "applied"
+    assert response.headers["location"] == (
+        f"/mobile/v1/operations/{response.json()['operation_id']}"
+    )
     (thread,) = executions(h)
     assert thread.executes == "s1"
     assert h.outbox.get(record.action_id).status == "completed"
@@ -90,7 +93,7 @@ def test_resending_a_result_after_a_lost_response_is_applied_once(databases, tmp
     url = f"/mobile/v1/actions/{record.action_id}/result"
     first = h.client.put(url, json=result(record.action_id), headers=fold)
     again = h.client.put(url, json=result(record.action_id), headers=fold)
-    assert again.status_code == 202
+    assert again.status_code == 200
     assert again.json() == first.json()
     assert len(executions(h)) == 1
 
@@ -214,7 +217,7 @@ def test_a_queued_result_that_fails_for_now_stays_queued_and_is_retried(
     monkeypatch.setattr(FabricStore, "append", flaky)
     assert finish_pending_results(h.database) == PendingResults(remaining=1)
     assert state(h, fold, operation_id)["state"] == "queued"
-    # The worker's LegacyTick runs another pass every minute (action-results).
+    # The next api start runs another pass.
     assert finish_pending_results(h.database) == PendingResults(remaining=1)
     assert finish_pending_results(h.database) == PendingResults(applied=1)
     assert state(h, fold, operation_id)["state"] == "applied"

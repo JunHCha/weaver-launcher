@@ -114,9 +114,8 @@ class World:
         )
 
     def tick(self):
-        # One scheduler tick, the worker until idle and one LegacyTick pass.
+        # One scheduler tick, then the worker until idle.
         self.runtime.tick()
-        assert self.runtime.legacy.consecutive_failures == 0
         assert self.human.read_text() == "사람이 쓴 합성 메모\n"
 
     def manifest(self, n=1, *, text=TEXT, channel="share_text", kind="text"):
@@ -220,12 +219,15 @@ def test_fleece_is_archived_but_permanently_unsupported(world):
     )
     receipt = world.receipt(manifest)
     world.tick()
-    assert world.runtime.ledger.failures() == [
-        {"source_id": receipt.source_id, "error_class": "SpinnerError"}
-    ]
+    [failed] = world.runtime.sources.all().values()
+    assert (failed.source_id, failed.state, failed.error_code) == (
+        receipt.source_id,
+        "failed",
+        "SpinnerError",
+    )
     world.restart()
     world.tick()
-    assert world.runtime.ledger.counts() == {"failed": 1}
+    assert world.runtime.sources.counts() == {"failed": 1}
     world.untouched()
 
 

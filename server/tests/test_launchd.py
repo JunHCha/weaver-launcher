@@ -32,8 +32,8 @@ from weaver.llm.errors import RateLimited
 from weaver.runtime import launchd
 from weaver.schema import Manifest
 from weaver.work.assemble import Plugins
+from weaver.work.followups import enqueue_wiki
 from weaver.work.gate import LlmStatus
-from weaver.work.legacy import MaintenanceTask
 
 ROOT = Path(__file__).resolve().parents[2]
 ROOTS = ("archive_root", "vault_root", "state_root", "log_root")
@@ -305,7 +305,7 @@ def test_a_backend_limit_schedule_is_visible_in_cli_status(
     database, tmp_path, monkeypatch, fake_launchctl, backend, wiki_call
 ):
     """A rate limit closes the gate for five minutes (the CLI's own client, or
-    the Wiki task for an API backend) and ``weaver status`` shows until when."""
+    the Wiki job for an API backend) and ``weaver status`` shows until when."""
     path = write_config(
         tmp_path, f'[llm]\nbackend = "{backend}"\n[database]\nurl = "{database.url}"\n'
     )
@@ -329,9 +329,18 @@ def test_a_backend_limit_schedule_is_visible_in_cli_status(
         def generate_text(self, task, system, user):
             raise RateLimited()
 
+    class Wiki:
+        def run(self):
+            limited()
+
+        def settles_at(self):
+            return None
+
     server.services.llm.policy = None
-    server.legacy.tasks = [MaintenanceTask("wiki", 0, limited)]
-    server.legacy.tick()
+    server.services.wiki.wiki = Wiki()  # type: ignore[assignment]
+    with database.uow() as uow:
+        enqueue_wiki(uow)
+    server.drain()
     result = CliRunner().invoke(cli, ["status", "--config", str(path)])
     assert result.exit_code == 0, result.output
     report = json.loads(

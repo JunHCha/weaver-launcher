@@ -5,6 +5,11 @@ publishes an event in one transaction. Either everything becomes visible at
 once, or (on any exception, including a failing statement) nothing does: no
 orphan job runs for a change that was never saved, and no event announces it.
 
+Work that must follow a commit runs only after it: an after-commit step never
+runs for a unit that rolled back, and a store-write hook runs inside the unit
+(so what it registers commits with the write) only when the unit wrote that
+store.
+
 Everything a unit writes goes through its own connection. In tests, opening a
 second unit of the same database on the same thread, directly or through a
 store built from the database, fails at once: under load that pattern leaves
@@ -193,3 +198,38 @@ def test_server_processes_raise_only_an_unset_guard_to_warn(monkeypatch):
     module.warn_nested_units()
 
     assert (module.NESTED_UOW_POLICY, module.NESTED_READ_POLICY) == ("warn", "raise")
+
+
+def test_an_after_commit_step_runs_only_after_the_commit(notes):
+    seen = []
+    with notes.uow() as uow:
+        uow.conn.execute("INSERT INTO note VALUES ('a', 'kept')")
+        uow.after_commit(lambda: seen.append(_observed(notes)[0]))
+        assert seen == []
+    assert seen == [[{"id": "a", "body": "kept"}]]
+    with pytest.raises(RuntimeError), notes.uow() as uow:
+        uow.after_commit(lambda: seen.append("rolled back"))
+        raise RuntimeError("the unit fails")
+    assert len(seen) == 1
+
+
+def test_a_failing_after_commit_step_keeps_the_commit(notes, caplog):
+    def fails():
+        raise OSError("synthetic file failure")
+
+    with notes.uow() as uow:
+        uow.conn.execute("INSERT INTO note VALUES ('a', 'kept')")
+        uow.after_commit(fails)
+    assert _observed(notes)[0] == [{"id": "a", "body": "kept"}]
+    assert "after-commit step failed: OSError" in caplog.text
+
+
+def test_a_store_write_hook_registers_its_job_in_the_same_unit(notes):
+    notes.on_write("action_outbox", lambda uow: uow.jobs.enqueue("follow.up"))
+    with notes.uow() as uow:
+        uow.jobs.enqueue("unrelated")  # no store write: no hook
+    with pytest.raises(RuntimeError), notes.uow() as uow:
+        ActionOutbox(uow).initialize(0)
+        raise RuntimeError("rolled back with its hook's job")
+    ActionOutbox(notes).initialize(0)
+    assert [row["kind"] for row in _observed(notes)[1]] == ["unrelated", "follow.up"]

@@ -80,7 +80,9 @@ class Recorder:
         kept = {k: v for k, v in response.headers.items() if k in ASSERT_HEADERS}
         if kept:
             reply["headers"] = kept
-        if response.content:
+        if response.headers.get("content-type", "").startswith("text/event-stream"):
+            reply["body_text"] = response.text  # SSE frames, not JSON
+        elif response.content:
             reply["body"] = response.json()
         case: dict[str, Any] = {"name": name, "request": request, "response": reply}
         if note:

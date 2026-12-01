@@ -118,29 +118,16 @@ in the revision history. `edit_hunks` in the compiler database records the commi
 page, hunk, classification and before/after text for future writing-rule proposals.
 Contract errors retry under the existing bounded edit retry policy.
 
-## Explicit migration
+## Former metadata migration
 
-Stop the resident server before applying an existing vault migration. Preview,
-backup, and application are separate from normal compilation; implementation
-and tests never apply to a real vault automatically:
-
-```sh
-uv run --project server python -m weaver.app wiki-migrate --config /path/server.toml --preview /outside-vault/wiki-plan.json
-# Read every diff and metadata change in wiki-plan.json, then explicitly confirm:
-uv run --project server python -m weaver.app wiki-migrate --config /path/server.toml --apply /outside-vault/wiki-plan.json --backup /outside-vault/new-backup --yes
-```
-
-Application takes the compiler lock, rejects stale previews, preflights all
-files, and saves the original files, private Git repository, a page-table dump and
-plan before publication. Backup destinations must be new and outside both vault
-and server state. Repeating a completed migration has no changes. An interrupted
-application keeps its complete backup; generate a fresh preview before retrying.
-Migrate legacy pages before relying on section selection for existing content.
+The one-time `wiki-migrate` command that separated Wiki metadata from legacy
+pages is gone: every vault in use was converted (Wiki state `user_version` 2)
+before the move to PostgreSQL. A page without a section map still gets a
+heading bootstrap when the compiler first scans it.
 
 `server/tests/wiki/test_sections.py` covers partial publication, exact human
 wording and memo preservation, code/model hunk call counts, machine restoration,
-private metadata publication boundaries, SQL/FTS selectors, migration safety and
-idempotency. The synthetic input comparison uses the same UTF-8-bytes/4 token
+private metadata publication boundaries and SQL/FTS selectors. The synthetic input comparison uses the same UTF-8-bytes/4 token
 estimator on both sides; it is not provider token billing or a real-vault benchmark.
 
 ## Review corrections and identity policy
@@ -149,8 +136,7 @@ Selection excludes dictionary entries of kind `area`; common areas cannot select
 all sections. Topic/person/organization/project keys, counterpart, direct Thread
 references and auxiliary FTS5 determine scope. Missing section keys are dropped;
 heading renames and order-only moves are code-classified structural edits. A page
-without a section map gets a heading bootstrap. A migration section without a
-reliable Thread match is marked `미분류` with `thread_ids=[]`.
+without a section map gets a heading bootstrap.
 
 The `weaver` ID is stable across filename/path moves. Move detection transfers
 private metadata and the tracked baseline without an LLM or new Thread. A copied
@@ -175,21 +161,6 @@ still apply; oversized evidence sections retain merge-only protection. Promotion
 eligibility and duplicate checks receive the full active Fabric in code, while
 the prompt receives compact promotion candidates. Digest inputs retain the full
 period and are never narrowed to page-section evidence.
-
-Before migration, drain human edits with `run` and inspect the preview. File/baseline
-hash differences, candidates, pending/human-edit rows, and a mismatched legacy
-`weaver_content_sha256` cause `먼저 컴파일러로 처리` skips at preview and apply.
-Rows that remain in the human-edit history still cause a conservative skip; the
-converter never acknowledges or absorbs them. Per-page parse errors are listed
-as `변환 불가`; other pages remain reviewable. Preview lists keys moved into meta.
-
-Rollback: stop the resident server; first save the current vault and state in a
-new external directory to retain changes made after migration. Restore the
-backup's `files/` tree into the Wiki folder. Move the current `state/wiki.git`
-aside and copy the backup's `wiki.git` into its place; restore the page tables
-from the backup's `postgres/*.copy` files (COPY text format, see its
-`README.txt`) after emptying them. Do not roll back Fabric or remove newer user
-files. Inspect the restored files and pending edits before restarting `run`.
 
 ## No-model measurement
 

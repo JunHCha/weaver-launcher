@@ -1,5 +1,10 @@
 """One Source's processing as a chain of worker jobs (ADR-054).
 
+Each handler first marks its stage ``running`` (``StageRuns.begin``, a small
+Unit of Work of its own, with the job's ID and ``started_at``; a job the gate
+or the policy released resumes its held attempt with its first start); a
+Source a batch adopts is marked when it is adopted.
+
 ``source.interpret`` (lane ``llm`` for calls, which a long call may correct with
 the LLM, ``default`` otherwise) runs Spinner, whose results are its own
 idempotent checkpoints, then commits in one Unit of Work: the ``interpret``
@@ -14,8 +19,8 @@ then drafts the review package with the LLM outside any transaction and stores
 in one Unit of Work: the package (unless revision 1 for this Source exists
 already: a rerun never adds a second one), contact and source time, the
 corrected call Script, the supersessions, the progress item (waiting for the
-person), the stages (``summarize`` done, ``review`` waiting), the Source's
-legacy ``runtime_source`` row (``done``) and the ``review.created`` event.
+person), the stages (``summarize`` done, ``review`` waiting) and the
+``review.created`` event.
 Nothing follows: the person decides next.
 
 Batching (subscription CLI backends only, as the old loop's backlog recovery):
@@ -34,7 +39,7 @@ share its heartbeat and go back to the queue if it dies, fails or waits),
 flags the rest of that channel's backlog so its leftovers batch with each other
 (``BATCH_BACKLOG``, at least two), and makes one ``loom.summary_batch`` call
 (one ``llm_call`` row, one daily slot). The commit stores every accepted
-member's package, stages, progress item and ``runtime_source`` and completes
+member's package, stages and progress item and completes
 the adopted jobs in the same unit. Members the call rejected, and every
 member after a contract violation or other failure of the whole call, go back
 to the individual path for good; a limit or authentication error closes the
@@ -60,11 +65,11 @@ Failures keep the old loop's rules (``FAILURES``):
   ``MAX_ATTEMPTS`` attempts.
 
 Holds and retries are recorded in their own small Unit of Work just before the
-job is parked (stage ``held``/``failed``, ``runtime_source``
-``waiting_llm``/``retry``); a final failure is recorded by ``on_exhausted`` in
-the unit that fails the job (stage ``failed``, ``runtime_source`` ``failed``).
-``runtime_source`` is kept alongside the stages until PR-7 so the ``sources``
-commands and ``/api/sources`` keep working.
+job is parked (stage ``held``, or ``failed`` with the error's code for a
+retry); a final failure is recorded by ``on_exhausted`` in the unit that fails
+the job (stage ``failed`` with the exception type, which also replaces the code
+on an attempt the job's retry already closed). A retry's ``failed`` row is not final while its job is
+queued again (``weaver.tracking.sources``).
 """
 
 import logging
@@ -73,7 +78,7 @@ import threading
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, timedelta, tzinfo
 from pathlib import Path
 from typing import Literal
 
@@ -113,7 +118,6 @@ from weaver.llm.policy import (
 from weaver.loom.summary import Draft, SummaryDrafts
 from weaver.loom.summary_batch import BatchItem, BatchSource, generate_batch
 from weaver.loom.summary_state import SummaryJournal
-from weaver.runtime.ledger import RuntimeLedger, Status
 from weaver.runtime.progress import PipelineJournal, PipelinePublisher
 from weaver.runtime.summary import SummaryCorrectionLedger
 from weaver.schema import ReviewPackage, Script, Source
@@ -121,7 +125,8 @@ from weaver.spinner import Spinner
 from weaver.spinner.pipeline import SpinnerResults
 from weaver.spinner.webex import WebexProvenanceStore
 from weaver.tracking.llm import call_context
-from weaver.tracking.stages import Stage, StageNotOpen, StageRuns
+from weaver.tracking.sources import final_row, unfinished_job
+from weaver.tracking.stages import Stage, StageNotOpen, StageRun, StageRuns
 from weaver.webex.review_rule import (
     REVIEW,
     CorrectionCase,
@@ -131,6 +136,7 @@ from weaver.webex.review_rule import (
     SupersedeUnreviewedCorrections,
 )
 
+from .batch_state import BatchState
 from .gate import SUBSCRIPTION_BACKENDS, LlmUnavailable, error_code, gate_is_open
 
 logger = logging.getLogger("weaver.runtime")
@@ -208,14 +214,10 @@ def enqueue_interpret(uow: UnitOfWork, source_id: str, channel: str | None) -> i
 
 
 def needs_processing(conn_owner: UnitOfWork, source_id: str) -> bool:
-    """Neither final (``runtime_source`` done/failed) nor already queued."""
+    """Neither final (``weaver.tracking.sources``) nor already queued."""
     row = conn_owner.conn.execute(
-        "SELECT"
-        " EXISTS (SELECT 1 FROM runtime_source WHERE source_id = %(sid)s"
-        "   AND status IN ('done', 'failed')) AS final,"
-        " EXISTS (SELECT 1 FROM job WHERE source_id = %(sid)s"
-        "   AND kind = ANY(%(kinds)s) AND state IN ('queued', 'running', 'held'))"
-        "   AS queued",
+        f"SELECT {final_row('%(sid)s')} AS final,"
+        f" {unfinished_job('%(sid)s', '%(kinds)s')} AS queued",
         {"sid": source_id, "kinds": list(SOURCE_KINDS)},
     ).fetchone()
     assert row is not None
@@ -265,6 +267,21 @@ def _error_class(job: Job) -> str | None:
     return head.strip() or None
 
 
+def exhausted_code(job: Job) -> str:
+    """The error code of a job's final failure: its exception type."""
+    return _error_class(job) or "failed"
+
+
+def mislabeled(run: StageRun, job: Job) -> bool:
+    """``run`` is the job's own attempt closed by a retry (the retry's code)
+    although the job has failed for good."""
+    return (
+        run.state == "failed"
+        and run.job_id == job.id
+        and run.error_code != exhausted_code(job)
+    )
+
+
 @dataclass
 class SourceWork:
     """Handlers of the Source chain, over the worker's stores and gated LLM."""
@@ -302,6 +319,7 @@ class SourceWork:
     def interpret(self, job: Job) -> Commit:
         sid = self._source_id(job)
         try:
+            self._begin(job, sid, "interpret")
             with self._stoppable(), call_context(source_id=sid, stage="interpret"):
                 source = self.archive.get(sid)
                 self.spinner.spin(source)
@@ -331,6 +349,7 @@ class SourceWork:
     def summarize(self, job: Job) -> Commit:
         sid = self._source_id(job)
         try:
+            self._begin(job, sid, "summarize")
             with self._stoppable(), call_context(source_id=sid, stage="summarize"):
                 return self._summarize(job, sid)
         except BaseException as error:
@@ -439,7 +458,6 @@ class SourceWork:
         close_stage(stages, sid, "summarize", "done", job_id=job.id)
         if review:
             stages.waiting(sid, "review")
-        self._runtime(uow, sid, "done", job)
 
     # ---- batching -------------------------------------------------------------------
 
@@ -450,7 +468,7 @@ class SourceWork:
         (the Source takes the individual path; see the module docstring)."""
         if job.locked_by is None or not self._batching():
             return None
-        ledger = RuntimeLedger(self.database)
+        ledger = BatchState(self.database)
         excluded = ledger.batch_fallback_ids()
         summarized = {p.source_id for p in self.drafts.state.first_revisions()}
         if source.source_id in excluded:
@@ -510,6 +528,17 @@ class SourceWork:
             }
             if adopted and rest:
                 uow.jobs.annotate(rest, {BATCH_BACKLOG: True})
+            stages = StageRuns(uow.conn, uow.clock)
+            for m in chosen:
+                if m.job.id not in adopted or m.job.source_id is None:
+                    continue
+                try:  # an observation: never what fails the adoption
+                    with uow.savepoint():
+                        stages.begin(m.job.source_id, "summarize", job_id=m.job.id)
+                except Exception as failure:
+                    logger.warning(
+                        "source stage start failed: %s", type(failure).__name__
+                    )
         if not adopted:
             return None
         members = [_Member(job, source, own, decision)] + [
@@ -520,7 +549,7 @@ class SourceWork:
         return self._run_batch(job, members, ledger)
 
     def _run_batch(
-        self, job: Job, members: list["_Member"], ledger: RuntimeLedger
+        self, job: Job, members: list["_Member"], ledger: BatchState
     ) -> Commit | None:
         ids = frozenset(m.source.source_id for m in members)
         siblings = members[1:]
@@ -585,7 +614,7 @@ class SourceWork:
                 self._commit_package(
                     job, members[0].source, members[0].decision, own.package, own, uow
                 )
-                RuntimeLedger(uow).clear_batch_fallback(frozenset({sid}))
+                BatchState(uow).clear_batch_fallback(frozenset({sid}))
                 self._commit_members(job, accepted, drafts, uow)
 
             return commit
@@ -628,7 +657,7 @@ class SourceWork:
                     self._commit_package(
                         m.job, m.source, m.decision, draft.package, draft, uow
                     )
-                    RuntimeLedger(uow).clear_batch_fallback(frozenset({sid}))
+                    BatchState(uow).clear_batch_fallback(frozenset({sid}))
             except Exception as error:
                 # Reclaimed meanwhile (LostJob) or not storable: it runs alone.
                 logger.warning(
@@ -666,7 +695,7 @@ class SourceWork:
         ):
             return False
         try:
-            return gate_is_open(self.database) and not RuntimeLedger(
+            return gate_is_open(self.database) and not BatchState(
                 self.database
             ).batch_paused(self._day())
         except Exception as error:
@@ -738,18 +767,21 @@ class SourceWork:
     # ---- failures -------------------------------------------------------------------
 
     def on_exhausted(self, uow: UnitOfWork, job: Job) -> None:
-        """The job failed for good: the stage and ``runtime_source`` say so."""
+        """The job failed for good: its stage says so."""
         sid = job.source_id or str(job.payload.get("source_id", ""))
         if not sid:
             return
         stage: Stage = "interpret" if job.kind == INTERPRET else "summarize"
         uow.lock_stores("runtime")
-        code = _error_class(job) or "failed"
+        code = exhausted_code(job)
         stages = StageRuns(uow.conn, uow.clock)
         current = [run for run in stages.for_source(sid) if run.stage == stage]
         if not current or current[-1].state in ("waiting", "running", "held"):
             close_stage(stages, sid, stage, "failed", code=code, job_id=job.id)
-        self._runtime(uow, sid, "failed", job, error_class=code)
+        elif mislabeled(current[-1], job):
+            # The last attempt never marked its start, so its job's previous
+            # retry closed the attempt: the final failure names the error type.
+            stages.recode(sid, stage, code=code)
         logger.warning(
             "source failed after %d attempts: %s %s", job.attempts, sid, code
         )
@@ -787,7 +819,7 @@ class SourceWork:
             return error  # KeyboardInterrupt, SystemExit: the worker handles them
         run_after = now + timedelta(seconds=retry_delay(job.attempts))
         if job.attempts < job.max_attempts:
-            self._observe(job, sid, stage, "retry", error, next_attempt=run_after)
+            self._observe(job, sid, stage, "retry", error)
             logger.warning(
                 "source retry in %.0fs: %s %s",
                 retry_delay(job.attempts),
@@ -801,10 +833,8 @@ class SourceWork:
         job: Job,
         sid: str,
         stage: Stage,
-        status: Status,
+        status: Literal["retry", "waiting_llm"],
         error: BaseException,
-        *,
-        next_attempt: datetime | None = None,
     ) -> None:
         """Record a hold or retry (a small unit of its own; best effort)."""
         code = error_code(error)
@@ -816,39 +846,10 @@ class SourceWork:
                     close_stage(stages, sid, stage, "failed", code=code, job_id=job.id)
                 else:
                     hold_stage(stages, sid, stage, code)
-                self._runtime(
-                    uow,
-                    sid,
-                    status,
-                    job,
-                    error_class=type(error).__name__,
-                    next_attempt=next_attempt,
-                    spent=status == "retry",
-                )
         except Exception as failure:
             logger.warning("source observation failed: %s", type(failure).__name__)
 
-    def _runtime(
-        self,
-        uow: UnitOfWork,
-        sid: str,
-        status: Status,
-        job: Job,
-        *,
-        error_class: str | None = None,
-        next_attempt: datetime | None = None,
-        spent: bool = True,
-    ) -> None:
-        RuntimeLedger(uow).record(
-            sid,
-            status,
-            attempts=job.attempts if spent else max(job.attempts - 1, 0),
-            contract_failures=self._contract_failures(job, conn=uow),
-            error_class=error_class,
-            next_attempt_at=next_attempt.timestamp() if next_attempt else None,
-        )
-
-    def _contract_failures(self, job: Job, *, conn: UnitOfWork | None = None) -> int:
+    def _contract_failures(self, job: Job) -> int:
         # A failed batch call is the batch's failure, not this Source's: the
         # Source goes on alone with its allowance intact (as before).
         query = (
@@ -856,11 +857,8 @@ class SourceWork:
             " AND outcome = ANY(%s) AND purpose NOT LIKE %s"
         )
         params = (job.id, list(CONTRACT_CODES), BATCH_PURPOSE + "%")
-        if conn is not None:
-            row = conn.conn.execute(query, params).fetchone()
-        else:
-            with self.database.connection() as read:
-                row = read.execute(query, params).fetchone()
+        with self.database.connection() as read:
+            row = read.execute(query, params).fetchone()
         assert row is not None
         return int(row["n"])
 
@@ -874,6 +872,15 @@ class SourceWork:
             return False
 
     # ---- helpers --------------------------------------------------------------------
+
+    def _begin(self, job: Job, sid: str, stage: Stage) -> None:
+        """Mark the stage running for this job (a small unit of its own; an
+        observation, as ``_observe``: the commit closes the stage either way)."""
+        try:
+            with self.database.uow() as uow:
+                StageRuns(uow.conn, uow.clock).begin(sid, stage, job_id=job.id)
+        except Exception as failure:
+            logger.warning("source stage start failed: %s", type(failure).__name__)
 
     def _source_id(self, job: Job) -> str:
         sid = job.source_id or job.payload.get("source_id")

@@ -4,15 +4,27 @@
 puts it behind the tailnet listener (``AuthMiddleware`` with whois) and the
 Shepherd loopback listener (capture-only credential), never behind the web
 UI's. Writes that finish inside the request (edits, Action results, alert
-receipts, checkpoints, capture index) are one Unit of Work each; a verdict is
-journaled here and applied by the resident runtime. Success of a write means
-only that the step named in the contract is durable.
+receipts, checkpoints, capture index, rejections) are one Unit of Work each;
+an approval or edit is recorded here and applied by the worker's
+``review.apply`` job (``weaver.work.reviews``). Success of a write means only
+that the step named in the contract is durable.
+
+A Verdict or an Action result answers with its operation: 200 when the body's
+``state`` is final (``applied``, ``rejected``, ``failed``: a rejection, an
+Action result applied in the request, a resend of a finished operation), 202
+while it is ``queued`` (an approval or edit waiting for ``review.apply``).
+Both carry ``Location: /mobile/v1/operations/{id}``. Phones before this rule
+treat any status below 400 as success and poll the operation either way.
+
+``GET /events`` (``weaver.mobile.events``) tells a phone when to read
+``/changes`` again; it needs the ``read`` scope.
 """
 
 import hashlib
 import json
 import logging
 import re
+import threading
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
@@ -35,6 +47,7 @@ from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
 from weaver.db.database import Database
 from weaver.db.store import StoreBusy
+from weaver.events.hub import ChangeHub
 from weaver.fabric import FabricStore
 from weaver.loom.summary_state import SummaryState
 from weaver.spinner.pipeline import SpinnerResults
@@ -52,6 +65,7 @@ from .edits import (
     MobileTagEdit,
 )
 from .errors import ApiError
+from .events import ChangeStream, PhoneStreams, change_frames
 from .feed import KIND_SCOPES, LEGACY_KINDS, FeedProducer, FeedSources
 from .feedback import FeedbackEdit, FeedbackService, FeedbackUndo
 from .pipeline import PipelineReadModel
@@ -145,6 +159,15 @@ def operation_body(op: Operation) -> dict[str, object]:
     return body
 
 
+#: Operation states that will not change any more (``operation_body``).
+FINAL_STATES = frozenset({"applied", "rejected", "failed"})
+
+
+def operation_status(body: dict[str, object]) -> int:
+    """200 when the operation in ``body`` is final, 202 while it is queued."""
+    return 200 if body["state"] in FINAL_STATES else 202
+
+
 def create_phone_app(
     config: ServerConfig,
     *,
@@ -153,9 +176,16 @@ def create_phone_app(
     archive: ArchiveStore | None = None,
     summary: SummaryState | None = None,
     clock: Callable[[], datetime] | None = None,
+    hub: ChangeHub | None = None,
+    streams: PhoneStreams | None = None,
+    stopping: threading.Event | None = None,
 ) -> FastAPI:
     """The ``/mobile/v1`` routes. They expect a listener wrapper to have put
-    the authenticated ``Principal`` in ``scope["state"]``."""
+    the authenticated ``Principal`` in ``scope["state"]``.
+
+    ``hub`` wakes the change streams (``GET /events``, absent without it);
+    setting ``stopping`` ends them (the server is shutting down)."""
+    streams = streams or PhoneStreams()
     mobile = config.mobile
     store = store or MobileStore(database)
     archive = archive or ArchiveStore.from_config(database, config)
@@ -164,7 +194,12 @@ def create_phone_app(
     )
     alerts = AlertHistory(database)
     pipeline = PipelineReadModel(database)
-    reviews = ReviewService(summary, store)
+    reviews = ReviewService(
+        summary,
+        store,
+        database=database,
+        failure_limit=config.review_settings.max_attempts,
+    )
     actions = ActionDispatch(ActionOutbox(database), FabricStore(database))
     captures = CaptureService(
         database,
@@ -172,7 +207,7 @@ def create_phone_app(
         config.state_root / "mobile" / "staging",
         max_payload_bytes=mobile.max_payload_bytes,
         staging_days=mobile.staging_days,
-        failure_limit=config.courier_settings.max_attempts,
+        failure_limit=config.review_settings.max_attempts,
     )
     # One injected clock for "now" reads and acks: the stores' clock unless overridden.
     clock = clock or database.clock
@@ -271,6 +306,14 @@ def create_phone_app(
             headers={"Cache-Control": "no-store", **(headers or {})},
         )
 
+    def operation_response(operation: Operation) -> JSONResponse:
+        body = operation_body(operation)
+        return json_response(
+            body,
+            operation_status(body),
+            {"Location": f"{PREFIX}/operations/{operation.operation_id}"},
+        )
+
     # ---- capabilities ----------------------------------------------------------
 
     @router.get("/capabilities")
@@ -312,6 +355,7 @@ def create_phone_app(
                     "feedback": has_tree,
                     "alerts": True,
                     "pipeline": True,
+                    "events": hub is not None,
                 },
                 "feed_kinds": sorted(feed.served_kinds()),
                 "feed_epoch": store.feed_epoch,
@@ -393,15 +437,11 @@ def create_phone_app(
             request.headers.get("if-match"),
             raw,
         )
-        return json_response(
-            operation_body(operation),
-            202,
-            {"Location": f"{PREFIX}/operations/{operation.operation_id}"},
-        )
+        return operation_response(operation)
 
     @router.get("/operations/{operation_id}")
     def get_operation(operation_id: str, who: Anyone) -> JSONResponse:
-        operation = store.operation(operation_id)
+        operation = reviews.operation(operation_id)
         if operation is None or operation.device_id != who.device.device_id:
             raise ApiError(404, "operation_not_found")
         return json_response(operation_body(operation))
@@ -489,14 +529,37 @@ def create_phone_app(
         operation = await run_write(
             report_result, database, who.device.device_id, action_id, raw
         )
-        # 202 as before; the result is already applied, so the body says so.
-        return json_response(
-            operation_body(operation),
-            202,
-            {"Location": f"{PREFIX}/operations/{operation.operation_id}"},
-        )
+        # Applied inside the request (or refused, or a resend): normally 200.
+        return operation_response(operation)
 
     # ---- change feed -----------------------------------------------------------
+
+    @router.get("/events", response_model=None)
+    async def events(request: Request, who: ReadScope) -> Response:
+        if hub is None:
+            raise ApiError(404, "not_found")
+        subscription = hub.join(who.device.device_id)
+        if subscription is None:
+            raise ApiError(
+                503,
+                "too_many_streams",
+                retryable=True,
+                retry_after=streams.retry_after_seconds,
+            )
+        try:
+            return ChangeStream(
+                hub,
+                subscription,
+                change_frames(
+                    subscription,
+                    streams,
+                    stopping=stopping,
+                    is_disconnected=request.is_disconnected,
+                ),
+            )
+        except BaseException:
+            hub.leave(subscription)
+            raise
 
     @router.get("/changes")
     def changes(

@@ -1,10 +1,11 @@
 """`weaver sources reprocess` discards a failed Source's derived artifacts.
 
-Only the runtime row, Spinner results and the pipeline item change;
-everything else stays byte- or row-identical. Apply backs up what
-it changes, needs a stopped server and confirmation, stops safely part-way
-(Sources stay failed until a rerun finishes) and a rebuilt card is newer than
-the one the phone keeps. Synthetic data under tmp_path and PostgreSQL, and a
+Only Spinner results and the pipeline item are deleted and the Source is
+reset as `sources retry` resets it (a new ``interpret`` attempt waits; its
+stage rows are backed up and kept); everything else stays byte- or
+row-identical. Apply backs up what it changes, needs a stopped server and
+confirmation, stops safely part-way (Sources stay failed until a rerun
+finishes) and a rebuilt card is newer than the one the phone keeps. Synthetic data under tmp_path and PostgreSQL, and a
 fake LLM only.
 """
 
@@ -23,8 +24,10 @@ from weaver.instance_lock import EXIT_ALREADY_RUNNING, InstanceLock
 from weaver.llm.errors import RateLimited
 from weaver.llm.policy import LlmPolicy
 from weaver.runtime import source_reprocess
-from weaver.runtime.ledger import RuntimeLedger
+from weaver.tracking.sources import SourceStates
+from weaver.tracking.stages import StageRuns
 from weaver.work.assemble import Plugins
+from weaver.work.sources import close_stage
 
 
 class _AnyOrigin:
@@ -56,7 +59,7 @@ def tick(database, config, client):
     policy = LlmPolicy(
         _AnyOrigin(), shared_sources=lambda: (), webex_present=lambda: False
     )
-    # A worker start: start-up repair, then every ready job and one LegacyTick.
+    # A worker start: start-up repair, then every ready job.
     start(config, database, Plugins(client=client, policy=policy)).tick()
 
 
@@ -94,11 +97,22 @@ def pg(database, sql, *args):
         return cursor.fetchall() if cursor.description else []
 
 
-RUNTIME_ROW = (
-    "SELECT source_id, status, error_class, attempts, contract_failures,"
-    " next_attempt_at, updated_at, timeout_failures FROM runtime_source"
-    " WHERE source_id=%s"
-)
+STAGE_ROWS = "SELECT * FROM pipeline_stage_run WHERE source_id=%s ORDER BY id"
+
+
+def finish(database, sid, state="failed", code="RateLimited"):
+    """Close the Source's open interpret/summarize attempt (or a new summarize
+    attempt) as the worker finally does: failed with ``code``, or done."""
+    with database.uow() as uow:
+        stages = StageRuns(uow.conn, uow.clock)
+        open_runs = [
+            run
+            for run in stages.for_source(sid)
+            if run.stage in ("interpret", "summarize")
+            and run.state in ("waiting", "running", "held")
+        ]
+        stage = open_runs[-1].stage if open_runs else "summarize"
+        close_stage(stages, sid, stage, state, code=code)
 
 
 def tree(root):
@@ -127,12 +141,12 @@ class World:
         capture(database, self.config, 0)
         capture(database, self.config, 1)
         tick(self.database, self.config, FakeLlm(limited=True))
-        self.ledger = RuntimeLedger(database)
+        self.states = SourceStates(database)
         self.ids = ArchiveIndex(database).source_ids()
-        for sid in self.ids:
-            self.ledger.record(sid, "failed", attempts=20, error_class="RateLimited")
-        # ...and their jobs failed with them (attempts used up).
+        # Their jobs failed (attempts used up), and their stages with them.
         pg(database, "UPDATE job SET state = 'failed' WHERE kind LIKE 'source.%%'")
+        for sid in self.ids:
+            finish(database, sid)
 
     def invoke(self, *args, input=None):
         return CliRunner().invoke(
@@ -143,7 +157,7 @@ class World:
 
     def derived(self, sid):
         return {
-            "runtime": pg(self.database, RUNTIME_ROW, sid),
+            "stages": pg(self.database, STAGE_ROWS, sid),
             "spinner": pg(
                 self.database, "SELECT * FROM spinner_result WHERE source_id=%s", sid
             ),
@@ -178,13 +192,15 @@ def world(tmp_path, database, monkeypatch):
 
 def test_preview_reports_every_store_and_writes_nothing(world):
     before = tree(world.root), world.kept(), [world.derived(s) for s in world.ids]
+    stage_rows = sum(len(world.derived(s)["stages"]) for s in world.ids)
     result = world.invoke()
     assert result.exit_code == 0, result.output
     for line in (
         "Eligible Sources: 2",
         "RateLimited: 2",
         "Captured range: 2026-01-01T00:00:00+00:00 .. 2026-01-02",
-        "runtime_source rows to reset: 2",
+        "Sources to reset: 2",
+        f"pipeline_stage_run rows to back up (kept): {stage_rows}",
         "spinner_result rows to delete: 2",
         "pipeline_item rows to delete: 2",
         "Estimated LLM calls to rebuild review documents: 2 ",
@@ -196,9 +212,27 @@ def test_preview_reports_every_store_and_writes_nothing(world):
 
 
 def restore(world, backup):
-    """The documented manual procedure, run with the server stopped."""
+    """The manual procedure, run with the server stopped: the stage rows of
+    the targets are put back as they were (the reset's new attempts go)."""
+    rows = json.loads((backup / "stage_runs.json").read_text())
+    pg(
+        world.database,
+        "DELETE FROM pipeline_stage_run WHERE source_id = ANY(%s)",
+        [
+            t["source_id"]
+            for t in json.loads((backup / "manifest.json").read_text())["targets"]
+        ],
+    )
+    for row in rows:
+        columns = ", ".join(row)
+        marks = ", ".join(["%s"] * len(row))
+        pg(
+            world.database,
+            f"INSERT INTO pipeline_stage_run ({columns}) OVERRIDING SYSTEM VALUE"
+            f" VALUES ({marks})",
+            *row.values(),
+        )
     for table, key, filename in (
-        ("runtime_source", "source_id", "runtime_sources.json"),
         ("spinner_result", "source_id, version", "spinner_results.json"),
         ("pipeline_item", "source_id", "pipeline_items.json"),
     ):
@@ -214,7 +248,7 @@ def restore(world, backup):
             )
 
 
-def test_apply_cleans_three_stores_keeps_the_rest_and_can_be_restored(world):
+def test_apply_cleans_two_stores_resets_the_source_and_can_be_restored(world):
     first, second = world.ids
     original, other = world.derived(first), world.derived(second)
     assert all(original.values())
@@ -223,14 +257,15 @@ def test_apply_cleans_three_stores_keeps_the_rest_and_can_be_restored(world):
     assert result.exit_code == 0, result.output
     cleaned = world.derived(first)
     assert (cleaned["spinner"], cleaned["pipeline"]) == ([], [])
-    [runtime] = cleaned["runtime"]
-    assert (
-        runtime["status"],
-        runtime["error_class"],
-        runtime["attempts"],
-        runtime["contract_failures"],
-        runtime["next_attempt_at"],
-    ) == ("retry", None, 0, 0, None)
+    # Every stage row stays; a new interpret attempt waits for the repair.
+    assert cleaned["stages"][:-1] == original["stages"]
+    added = cleaned["stages"][-1]
+    assert (added["stage"], added["state"], added["error_code"]) == (
+        "interpret",
+        "waiting",
+        None,
+    )
+    assert world.states.of([first])[first].state == "processing"
     assert world.derived(second) == other
     assert world.kept() == kept
 
@@ -283,7 +318,7 @@ def test_backup_failure_changes_nothing(world):
 def test_protected_sources_are_excluded_before_the_limit(world, protection):
     first, second = world.ids
     if protection == "done":
-        world.ledger.record(first, "done")
+        finish(world.database, first, "done")
     elif protection == "package":
         pg(world.database, PACKAGE, json.dumps({"source_id": first}))
     else:
@@ -320,7 +355,7 @@ def test_reprocessed_source_is_spun_again_and_gets_a_review_package(database, wo
     assert pg(database, stages, first) == [{"n": 2}]
     (row,) = pg(database, "SELECT package FROM summary_package")
     assert json.loads(row["package"])["source_id"] == first
-    assert world.ledger.counts() == {"done": 1, "failed": 1}
+    assert world.states.counts() == {"done": 1, "failed": 1}
     assert card(database, first)["status"] == "review"
 
 
@@ -331,9 +366,9 @@ def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
     tables = {
         "items": "pipeline_item",
         "results": "spinner_result",
-        "sources": "runtime_source",
+        "sources": "pipeline_stage_run",
     }
-    action = "UPDATE" if stage == "sources" else "DELETE"
+    action = "INSERT" if stage == "sources" else "DELETE"
     pg(
         world.database,
         "CREATE FUNCTION reject() RETURNS trigger LANGUAGE plpgsql AS"
@@ -347,13 +382,13 @@ def test_failure_part_way_keeps_sources_failed_and_rerun_finishes(
     result = world.invoke("--apply", input="y\n")
     assert result.exit_code == 1, result.output
     assert "apply stopped" in result.output and "Backup:" in result.output
-    assert world.ledger.counts() == {"failed": 2}
+    assert world.states.counts() == {"failed": 2}
     if stage == "sources":
         assert "spinner results deleted: 2" in result.output
     pg(world.database, f"DROP TRIGGER reject ON {tables[stage]}")
     result = world.invoke("--apply", input="y\n")
     assert result.exit_code == 0, result.output
-    assert world.ledger.counts() == {"retry": 2}
+    assert world.states.counts() == {"processing": 2}
     for sid in world.ids:
         derived = world.derived(sid)
         assert (derived["spinner"], derived["pipeline"]) == ([], [])
@@ -387,7 +422,7 @@ def test_damaged_spinner_cache_is_deleted_not_an_obstacle(world, database):
     result = world.invoke("--apply", input="y\n")
     assert result.exit_code == 0, result.output
     assert "review documents: 2..3 " in result.output
-    assert world.ledger.counts() == {"retry": 2}
+    assert world.states.counts() == {"processing": 2}
 
 
 @pytest.mark.parametrize(
@@ -410,7 +445,7 @@ def test_unreadable_protection_rows_refuse_apply(world, store, sql, label, optio
     assert not (world.state / "backups").exists()
     result = world.invoke("--apply", option, input="y\n")
     assert result.exit_code == 0, result.output
-    assert world.ledger.counts() == {"retry": 2}
+    assert world.states.counts() == {"processing": 2}
 
 
 def test_preview_explains_each_excluded_source_id(world):
@@ -419,7 +454,7 @@ def test_preview_explains_each_excluded_source_id(world):
     result = world.invoke("--source-id", first, "--source-id", "src_typo")
     assert result.exit_code == 0, result.output
     assert f"Excluded {first}: has a Fabric Thread" in result.output
-    assert "Excluded src_typo: no runtime record" in result.output
+    assert "Excluded src_typo: no processing record" in result.output
 
 
 def test_apply_replans_after_acquiring_the_lock(world, monkeypatch):
@@ -428,7 +463,7 @@ def test_apply_replans_after_acquiring_the_lock(world, monkeypatch):
 
     def change_then_acquire(lock):
         # The server finishes a Source just before it stops.
-        world.ledger.record(first, "done")
+        finish(world.database, first, "done")
         return acquire(lock)
 
     monkeypatch.setattr(InstanceLock, "__enter__", change_then_acquire)
@@ -471,7 +506,7 @@ def test_revision_floor_never_goes_down_when_applied_again(world, database):
             first,
             json.dumps({"revision": revision}),
         )
-        world.ledger.record(first, "failed", error_class="RateLimited")
+        finish(world.database, first)
         result = world.invoke("--apply", "--source-id", first, input="y\n")
         assert result.exit_code == 0, result.output
         assert pg(world.database, floor, first) == [{"revision": expected}]

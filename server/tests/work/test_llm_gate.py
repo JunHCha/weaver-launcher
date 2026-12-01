@@ -1,20 +1,22 @@
 """The LLM gate lives in the database and is decided just before each call.
 
-While the gate is closed no LLM call is made at all: the ``llm`` lane is not
-claimed, a job claimed just before it closed is held instead of calling, and
-the old loop's maintenance skips the Wiki. A rate limit of the subscription
+While the gate is closed no LLM call is made at all: the ``llm`` and ``wiki``
+lanes are not claimed and a job claimed just before it closed is held instead
+of calling. A rate limit of the subscription
 CLI closes it for 5 minutes, doubling per rate limit since the last
 successful call as ``llm_call`` records them (a restart keeps the step, a
 success resets it). Reopening the gate releases only jobs held for the gate:
 a Source the policy holds stays held until ``policy-backlog --resume``, and
 its job then checks the policy again. One process mutex keeps the ``llm``
-lane and ``LegacyTick`` from calling at the same time.
+lane (summaries, approvals) and the ``wiki`` lane from calling at the same
+time.
 """
 
 import threading
 from datetime import timedelta
 
-from server.tests.harness.loop import start
+import pytest
+from server.tests.harness.loop import decide, open_packages, start
 from server.tests.work.helpers import (
     advance,
     gate,
@@ -22,8 +24,8 @@ from server.tests.work.helpers import (
     open_policy,
     packages,
     rig,
-    runtime_row,
     send,
+    source_row,
     stages,
 )
 from typer.testing import CliRunner
@@ -35,9 +37,19 @@ from weaver.llm.ledger import Ledger
 from weaver.llm.policy import LedgerBacklog, LlmPolicy, provenance_scope
 from weaver.tracking.llm import LlmGate
 from weaver.work.assemble import Plugins
+from weaver.work.followups import enqueue_wiki
 from weaver.work.gate import GATE_PROBE, LlmStatus, gate_watcher, settle_probe
-from weaver.work.legacy import MaintenanceTask
 from weaver.work.sources import SUMMARIZE
+
+
+class Wiki:
+    """The Wiki's pass (``WikiJob.run``) as the ``wiki.compile`` job runs it."""
+
+    def __init__(self, run):
+        self.run = run
+
+    def settles_at(self):
+        return None
 
 
 def close(database, reason="usage_limited", seconds=3600):
@@ -50,8 +62,10 @@ def close(database, reason="usage_limited", seconds=3600):
 def test_while_the_gate_is_closed_no_llm_call_is_made(database, tmp_path):
     config, server, llm = rig(database, tmp_path)
     wiki = []
-    server.legacy.tasks.append(MaintenanceTask("wiki", 0, lambda: wiki.append(1)))
+    server.services.wiki.wiki = Wiki(lambda: wiki.append(1))
     close(database)
+    with database.uow() as uow:
+        enqueue_wiki(uow)
     source = send(config, database)
     for _ in range(3):
         advance(database, 60)
@@ -99,7 +113,7 @@ def test_the_probe_reopens_the_gate_and_releases_gate_holds_only(database, tmp_p
     ran = server.tick()
     assert GATE_PROBE in [job.kind for job in ran]
     assert gate(database)["state"] == "open"
-    assert runtime_row(database, first.source_id)["status"] == "done"
+    assert source_row(database, first.source_id)["status"] == "done"
     assert [j["state"] for j in jobs(database, "held.policy")] == ["held"]
 
 
@@ -195,7 +209,7 @@ def test_a_policy_hold_outlives_the_gate_reopening(database, tmp_path):
     server.drain()
     [job] = jobs(database, SUMMARIZE)
     assert (job["state"], job["hold_reason"]) == ("held", "policy")
-    assert runtime_row(database, source.source_id)["status"] == "waiting_llm"
+    assert source_row(database, source.source_id)["status"] == "waiting_llm"
     close(database, seconds=0)
     advance(database, 1)
     server.tick()  # probe: gate reopens, the policy hold stays
@@ -269,15 +283,22 @@ def test_a_transient_policy_refusal_is_evaluated_again(database, tmp_path):
     assert packages(database, source.source_id) == 1
 
 
-def test_the_llm_lane_and_legacy_tick_never_call_at_once(database, tmp_path):
+@pytest.mark.parametrize("llm_job", ["source.summarize", "review.apply"])
+def test_the_llm_and_wiki_lanes_never_call_at_once(database, tmp_path, llm_job):
     config, server, llm = rig(database, tmp_path)
     send(config, database)
-    while not jobs(database, SUMMARIZE):
-        server.worker.run_once()
+    if llm_job == "review.apply":
+        server.drain()
+        [package] = open_packages(config, database)
+        decide(config, database, package)
+    else:
+        while not jobs(database, SUMMARIZE):
+            server.worker.run_once()
+    task = "loom.approve" if llm_job == "review.apply" else "loom.summary"
     entered, release = threading.Event(), threading.Event()
 
     def block():
-        if not entered.is_set():
+        if llm.calls[-1] == task and not entered.is_set():
             entered.set()
             assert release.wait(10)
 
@@ -289,26 +310,40 @@ def test_the_llm_lane_and_legacy_tick_never_call_at_once(database, tmp_path):
                 "wiki.compile_batch", "s", '{"script": "x"}'
             )
 
-    server.legacy.tasks = [MaintenanceTask("wiki", 0, wiki)]
-    worker = Worker(database, poll_interval=0.05, worker_id="lane")
+    server.services.wiki.wiki = Wiki(wiki)
+    worker = Worker(database, poll_interval=0.05, worker_id="lanes")
     server.services.register(worker)
-    lane = threading.Thread(target=worker.run, daemon=True)
-    lane.start()
+    lanes = threading.Thread(target=worker.run, daemon=True)
+    lanes.start()
     try:
         assert entered.wait(10)  # the llm lane is inside its call
-        legacy = threading.Thread(target=server.legacy.tick, daemon=True)
-        legacy.start()
-        legacy.join(0.5)
-        assert legacy.is_alive()  # the Wiki waits for the mutex
+        with database.uow() as uow:
+            enqueue_wiki(uow)
+        assert wait_for(lambda: running(database, "wiki.compile"))
+        assert "wiki.compile_batch" not in llm.calls  # it waits for the mutex
         release.set()
-        legacy.join(10)
-        assert not legacy.is_alive()
+        assert wait_for(lambda: "wiki.compile_batch" in llm.calls)
     finally:
         release.set()
         worker.stop()
-        lane.join(10)
+        lanes.join(10)
     assert not llm.overlapped
-    assert llm.calls == ["loom.summary", "wiki.compile_batch"]
+    assert llm.calls.index(task) < llm.calls.index("wiki.compile_batch")
+
+
+def running(database, kind):
+    return any(j["state"] == "running" for j in jobs(database, kind))
+
+
+def wait_for(condition, seconds=10.0):
+    import time
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def test_cli_policy_backlog_without_selection_resumes_nothing(database, tmp_path):
@@ -329,16 +364,11 @@ def test_a_limit_a_caller_swallows_still_closes_the_gate_for_an_hour(
 ):
     config, server, llm = rig(database, tmp_path, backend="claude_cli")
     llm.fail(UsageLimited())
-
-    def approval_that_swallows():
-        try:
-            with provenance_scope(["synthetic"]):
-                server.services.llm.generate_text("loom.approve", "s", "{}")
-        except UsageLimited:
-            pass  # e.g. the verdict applier records apply_waiting itself
-
-    server.legacy.tasks = [MaintenanceTask("mobile", 0, approval_that_swallows)]
-    server.legacy.tick()
+    try:
+        with provenance_scope(["synthetic"]):
+            server.services.llm.generate_text("loom.approve", "s", "{}")
+    except UsageLimited:
+        pass  # a caller that handles the error itself
     current = gate(database)
     assert (current["state"], current["reason"]) == ("closed", "usage_limited")
     assert current["resume_at"] - database.clock() == timedelta(hours=1)
@@ -410,7 +440,7 @@ def test_at_the_daily_cap_each_hourly_probe_ends_without_a_provider_call(
     assert llm.sent == ["loom.summary"]  # the provider saw the first call only
     [_, held] = jobs(database, SUMMARIZE)
     assert (held["state"], held["hold_reason"], held["attempts"]) == ("held", "gate", 0)
-    assert runtime_row(database, second.source_id)["status"] == "waiting_llm"
+    assert source_row(database, second.source_id)["status"] == "waiting_llm"
 
 
 def test_the_worker_reopens_a_due_gate_while_the_scheduler_is_down(database, tmp_path):
@@ -427,3 +457,44 @@ def test_the_worker_reopens_a_due_gate_while_the_scheduler_is_down(database, tmp
     server.drain()
     assert gate(database)["state"] == "open"
     assert packages(database, source.source_id) == 1
+
+
+def test_a_summary_the_gate_released_resumes_its_attempt_and_its_start(
+    database, tmp_path
+):
+    """Each reopening runs the held job again: the same attempt runs on, its
+    start stays the first one, and its duration covers the whole wait."""
+    from weaver.tracking.stages import StageRuns
+
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    llm.fail(RateLimited(), RateLimited())
+    sid = send(config, database).source_id
+
+    def summarize_runs():
+        with database.uow() as uow:
+            found = StageRuns(uow.conn, uow.clock).for_source(sid)
+        return [run for run in found if run.stage == "summarize"]
+
+    server.drain()
+    [first] = summarize_runs()
+    assert (first.attempt, first.state, first.error_code) == (1, "held", "rate_limited")
+    assert first.started_at is not None
+    advance(database, 300)
+    server.tick()  # the probe reopens; the held job is rate limited again
+    [again] = summarize_runs()
+    assert (again.attempt, again.state, again.started_at) == (
+        1,
+        "held",
+        first.started_at,
+    )
+    advance(database, 600)
+    server.tick()  # succeeds now
+    [run] = summarize_runs()
+    assert (run.attempt, run.state, run.started_at, run.error_code) == (
+        1,
+        "done",
+        first.started_at,
+        None,
+    )
+    assert run.finished_at - run.started_at >= timedelta(seconds=900)
+    assert llm.calls == ["loom.summary"] * 3

@@ -2,8 +2,7 @@
 
 A detected alert's body and history commit together. Delivery only marks a
 staged body as published, so a crash before that mark replays the same body,
-never a different one, and a published alert is not detected again. One
-failing delivery does not stop the others. Bodies are kept until every active
+never a different one, and a published alert is not detected again. Bodies are kept until every active
 review device has acknowledged them for the retention period. Synthetic data
 only; no vault or model.
 """
@@ -16,7 +15,6 @@ import pytest
 from weaver.alert import AlertHistory, ScheduleAlertDetector
 from weaver.alert.delivery import AlertDelivery
 from weaver.alert.history import AlertBodyExpired
-from weaver.runtime.summary import ObservationPublisher
 from weaver.schema import Alert
 
 from .test_detector import NOW, PKG, SEOUL, at, schedule
@@ -128,32 +126,44 @@ def test_retention_without_recipients_or_policy_keeps_body(database):
         history.ack("one", body.alert_id, later)
 
 
-def test_pending_publication_replays_without_current_domain_candidates(database):
+def test_a_staged_unpublished_body_is_published_by_the_next_detection(database):
+    from weaver.work.followups import alert_detect
+
     delivery = AlertDelivery(database)
     body = alert()
     delivery.history.stage(body, "thr_1")
-    detector = ScheduleAlertDetector(delivery.history, timezone=SEOUL)
-    publisher = ObservationPublisher(None, None, (detector, delivery))
-    publisher._alert([], [])
-    assert delivery.history.bodies(pending=True) == []
-    assert delivery.history.bodies(device_id="new-phone") == [body]
-    publisher._alert([], [])
-    assert delivery.history.bodies(device_id="new-phone") == [body]
+    detect = alert_detect(database, SEOUL)
+    for _ in range(2):  # an alert.detect job of any package, then another
+        with database.uow() as uow:
+            detect(job_for("pkg_other"))(uow)
+        assert delivery.history.bodies(pending=True) == []
+        assert delivery.history.bodies(device_id="new-phone") == [body]
 
 
-def test_recovery_continues_after_one_failed_delivery(database, caplog):
-    delivery = AlertDelivery(database)
-    bad, good = alert(), alert(1)
-    for body in (bad, good):
-        delivery.history.stage(body, "thr_1")
+def job_for(package_id):
+    from datetime import UTC, datetime
 
-    class Sink:
-        def publish_alert(self, alert):
-            if alert.alert_id == bad.alert_id:
-                raise OSError("synthetic delivery failure")
-            delivery.publish_alert(alert)
+    from weaver.jobs.queue import Job
 
-    detector = ScheduleAlertDetector(delivery.history, timezone=SEOUL)
-    ObservationPublisher(None, None, (detector, Sink()))._alert([], [])
-    assert delivery.history.bodies(pending=True) == [bad]
-    assert bad.alert_id in caplog.text
+    now = datetime.now(UTC)
+    return Job(
+        id=1,
+        kind="alert.detect",
+        lane="default",
+        payload={"package_id": package_id},
+        source_id=None,
+        state="running",
+        run_after=now,
+        attempts=1,
+        max_attempts=3,
+        locked_by="test",
+        heartbeat_at=now,
+        last_error=None,
+        dedupe_key=None,
+        created_at=now,
+        finished_at=None,
+        hold_reason=None,
+        defers=0,
+        exhaust_failures=0,
+        exhaustion_unhandled=False,
+    )

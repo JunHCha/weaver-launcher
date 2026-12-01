@@ -100,6 +100,11 @@ class TableSpec:
     #: (sequences never roll back); the real run sets ``DEFAULT`` only after
     #: verification, so a dry run or a failure leaves the sequence untouched.
     deferred_defaults: Mapping[str, Any] = field(default_factory=dict)
+    #: An identity ``id`` the rows get only after verification: written as the
+    #: placeholder ``-(placeholder_ids + old rowid)`` (OVERRIDING SYSTEM VALUE,
+    #: so a dry run or a failure never moves the sequence), then set to
+    #: ``DEFAULT``. 0 means the table's identity is not handled this way.
+    placeholder_ids: int = 0
 
     @property
     def file_name(self) -> str:
@@ -474,7 +479,121 @@ def _origin_flag(row: dict[str, Any], legacy: Legacy) -> dict[str, Any]:
 
 
 def _done_or_failed(row: dict[str, Any]) -> bool:
-    return row["status"] in ("done", "failed")
+    return row["state"] in ("done", "failed")
+
+
+def _final_error(row: dict[str, Any], legacy: Legacy) -> dict[str, Any]:
+    """A failed Source keeps its error type (``failed`` when the old row had
+    none, as migration 0011 does); a finished one has no error."""
+    if row["state"] != "failed":
+        return {"error_code": None}
+    return {"error_code": row["error_class"] or "failed"}
+
+
+#: Stages a decided review (approve, edit or reject) closed, as the phone
+#: request's rejection and ``review.apply`` record them (``weaver.work.reviews``).
+DECIDED_STAGES = ("review", "approve", "fabric")
+#: Placeholder ``pipeline_stage_run`` ids of one spec never meet another's.
+_STAGE_ID_BASE = 1_000_000_000
+_DECIDED = (
+    " FROM reviews r JOIN packages p ON p.id = r.id AND p.revision = r.revision"
+    " WHERE r.stage = 'APPLIED'"
+)
+
+
+def _decided_stage(stage: str) -> Loader:
+    """``stage`` rows (``done``) of every Source whose review was decided in
+    the old ``summary.sqlite3``, so the dashboard does not show an imported
+    Source as only summarized.
+
+    One row per Source (its newest decided review). Times are only what the
+    old review recorded: ``review`` finishes at the Verdict's reception
+    (``received_at``, unknown before approvals were jobs: NULL) and
+    ``approve``/``fabric`` at its application (``applied_at``); ``updated_at``
+    is the latest of the two. A review with neither time, or whose rows
+    cannot be read, gets no row (reported)."""
+
+    def load(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], list[str]]:
+        tables = {
+            str(row[0])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if not {"reviews", "packages"} <= tables:
+            return [], []
+        found: dict[str, dict[str, Any]] = {}
+        unreadable = untimed = 0
+        for rowid, verdict, prepared, package in conn.execute(
+            "SELECT r.rowid, r.verdict, r.prepared, p.package"
+            + _DECIDED
+            + " ORDER BY r.rowid"
+        ):
+            try:
+                action = json.loads(verdict)["action"]
+                record = json.loads(prepared)
+                source_id = json.loads(package)["source_id"]
+                if not isinstance(record, dict) or not isinstance(source_id, str):
+                    raise TypeError("unexpected review shape")
+            except (ValueError, KeyError, TypeError):
+                unreadable += 1
+                continue
+            if action not in ("approve", "edit", "reject"):
+                continue  # feedback: a new revision waits for review
+            received, applied = record.get("received_at"), record.get("applied_at")
+            if not isinstance(received, str):
+                received = None
+            if not isinstance(applied, str):
+                applied = None
+            if received is None and applied is None:
+                untimed += 1
+                continue
+            finished = received if stage == "review" else applied
+            times = [t for t in (received, applied) if t is not None]
+            found[source_id] = {
+                "__rowid": rowid,
+                "source_id": source_id,
+                "state": "done",
+                "finished_at": finished,
+                "updated_at": max(times, key=_instant_key),
+            }
+        notes = []
+        if stage == DECIDED_STAGES[0] and unreadable:
+            notes.append(
+                f"reviews: {unreadable} unreadable review(s) get no decided stage rows"
+            )
+        if stage == DECIDED_STAGES[0] and untimed:
+            notes.append(
+                f"reviews: {untimed} decided review(s) without a time get no"
+                " decided stage rows"
+            )
+        return list(found.values()), notes
+
+    return load
+
+
+def _instant_key(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _count_decided(conn: sqlite3.Connection, tables: set[str]) -> int:
+    """Sources with a decided, timed review, counted straight from SQLite."""
+    if not {"reviews", "packages"} <= tables:
+        return 0
+    return int(
+        conn.execute(
+            "SELECT count(DISTINCT json_extract(p.package, '$.source_id'))"
+            + _DECIDED
+            + " AND json_valid(r.verdict) AND json_valid(r.prepared)"
+            " AND json_valid(p.package)"
+            " AND json_type(p.package, '$.source_id') = 'text'"
+            " AND json_extract(r.verdict, '$.action') IN ('approve', 'edit', 'reject')"
+            " AND (json_type(r.prepared, '$.applied_at') = 'text'"
+            "   OR json_type(r.prepared, '$.received_at') = 'text')"
+        ).fetchone()[0]
+    )
 
 
 def _count_final(conn: sqlite3.Connection, tables: set[str]) -> int:
@@ -867,25 +986,28 @@ TABLES: tuple[TableSpec, ...] = (
         identity="seq",
         references=("source_id", "archive_source", "source_id"),
     ),
-    # runtime.sqlite3: only finished Sources (ADR-054 supplement)
+    # runtime.sqlite3: only finished Sources, as their final ``summarize``
+    # stage row (ADR-054 supplement): the worker's reconcile never queues
+    # them again (weaver.tracking.sources).
     TableSpec(
         "runtime",
         "sources",
-        "runtime_source",
+        "pipeline_stage_run",
         (
             text("source_id"),
-            text("status"),
+            text("state", old="status"),
             text("error_class", nullable=True),
-            int4("attempts", missing=0),
-            int4("contract_failures", missing=0),
-            int4("timeout_failures", missing=0),
-            real("next_attempt_at", nullable=True),
+            text("error_code", old=None, nullable=True),
+            instant("finished_at", old="updated_at"),
             instant("updated_at", ts_format=AUTO),
         ),
         ("source_id",),
         file="runtime.sqlite3",
+        fixed={"stage": "summarize", "attempt": 1},
+        placeholder_ids=_STAGE_ID_BASE,
+        derive=_final_error,
         keep=_done_or_failed,
-        keep_rule="status not done/failed (rebuilt by the loop)",
+        keep_rule="status not done/failed (queued again by the worker)",
         marked=False,
         count=_count_final,
     ),
@@ -1308,10 +1430,33 @@ TABLES: tuple[TableSpec, ...] = (
             int4("revision"),
             text("verdict"),
             text("prepared"),
-            text("stage", allowed=frozenset({"PREPARED", "APPLIED"})),
+            # A PREPARED review (side effects half replayed) is refused: the
+            # old server applies it before it stops (migration 0010).
+            text("stage", allowed=frozenset({"APPLIED"})),
         ),
         ("id", "revision"),
         row_id=True,
+    ),
+    # The stages a decided review closed (weaver.work.reviews), per Source.
+    *(
+        TableSpec(
+            "summary",
+            "reviews+packages",
+            "pipeline_stage_run",
+            (
+                text("source_id"),
+                text("state"),
+                instant("finished_at", nullable=True, missing=None),
+                instant("updated_at"),
+            ),
+            ("source_id",),
+            fixed={"stage": stage, "attempt": 1},
+            placeholder_ids=_STAGE_ID_BASE * (2 + index),
+            loader=_decided_stage(stage),
+            marked=False,
+            count=_count_decided,
+        )
+        for index, stage in enumerate(DECIDED_STAGES)
     ),
     TableSpec(
         "summary",
@@ -1326,6 +1471,7 @@ TABLES: tuple[TableSpec, ...] = (
 #: Columns read only to derive others; never written.
 HELPER_COLUMNS: Mapping[str, frozenset[str]] = {
     "context_entry_origin": frozenset({"unknown_webex_raw", "unknown_at"}),
+    "pipeline_stage_run": frozenset({"error_class"}),
 }
 
 #: Old tables left behind on purpose, per file, with the reason.
@@ -1346,8 +1492,8 @@ DROPPED: Mapping[str, Mapping[str, str]] = {
         "runs": "re-extraction journal, rebuilt",
     },
     "runtime.sqlite3": {
-        "batch_fallback": "rebuilt by the loop",
-        "batch_daily": "rebuilt by the loop",
+        "batch_fallback": "rebuilt by the worker",
+        "batch_daily": "rebuilt by the worker",
     },
     "summary.sqlite3": {
         # Each row is a finished package's review file still to write; the
