@@ -4,10 +4,11 @@ The newest attempt of a (source, stage) pair is its current state. ``waiting``
 opens an attempt unless one is already open; ``start`` turns an open waiting or
 held attempt into running and otherwise starts a new attempt (an attempt left
 running by a crashed worker is closed as ``interrupted`` first); ``begin``, a
-job handler's first step, keeps an attempt its own job already runs. ``done``,
-``failed`` and ``held`` close or park the open attempt. Every change takes a
-transaction-level advisory lock on the source, so two units creating the first
-attempt of a stage at once serialize instead of colliding.
+job handler's first step, keeps an attempt its own job already runs or resumes
+one it parked, keeping its start. ``done``, ``failed`` and ``held`` close or
+park the open attempt; ``recode`` renames a failed attempt's error. Every
+change takes a transaction-level advisory lock on the source, so two units
+creating the first attempt of a stage at once serialize instead of colliding.
 """
 
 from dataclasses import dataclass
@@ -86,16 +87,22 @@ class StageRuns:
         return self._insert(source_id, stage, current, "running", job_id)
 
     def begin(self, source_id: str, stage: Stage, *, job_id: int) -> StageRun:
-        """A job's handler starts the stage: ``start``, except that an attempt
-        this same job already runs (a reclaimed or deferred job) stays as it
-        is, so a rerun neither adds an attempt nor resets ``started_at``."""
+        """A job's handler starts the stage: ``start``, except for an attempt
+        of this same job. One it already runs (a reclaimed or deferred job)
+        stays as it is; one it parked (``held``, released by the gate or the
+        policy) runs again with its first ``started_at``. A rerun neither adds
+        an attempt nor restarts the attempt's duration."""
         current = self._current(source_id, stage)
-        if (
-            current is not None
-            and current.state == "running"
-            and current.job_id == job_id
-        ):
-            return current
+        if current is not None and current.job_id == job_id:
+            if current.state == "running":
+                return current
+            if current.state == "held":
+                return self._update(
+                    current,
+                    "state = 'running', started_at = COALESCE(started_at, %(now)s),"
+                    " error_code = NULL, error_detail = NULL",
+                    {"now": self.clock()},
+                )
         return self.start(source_id, stage, job_id=job_id)
 
     def done(self, source_id: str, stage: Stage) -> StageRun:
@@ -105,6 +112,15 @@ class StageRuns:
         self, source_id: str, stage: Stage, *, code: str, detail: str | None = None
     ) -> StageRun:
         return self._close(source_id, stage, "failed", code, detail)
+
+    def recode(self, source_id: str, stage: Stage, *, code: str) -> StageRun:
+        """Name the error of the newest attempt, which has already failed (a
+        job's final failure after a retry closed its attempt); ``finished_at``
+        stays. Raises ``StageNotOpen`` when the newest attempt has not failed."""
+        current = self._current(source_id, stage)
+        if current is None or current.state != "failed":
+            raise StageNotOpen(f"{stage} has no failed attempt for {source_id}")
+        return self._update(current, "error_code = %(code)s", {"code": code})
 
     def held(
         self, source_id: str, stage: Stage, *, code: str, detail: str | None = None

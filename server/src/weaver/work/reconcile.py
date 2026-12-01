@@ -21,7 +21,9 @@ It also settles Source jobs that failed without their ``on_exhausted``
 callback (``JobQueue.unhandled_exhaustions``): unless a newer job of the same
 Source exists, the Source is final already or its newest stage row changed
 after the job ended (``sources retry``), the failure is recorded as the
-callback would have. An approval's ``review.apply`` that failed so is recorded
+callback would have. A Source final only through the job's own retry row (its
+last attempt never marked its start) is settled too, so that row names the
+final error type instead of the retry's code. An approval's ``review.apply`` that failed so is recorded
 as stopped (``weaver.work.reviews.settle_stopped``) in a unit of its own.
 """
 
@@ -38,11 +40,11 @@ from weaver.jobs.worker import Commit, Handler
 from weaver.runtime.progress import publisher_in
 from weaver.schema import Source
 from weaver.tracking.sources import final_row, unfinished_job
-from weaver.tracking.stages import StageRuns
+from weaver.tracking.stages import StageRun, StageRuns
 from weaver.wiki.store import WikiStore
 
 from .reviews import ReviewWork, settle_stopped
-from .sources import SOURCE_KINDS, SourceWork, enqueue_interpret
+from .sources import SOURCE_KINDS, SourceWork, enqueue_interpret, mislabeled
 
 logger = logging.getLogger("weaver.runtime")
 
@@ -104,9 +106,24 @@ def unsettled_failures(uow: UnitOfWork) -> list[Job]:
             },
         ).fetchone()
         assert row is not None
-        if not row["newer"] and not row["final"] and not row["changed"]:
+        if row["newer"] or row["changed"]:
+            continue
+        if not row["final"] or _mislabeled(uow, job):
             found.append(job)
     return found
+
+
+def _mislabeled(uow: UnitOfWork, job: Job) -> bool:
+    """The Source is final only through the job's own retry row, which still
+    names the retry's code instead of the final error type."""
+    latest = uow.conn.execute(
+        "SELECT source_id, stage, attempt, state, started_at, finished_at,"
+        " updated_at, error_code, error_detail, job_id FROM pipeline_stage_run"
+        " WHERE source_id = %s AND stage IN ('interpret', 'summarize')"
+        " ORDER BY id DESC LIMIT 1",
+        (job.source_id,),
+    ).fetchone()
+    return latest is not None and mislabeled(StageRun(**latest), job)
 
 
 @dataclass

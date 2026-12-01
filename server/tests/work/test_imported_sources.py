@@ -103,6 +103,10 @@ def real_sized(legacy: LegacyServer) -> LegacyServer:
             ]
         },
     )
+    # Every done Source has its package, so the reconcile's package guard alone
+    # would also keep them; the stage rule's done branch is pinned without a
+    # package by test_source_states (parametrized) and test_source_chain
+    # (imported_final). The failed Source has none and rests on the rule alone.
     packages, reviews = [], []
     for n, sid in enumerate(ids[: SOURCES - 1]):
         package_id = f"pkg_{n:03}"

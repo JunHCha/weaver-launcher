@@ -457,3 +457,44 @@ def test_the_worker_reopens_a_due_gate_while_the_scheduler_is_down(database, tmp
     server.drain()
     assert gate(database)["state"] == "open"
     assert packages(database, source.source_id) == 1
+
+
+def test_a_summary_the_gate_released_resumes_its_attempt_and_its_start(
+    database, tmp_path
+):
+    """Each reopening runs the held job again: the same attempt runs on, its
+    start stays the first one, and its duration covers the whole wait."""
+    from weaver.tracking.stages import StageRuns
+
+    config, server, llm = rig(database, tmp_path, backend="claude_cli")
+    llm.fail(RateLimited(), RateLimited())
+    sid = send(config, database).source_id
+
+    def summarize_runs():
+        with database.uow() as uow:
+            found = StageRuns(uow.conn, uow.clock).for_source(sid)
+        return [run for run in found if run.stage == "summarize"]
+
+    server.drain()
+    [first] = summarize_runs()
+    assert (first.attempt, first.state, first.error_code) == (1, "held", "rate_limited")
+    assert first.started_at is not None
+    advance(database, 300)
+    server.tick()  # the probe reopens; the held job is rate limited again
+    [again] = summarize_runs()
+    assert (again.attempt, again.state, again.started_at) == (
+        1,
+        "held",
+        first.started_at,
+    )
+    advance(database, 600)
+    server.tick()  # succeeds now
+    [run] = summarize_runs()
+    assert (run.attempt, run.state, run.started_at, run.error_code) == (
+        1,
+        "done",
+        first.started_at,
+        None,
+    )
+    assert run.finished_at - run.started_at >= timedelta(seconds=900)
+    assert llm.calls == ["loom.summary"] * 3

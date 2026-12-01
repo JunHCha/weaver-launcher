@@ -1,8 +1,9 @@
 """One Source's processing as a chain of worker jobs (ADR-054).
 
 Each handler first marks its stage ``running`` (``StageRuns.begin``, a small
-Unit of Work of its own, with the job's ID and ``started_at``); a Source a
-batch adopts is marked when it is adopted.
+Unit of Work of its own, with the job's ID and ``started_at``; a job the gate
+or the policy released resumes its held attempt with its first start); a
+Source a batch adopts is marked when it is adopted.
 
 ``source.interpret`` (lane ``llm`` for calls, which a long call may correct with
 the LLM, ``default`` otherwise) runs Spinner, whose results are its own
@@ -64,9 +65,10 @@ Failures keep the old loop's rules (``FAILURES``):
   ``MAX_ATTEMPTS`` attempts.
 
 Holds and retries are recorded in their own small Unit of Work just before the
-job is parked (stage ``held``, or ``failed`` with the error type for a retry);
-a final failure is recorded by ``on_exhausted`` in the unit that fails the job
-(stage ``failed``). A retry's ``failed`` row is not final while its job is
+job is parked (stage ``held``, or ``failed`` with the error's code for a
+retry); a final failure is recorded by ``on_exhausted`` in the unit that fails
+the job (stage ``failed`` with the exception type, which also replaces the code
+on an attempt the job's retry already closed). A retry's ``failed`` row is not final while its job is
 queued again (``weaver.tracking.sources``).
 """
 
@@ -124,7 +126,7 @@ from weaver.spinner.pipeline import SpinnerResults
 from weaver.spinner.webex import WebexProvenanceStore
 from weaver.tracking.llm import call_context
 from weaver.tracking.sources import final_row, unfinished_job
-from weaver.tracking.stages import Stage, StageNotOpen, StageRuns
+from weaver.tracking.stages import Stage, StageNotOpen, StageRun, StageRuns
 from weaver.webex.review_rule import (
     REVIEW,
     CorrectionCase,
@@ -263,6 +265,21 @@ def _error_class(job: Job) -> str | None:
     if head in ("PermanentJobError", "RetryAt") and rest:
         head = rest.split(":", 1)[0]
     return head.strip() or None
+
+
+def exhausted_code(job: Job) -> str:
+    """The error code of a job's final failure: its exception type."""
+    return _error_class(job) or "failed"
+
+
+def mislabeled(run: StageRun, job: Job) -> bool:
+    """``run`` is the job's own attempt closed by a retry (the retry's code)
+    although the job has failed for good."""
+    return (
+        run.state == "failed"
+        and run.job_id == job.id
+        and run.error_code != exhausted_code(job)
+    )
 
 
 @dataclass
@@ -756,11 +773,15 @@ class SourceWork:
             return
         stage: Stage = "interpret" if job.kind == INTERPRET else "summarize"
         uow.lock_stores("runtime")
-        code = _error_class(job) or "failed"
+        code = exhausted_code(job)
         stages = StageRuns(uow.conn, uow.clock)
         current = [run for run in stages.for_source(sid) if run.stage == stage]
         if not current or current[-1].state in ("waiting", "running", "held"):
             close_stage(stages, sid, stage, "failed", code=code, job_id=job.id)
+        elif mislabeled(current[-1], job):
+            # The last attempt never marked its start, so its job's previous
+            # retry closed the attempt: the final failure names the error type.
+            stages.recode(sid, stage, code=code)
         logger.warning(
             "source failed after %d attempts: %s %s", job.attempts, sid, code
         )
