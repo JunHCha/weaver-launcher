@@ -3,9 +3,11 @@
 A prompt's version is the hash of its body: registering the same body again
 keeps one version and its first sighting, editing the body adds a new one. A
 call record must name a registered version. The daily cap counts the calls
-started within the local day. Closing the LLM gate stops ``llm`` jobs from
-being claimed (other lanes keep running), and reopening it requeues the
-``llm`` jobs that were held while it was closed.
+started within the local day. Closing the LLM gate stops the jobs that call the
+LLM (``llm`` and ``wiki`` lanes) from being claimed while other lanes keep
+running. Reopening it requeues the jobs held for the gate, and only those: a
+job the LLM policy refused stays held, so a reopened gate never sends input the
+policy blocked.
 """
 
 import hashlib
@@ -135,10 +137,11 @@ def claim_kinds(database, worker):
     return None if found is None else found.kind
 
 
-def test_a_closed_gate_stops_the_llm_lane_only(database, db_clock):
+def test_a_closed_gate_stops_the_llm_and_wiki_lanes_only(database, db_clock):
     resume_at = T0 + timedelta(hours=5)
     with database.uow() as uow:
         uow.jobs.enqueue("summarize", lane="llm")
+        uow.jobs.enqueue("wiki.compile", lane="wiki")
         uow.jobs.enqueue("digest.build")
         LlmGate(uow.conn, uow.clock).close("usage limit", resume_at=resume_at)
 
@@ -158,8 +161,8 @@ def test_reopening_the_gate_requeues_held_llm_jobs(database, db_clock):
         job_id = uow.jobs.enqueue("summarize", lane="llm").id
     with database.uow() as uow:
         uow.jobs.claim("w1")
-        uow.jobs.hold(job_id, "w1", "usage limit")
         LlmGate(uow.conn, uow.clock).close("usage limit")
+        uow.jobs.hold(job_id, "w1", reason="gate", detail="usage limit")
     db_clock.advance(hours=5)
 
     with database.uow() as uow:
@@ -173,3 +176,58 @@ def test_reopening_the_gate_requeues_held_llm_jobs(database, db_clock):
         T0 + timedelta(hours=5),
     )
     assert claim_kinds(database, "w2") == "summarize"
+
+
+def running(database, kind, lane):
+    with database.uow() as uow:
+        job_id = uow.jobs.enqueue(kind, lane=lane).id
+    with database.uow() as uow:
+        assert uow.jobs.claim("w1", kinds=[kind]).id == job_id
+    return job_id
+
+
+def hold(database, job_id, reason):
+    with database.uow() as uow:
+        uow.jobs.hold(job_id, "w1", reason=reason, detail=reason)
+
+
+def close_gate(database):
+    with database.uow() as uow:
+        LlmGate(uow.conn, uow.clock).close("usage limit")
+
+
+def job_state(database, job_id):
+    with database.connection() as conn:
+        row = conn.execute(
+            "SELECT state, hold_reason FROM job WHERE id = %s", (job_id,)
+        ).fetchone()
+    return row["state"], row["hold_reason"]
+
+
+def test_reopening_the_gate_never_releases_a_job_the_policy_held(database):
+    refused = running(database, "summarize", "llm")
+    hold(database, refused, "policy")
+    close_gate(database)
+
+    with database.uow() as uow:
+        assert LlmGate(uow.conn, uow.clock).reopen() == 0
+
+    assert job_state(database, refused) == ("held", "policy")
+    assert claim_kinds(database, "w2") is None
+
+
+def test_reopening_the_gate_releases_gate_holds_in_every_lane(database):
+    summary = running(database, "summarize", "llm")
+    wiki = running(database, "wiki.compile", "wiki")
+    paused = running(database, "digest.build", "default")
+    close_gate(database)
+    hold(database, summary, "gate")
+    hold(database, wiki, "gate")
+    hold(database, paused, "manual")
+
+    with database.uow() as uow:
+        assert LlmGate(uow.conn, uow.clock).reopen() == 2
+
+    assert job_state(database, summary) == ("queued", None)
+    assert job_state(database, wiki) == ("queued", None)
+    assert job_state(database, paused) == ("held", "manual")

@@ -1102,7 +1102,8 @@ def import_sqlite(
     names files, tables, rowids and ports only: never row contents, the
     database URL or its password.
     """
-    from weaver.runtime.loop import LOCK_NAME, AlreadyRunning, InstanceLock
+    from weaver.instance_lock import AlreadyRunning, InstanceLock
+    from weaver.runtime.loop import LOCK_NAME
 
     if not state_root.is_dir():
         echo(f"Error: state_root {state_root} is not a directory")

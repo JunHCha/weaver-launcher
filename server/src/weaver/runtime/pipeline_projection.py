@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from weaver.courier.atomic import write_bytes_atomic
+from weaver.fsio import write_bytes_atomic
 from weaver.schema import PipelineItem
 
 

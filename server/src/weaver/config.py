@@ -518,14 +518,21 @@ class DatabaseSettings:
 
     ``None`` means not configured: commands that need the database refuse.
     The URL is kept out of ``repr`` so logged settings never reveal it.
+    ``outbox_retention_days`` is how long outbox events stay replayable.
     """
 
     url: str | None = dataclass_field(default=None, repr=False)
+    outbox_retention_days: int = 14
 
 
 def _database_settings(value: object, env: Mapping[str, str]) -> DatabaseSettings:
-    if not isinstance(value, dict) or value.keys() - {"url"}:
-        raise ConfigError("database: expected a table containing only url")
+    if not isinstance(value, dict) or value.keys() - {"url", "outbox_retention_days"}:
+        raise ConfigError(
+            "database: expected a table containing only url and outbox_retention_days"
+        )
+    retention = value.get("outbox_retention_days", 14)
+    if isinstance(retention, bool) or not isinstance(retention, int) or retention < 1:
+        raise ConfigError("database.outbox_retention_days: expected an integer >= 1")
     if DATABASE_URL_ENV in env:
         # An explicit but empty override is an error, never a silent fallback.
         url: object = env[DATABASE_URL_ENV]
@@ -534,7 +541,7 @@ def _database_settings(value: object, env: Mapping[str, str]) -> DatabaseSetting
         url = value.get("url")
         field = "database.url"
     if url is None:
-        return DatabaseSettings()
+        return DatabaseSettings(outbox_retention_days=retention)
     if not isinstance(url, str) or not url.startswith(_DATABASE_SCHEMES):
         raise ConfigError(f"{field}: expected postgresql:// URL")
     from psycopg import ProgrammingError
@@ -544,7 +551,7 @@ def _database_settings(value: object, env: Mapping[str, str]) -> DatabaseSetting
         conninfo_to_dict(url)
     except ProgrammingError:
         raise ConfigError(f"{field}: invalid connection URL") from None
-    return DatabaseSettings(url)
+    return DatabaseSettings(url, retention)
 
 
 @dataclass(frozen=True)

@@ -4,10 +4,21 @@ A request or worker step writes its domain change, registers the next job and
 publishes an event in one transaction. Either everything becomes visible at
 once, or (on any exception, including a failing statement) nothing does: no
 orphan job runs for a change that was never saved, and no event announces it.
+
+Everything a unit writes goes through its own connection. In tests, opening a
+second unit of the same database on the same thread, directly or through a
+store built from the database, fails at once: under load that pattern leaves
+every pooled connection waiting for another. Other threads, other databases
+and explicitly allowed paths are not affected.
 """
+
+import logging
+import threading
 
 import pytest
 
+from weaver.action import ActionOutbox
+from weaver.db.database import NestedUnitOfWork, allow_nested_uow
 from weaver.events.outbox import head_seq, read_events
 
 
@@ -85,3 +96,72 @@ def test_events_of_one_unit_keep_their_publish_order(notes):
         (2, "note.saved", "second"),
         (3, "note.saved", "third"),
     ]
+
+
+def test_a_unit_opened_inside_another_on_the_same_thread_fails(notes):
+    with pytest.raises(NestedUnitOfWork), notes.uow() as outer:
+        _write_everything(outer, "n-1")
+        with notes.uow():
+            pytest.fail("the nested unit must not open")
+
+    assert _observed(notes) == ([], [], [], 0)
+
+
+def test_a_store_built_from_the_database_cannot_write_inside_a_unit(database):
+    with pytest.raises(NestedUnitOfWork), database.uow():
+        ActionOutbox(database).initialize(7)
+
+    with database.uow() as uow:
+        ActionOutbox(uow).initialize(7)  # the unit's own connection
+    assert ActionOutbox(database).baseline() == 7
+
+
+def test_another_thread_opens_its_own_unit_while_one_is_open(notes):
+    errors = []
+
+    def other_thread():
+        try:
+            with notes.uow() as uow:
+                _write_everything(uow, "n-2")
+        except BaseException as error:
+            errors.append(error)
+
+    with notes.uow() as uow:
+        _write_everything(uow, "n-1")
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        thread.join(10)
+
+    assert errors == []
+    assert [note["id"] for note in _observed(notes)[0]] == ["n-1", "n-2"]
+
+
+def test_an_allowed_path_may_open_a_nested_unit(notes):
+    with notes.uow() as outer, allow_nested_uow():
+        _write_everything(outer, "n-1")
+        with notes.uow() as inner:
+            _write_everything(inner, "n-2")
+
+    assert [note["id"] for note in _observed(notes)[0]] == ["n-1", "n-2"]
+
+
+def test_outside_tests_a_nested_unit_is_only_logged(database_url, db_clock, caplog):
+    from weaver.db.database import Database
+
+    with Database(database_url, clock=db_clock, nested_uow="warn") as db:
+        with caplog.at_level(logging.WARNING, logger="weaver.db.database"):
+            with db.uow(), db.uow() as inner:
+                ActionOutbox(inner).initialize(7)
+
+        assert ActionOutbox(db).baseline() == 7
+    assert "inside a Unit of Work" in caplog.text
+
+
+def test_an_autocommit_read_of_the_database_inside_a_unit_fails(database):
+    with pytest.raises(NestedUnitOfWork), database.uow() as uow:
+        ActionOutbox(uow).initialize(7)
+        ActionOutbox(database).baseline()  # would not see the 7 yet
+
+    with database.uow() as uow:
+        ActionOutbox(uow).initialize(7)
+        assert ActionOutbox(uow).baseline() == 7

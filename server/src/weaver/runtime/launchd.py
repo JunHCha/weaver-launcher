@@ -24,7 +24,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from weaver.courier.atomic import write_bytes_atomic
+from weaver.fsio import write_bytes_atomic
 
 LABEL = "io.github.junhcha.weaver"
 THROTTLE_SECONDS = 30

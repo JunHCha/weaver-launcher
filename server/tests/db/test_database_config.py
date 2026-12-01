@@ -3,13 +3,14 @@
 The environment variable wins over the file so services can share one config.
 A malformed URL is rejected naming only the field, never echoing the URL,
 and the URL (which may hold a password) never appears in the settings' repr.
+Outbox events stay replayable for ``outbox_retention_days`` (14 by default).
 """
 
 from pathlib import Path
 
 import pytest
 
-from weaver.config import ConfigError, load_config
+from weaver.config import ConfigError, DatabaseSettings, load_config
 
 ROOTS = ("sync_root", "archive_root", "vault_root", "state_root", "log_root")
 CHANNELS = ("outbox", "receipts", "proposals", "decisions")
@@ -72,3 +73,19 @@ def test_rejects_invalid_database_settings_without_echoing_them(
         load_config(write_config(tmp_path, extra), environ=environ)
 
     assert "pw-secret" not in str(raised.value)
+
+
+def test_outbox_events_are_kept_fourteen_days_unless_configured(tmp_path):
+    assert load_config(write_config(tmp_path), environ={}).database == (
+        DatabaseSettings(None, 14)
+    )
+    path = write_config(tmp_path, "[database]\noutbox_retention_days = 30\n")
+    assert load_config(path, environ={}).database.outbox_retention_days == 30
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "true", '"14"'])
+def test_rejects_a_retention_that_is_not_a_positive_day_count(tmp_path, value):
+    path = write_config(tmp_path, f"[database]\noutbox_retention_days = {value}\n")
+
+    with pytest.raises(ConfigError, match="database.outbox_retention_days"):
+        load_config(path, environ={})

@@ -1287,6 +1287,52 @@ def alerts(databases, tmp: Path) -> Recorder:
     history.collect(30, [h.device.device_id], NOW + timedelta(days=31))
     r.call("expired_body", "GET", f"{BASE}/alerts/{body.alert_id}", headers=headers)
     r.call("expired_ack", "PUT", f"{BASE}/alerts/{body.alert_id}/ack", headers=headers)
+    r.cases.extend(wiki_updated_alert(databases, tmp / "wiki", body.alert_id).cases)
+    return r
+
+
+def wiki_updated_alert(databases, tmp: Path, alert_id: str) -> Recorder:
+    """A protected wiki page edited twice: its open alert gains a second revision.
+
+    Recorded on a server of its own, so the merged alert keeps ``alert_id`` (the
+    first edit's ID, which the phone already stores) while the schedule alert
+    above has expired under the same ID.
+    """
+    from weaver.alert import AlertHistory
+    from weaver.schema import Alert
+    from weaver.wiki.checkbox import MESSAGE
+
+    h = Harness(
+        databases, tmp, '[mobile.features]\nalert = "http"\n', clock=lambda: NOW
+    )
+    headers = h.pair("review")
+    store = WikiStore(
+        h.database, h.config.vault_root, h.config.state_root, wiki_root="Weaver"
+    )
+    title, page = "사람별 연락", "사람별 연락.md"
+    first = Alert(
+        schema_version=2,
+        alert_id=alert_id,
+        package_id="wiki:" + store.page_id(page),
+        thread_id="wiki-overwrite",
+        message=MESSAGE.format(title=title),
+        created_at=NOW,
+        subject_title=title,
+        subject_kind="wiki_page",
+        wiki_path=f"Weaver/{page}",
+    )
+    history = AlertHistory(h.database)
+    history.stage_wiki(first)
+    history.stage_wiki(
+        first.model_copy(
+            update={
+                "alert_id": "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1",
+                "created_at": NOW + timedelta(days=17, hours=9),
+            }
+        )
+    )
+    r = Recorder(h, "alerts", "")
+    r.call("wiki_updated_body", "GET", f"{BASE}/alerts/{alert_id}", headers=headers)
     return r
 
 

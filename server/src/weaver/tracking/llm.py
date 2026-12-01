@@ -8,9 +8,12 @@ Rule: record an ``llm_call`` in its own Unit of Work committed right after the
 call returns (or fails), never inside the unit that stores the result. A call
 made counts against the cap even when the result unit later rolls back.
 
-The gate is one row: while it is closed the ``llm`` lane is not claimed, and
-reopening it requeues the ``llm`` jobs that were held. Jobs held because of the gate use
-``JobQueue.hold_for_gate``, which checks the gate under the same row lock.
+The gate is one row: while it is closed the gate-dependent lanes (``llm`` and
+``wiki``) are not claimed, and reopening it requeues only the jobs held for the
+gate (``hold_reason = 'gate'``, any lane). Jobs held for another reason, such as
+an LLM policy refusal, stay held: reopening the gate must never send input the
+policy refused. Gate holds use ``JobQueue.hold_for_gate``, which checks the gate
+under the same row lock.
 """
 
 import hashlib
@@ -163,10 +166,10 @@ class LlmGate:
         )
 
     def reopen(self) -> int:
-        """Open the gate and requeue held ``llm`` jobs; return how many."""
+        """Open the gate and requeue the jobs held for it; return how many."""
         self.conn.execute(
             "UPDATE llm_gate SET state = 'open', reason = NULL, resume_at = NULL,"
             " updated_at = %s",
             (self.clock(),),
         )
-        return JobQueue(self.conn, self.clock).resume_lane("llm")
+        return JobQueue(self.conn, self.clock).resume_held("gate")

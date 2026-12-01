@@ -95,7 +95,7 @@ class PrivateFile:
             os.close(fd)
 
     def write(self, parent: int, data: bytes, *, any_mode: bool = False) -> None:
-        from weaver.courier.atomic import full_fsync
+        from weaver.fsio import full_fsync
 
         if len(data) > 65536:
             raise PrivateFileError("invalid_credentials")

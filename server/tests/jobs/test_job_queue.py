@@ -5,10 +5,12 @@ job waits for its ``run_after`` time, is handed to exactly one worker at a time
 (rows another transaction is claiming are skipped, not waited on), and the
 ``llm`` and ``wiki`` lanes run one job at a time across all workers. A failure
 is retried with growing backoff, capped at an hour, until ``max_attempts`` and
-then stays failed. A held job keeps its attempt and runs again only when
-resumed; a job held for the LLM gate is never left held once the gate reopened. A worker that
-stops sending heartbeats loses its job to the queue, and its late result is
-refused.
+then stays failed. A deferred job runs again at the time it named without
+spending an attempt. A held job keeps its attempt and runs again only when
+resumed; every hold has a reason, and resuming by reason leaves the other
+holds alone. A job held for the LLM gate is never left held once the gate
+reopened. A worker that stops sending heartbeats loses its job to the queue,
+and its late result is refused.
 """
 
 import threading
@@ -109,6 +111,14 @@ def test_a_job_being_claimed_by_another_transaction_is_skipped(database):
     assert claim(database).id == locked.id
 
 
+def test_claim_can_be_limited_to_lanes(database):
+    enqueue(database, kind="summarize", lane="llm")
+    wanted = enqueue(database, kind="digest.build")
+
+    assert claim(database, lanes=["default"]).id == wanted.id
+    assert claim(database, lanes=["default", "wiki"]) is None
+
+
 def test_concurrent_workers_never_claim_the_same_job(database):
     registered = {enqueue(database, kind=f"job-{n}").id for n in range(12)}
     workers = 4
@@ -207,8 +217,15 @@ def test_a_held_job_keeps_its_attempt_until_resumed(database):
     claim(database)
 
     with database.uow() as uow:
-        held = uow.jobs.hold(registered.id, "w1", "usage limit")
-    assert (held.state, held.attempts, held.last_error) == ("held", 0, "usage limit")
+        held = uow.jobs.hold(
+            registered.id, "w1", reason="manual", detail="waiting for a person"
+        )
+    assert (held.state, held.hold_reason, held.attempts, held.last_error) == (
+        "held",
+        "manual",
+        0,
+        "waiting for a person",
+    )
     assert claim(database) is None
 
     with database.uow() as uow:
@@ -216,11 +233,64 @@ def test_a_held_job_keeps_its_attempt_until_resumed(database):
     assert claim(database).attempts == 1
 
 
+def test_a_deferred_job_runs_again_at_its_time_without_spending_an_attempt(
+    database, db_clock
+):
+    registered = enqueue(database, max_attempts=1)
+    claim(database)
+    later = db_clock.now + timedelta(hours=8)
+
+    with database.uow() as uow:
+        deferred = uow.jobs.defer(registered.id, "w1", later, "page being edited")
+
+    assert (deferred.state, deferred.attempts, deferred.run_after) == (
+        "queued",
+        0,
+        later,
+    )
+    db_clock.advance(hours=7, minutes=59)
+    assert claim(database) is None
+    db_clock.advance(minutes=1)
+    assert claim(database).attempts == 1
+
+
+def test_a_hold_needs_a_known_reason(database):
+    registered = enqueue(database)
+    claim(database)
+
+    with pytest.raises(ValueError, match="hold reason"), database.uow() as uow:
+        uow.jobs.hold(registered.id, "w1", reason="later", detail="")
+
+
+def test_resuming_by_reason_leaves_jobs_held_for_another_reason(database):
+    policy = enqueue(database, kind="summarize", lane="llm")
+    claim(database)
+    with database.uow() as uow:
+        uow.jobs.hold(policy.id, "w1", reason="policy", detail="blocked channel")
+    manual = enqueue(database, kind="digest.build")
+    claim(database)
+    with database.uow() as uow:
+        uow.jobs.hold(manual.id, "w1", reason="manual", detail="paused")
+
+    with database.uow() as uow:
+        assert uow.jobs.resume(policy.id, reason="manual") is False
+        assert uow.jobs.resume_lane("llm", reason="gate") == 0
+        assert uow.jobs.resume_held("manual") == 1
+
+    assert (job(database, policy.id).state, job(database, manual.id).state) == (
+        "held",
+        "queued",
+    )
+    with database.uow() as uow:
+        assert uow.jobs.resume(policy.id) is True
+    assert job(database, policy.id).hold_reason is None
+
+
 def test_a_held_job_still_blocks_its_dedupe_key(database):
     registered = enqueue(database, dedupe_key="summary:src-1")
     claim(database)
     with database.uow() as uow:
-        uow.jobs.hold(registered.id, "w1", "usage limit")
+        uow.jobs.hold(registered.id, "w1", reason="manual", detail="waiting")
 
     assert enqueue(database, dedupe_key="summary:src-1").id == registered.id
 
@@ -314,7 +384,7 @@ def test_a_job_is_held_for_the_gate_only_while_the_gate_is_closed(database):
     with database.uow() as uow:
         held = uow.jobs.hold_for_gate(registered.id, "w1", "usage limit")
 
-    assert (held.state, held.attempts) == ("held", 0)
+    assert (held.state, held.hold_reason, held.attempts) == ("held", "gate", 0)
 
 
 def test_a_gate_hold_after_the_gate_reopened_requeues_the_job(database):

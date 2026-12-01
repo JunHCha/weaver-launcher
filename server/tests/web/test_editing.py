@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from weaver.context import ContextDictionary
+from weaver.db.database import allow_nested_uow
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.web import create_app
 
@@ -318,7 +319,8 @@ def test_a_write_waits_for_a_concurrent_writer_and_loses_nothing(
 
 
 def waiting_for_lock(database) -> bool:
-    with database.connection() as conn:
+    # An outside observer while the test's own writer holds a unit open.
+    with allow_nested_uow(), database.connection() as conn:
         row = conn.execute(
             "SELECT count(*) AS n FROM pg_locks"
             " WHERE locktype = 'advisory' AND NOT granted"

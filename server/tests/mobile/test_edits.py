@@ -306,9 +306,12 @@ def test_a_busy_store_answers_503_and_the_same_edit_succeeds_later(databases, tm
     edit_request = MobileTagEdit(
         client_id="client-busy-0001", thread_ids=["record"], add=["Beta"]
     )
-    with Database(h.database.url, lock_timeout=0.2) as impatient:
+    with (
+        Database(h.database.url, lock_timeout=0.2) as impatient,
+        Database(h.database.url) as other_process,
+    ):
         service = EditService(impatient, h.store)
-        with h.database.uow() as other_writer:
+        with other_process.uow() as other_writer:
             lock(other_writer.conn, "fabric")
             with pytest.raises(ApiError) as busy:
                 service.tags(h.device.device_id, edit_request)

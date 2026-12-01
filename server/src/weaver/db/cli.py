@@ -69,9 +69,16 @@ def _with_connect_timeout(url: str) -> str:
 
 @contextmanager
 def open_database(
-    settings: "ServerConfig", *, log: "logging.Logger | None" = None
+    settings: "ServerConfig",
+    *,
+    log: "logging.Logger | None" = None,
+    max_size: int = 4,
+    idle_in_transaction_timeout: float | None = None,
 ) -> Iterator["Database"]:
     """The process's one connection pool, closed when the command ends.
+
+    ``max_size`` and ``idle_in_transaction_timeout`` (seconds) are the
+    calling process's pool size and idle-transaction limit (see ``Database``).
 
     Exits 1 before any store is built when the server is unreachable, the
     schema does not match this code, or ``state_root`` (or ``archive_root``)
@@ -98,7 +105,11 @@ def open_database(
             raise _refuse(
                 "database schema is not current; run `weaver db migrate`", log
             )
-        database = Database(url)
+        database = Database(
+            url,
+            max_size=max_size,
+            idle_in_transaction_timeout=idle_in_transaction_timeout,
+        )
     except (psycopg.Error, psycopg_pool.PoolTimeout) as error:
         if log is not None:
             log.error("database unavailable (%s)", type(error).__name__)

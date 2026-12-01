@@ -18,11 +18,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from weaver.config import CourierPaths
+from weaver.fsio import write_json_atomic
 from weaver.ingest import VerdictIngest
 from weaver.ingest.queries import ask as _ask
 from weaver.schema import Alert, Manifest, ReviewPackage, Verdict
 
-from .atomic import write_json_atomic
 from .files import (
     ALERT_NAME,
     MANIFEST_NAME,

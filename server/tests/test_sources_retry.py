@@ -18,11 +18,12 @@ from typer.testing import CliRunner
 from weaver.app import cli
 from weaver.archive import ArchiveStore
 from weaver.config import load_config
+from weaver.instance_lock import EXIT_ALREADY_RUNNING, InstanceLock
 from weaver.llm.errors import UsageLimited
 from weaver.llm.ledger import Ledger
 from weaver.runtime.gate import LlmGate, LlmStatus
 from weaver.runtime.ledger import RuntimeLedger
-from weaver.runtime.loop import EXIT_ALREADY_RUNNING, InstanceLock, Runtime
+from weaver.runtime.loop import Runtime
 from weaver.runtime.source_retry import reset_targets, select_targets
 
 
