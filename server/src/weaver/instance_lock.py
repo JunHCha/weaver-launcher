@@ -4,8 +4,7 @@ The lock is a non-blocking ``flock`` on a file the kernel releases when the
 process dies, so a crash never leaves a stale lock behind.
 
 ``server_stopped`` is what offline commands (``sources retry/reprocess
---apply``, ``reextract --apply``, ``wiki-rebind``, ``wiki-migrate --apply``,
-``db import-sqlite``) hold
+--apply``, ``reextract --apply``, ``wiki-rebind``, ``db import-sqlite``) hold
 while they change data the server works on: ``weaver.lock`` (an older
 release's ``weaver run`` holds it) and the database's worker lock (a running
 ``weaver worker`` holds it, see ``weaver.jobs.worker.WorkerLock``). Holding

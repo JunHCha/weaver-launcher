@@ -20,13 +20,14 @@ from typing import Any
 from server.tests.harness.loop import Server, capture, manifest, start, write_config
 
 from weaver.config import ServerConfig
-from weaver.db.database import Database
+from weaver.db.database import Database, UnitOfWork
 from weaver.jobs.queue import Job
 from weaver.jobs.worker import Worker
 from weaver.llm.errors import UsageLimited
 from weaver.llm.ledger import Ledger
 from weaver.llm.policy import LlmPolicy
 from weaver.schema import Source
+from weaver.tracking.sources import SourceStates
 from weaver.work.assemble import Plugins
 from weaver.work.sources import INTERPRET, SUMMARIZE, SourceWork, enqueue_interpret
 
@@ -255,14 +256,37 @@ def stages(database: Database, source_id: str) -> list[tuple[str, str]]:
     return sorted((row["stage"], row["state"]) for row in rows)
 
 
-def runtime_row(database: Database, source_id: str) -> dict[str, Any] | None:
+def source_row(database: Database, source_id: str) -> dict[str, Any] | None:
+    """The Source's state (``SourceStates``), its error type and the attempts
+    of its newest Source job; None while it has neither stage row nor job."""
+    status = SourceStates(database).of([source_id]).get(source_id)
+    if status is None:
+        return None
     with database.connection() as conn:
         row = conn.execute(
-            "SELECT status, attempts, error_class, next_attempt_at"
-            " FROM runtime_source WHERE source_id = %s",
-            (source_id,),
+            "SELECT attempts FROM job WHERE source_id = %s AND kind = ANY(%s)"
+            " ORDER BY id DESC LIMIT 1",
+            (source_id, [INTERPRET, SUMMARIZE]),
         ).fetchone()
-    return None if row is None else dict(row)
+    return {
+        "status": status.state,
+        "error_class": status.error_code,
+        "attempts": int(row["attempts"]) if row is not None else 0,
+    }
+
+
+def imported_final(
+    uow: UnitOfWork, source_id: str, state: str, error_code: str | None = None
+) -> None:
+    """The final ``summarize`` row ``db import-sqlite`` writes for an old
+    server's finished (``done``) or failed Source."""
+    now = uow.clock()
+    uow.conn.execute(
+        "INSERT INTO pipeline_stage_run (source_id, stage, attempt, state,"
+        " finished_at, updated_at, error_code) VALUES (%s, 'summarize', 1, %s,"
+        " %s, %s, %s)",
+        (source_id, state, now, now, error_code),
+    )
 
 
 def packages(database: Database, source_id: str) -> int:
@@ -320,12 +344,12 @@ def chain(database: Database, work: SourceWork) -> Worker:
 
 def process(database: Database, worker: Worker, source: Source) -> str | None:
     """Queue ``source`` (as a capture or the repair would) and run its chain;
-    its ``runtime_source`` status."""
+    its state (``SourceStates``)."""
     with database.uow() as uow:
         enqueue_interpret(uow, source.source_id, source.channel)
     while worker.run_once() is not None:
         pass
-    row = runtime_row(database, source.source_id)
+    row = source_row(database, source.source_id)
     return None if row is None else str(row["status"])
 
 

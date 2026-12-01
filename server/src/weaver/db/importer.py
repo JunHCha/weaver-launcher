@@ -658,35 +658,48 @@ def _insert(conn: Conn, loaded: Loaded) -> None:
     if not loaded.rows:
         return
     extra = dict(spec.deferred_defaults)
-    columns = [*_written_columns(spec), *extra]
+    placeholder = ["id"] if spec.placeholder_ids else []
+    columns = [*_written_columns(spec), *extra, *placeholder]
     kinds = _kinds(spec)
     statement = sql.SQL("INSERT INTO {} ({}){} VALUES ({}){}").format(
         sql.Identifier(spec.new),
         sql.SQL(", ").join(map(sql.Identifier, columns)),
-        sql.SQL(" OVERRIDING SYSTEM VALUE") if spec.identity_column else sql.SQL(""),
+        sql.SQL(" OVERRIDING SYSTEM VALUE")
+        if spec.identity_column or spec.placeholder_ids
+        else sql.SQL(""),
         sql.SQL(", ").join(sql.Placeholder() * len(columns)),
         _upsert_clause(spec, _written_columns(spec)),
     )
 
-    def values(row: dict[str, Any]) -> list[Any]:
-        return [
+    def values(row: dict[str, Any], rowid: int | None) -> list[Any]:
+        found = [
             extra[name]
             if name in extra
             else Jsonb(row[name])
             if kinds[name] == "json"
             else spec.fixed.get(name, row.get(name))
-            for name in columns
+            for name in columns[: len(columns) - len(placeholder)]
         ]
+        if placeholder:
+            assert rowid is not None
+            found.append(-(spec.placeholder_ids + rowid))
+        return found
 
     try:
         with conn.transaction(), conn.cursor() as cursor:
-            cursor.executemany(statement, [values(row) for row in loaded.rows])
+            cursor.executemany(
+                statement,
+                [
+                    values(row, rowid)
+                    for rowid, row in zip(loaded.rowids, loaded.rows, strict=True)
+                ],
+            )
     except psycopg.Error as error:
         # Find the row (never print it): one savepoint per row.
         for rowid, row in zip(loaded.rowids, loaded.rows, strict=True):
             try:
                 with conn.transaction():
-                    conn.execute(statement, values(row))
+                    conn.execute(statement, values(row, rowid))
             except psycopg.Error as row_error:
                 where = f"rowid={rowid}" if rowid is not None else "an added row"
                 raise VerificationFailed(
@@ -976,6 +989,12 @@ def run_import(
                             sql.Identifier(loaded.spec.new), sql.Identifier(column)
                         )
                     )
+                if loaded.spec.placeholder_ids:
+                    conn.execute(
+                        sql.SQL("UPDATE {} SET id = DEFAULT WHERE id < 0").format(
+                            sql.Identifier(loaded.spec.new)
+                        )
+                    )
             failures = [
                 failure
                 for loaded in tables
@@ -1026,7 +1045,8 @@ def render(summary: Summary, *, dry_run: bool) -> list[str]:
             state += f" ({loaded.skipped} skipped: {spec.keep_rule})"
         if loaded.note:
             state += f" [{loaded.note}]"
-        lines.append(f"  {spec.label} -> {spec.new}: {state}")
+        stage = f"[{spec.fixed['stage']}]" if "stage" in spec.fixed else ""
+        lines.append(f"  {spec.label} -> {spec.new}{stage}: {state}")
     findings = summary.findings
     if summary.backfilled_origins:
         lines.append(

@@ -3,7 +3,8 @@
 The newest attempt of a (source, stage) pair is its current state. ``waiting``
 opens an attempt unless one is already open; ``start`` turns an open waiting or
 held attempt into running and otherwise starts a new attempt (an attempt left
-running by a crashed worker is closed as ``interrupted`` first). ``done``,
+running by a crashed worker is closed as ``interrupted`` first); ``begin``, a
+job handler's first step, keeps an attempt its own job already runs. ``done``,
 ``failed`` and ``held`` close or park the open attempt. Every change takes a
 transaction-level advisory lock on the source, so two units creating the first
 attempt of a stage at once serialize instead of colliding.
@@ -83,6 +84,19 @@ class StageRuns:
                 {"now": now},
             )
         return self._insert(source_id, stage, current, "running", job_id)
+
+    def begin(self, source_id: str, stage: Stage, *, job_id: int) -> StageRun:
+        """A job's handler starts the stage: ``start``, except that an attempt
+        this same job already runs (a reclaimed or deferred job) stays as it
+        is, so a rerun neither adds an attempt nor resets ``started_at``."""
+        current = self._current(source_id, stage)
+        if (
+            current is not None
+            and current.state == "running"
+            and current.job_id == job_id
+        ):
+            return current
+        return self.start(source_id, stage, job_id=job_id)
 
     def done(self, source_id: str, stage: Stage) -> StageRun:
         return self._close(source_id, stage, "done", None, None)

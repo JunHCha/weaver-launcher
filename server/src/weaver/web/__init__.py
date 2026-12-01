@@ -32,10 +32,10 @@ from weaver.events.sse import Feed, sse_response
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.fabric.requests import request_values
 from weaver.fabric.state import project
-from weaver.runtime.ledger import RuntimeLedger
 from weaver.runtime.logs import log_name
 from weaver.runtime.progress import PipelineJournal
 from weaver.schema import PipelineItem, Thread
+from weaver.tracking.sources import SourceStates
 
 from .editing import canonical_threads, editing_router, loopback_source
 from .presentation import presentation
@@ -105,9 +105,8 @@ def sources(
     *,
     limit: int | None = 500,
 ) -> list[SourceView]:
-    ledger = {
-        sid: (status, at) for sid, status, _, at in RuntimeLedger(database).statuses()
-    }
+    # Retry, final failure and LLM waits come from the stage rows and jobs.
+    states = SourceStates(database).all()
     result = []
     for _, raw in PipelineJournal(database).payloads():
         try:
@@ -138,20 +137,20 @@ def sources(
                 ),
             )
         at = activity.astimezone(config.time.zone).isoformat()
-        progress = ledger.get(item.source_id)
+        progress = states.get(item.source_id)
         if progress and (stage == "loom" or item.location == "spinner"):
-            code, ledger_at = progress
-            if code in ("retry", "failed", "waiting_llm"):
+            if progress.state in ("retry", "failed", "waiting_llm"):
                 status = {
                     "retry": "재시도 대기",
                     "failed": "중지됨",
                     "waiting_llm": "처리 중",
-                }[code]
-                at = (
-                    max(datetime.fromisoformat(at), datetime.fromisoformat(ledger_at))
-                    .astimezone(config.time.zone)
-                    .isoformat()
-                )
+                }[progress.state]
+                if progress.updated_at is not None:
+                    at = (
+                        max(datetime.fromisoformat(at), progress.updated_at)
+                        .astimezone(config.time.zone)
+                        .isoformat()
+                    )
         result.append(
             SourceView(
                 id=item.source_id,

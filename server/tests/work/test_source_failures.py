@@ -2,7 +2,9 @@
 
 One row per kind of failure at the summary call: what happens to the job
 (state, attempts spent), to the LLM gate (closed, and until when), to the
-Source's ``runtime_source`` row and stages, and to the phone's progress item.
+Source's state (``weaver.tracking.sources``: a final failure keeps the
+exception type, a retry or a hold the error's code) and stages, and to the
+phone's progress item.
 Unsupported input and a Source missing from the archive fail at once;
 contract violations fail at the third; the
 gate and its causes park the job without spending an attempt; everything
@@ -19,8 +21,8 @@ from server.tests.work.helpers import (
     jobs,
     packages,
     rig,
-    runtime_row,
     send,
+    source_row,
     stages,
     until_due,
 )
@@ -39,11 +41,12 @@ from weaver.llm.errors import (
     UsageLimited,
 )
 from weaver.runtime.progress import PipelineJournal
+from weaver.work.gate import error_code
 from weaver.work.sources import MAX_ATTEMPTS, SUMMARIZE, retry_delay
 
 H = 3600
 # error, backend -> job state, attempts spent, gate, gate reopens after (s),
-# runtime_source status, summarize stage, next run after (s)
+# Source state, summarize stage, next run after (s)
 TABLE = [
     (
         ValueError("합성 비밀"),
@@ -165,13 +168,14 @@ def test_each_failure_kind_has_its_old_outcome(
     if reopen is not None:
         assert current["reason"] == error.code
         assert current["resume_at"] - now == timedelta(seconds=reopen)
-    row = runtime_row(database, source.source_id)
+    row = source_row(database, source.source_id)
     assert row["status"] == status
-    assert row["error_class"] == type(error).__name__
+    assert row["error_class"] == (
+        type(error).__name__ if status == "failed" else error_code(error)
+    )
     assert dict(stages(database, source.source_id))["summarize"] == stage
     if retry is not None:
         assert job["run_after"] - now == timedelta(seconds=retry)
-        assert row["next_attempt_at"] == (now + timedelta(seconds=retry)).timestamp()
     # The phone keeps seeing the Source as being worked on; no package exists.
     item = PipelineJournal(database).get(source.source_id)
     assert (item.location, item.status) == ("loom", "working")
@@ -192,7 +196,7 @@ def test_a_contract_violation_fails_at_the_third(database, tmp_path, error):
     [job] = jobs(database, SUMMARIZE)
     assert (job["state"], job["attempts"]) == ("failed", 3)
     assert llm.calls == ["loom.summary"] * 3
-    row = runtime_row(database, source.source_id)
+    row = source_row(database, source.source_id)
     assert (row["status"], row["error_class"]) == ("failed", error.__name__)
 
 
@@ -204,7 +208,7 @@ def test_a_contract_violation_between_others_counts_only_violations(database, tm
     for _ in range(3):
         until_due(database, SUMMARIZE)
         server.drain()
-    assert runtime_row(database, source.source_id)["status"] == "done"
+    assert source_row(database, source.source_id)["status"] == "done"
     assert packages(database, source.source_id) == 1
 
 
@@ -227,7 +231,7 @@ def test_other_errors_retry_with_a_growing_delay_and_fail_at_the_twentieth(
     assert delays[:4] == [10, 20, 40, 80]
     assert max(delays) == 3600  # capped at an hour
     assert delays == [retry_delay(n) for n in range(1, MAX_ATTEMPTS)]
-    assert runtime_row(database, source.source_id)["status"] == "failed"
+    assert source_row(database, source.source_id)["status"] == "failed"
     assert dict(stages(database, source.source_id))["summarize"] == "failed"
 
 
@@ -243,7 +247,7 @@ def test_unsupported_input_fails_at_interpretation_without_any_call(database, tm
         body,
     )
     server.drain()
-    row = runtime_row(database, source.source_id)
+    row = source_row(database, source.source_id)
     assert (row["status"], row["error_class"]) == ("failed", "SpinnerError")
     assert dict(stages(database, source.source_id))["interpret"] == "failed"
     assert jobs(database, SUMMARIZE) == [] and llm.calls == []
@@ -259,9 +263,9 @@ def test_a_damaged_archive_row_fails_alone(database, tmp_path):
             (bad.source_id,),
         )
     server.drain()
-    row = runtime_row(database, bad.source_id)
+    row = source_row(database, bad.source_id)
     assert (row["status"], row["error_class"]) == ("failed", "ValidationError")
-    assert runtime_row(database, good.source_id)["status"] == "done"
+    assert source_row(database, good.source_id)["status"] == "done"
 
 
 def test_a_held_job_never_spends_attempts_while_the_gate_stays_closed(
@@ -288,7 +292,8 @@ def test_a_call_cancelled_by_the_stopping_worker_is_not_a_failure(database, tmp_
     server.drain()
     [job] = jobs(database, SUMMARIZE)
     assert (job["state"], job["attempts"]) == ("queued", 0)
-    assert runtime_row(database, source.source_id) is None
+    # Still running for its job: neither a retry nor a failure.
+    assert source_row(database, source.source_id)["status"] == "processing"
     advance(database, 1)
     server.drain()  # the next start picks it up where it was
     assert packages(database, source.source_id) == 1
@@ -301,7 +306,7 @@ def test_a_source_missing_from_the_archive_fails_at_once(database, tmp_path):
     with database.uow() as uow:
         enqueue_interpret(uow, "src_missing", "share_text")
     server.drain()
-    row = runtime_row(database, "src_missing")
+    row = source_row(database, "src_missing")
     assert (row["status"], row["error_class"], row["attempts"]) == (
         "failed",
         "SourceNotFound",
@@ -333,10 +338,10 @@ def test_a_failure_settled_without_its_callback_keeps_its_error_type(
         worker.settle_exhaustions()
     [job] = jobs(database, SUMMARIZE)
     assert job["state"] == "failed"
-    assert runtime_row(database, source.source_id) is None
+    assert source_row(database, source.source_id)["status"] == "processing"
     worker.registrations[SUMMARIZE] = working
     with database.uow() as uow:
         uow.jobs.enqueue(RECONCILE)
     server.drain()  # the repair records the failure as the callback would have
-    row = runtime_row(database, source.source_id)
+    row = source_row(database, source.source_id)
     assert (row["status"], row["error_class"]) == ("failed", "ValueError")

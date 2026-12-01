@@ -293,7 +293,7 @@ def test_failed_attempts_are_retried_then_stop_visibly_until_retried(
         h.tick(10)
     stopped = operation(h, headers, first)
     assert (stopped["state"], stopped["code"]) == ("failed", "apply_stopped")
-    assert h.llm.calls == 5  # [courier] max_attempts
+    assert h.llm.calls == 5  # [review] max_attempts
     h.llm.fail = None  # the cause is fixed; nothing retries it by itself
     h.tick(3600)
     assert operation(h, headers, first)["state"] == "failed"

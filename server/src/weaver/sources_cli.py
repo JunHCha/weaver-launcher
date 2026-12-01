@@ -19,7 +19,14 @@ sources_cli = typer.Typer(add_completion=False, help="Inspect and recover Source
 ConfigOption = Annotated[str | None, typer.Option("--config")]
 ApplyOption = Annotated[bool, typer.Option("--apply")]
 ErrorClassOption = Annotated[str | None, typer.Option("--error-class")]
-StatusOption = Annotated[str, typer.Option("--status")]
+StatusOption = Annotated[
+    str,
+    typer.Option(
+        "--status",
+        help="failed (final), retry (queued after a failed attempt) or"
+        " waiting_llm (held for the LLM gate or policy)",
+    ),
+]
 SinceOption = Annotated[
     str | None, typer.Option("--since", help="Inclusive captured_at, ISO timezone")
 ]
@@ -188,7 +195,7 @@ def retry(
         with _errors("retries"):
             if not apply:
                 _preview(select(), limit)
-                typer.echo("Preview only. Use --apply to reset runtime progress.")
+                typer.echo("Preview only. Use --apply to reset these Sources.")
                 return
             with server_stopped(settings.state_root, database.url):
                 targets = select()
@@ -210,7 +217,8 @@ def _preview_plan(plan: "Plan", limit: int | None) -> None:
     from weaver.runtime.source_reprocess import estimate_llm_calls
 
     _preview(plan.targets, limit)
-    typer.echo(f"runtime_source rows to reset: {len(plan.runtime)}")
+    typer.echo(f"Sources to reset: {len(plan.targets)}")
+    typer.echo(f"pipeline_stage_run rows to back up (kept): {len(plan.stages)}")
     typer.echo(f"spinner_result rows to delete: {len(plan.spinner)}")
     typer.echo(f"pipeline_item rows to delete: {len(plan.pipeline)}")
     low, high = estimate_llm_calls(plan)

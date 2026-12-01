@@ -546,16 +546,16 @@ def test_the_worker_wires_claude_cli_and_closes_the_gate_without_login(
     assert isinstance(client, ClaudeCliClient)
 
 
-def test_courier_retry_settings(tmp_path: Path) -> None:
-    default = load_config(write_config(tmp_path), environ={}).courier_settings
+def test_review_retry_settings(tmp_path: Path) -> None:
+    default = load_config(write_config(tmp_path), environ={}).review_settings
     assert default.max_attempts == 5
     configured = load_config(
         write_config(
             tmp_path,
-            "[courier]\nmax_attempts = 2\nbackoff_seconds = 5\nmax_backoff_seconds = 10",
+            "[review]\nmax_attempts = 2\nbackoff_seconds = 5\nmax_backoff_seconds = 10",
         ),
         environ={},
-    ).courier_settings
+    ).review_settings
     assert (
         configured.max_attempts,
         configured.backoff_seconds,
@@ -563,11 +563,46 @@ def test_courier_retry_settings(tmp_path: Path) -> None:
     ) == (2, 5, 10)
 
 
+def test_the_old_courier_table_still_sets_review_retries_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger="weaver.config"):
+        configured = load_config(
+            write_config(
+                tmp_path,
+                "[courier]\nmax_attempts = 2\nbackoff_seconds = 5"
+                "\nmax_backoff_seconds = 10",
+            ),
+            environ={},
+        ).review_settings
+    assert (configured.max_attempts, configured.backoff_seconds) == (2, 5)
+    assert [r.getMessage() for r in caplog.records] == [
+        "[courier] is the old name of [review]; rename the table"
+    ]
+
+
+def test_review_and_courier_tables_together_are_refused(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="keep only \\[review\\]"):
+        load_config(
+            write_config(tmp_path, "[review]\nmax_attempts = 2\n[courier]\n"),
+            environ={},
+        )
+
+
 @pytest.mark.parametrize(
-    "settings", ["courier = 1", "[courier]\nunknown = 1", "[courier]\nmax_attempts = 0"]
+    ("settings", "table"),
+    [
+        ("review = 1", "review"),
+        ("[review]\nunknown = 1", "review"),
+        ("[review]\nmax_attempts = 0", "review"),
+        ("courier = 1", "courier"),
+        ("[courier]\nmax_attempts = 0", "courier"),
+    ],
 )
-def test_invalid_courier_settings(tmp_path: Path, settings: str) -> None:
-    with pytest.raises(ConfigError, match="courier"):
+def test_invalid_review_settings_name_their_table(
+    tmp_path: Path, settings: str, table: str
+) -> None:
+    with pytest.raises(ConfigError, match=f"^{table}"):
         load_config(write_config(tmp_path, settings), environ={})
 
 

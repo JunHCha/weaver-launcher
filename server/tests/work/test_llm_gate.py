@@ -24,8 +24,8 @@ from server.tests.work.helpers import (
     open_policy,
     packages,
     rig,
-    runtime_row,
     send,
+    source_row,
     stages,
 )
 from typer.testing import CliRunner
@@ -113,7 +113,7 @@ def test_the_probe_reopens_the_gate_and_releases_gate_holds_only(database, tmp_p
     ran = server.tick()
     assert GATE_PROBE in [job.kind for job in ran]
     assert gate(database)["state"] == "open"
-    assert runtime_row(database, first.source_id)["status"] == "done"
+    assert source_row(database, first.source_id)["status"] == "done"
     assert [j["state"] for j in jobs(database, "held.policy")] == ["held"]
 
 
@@ -209,7 +209,7 @@ def test_a_policy_hold_outlives_the_gate_reopening(database, tmp_path):
     server.drain()
     [job] = jobs(database, SUMMARIZE)
     assert (job["state"], job["hold_reason"]) == ("held", "policy")
-    assert runtime_row(database, source.source_id)["status"] == "waiting_llm"
+    assert source_row(database, source.source_id)["status"] == "waiting_llm"
     close(database, seconds=0)
     advance(database, 1)
     server.tick()  # probe: gate reopens, the policy hold stays
@@ -440,7 +440,7 @@ def test_at_the_daily_cap_each_hourly_probe_ends_without_a_provider_call(
     assert llm.sent == ["loom.summary"]  # the provider saw the first call only
     [_, held] = jobs(database, SUMMARIZE)
     assert (held["state"], held["hold_reason"], held["attempts"]) == ("held", "gate", 0)
-    assert runtime_row(database, second.source_id)["status"] == "waiting_llm"
+    assert source_row(database, second.source_id)["status"] == "waiting_llm"
 
 
 def test_the_worker_reopens_a_due_gate_while_the_scheduler_is_down(database, tmp_path):

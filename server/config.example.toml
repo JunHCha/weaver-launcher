@@ -104,10 +104,10 @@ max_backoff_seconds = 4
 # settle_seconds = 1800      # a human-edited page waits this long before rewrite
 # interval_seconds = 60
 
-# Applying a phone Verdict: same Verdict + same error: 5 attempts, exponential
-# backoff, then stop. Restarting resets this in-memory limit so fixes recover
-# existing decisions.
-[courier]
+# Applying a phone Verdict (job review.apply): 5 attempts with exponential
+# backoff, then it stops (apply_stopped) until `weaver jobs retry <job id>`.
+# The old table name [courier] is still read, with a warning.
+[review]
 max_attempts = 5
 backoff_seconds = 30
 max_backoff_seconds = 1800

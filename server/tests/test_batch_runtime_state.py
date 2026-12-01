@@ -1,21 +1,21 @@
 """Batch fallback and daily pauses survive runtime restarts."""
 
-from weaver.runtime.ledger import RuntimeLedger
+from weaver.work.batch_state import BatchState
 
 
 def test_batch_fallback_and_daily_pause_survive_restart(database) -> None:
-    ledger = RuntimeLedger(database)
+    ledger = BatchState(database)
     ledger.record_batch_result("2026-11-29", frozenset({"a"}), whole_failure=True)
-    assert not RuntimeLedger(database).batch_paused("2026-11-29")
+    assert not BatchState(database).batch_paused("2026-11-29")
     ledger.record_batch_result("2026-11-29", frozenset({"b"}), whole_failure=True)
-    restored = RuntimeLedger(database)
+    restored = BatchState(database)
     assert restored.batch_fallback_ids() == {"a", "b"}
     assert restored.batch_paused("2026-11-29")
     assert not restored.batch_paused("2026-11-30")
 
 
 def test_success_breaks_consecutive_whole_failure_streak(database) -> None:
-    ledger = RuntimeLedger(database)
+    ledger = BatchState(database)
     ledger.record_batch_result("2026-11-29", frozenset({"a"}), whole_failure=True)
     ledger.record_batch_result("2026-11-29", frozenset({"b"}), whole_failure=False)
     ledger.record_batch_result("2026-11-29", frozenset({"c"}), whole_failure=True)
@@ -24,13 +24,13 @@ def test_success_breaks_consecutive_whole_failure_streak(database) -> None:
 
 
 def test_inflight_results_fall_back_if_process_stops_before_saving(database) -> None:
-    ledger = RuntimeLedger(database)
+    ledger = BatchState(database)
     ledger.record_batch_result(
         "2026-11-29",
         frozenset({"a"}),
         whole_failure=False,
         pending=frozenset({"a", "b"}),
     )
-    assert RuntimeLedger(database).batch_fallback_ids() == {"a", "b"}
+    assert BatchState(database).batch_fallback_ids() == {"a", "b"}
     ledger.clear_batch_fallback(frozenset({"b"}))
-    assert RuntimeLedger(database).batch_fallback_ids() == {"a"}
+    assert BatchState(database).batch_fallback_ids() == {"a"}

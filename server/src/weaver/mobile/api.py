@@ -169,7 +169,7 @@ def create_phone_app(
         summary,
         store,
         database=database,
-        failure_limit=config.courier_settings.max_attempts,
+        failure_limit=config.review_settings.max_attempts,
     )
     actions = ActionDispatch(ActionOutbox(database), FabricStore(database))
     captures = CaptureService(
@@ -178,7 +178,7 @@ def create_phone_app(
         config.state_root / "mobile" / "staging",
         max_payload_bytes=mobile.max_payload_bytes,
         staging_days=mobile.staging_days,
-        failure_limit=config.courier_settings.max_attempts,
+        failure_limit=config.review_settings.max_attempts,
     )
     # One injected clock for "now" reads and acks: the stores' clock unless overridden.
     clock = clock or database.clock

@@ -43,7 +43,7 @@ class Oracle:
 
 
 def count_key(spec: TableSpec) -> str:
-    scope = spec.fixed.get("scope")
+    scope = spec.fixed.get("scope") or spec.fixed.get("stage")
     return f"{spec.label}->{spec.new}" + (f"[{scope}]" if scope else "")
 
 
@@ -334,11 +334,13 @@ def compare(uow: UnitOfWork, oracle: Oracle, *, backfilled: int) -> list[str]:
         key = count_key(spec)
         if key not in oracle.counts:
             continue
-        where = sql.SQL("")
+        where: sql.Composable = sql.SQL("")
         params: list[Any] = []
         if spec.fixed:
-            where = sql.SQL(" WHERE scope = %s")
-            params = [spec.fixed["scope"]]
+            where = sql.SQL(" WHERE ") + sql.SQL(" AND ").join(
+                sql.SQL("{} = %s").format(sql.Identifier(name)) for name in spec.fixed
+            )
+            params = list(spec.fixed.values())
         row = conn.execute(
             sql.SQL("SELECT count(*) AS n FROM {}{}").format(
                 sql.Identifier(spec.new), where

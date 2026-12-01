@@ -262,7 +262,7 @@ Verdict는 요청 하나가 Unit of Work 하나로 판정을 기록한다(`weave
 202 본문이 이미 `applied`다. 승인·편집은 LLM 추출이 필요해 검토를 `RECEIVED`로 기록하고 worker의 `review.apply`
 작업을 등록한 뒤 202 `queued`를 답한다. 작업이 사전·Fabric·검토·operation·진행 표시를 한 트랜잭션으로
 반영하면 operation이 `applied`가 된다. 기다리는 동안 operation의 `code`는 작업 상태에서 나온다(게이트·정책
-보류는 `apply_waiting`, 실패 뒤 재시도 대기는 `apply_failed`). `[courier] max_attempts`번 실패하면 `failed`
+보류는 `apply_waiting`, 실패 뒤 재시도 대기는 `apply_failed`). `[review] max_attempts`번 실패하면 `failed`
 `apply_stopped`이고 저절로 다시 시도하지 않는다(`weaver jobs retry <작업 ID>`). 검토는 반영(거절은 기록)될 때
 `/reviews`와 `/changes`에서 빠진다. capture는 본문 파일을 트랜잭션 밖에서 먼저 보관하고, 인덱스와 staging 정리를 한
 Unit of Work로 커밋한 뒤 journal의 최초 Receipt를 반환한다.
