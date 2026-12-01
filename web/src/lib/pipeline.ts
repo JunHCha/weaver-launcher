@@ -471,8 +471,8 @@ export interface VerdictPage {
 /**
  * Outbox topics the dashboard listens to; each only says what changed. A copy
  * of the server's `TOPICS`, checked against the generated fixtures/topics.json.
- * stage.changed, llm.gate, review.decided and review.applied are not published
- * by the server yet; until they are, reloads follow the other topics.
+ * stage.changed and llm.gate are not published by the server yet; until they
+ * are, reloads follow the other topics.
  */
 export const PIPELINE_TOPICS = [
   "source.collected",

@@ -10,13 +10,14 @@ label is never a body. No response carries a failure text, and a time the
 database does not keep is ``None`` rather than made up. Prompt templates
 reach the screen with named slots. Event topics are named in one place, the
 web UI's copy is checked against it, and the ones no code publishes yet are
-listed as such.
+listed as such (a subscriber may already name them; only a publish counts).
 
 Regenerate the examples after an intentional contract change:
     WEAVER_UPDATE_FIXTURES=1 uv run --project server pytest \
         server/tests/web/test_pipeline_contract.py
 """
 
+import ast
 import json
 import os
 import types
@@ -30,10 +31,10 @@ from pydantic import BaseModel
 from weaver.events import topics
 from weaver.jobs.worker import EXHAUSTION_UNHANDLED
 from weaver.llm.prompts import REGISTRY, SLOT
-from weaver.schema import Thread
+from weaver.schema import Thread, Verdict
 from weaver.tracking.stages import STAGES
 from weaver.web import pipeline_models as contract
-from weaver.work import collect, sources
+from weaver.work import collect, reviews, sources
 
 from .pipeline_examples import documents
 
@@ -319,29 +320,62 @@ def test_topics_are_named_once_and_match_the_publishers_names():
     assert topics.SOURCE_COLLECTED == collect.SOURCE_COLLECTED
     assert topics.SOURCE_INTERPRETED == sources.SOURCE_INTERPRETED
     assert topics.REVIEW_CREATED == sources.REVIEW_CREATED
+    assert topics.REVIEW_DECIDED == reviews.REVIEW_DECIDED
+    assert topics.REVIEW_APPLIED == reviews.REVIEW_APPLIED
     assert topics.NOT_YET_PUBLISHED <= set(topics.TOPICS)
+
+
+def published_topics(tree: ast.Module) -> set[str]:
+    """Topics a module passes to ``publish(...)``: a string literal, or a name
+    bound to one at module level (``X = "topic"``, ``from ... import X``)."""
+    bound: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign | ast.AnnAssign) and isinstance(
+            node.value, ast.Constant
+        ):
+            if isinstance(node.value.value, str):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        bound[target.id] = node.value.value
+        if isinstance(node, ast.ImportFrom) and node.module == "weaver.events.topics":
+            for alias in node.names:
+                value = getattr(topics, alias.name, None)
+                if isinstance(value, str):
+                    bound[alias.asname or alias.name] = value
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and node.args):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if name != "publish":
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            found.add(first.value)
+        elif isinstance(first, ast.Name) and first.id in bound:
+            found.add(bound[first.id])
+        elif isinstance(first, ast.Attribute):
+            value = getattr(topics, first.attr, None)
+            if isinstance(value, str):
+                found.add(value)
+    return found
 
 
 def test_topics_listed_as_unpublished_are_published_nowhere_yet():
     # Once code publishes one, drop it from NOT_YET_PUBLISHED (and the
     # module docstring) in the same change; the web copy follows via topics.json.
-    names = {
-        value: name
-        for name, value in vars(topics).items()
-        if name.isupper() and isinstance(value, str)
-    }
-    own = {
-        Path(topics.__file__).resolve(),
-        Path(contract.__file__).resolve(),
-    }
+    # Subscribers naming a topic (the phone stream's PHONE_TOPICS) do not count.
     package = Path(topics.__file__).resolve().parents[1]
+    published: set[str] = set()
     for path in package.rglob("*.py"):
-        if path.resolve() in own:
-            continue
-        text = path.read_text()
-        for topic in topics.NOT_YET_PUBLISHED:
-            assert f'"{topic}"' not in text, (topic, path)
-            assert names[topic] not in text, (topic, path)
+        published |= published_topics(ast.parse(path.read_text()))
+    assert published & set(topics.TOPICS) == set(topics.TOPICS) - (
+        topics.NOT_YET_PUBLISHED
+    )
 
 
 def test_event_payloads_carry_identifiers_and_states_only():
@@ -356,3 +390,6 @@ def test_event_payloads_carry_identifiers_and_states_only():
         "attempt",
     }
     assert set(get_type_hints(topics.GatePayload)) == {"state"}
+    verdict = get_type_hints(topics.VerdictPayload)
+    assert set(verdict) == {"source_id", "revision", "action"}
+    assert verdict["action"] == get_type_hints(Verdict)["action"]

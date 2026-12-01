@@ -10,8 +10,6 @@
     "job.exhaustion_unhandled"
   ],
   "not_yet_published": [
-    "review.decided",
-    "review.applied",
     "stage.changed",
     "llm.gate"
   ]

@@ -13,23 +13,24 @@ missed events (a ``truncated`` notice, a reconnect) reloads everything.
 | ``source.collected`` | source_id | ``{}`` |
 | ``source.interpreted`` | source_id | ``{}`` |
 | ``review.created`` | package_id | ``ReviewPayload`` |
-| ``review.decided`` | package_id | ``ReviewPayload`` |
-| ``review.applied`` | package_id | ``ReviewPayload`` |
+| ``review.decided`` | package_id | ``VerdictPayload`` |
+| ``review.applied`` | package_id | ``VerdictPayload`` |
 | ``stage.changed`` | source_id | ``StageChangedPayload`` |
 | ``llm.gate`` | ``None`` | ``GatePayload`` |
 | ``job.exhaustion_unhandled`` | job id | ``ExhaustionPayload`` |
 
 Published today: ``source.collected`` (``weaver.work.collect``),
-``source.interpreted`` and ``review.created`` (``weaver.work.sources``) and
+``source.interpreted`` and ``review.created`` (``weaver.work.sources``),
+``review.decided`` and ``review.applied`` (``weaver.work.reviews``) and
 ``job.exhaustion_unhandled`` (``weaver.jobs.worker``). The rest are named
 here so the dashboard can listen for them, but **nothing publishes them yet**
 (``NOT_YET_PUBLISHED``): ``stage.changed`` is to be published by every
 ``pipeline_stage_run`` transition in the same Unit of Work (then a dashboard
-needs no other topic to follow stages), ``llm.gate`` when the gate opens or
-closes, and ``review.decided``/``review.applied`` when a verdict is taken in
-and applied. Until then the dashboard sees those changes only through the
-other topics and its reloads. A test fails once code publishes one of them,
-so this list is shortened in the same change.
+needs no other topic to follow stages) and ``llm.gate`` when the gate opens
+or closes. Until then the dashboard sees those changes only through the
+other topics and its reloads. Subscribers may already name them (the phone
+stream lists ``stage.changed``); a test fails once code *publishes* one, so
+this list is shortened in the same change.
 
 The web UI keeps its own copy of ``TOPICS`` (``web/src/lib/pipeline.ts``); a
 generated ``web/src/test/fixtures/pipeline/topics.json`` ties the two.
@@ -71,9 +72,7 @@ TOPICS: Final[tuple[Topic, ...]] = (
 )
 
 #: Topics no server code publishes yet (see the module docstring).
-NOT_YET_PUBLISHED: Final[frozenset[Topic]] = frozenset(
-    {STAGE_CHANGED, LLM_GATE, REVIEW_DECIDED, REVIEW_APPLIED}
-)
+NOT_YET_PUBLISHED: Final[frozenset[Topic]] = frozenset({STAGE_CHANGED, LLM_GATE})
 
 
 class EmptyPayload(TypedDict):
@@ -81,10 +80,19 @@ class EmptyPayload(TypedDict):
 
 
 class ReviewPayload(TypedDict):
-    """``review.*``: the review revision concerned (subject: package_id)."""
+    """``review.created``: the new review revision (subject: package_id)."""
 
     source_id: str
     revision: int
+
+
+class VerdictPayload(TypedDict):
+    """``review.decided``, ``review.applied``: the revision a verdict was taken
+    in or applied for, and its action (subject: package_id)."""
+
+    source_id: str
+    revision: int
+    action: Literal["approve", "edit", "reject"]
 
 
 class StageChangedPayload(TypedDict):
@@ -114,8 +122,8 @@ PAYLOADS: Final[dict[Topic, type]] = {
     SOURCE_COLLECTED: EmptyPayload,
     SOURCE_INTERPRETED: EmptyPayload,
     REVIEW_CREATED: ReviewPayload,
-    REVIEW_DECIDED: ReviewPayload,
-    REVIEW_APPLIED: ReviewPayload,
+    REVIEW_DECIDED: VerdictPayload,
+    REVIEW_APPLIED: VerdictPayload,
     STAGE_CHANGED: StageChangedPayload,
     LLM_GATE: GatePayload,
     JOB_EXHAUSTION_UNHANDLED: ExhaustionPayload,
