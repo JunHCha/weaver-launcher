@@ -1,4 +1,4 @@
-"""Typer CLI: resident runtime and its user LaunchAgent (#16).
+"""Typer CLI: the api, worker and scheduler processes and their LaunchAgents.
 
 Imports stay free of configuration, user data and threads; every command
 imports what it needs lazily.
@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Annotated
 
 import typer
 
+from weaver.db.cli import db_cli
+from weaver.jobs.cli import jobs_cli
 from weaver.mobile.cli import mobile_cli
 from weaver.reference.cli import reference_cli
 from weaver.shepherd.cli import shepherd_cli
@@ -21,8 +23,12 @@ from weaver.webex.cli import webex_cli
 
 if TYPE_CHECKING:
     from weaver.config import ServerConfig
+    from weaver.db.database import Database
+    from weaver.llm.ledger import Ledger
 
 cli = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
+cli.add_typer(db_cli, name="db")
+cli.add_typer(jobs_cli, name="jobs", help="Operator commands over the job queue.")
 cli.add_typer(mobile_cli, name="mobile")
 cli.add_typer(reference_cli, name="reference")
 cli.add_typer(shepherd_cli, name="shepherd")
@@ -47,6 +53,13 @@ LlmOption = Annotated[
 
 
 EX_CONFIG = 78  # sysexits.h: configuration error
+
+
+def _server_guards() -> None:
+    """Long-running server processes log nested Units of Work (once per line)."""
+    from weaver.db.database import warn_nested_units
+
+    warn_nested_units()
 
 
 def _load(
@@ -114,14 +127,27 @@ def policy_backlog(
     yes: Annotated[bool, typer.Option("--yes")] = False,
 ) -> None:
     """Show held scope/count/dates; resume only explicitly selected Sources."""
+    from weaver.db.cli import open_database
+    from weaver.llm.ledger import Ledger
+
+    settings = _load(config)
+    with open_database(settings) as database:
+        _policy_backlog(settings, database, Ledger(database), source_ids, resume, yes)
+
+
+def _policy_backlog(
+    settings: "ServerConfig",
+    database: "Database",
+    ledger: "Ledger",
+    source_ids: list[str] | None,
+    resume: bool,
+    yes: bool,
+) -> None:
     import json
 
-    from weaver.llm.ledger import Ledger
     from weaver.llm.policy import PolicyBlocked, Provenance
     from weaver.llm.policy_archive import configured_policy
 
-    settings = _load(config)
-    ledger = Ledger(settings.state_root / "llm.sqlite3")
     rows = ledger.policy_backlog()
     selected = set(source_ids or [])
     reviewed = [(sid, at) for sid, at in rows if not selected or sid in selected]
@@ -152,12 +178,15 @@ def policy_backlog(
         raise typer.Exit(2)
     try:
         # Approval does not override a closed/unknown channel or excluded Space.
-        configured_policy(settings).check(Provenance(frozenset(selected)))
+        configured_policy(settings, database).check(Provenance(frozenset(selected)))
         ledger.policy_resume(reviewed)
     except (PolicyBlocked, ValueError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(2) from None
-    typer.echo(json.dumps({"resumed": len(reviewed)}))
+    # Their jobs run again and check the policy again: resuming is not allowing.
+    with database.uow() as uow:
+        jobs = uow.jobs.resume_held("policy", source_ids=[sid for sid, _ in reviewed])
+    typer.echo(json.dumps({"resumed": len(reviewed), "jobs": jobs}))
 
 
 @cli.command("wiki-measure")
@@ -176,34 +205,33 @@ def wiki_measure(
     import json
 
     from weaver.context import ContextDictionary
+    from weaver.db.cli import open_database
     from weaver.fabric import FabricStore, ThreadQuery
     from weaver.schema import EventSummary
     from weaver.wiki.measurement import bookmark, measure
     from weaver.wiki.store import WikiStore
 
     settings = _load(config)
-    store = WikiStore.open_readonly(
-        settings.wiki.vault_root or settings.vault_root,
-        settings.state_root,
-        wiki_root=settings.wiki.folder,
-    )
-    context = ContextDictionary.open_readonly(settings.state_root / "context.sqlite3")
-    fabric = FabricStore.open_readonly(settings.state_root / "fabric.sqlite3")
     summaries: dict[str, EventSummary] = {}
     for path in sorted((settings.archive_root / "summaries").glob("*/*.json")):
         summary = EventSummary.model_validate_json(path.read_bytes())
         previous = summaries.get(summary.source_id)
         if previous is None or summary.created_at > previous.created_at:
             summaries[summary.source_id] = summary
-    result = measure(
-        store,
-        fabric.entries(ThreadQuery()),
-        context.snapshot(),
-        after_seq=after_seq
-        if after_seq is not None
-        else bookmark(settings.state_root / "wiki-compiler.sqlite3"),
-        sources={key: value.body for key, value in summaries.items()},
-    )
+    with open_database(settings) as database:
+        store = WikiStore.open_readonly(
+            database,
+            settings.wiki.vault_root or settings.vault_root,
+            settings.state_root,
+            wiki_root=settings.wiki.folder,
+        )
+        result = measure(
+            store,
+            FabricStore(database).entries(ThreadQuery()),
+            ContextDictionary(database, archive=None).snapshot(),
+            after_seq=after_seq if after_seq is not None else bookmark(database),
+            sources={key: value.body for key, value in summaries.items()},
+        )
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -227,9 +255,14 @@ def wiki_rebind(
     ] = Path(),
     yes: Annotated[bool, typer.Option("--yes", help="Confirm the rebind")] = False,
 ) -> None:
-    """Move Wiki state to a backup so the next compile starts at the new location."""
+    """Move Wiki state to a backup so the next compile starts at the new location.
+
+    If it stops after emptying the Wiki tables but before moving wiki.git, run
+    it again with a new --backup directory.
+    """
     from weaver.config import ConfigError
-    from weaver.runtime import AlreadyRunning, InstanceLock
+    from weaver.db.cli import open_database
+    from weaver.instance_lock import AlreadyRunning, server_stopped
     from weaver.wiki.home import rebind
 
     if backup == Path():
@@ -245,195 +278,228 @@ def wiki_rebind(
         ):
             raise typer.Exit(2)
     try:
-        with InstanceLock(settings.state_root / "weaver.lock"):
-            moved = rebind(settings.state_root, backup, vault)
+        with (
+            server_stopped(settings.state_root, settings.database.url),
+            open_database(settings) as database,
+        ):
+            moved = rebind(database, settings.state_root, backup, vault)
     except AlreadyRunning:
-        typer.echo("Error: another weaver instance is running", err=True)
+        typer.echo("Error: a weaver worker (or old server) is running", err=True)
         raise typer.Exit(code=1) from None
     except ConfigError as error:
         raise typer.BadParameter(str(error)) from None
     typer.echo(f"Moved {len(moved)} items to {backup}: {', '.join(moved)}")
+    typer.echo(f"Restore steps: {backup / 'postgres' / 'README.txt'}")
 
 
-@cli.command("wiki-migrate")
-def wiki_migrate(
-    config: ConfigOption = None,
-    preview: Annotated[
-        Path | None, typer.Option("--preview", help="Write a reviewable JSON preview")
-    ] = None,
-    apply: Annotated[
-        Path | None, typer.Option("--apply", help="Apply this reviewed preview")
-    ] = None,
-    backup: Annotated[
-        Path | None,
-        typer.Option("--backup", help="New directory outside vault and state"),
-    ] = None,
-    yes: Annotated[
-        bool, typer.Option("--yes", help="Confirm the reviewed migration")
-    ] = False,
-) -> None:
-    """Separate Wiki metadata; applying requires a preview, backup and confirmation."""
-    import json
+ConsoleOption = Annotated[
+    bool | None,
+    typer.Option(
+        "--console/--no-console",
+        help="Mirror logs to stderr (default: TTY outside supervised mode)",
+    ),
+]
 
-    from weaver.fabric import FabricStore, ThreadQuery
-    from weaver.wiki.migration import WikiMigration
-    from weaver.wiki.store import WikiStore
 
-    if (preview is None) == (apply is None):
-        raise typer.BadParameter("choose exactly one of --preview or --apply")
-    if apply is not None and (backup is None or not yes):
-        raise typer.BadParameter(
-            "--apply requires --backup and --yes after reviewing the preview"
-        )
-    settings = _load(config)
-    _check_wiki_home(settings)
-    store = WikiStore(
-        settings.wiki.vault_root or settings.vault_root,
-        settings.state_root,
-        wiki_root=settings.wiki.folder,
-        settle_seconds=settings.wiki.settle_seconds,
-    )
-    fabric_path = settings.state_root / "fabric.sqlite3"
-    threads = (
-        FabricStore.open_readonly(fabric_path).entries(ThreadQuery())
-        if fabric_path.exists()
-        else []
-    )
-    from weaver.context import ContextDictionary
-
-    context_path = settings.state_root / "context.sqlite3"
-    dictionary = (
-        ContextDictionary.open_readonly(context_path).snapshot()
-        if context_path.exists()
-        else None
-    )
-    migration = WikiMigration(store, threads, dictionary)
-    if preview is not None:
-        if preview.resolve().is_relative_to(store.vault.resolve()):
-            raise typer.BadParameter(
-                "preview contains private metadata; save it outside the vault"
-            )
-        plan = migration.preview()
-        preview.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
-        typer.echo(f"Preview saved: {preview}")
-    else:
-        assert apply is not None and backup is not None
-        count = migration.apply(json.loads(apply.read_text()), backup, confirmed=yes)
-        typer.echo(f"Migrated {count} files; backup: {backup}")
+def _require_database(settings: "ServerConfig") -> None:
+    if settings.database.url is None:
         typer.echo(
-            json.dumps(migration.last_report.get("skipped", []), ensure_ascii=False)
+            "Error: invalid configuration: database.url: not configured "
+            "(set [database] url or WEAVER_DATABASE_URL)",
+            err=True,
         )
+        _hold_when_supervised()
+        raise typer.Exit(code=EX_CONFIG)
 
 
-@cli.command()
-def run(
+def _check_config(
+    config: str | None,
+    init_directories: bool,
+    llm: LlmBackend | None,
+    check_llm: bool,
+    as_json: bool,
+) -> None:
+    settings = _load(
+        config, init_directories=init_directories, llm=llm, as_json=as_json
+    )
+    report: dict[str, object] = {"ok": True}
+    if check_llm:
+        import os
+
+        from weaver.work.gate import llm_status
+
+        status = llm_status(settings.llm, os.environ)
+        report["llm"] = {
+            "backend": settings.llm.backend,
+            "available": status.available,
+            "reason": status.reason,
+        }
+    if as_json:
+        _echo_json(report)
+    else:
+        typer.echo("Configuration valid.")
+        if check_llm:
+            llm_report = report["llm"]
+            assert isinstance(llm_report, dict)
+            state = "available" if llm_report["available"] else "unavailable"
+            typer.echo(f"LLM {state} ({llm_report['reason']}).")
+
+
+config_cli = typer.Typer(
+    add_completion=False,
+    pretty_exceptions_enable=False,
+    help="Inspect the configuration file.",
+)
+cli.add_typer(config_cli, name="config")
+
+
+@config_cli.command("check")
+def config_check(
     config: ConfigOption = None,
     llm: LlmOption = None,
-    check_config: Annotated[
-        bool, typer.Option("--check-config", help="Validate settings and exit")
-    ] = False,
     init_directories: Annotated[
         bool,
-        typer.Option(
-            "--init-directories",
-            help="Validate, create missing data directories, and exit",
-        ),
+        typer.Option("--init-directories", help="Also create missing data directories"),
     ] = False,
     check_llm: Annotated[
         bool,
         typer.Option(
             "--check-llm",
-            help="With --check-config/--init-directories: also report whether "
-            "the LLM backend is usable (key present, CLI logged in); no API call",
+            help="Also report whether the LLM backend is usable (key present, "
+            "CLI logged in); no API call",
         ),
     ] = False,
     as_json: Annotated[
-        bool,
-        typer.Option(
-            "--json",
-            help="With --check-config/--init-directories: print one JSON object "
-            "on stdout instead of text",
-        ),
+        bool, typer.Option("--json", help="Print one JSON object on stdout")
     ] = False,
-    console: Annotated[
-        bool | None,
-        typer.Option(
-            "--console/--no-console",
-            help="Mirror logs to stderr (default: TTY outside supervised mode)",
-        ),
-    ] = None,
-    interval: Annotated[
-        float, typer.Option("--interval", min=0.5, help="Rescan interval seconds")
-    ] = 5.0,
 ) -> None:
-    """Run Weaver in the foreground until SIGTERM (launchd-friendly)."""
-    validating = check_config or init_directories
-    if (check_llm or as_json) and not validating:
-        raise typer.BadParameter(
-            "--check-llm/--json require --check-config or --init-directories"
-        )
-    settings = _load(
-        config, init_directories=init_directories, llm=llm, as_json=as_json
-    )
-    if validating:
-        report: dict[str, object] = {"ok": True}
-        if check_llm:
-            import os
+    """Validate settings and exit (78 when invalid)."""
+    _check_config(config, init_directories, llm, check_llm, as_json)
 
-            from weaver.runtime.pipeline import llm_status
 
-            status = llm_status(settings.llm, os.environ)
-            report["llm"] = {
-                "backend": settings.llm.backend,
-                "available": status.available,
-                "reason": status.reason,
-            }
-        if as_json:
-            _echo_json(report)
-        else:
-            typer.echo("Configuration valid.")
-            if check_llm:
-                llm_report = report["llm"]
-                assert isinstance(llm_report, dict)
-                state = "available" if llm_report["available"] else "unavailable"
-                typer.echo(f"LLM {state} ({llm_report['reason']}).")
-        return
+@cli.command()
+def worker(
+    config: ConfigOption = None, llm: LlmOption = None, console: ConsoleOption = None
+) -> None:
+    """Run queued jobs until SIGTERM; one worker per database (ADR-054).
 
+    The worker processes captured Sources (interpret, summarize), applies
+    approvals, compiles the Wiki, derives Actions and alerts, probes the LLM
+    gate and repairs the pipeline (``weaver.work.assemble``).
+    """
+    settings = _load(config, llm=llm)
+    _require_database(settings)
+    _server_guards()
     import logging
 
+    import psycopg
+
     from weaver.config import ConfigError
-    from weaver.runtime import EXIT_ALREADY_RUNNING, AlreadyRunning, InstanceLock
+    from weaver.db.cli import open_database
+    from weaver.instance_lock import (
+        EXIT_ALREADY_RUNNING,
+        LegacyRunActive,
+        refuse_legacy_run,
+    )
+    from weaver.jobs import service
+    from weaver.jobs.worker import WorkerAlreadyRunning, WorkerLock
     from weaver.runtime.logs import configure_logging
 
-    log_file = configure_logging(settings.log_root, console=console)
-    logger = logging.getLogger("weaver.runtime")
-    try:
-        # Lock before opening any store so a duplicate never touches state.
-        with InstanceLock(settings.state_root / "weaver.lock"):
-            from weaver.runtime.assemble import build_runtime
-
+    log_file = configure_logging(settings.log_root, process="worker", console=console)
+    logger = logging.getLogger("weaver.worker")
+    with open_database(
+        settings,
+        log=logger,
+        max_size=service.worker_pool_size(),
+        idle_in_transaction_timeout=service.IDLE_IN_TRANSACTION_SECONDS,
+    ) as database:
+        lock = WorkerLock(database.url)
+        try:
+            lock.acquire()
+        except WorkerAlreadyRunning:
+            logger.error("another worker holds this database's worker lock; exiting")
+            typer.echo(
+                "Error: another weaver worker is running on this database", err=True
+            )
+            raise typer.Exit(code=EXIT_ALREADY_RUNNING) from None
+        except psycopg.Error as error:
+            logger.error("database unavailable (%s)", type(error).__name__)
+            typer.echo(
+                f"Error: database unavailable ({type(error).__name__})", err=True
+            )
+            raise typer.Exit(code=1) from None
+        try:
             try:
-                runtime = build_runtime(settings, interval=interval)
+                refuse_legacy_run(settings.state_root)
+            except LegacyRunActive:
+                logger.error("weaver.lock is held (an older `weaver run`?); exiting")
+                typer.echo(
+                    "Error: another process holds weaver.lock: an older "
+                    "`weaver run` or an offline command. Stop it (`weaver "
+                    "uninstall-agent` removes the old agent) before starting "
+                    "the worker.",
+                    err=True,
+                )
+                raise typer.Exit(code=EXIT_ALREADY_RUNNING) from None
+            try:
+                process = service.build_worker_process(
+                    database, settings, owner=lock.held
+                )
+                process.services.start()
             except ConfigError as error:
-                logger.critical("runtime setup refused: %s", error)
+                logger.critical("worker setup refused: %s", error)
                 typer.echo(f"Error: {error}", err=True)
                 _hold_when_supervised()
                 raise typer.Exit(code=EX_CONFIG) from None
             except Exception as error:
-                logger.critical("runtime setup failed: %s", type(error).__name__)
+                logger.critical("worker setup failed: %s", type(error).__name__)
                 typer.echo(
-                    f"Error: runtime setup failed ({type(error).__name__}); "
+                    f"Error: worker setup failed ({type(error).__name__}); "
                     f"see {log_file}",
                     err=True,
                 )
                 raise typer.Exit(code=1) from None
-            code = runtime.serve(acquire_lock=False)
-    except AlreadyRunning:
-        logger.error("another weaver instance holds the state lock; exiting")
-        typer.echo("Error: another weaver instance is running", err=True)
-        raise typer.Exit(code=EXIT_ALREADY_RUNNING) from None
-    if code:
-        raise typer.Exit(code=code)
+            runner = process.worker
+            runner.install_signal_handlers()
+            logger.info("worker %s started", runner.worker_id)
+            runner.run()
+            logger.info("worker %s stopped", runner.worker_id)
+        finally:
+            lock.release()
+    if runner.lost_ownership:
+        typer.echo("Error: the worker lost its database lock and stopped", err=True)
+        raise typer.Exit(code=1)
+    if runner.lane_failed:
+        typer.echo("Error: a worker thread stopped unexpectedly; see the log", err=True)
+        raise typer.Exit(code=1)
+
+
+@cli.command()
+def scheduler(config: ConfigOption = None, console: ConsoleOption = None) -> None:
+    """Register due scheduled jobs until SIGTERM (ADR-054)."""
+    settings = _load(config)
+    _require_database(settings)
+    _server_guards()
+    import logging
+
+    from weaver.db.cli import open_database
+    from weaver.jobs import service
+    from weaver.jobs.worker import install_stop_signals
+    from weaver.runtime.logs import configure_logging
+
+    configure_logging(settings.log_root, process="scheduler", console=console)
+    logger = logging.getLogger("weaver.scheduler")
+    with open_database(
+        settings,
+        log=logger,
+        max_size=service.SCHEDULER_POOL_SIZE,
+        idle_in_transaction_timeout=service.IDLE_IN_TRANSACTION_SECONDS,
+    ) as database:
+        runner = service.build_scheduler(database, settings)
+        install_stop_signals(runner.stop, "scheduler")
+        logger.info("scheduler started")
+        runner.run()
+        logger.info("scheduler stopped")
 
 
 @cli.command()
@@ -483,9 +549,14 @@ def reextract(
     files retain their normal behavior. Apply requires --plan PATH.
     """
     import json
-    import sqlite3
-    from contextlib import nullcontext
+    from contextlib import ExitStack, nullcontext
 
+    import psycopg
+
+    from weaver.action import ActionOutbox
+    from weaver.archive import ArchiveIndex
+    from weaver.db.cli import open_database
+    from weaver.instance_lock import AlreadyRunning, server_stopped
     from weaver.llm import create_client
     from weaver.llm.policy_archive import configured_policy
     from weaver.loom.reextract import (
@@ -497,7 +568,7 @@ def reextract(
         wiki_root,
     )
     from weaver.loom.reextract import reextract as execute
-    from weaver.runtime import AlreadyRunning, InstanceLock
+    from weaver.spinner.pipeline import SpinnerResults
 
     settings = _load(config, llm=llm)
     mutation = apply or discard
@@ -506,7 +577,7 @@ def reextract(
 
         root = shlex.quote(str(settings.state_root))
         typer.echo(
-            f"적용 전 백업: cp -a {root} {shlex.quote(str(settings.state_root) + '.backup')} (데몬을 중지한 뒤 실행)",
+            f"적용 전 백업: cp -a {root} {shlex.quote(str(settings.state_root) + '.backup')} (worker를 중지한 뒤 실행)",
             err=True,
         )
         if not yes:
@@ -524,22 +595,26 @@ def reextract(
         )
     try:
         with (
-            InstanceLock(settings.state_root / "weaver.lock")
+            server_stopped(settings.state_root, settings.database.url)
             if mutation
-            else nullcontext()
+            else nullcontext(),
+            ExitStack() as stack,
         ):
+            if discard and (apply or plan or plan_out):
+                raise ValueError(
+                    "--discard-plan은 --apply/--plan/--plan-out과 함께 사용할 수 없습니다"
+                )
+            database = stack.enter_context(open_database(settings))
             if discard:
-                if apply or plan or plan_out:
-                    raise ValueError(
-                        "--discard-plan은 --apply/--plan/--plan-out과 함께 사용할 수 없습니다"
-                    )
-                count = discard_plan(settings.state_root, source)
+                count = discard_plan(database, source)
                 typer.echo(
                     json.dumps({"discarded": count})
                     if json_output
                     else f"대기 계획 {count}개 정리; 반영된 Thread는 유지됩니다. 다시 계획하십시오."
                 )
                 return
+            outbox = ActionOutbox(database)
+            spinner = SpinnerResults(database)
             if apply:
                 if plan is None or plan_out is not None or source is not None:
                     raise ValueError(
@@ -548,7 +623,10 @@ def reextract(
                 report = apply_report(
                     settings.state_root,
                     load_plan(plan),
-                    archive_root=settings.archive_root,
+                    database=database,
+                    outbox=outbox,
+                    spinner=spinner,
+                    archive=ArchiveIndex(database),
                     default_sphere=settings.reference.default_sphere,
                 )
             else:
@@ -560,9 +638,13 @@ def reextract(
                     create_client(
                         settings.llm,
                         state_root=settings.state_root,
+                        database=database,
                         dry_run=True,
-                        policy=configured_policy(settings, snapshot=True),
+                        policy=configured_policy(settings, database),
                     ),
+                    outbox=outbox,
+                    spinner=spinner,
+                    database=database,
                     source=source,
                     timezone=settings.time.timezone,
                     default_sphere=settings.reference.default_sphere,
@@ -574,11 +656,12 @@ def reextract(
                     save_plan(plan_out, settings.state_root, report)
     except AlreadyRunning:
         typer.echo(
-            "Error: resident daemon holds weaver.lock; stop it before apply/discard",
+            "Error: a weaver worker (or old server) is running; stop it before "
+            "apply/discard",
             err=True,
         )
         raise typer.Exit(3) from None
-    except (ValueError, OSError, sqlite3.Error) as error:
+    except (ValueError, OSError, psycopg.Error) as error:
         message = str(error) if isinstance(error, ValueError) else type(error).__name__
         typer.echo(
             json.dumps({"error": message}, ensure_ascii=False)
@@ -592,10 +675,26 @@ def reextract(
         raise typer.Exit(1)
 
 
+class ServerProcess(StrEnum):
+    api = "api"
+    worker = "worker"
+    scheduler = "scheduler"
+
+
+ProcessOption = Annotated[
+    list[ServerProcess] | None,
+    typer.Option(
+        "--process",
+        help="Server process to install or remove (repeatable; default: all three)",
+    ),
+]
+
+
 @cli.command("install-agent")
 def install_agent(
     config: ConfigOption = None,
     llm: LlmOption = None,
+    process: ProcessOption = None,
     python: Annotated[
         str | None,
         typer.Option(
@@ -603,10 +702,11 @@ def install_agent(
         ),
     ] = None,
     print_only: Annotated[
-        bool, typer.Option("--print", help="Print the plist without installing")
+        bool, typer.Option("--print", help="Print the plists without installing")
     ] = False,
 ) -> None:
-    """Install and start the user LaunchAgent (~/Library/LaunchAgents)."""
+    """Install and start user LaunchAgents (~/Library/LaunchAgents), one per
+    server process; removes the agent of the old ``weaver run``."""
     from weaver.runtime import launchd
 
     settings = _load(config, llm=llm)
@@ -620,32 +720,45 @@ def install_agent(
         if not directory.is_dir():
             typer.echo(f"Error: {name} does not exist; run --init-directories")
             raise typer.Exit(code=EX_CONFIG)
-    plist = launchd.render_plist(
-        python=interpreter,
-        config_file=settings.config_file,
-        log_root=settings.log_root,
-        working_directory=settings.state_root,
-        llm_backend=llm.value if llm is not None else None,
-    )
-    _warn_llm_under_launchd(settings, plist)
+    processes = [item.value for item in process or list(ServerProcess)]
+    plists = {
+        name: launchd.render_plist(
+            python=interpreter,
+            config_file=settings.config_file,
+            log_root=settings.log_root,
+            working_directory=settings.state_root,
+            process=name,
+            llm_backend=llm.value if llm is not None and name == "worker" else None,
+        )
+        for name in processes
+    }
+    if "worker" in plists:
+        _warn_llm_under_launchd(settings, plists["worker"])
     if print_only:
-        typer.echo(plist.decode("utf-8"), nl=False)
+        for plist in plists.values():
+            typer.echo(plist.decode("utf-8"), nl=False)
         return
     try:
-        target = launchd.install(
-            plist, home=Path.home(), launchctl=launchd.run_launchctl
-        )
+        if launchd.remove_legacy(home=Path.home(), launchctl=launchd.run_launchctl):
+            typer.echo("Removed the old weaver run LaunchAgent")
+        for name, plist in plists.items():
+            target = launchd.install(
+                plist,
+                home=Path.home(),
+                launchctl=launchd.run_launchctl,
+                label=launchd.label_of(name),
+            )
+            typer.echo(f"Installed {target}")
     except launchd.LaunchdError as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(f"Installed {target}")
 
 
 def _warn_llm_under_launchd(settings: "ServerConfig", plist: bytes) -> None:
     """launchd passes only the plist's EnvironmentVariables, not the shell's."""
     import plistlib
 
-    from weaver.runtime.pipeline import llm_status
+    from weaver.work.gate import llm_status
 
     environment = plistlib.loads(plist).get("EnvironmentVariables", {})
     llm = llm_status(settings.llm, environment)
@@ -658,31 +771,72 @@ def _warn_llm_under_launchd(settings: "ServerConfig", plist: bytes) -> None:
 
 
 @cli.command("uninstall-agent")
-def uninstall_agent() -> None:
-    """Stop the LaunchAgent and remove its plist (logs and state are kept)."""
+def uninstall_agent(process: ProcessOption = None) -> None:
+    """Stop LaunchAgents and remove their plists (logs and state are kept)."""
     from weaver.runtime import launchd
 
-    try:
-        removed = launchd.uninstall(home=Path.home(), launchctl=launchd.run_launchctl)
-    except launchd.LaunchdError as error:
-        typer.echo(f"Error: {error}; plist kept", err=True)
-        raise typer.Exit(code=1) from None
-    typer.echo("Removed LaunchAgent." if removed else "LaunchAgent not installed.")
+    labels = [launchd.label_of(item.value) for item in process or list(ServerProcess)]
+    if process is None:
+        labels.append(launchd.LABEL)  # the old weaver run agent
+    removed = 0
+    for label in labels:
+        try:
+            removed += launchd.uninstall(
+                home=Path.home(), launchctl=launchd.run_launchctl, label=label
+            )
+        except launchd.LaunchdError as error:
+            typer.echo(f"Error: {label}: {error}; plist kept", err=True)
+            raise typer.Exit(code=1) from None
+    typer.echo(
+        f"Removed {removed} LaunchAgents." if removed else "LaunchAgents not installed."
+    )
 
 
 @cli.command()
-def status(config: ConfigOption = None, llm: LlmOption = None) -> None:
-    """Show launchd state and the running instance's last status report."""
+def status(
+    config: ConfigOption = None,
+    llm: LlmOption = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print one JSON object on stdout")
+    ] = False,
+) -> None:
+    """Show the LaunchAgents and, from the database, the worker, the LLM gate,
+    jobs, recent failures and Sources per state.
+
+    With --json: ``{"launchd": {process: state}, "database": "ok" |
+    "not configured" | "unavailable", "database_error": error type or null,
+    "report": the database report or null, "logs": {process: path},
+    "wiki_home": text or null}``. Reading it never takes the worker lock.
+    """
+    import json
+
     from weaver.runtime import launchd
+    from weaver.runtime.logs import log_name
 
     settings = _load(config, llm=llm)
-    typer.echo(f"launchd: {launchd.status(launchctl=launchd.run_launchctl)}")
-    report = settings.state_root / "runtime-status.json"
-    try:
-        typer.echo(report.read_text(encoding="utf-8"), nl=False)
-    except FileNotFoundError:
-        typer.echo("runtime: no status report yet")
-    typer.echo(f"\nlog: {settings.log_root / 'weaver.log'}")
+    agents = {
+        name: launchd.status(
+            launchctl=launchd.run_launchctl, label=launchd.label_of(name)
+        )
+        for name in launchd.PROCESSES
+    }
+    database_state = "not configured"
+    database_error: str | None = None
+    report: dict[str, object] | None = None
+    if settings.database.url is not None:
+        import psycopg
+
+        from weaver.db.cli import open_database
+        from weaver.work.status import status_report
+
+        try:
+            with open_database(settings) as database:
+                report = status_report(database)
+            database_state = "ok"
+        except psycopg.Error as error:
+            database_state, database_error = "unavailable", type(error).__name__
+    logs = {name: str(settings.log_root / log_name(name)) for name in agents}
+    wiki_home: str | None = None
     if settings.wiki.enabled:
         from weaver.wiki.home import VaultNotIgnored, check_vault_ignored
 
@@ -690,38 +844,80 @@ def status(config: ConfigOption = None, llm: LlmOption = None) -> None:
             check_vault_ignored(
                 settings.wiki.vault_root or settings.vault_root, settings.wiki.folder
             )
-            typer.echo("wiki home: ignored or not a git vault")
+            wiki_home = "ignored or not a git vault"
         except VaultNotIgnored as error:
-            typer.echo(f"wiki home: {error}")
+            wiki_home = str(error)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "launchd": agents,
+                    "database": database_state,
+                    "database_error": database_error,
+                    "report": report,
+                    "logs": logs,
+                    "wiki_home": wiki_home,
+                },
+                ensure_ascii=True,
+            )
+        )
+        return
+    for name, state in agents.items():
+        typer.echo(f"launchd {name}: {state}")
+    if report is not None:
+        typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+    elif database_error is not None:
+        typer.echo(f"database: unavailable ({database_error})")
+    else:
+        typer.echo("database: not configured")
+    for name, path in logs.items():
+        typer.echo(f"log {name}: {path}")
+    if wiki_home is not None:
+        typer.echo(f"wiki home: {wiki_home}")
 
 
 @cli.command()
-def web(
+def api(
     config: ConfigOption = None,
-    port: Annotated[int, typer.Option(min=1, max=65535)] = 8765,
-    host: str = "127.0.0.1",
-    static_dir: Annotated[Path | None, typer.Option(envvar="WEAVER_WEB_DIR")] = None,
+    web_port: Annotated[
+        int, typer.Option("--web-port", min=1, max=65535, help="Web UI port")
+    ] = 8765,
+    web_host: Annotated[
+        str, typer.Option("--web-host", help="Web UI loopback address")
+    ] = "127.0.0.1",
+    static_dir: Annotated[
+        Path | None,
+        typer.Option(envvar="WEAVER_WEB_DIR", help="Built web UI (web/out)"),
+    ] = None,
+    console: ConsoleOption = None,
 ) -> None:
-    """Serve the local web UI on loopback only."""
-    if host not in {"127.0.0.1", "::1", "localhost"}:
-        raise typer.BadParameter("host must be loopback (127.0.0.1, ::1, localhost)")
+    """Serve the phone API, the local web UI and the collector capture
+    listener in one process until SIGTERM (ADR-054).
+
+    The phone listener uses the configured tailnet address only, over HTTPS,
+    and fails closed: if that address is not assigned, nothing starts. Without
+    [mobile] bind only the web UI and the collector listener run.
+    """
+    _server_guards()
     import os
 
+    from weaver.api.process import (
+        ListenerConflict,
+        check_web_host,
+        check_web_listener,
+    )
+
+    try:
+        check_web_host(web_host)
+    except ListenerConflict as error:
+        raise typer.BadParameter(str(error)) from None
     os.umask(0o077)
-    import uvicorn
-
-    from weaver.web import create_app
-
     settings = _load(config)
-    local = settings.shepherds.courier
-    if port == local.port and (host == local.bind or host == "localhost"):
-        raise typer.BadParameter("web port conflicts with shepherds.courier listener")
-    if (
-        settings.mobile.bind is not None
-        and port == settings.mobile.port
-        and (host == "localhost" or settings.mobile.bind in (host, "0.0.0.0", "::"))
-    ):
-        raise typer.BadParameter("web port conflicts with mobile listener")
+    try:
+        check_web_listener(settings, web_host, web_port)
+    except ListenerConflict as error:
+        raise typer.BadParameter(str(error)) from None
+    _require_database(settings)
     if static_dir is None:
         candidate = Path(__file__).resolve().parents[3] / "web" / "out"
         if candidate.is_dir():
@@ -732,7 +928,16 @@ def web(
         )
     elif not static_dir.is_dir():
         raise typer.BadParameter("static-dir must be an existing directory")
-    uvicorn.run(create_app(settings, static_dir), host=host, port=port)
+
+    from weaver.api import process
+    from weaver.runtime.logs import configure_logging
+
+    configure_logging(settings.log_root, process="api", console=console)
+    code = process.run(
+        settings, web_host=web_host, web_port=web_port, static_dir=static_dir
+    )
+    if code:
+        raise typer.Exit(code=code)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

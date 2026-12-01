@@ -1,19 +1,31 @@
-"""Action dispatch to the one executor phone and ActionResult over HTTP."""
+"""Action dispatch to the one executor phone and ActionResult over HTTP.
+
+Only the executor phone is offered Actions, in lineage order. A reported result
+is applied inside its request: one 실행 Thread, the outbox entry finished and
+the operation applied, all at once, so the answer is 200 and already says
+``applied`` (with the operation's ``Location``, which older phones poll). Sending the same result again changes nothing; a different result
+for the same Action, an invalid one or one for an unknown Action is refused.
+A result an older server only journaled is applied when the API starts; one
+that can never apply is closed as failed, and one that fails for now stays
+queued and is retried until it applies. Starting never fails because of them.
+"""
 
 import json
 
+import pytest
+
 from weaver.action import ActionJob
 from weaver.fabric import ThreadQuery
+from weaver.mobile.actions import PendingResults, finish_pending_results
+from weaver.mobile.store import canonical, content_hash
 from weaver.schema import Action
 
 from .helpers import Harness, result, schedule
 
-HTTP = 'transport = "http"\n'
 
-
-def rig(tmp_path, mobile=HTTP):
-    h = Harness(tmp_path, mobile)
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+def rig(databases, tmp_path):
+    h = Harness(databases, tmp_path)
+    job = ActionJob(h.fabric, h.outbox)
     h.fabric.append([schedule("s1")])
     job.run()
     return h, job
@@ -23,8 +35,8 @@ def executions(h):
     return h.fabric.entries(ThreadQuery(kind="실행"))
 
 
-def test_only_the_executor_phone_is_offered_actions_over_http(tmp_path):
-    h, _ = rig(tmp_path)
+def test_only_the_executor_phone_is_offered_actions_over_http(databases, tmp_path):
+    h, _ = rig(databases, tmp_path)
     reader = h.pair(
         "read", "action", label="tablet"
     )  # has the scope, is not the executor
@@ -47,36 +59,26 @@ def test_only_the_executor_phone_is_offered_actions_over_http(tmp_path):
         h.client.get("/mobile/v1/actions/act_" + "0" * 32, headers=fold).status_code
         == 404
     )
-    # No Action file is offered to a second executor while HTTP owns dispatch.
-    h.actions.publish()
-    assert list((h.config.sync_root / "actions").glob("*.json")) == []
 
 
-def test_files_transport_does_not_dispatch_over_http(tmp_path):
-    h, job = rig(tmp_path, mobile="")  # default: files
-    fold = h.pair("read", "action", executor=True)
-    blocked = h.client.get("/mobile/v1/actions", headers=fold)
-    assert (blocked.status_code, blocked.json()["code"]) == (409, "transport_files")
-    job.run()
-    assert len(list((h.config.sync_root / "actions").glob("*.json"))) == 1
-
-
-def test_result_is_202_then_one_execution_thread_and_outbox_finished(tmp_path):
-    h, _ = rig(tmp_path)
+def test_a_result_is_applied_within_its_200_answer(databases, tmp_path):
+    h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
     url = f"/mobile/v1/actions/{record.action_id}/result"
     response = h.client.put(url, json=result(record.action_id), headers=fold)
-    assert response.status_code == 202
-    assert executions(h) == [] and h.outbox.get(record.action_id).status == "pending"
-    h.applier.run()
+    # Final in the request: 200, and the operation stays readable for older phones.
+    assert response.status_code == 200 and response.json()["state"] == "applied"
+    assert response.headers["location"] == (
+        f"/mobile/v1/operations/{response.json()['operation_id']}"
+    )
+    (thread,) = executions(h)
+    assert thread.executes == "s1"
+    assert h.outbox.get(record.action_id).status == "completed"
     status = h.client.get(
         f"/mobile/v1/operations/{response.json()['operation_id']}", headers=fold
     )
     assert status.json()["state"] == "applied"
-    (thread,) = executions(h)
-    assert thread.executes == "s1"
-    assert h.outbox.get(record.action_id).status == "completed"
     # Once finished it is no longer offered.
     assert h.client.get("/mobile/v1/actions", headers=fold).json() == {
         "items": [],
@@ -84,25 +86,20 @@ def test_result_is_202_then_one_execution_thread_and_outbox_finished(tmp_path):
     }
 
 
-def test_resending_a_result_after_a_lost_response_is_idempotent(tmp_path):
-    h, _ = rig(tmp_path)
+def test_resending_a_result_after_a_lost_response_is_applied_once(databases, tmp_path):
+    h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
     url = f"/mobile/v1/actions/{record.action_id}/result"
     first = h.client.put(url, json=result(record.action_id), headers=fold)
     again = h.client.put(url, json=result(record.action_id), headers=fold)
-    assert again.json()["operation_id"] == first.json()["operation_id"]
-    h.applier.run()
-    third = h.client.put(
-        url, json=result(record.action_id), headers=fold
-    )  # after applied
-    assert third.status_code == 202 and third.json()["state"] == "applied"
-    h.applier.run()
+    assert again.status_code == 200
+    assert again.json() == first.json()
     assert len(executions(h)) == 1
 
 
-def test_conflicting_or_invalid_results_are_refused(tmp_path):
-    h, _ = rig(tmp_path)
+def test_conflicting_or_invalid_results_are_refused(databases, tmp_path):
+    h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
     url = f"/mobile/v1/actions/{record.action_id}/result"
@@ -120,61 +117,138 @@ def test_conflicting_or_invalid_results_are_refused(tmp_path):
         f"/mobile/v1/actions/{ghost}/result", json=result(ghost), headers=fold
     )
     assert (unknown.status_code, unknown.json()["code"]) == (404, "unknown_action")
+    assert len(executions(h)) == 1
 
 
-def test_crash_after_the_domain_commit_replays_without_duplicates(tmp_path):
-    h, _ = rig(tmp_path)
+def queued_result(h, action_id, payload, digest=None):
+    """A result an older server journaled (202) but never applied."""
+    raw = result(action_id)
+    operation, _ = h.store.enqueue(
+        "action_result",
+        h.device.device_id,
+        action_id,
+        digest or content_hash(canonical(raw)),
+        action_id,
+        None,
+        payload if payload is not None else json.dumps(raw),
+    )
+    if payload is None:
+        with h.database.connection() as conn:
+            conn.execute(
+                "UPDATE mobile_operation SET payload=NULL WHERE operation_id=%s",
+                (operation.operation_id,),
+            )
+    return operation.operation_id
+
+
+def state(h, fold, operation_id):
+    return h.client.get(f"/mobile/v1/operations/{operation_id}", headers=fold).json()
+
+
+def test_a_result_an_older_server_left_queued_is_applied_once_at_start(
+    databases, tmp_path
+):
+    h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
-    response = h.client.put(
-        f"/mobile/v1/actions/{record.action_id}/result",
-        json=result(record.action_id),
-        headers=fold,
+    operation_id = queued_result(
+        h, record.action_id, json.dumps(result(record.action_id))
     )
-    h.applier.run()
-    # The process died after the domain commit but before the journal update.
-    h.store.update_operation(response.json()["operation_id"], "queued")
-    with h.store._connect() as db:
-        db.execute(
-            "UPDATE operations SET payload=? WHERE operation_id=?",
-            (json.dumps(result(record.action_id)), response.json()["operation_id"]),
-        )
-    h.applier.run()
-    assert h.store.operation(response.json()["operation_id"]).status == "applied"
+    assert finish_pending_results(h.database) == PendingResults(applied=1)
+    assert state(h, fold, operation_id)["state"] == "applied"
     assert len(executions(h)) == 1
+    assert finish_pending_results(h.database) == PendingResults()
 
 
-def test_file_and_http_results_for_one_action_run_once(tmp_path):
-    h, job = rig(tmp_path)
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("no_payload", "payload_lost"),
+        ("broken_payload", "payload_lost"),
+        ("unknown_action", "unknown_action"),
+        ("conflicting_result", "result_conflict"),
+    ],
+)
+def test_a_queued_result_that_can_never_apply_is_closed_as_failed(
+    databases, tmp_path, case, code
+):
+    h, _ = rig(databases, tmp_path)
     fold = h.pair("read", "action", executor=True)
     (record,) = h.outbox.all()
-    from weaver.schema import ActionResult
-
-    payload = result(record.action_id)
-    results = h.config.sync_root / "action-results"
-    results.mkdir(exist_ok=True)
-    (results / f"{record.action_id}.json").write_text(json.dumps(payload))
-    job.run()  # the file result is applied first
-    assert len(executions(h)) == 1
-    http = h.client.put(
-        f"/mobile/v1/actions/{record.action_id}/result", json=payload, headers=fold
+    action_id = "act_" + "9" * 32 if case == "unknown_action" else record.action_id
+    payload = {
+        "no_payload": None,
+        "broken_payload": "{not json",
+        "unknown_action": json.dumps(result(action_id)),
+        "conflicting_result": json.dumps(result(action_id)),
+    }[case]
+    digest = "0" * 64 if case == "conflicting_result" else None
+    operation_id = queued_result(h, action_id, payload, digest)
+    assert finish_pending_results(h.database) == PendingResults(failed=1)
+    body = state(h, fold, operation_id)
+    assert (body["state"], body["code"]) == (
+        "failed" if code == "payload_lost" else "rejected",
+        code,
     )
-    assert http.status_code == 202
-    h.applier.run()
-    assert h.store.operation(http.json()["operation_id"]).status == "applied"
-    assert len(executions(h)) == 1
-    # A different late result over HTTP is a failed operation, never a second Thread.
-    differing = result(record.action_id, "failed")
-    late = h.client.put(
-        f"/mobile/v1/actions/{record.action_id}/result", json=differing, headers=fold
+    assert executions(h) == []
+    assert finish_pending_results(h.database) == PendingResults()
+
+
+def test_a_queued_result_that_fails_for_now_stays_queued_and_is_retried(
+    databases, tmp_path, monkeypatch
+):
+    from weaver.fabric import FabricError, FabricStore
+
+    h, _ = rig(databases, tmp_path)
+    fold = h.pair("read", "action", executor=True)
+    (record,) = h.outbox.all()
+    operation_id = queued_result(
+        h, record.action_id, json.dumps(result(record.action_id))
     )
-    assert late.status_code == 409
-    del ActionResult
+    real = FabricStore.append
+    failures = [1, 1]
+
+    def flaky(self, drafts):
+        if failures:
+            failures.pop()
+            raise FabricError("refused for now")
+        return real(self, drafts)
+
+    monkeypatch.setattr(FabricStore, "append", flaky)
+    assert finish_pending_results(h.database) == PendingResults(remaining=1)
+    assert state(h, fold, operation_id)["state"] == "queued"
+    # The next api start runs another pass.
+    assert finish_pending_results(h.database) == PendingResults(remaining=1)
+    assert finish_pending_results(h.database) == PendingResults(applied=1)
+    assert state(h, fold, operation_id)["state"] == "applied"
+    assert len(executions(h)) == 1
 
 
-def test_actions_follow_their_lineage_order_over_http(tmp_path):
-    h = Harness(tmp_path, HTTP)
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+def test_a_busy_store_at_start_keeps_the_result_queued_and_starts_anyway(
+    databases, tmp_path
+):
+    from server.tests.api.test_units_of_work import holding
+
+    from weaver.db.database import Database
+
+    h, _ = rig(databases, tmp_path)
+    fold = h.pair("read", "action", executor=True)
+    (record,) = h.outbox.all()
+    operation_id = queued_result(
+        h, record.action_id, json.dumps(result(record.action_id))
+    )
+    with (
+        Database(h.database.url, lock_timeout=0.2) as impatient,
+        holding(h.database.url, "action_outbox"),
+    ):
+        assert finish_pending_results(impatient) == PendingResults(remaining=1)
+    assert state(h, fold, operation_id)["state"] == "queued"
+    assert finish_pending_results(h.database) == PendingResults(applied=1)
+
+
+def test_actions_follow_their_lineage_order_over_http(databases, tmp_path):
+    h = Harness(databases, tmp_path)
+    job = ActionJob(h.fabric, h.outbox)
     h.fabric.append([schedule("s1")])
     job.run()
     fold = h.pair("read", "action", executor=True)
@@ -201,7 +275,6 @@ def test_actions_follow_their_lineage_order_over_http(tmp_path):
         json=result(register["action_id"]),
         headers=fold,
     )
-    h.applier.run()
     job.run()
     items = h.client.get("/mobile/v1/actions", headers=fold).json()["items"]
     assert [(i["kind"], i["external_id"]) for i in items] == [

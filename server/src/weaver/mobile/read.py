@@ -8,25 +8,25 @@ the web cannot drift apart.
 
 import hashlib
 import json
-import os
-import sqlite3
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Literal
 
+import psycopg
 from pydantic import BaseModel, JsonValue
 
 from weaver.archive import ArchiveStore, SourceNotFound
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary, DictionarySnapshot
 from weaver.context.proposals import LocationProposals, Status
+from weaver.db.database import Database, UnitOfWork
 from weaver.fabric import FabricStore
 from weaver.fabric.requests import request_values
 from weaver.fabric.state import InvalidSetOperation, project
 from weaver.schema import LocationProposal, Thread
-from weaver.web.editing import canonical_threads, dictionary_entries
+from weaver.web.editing import canonicalize, dictionary_entries
 from weaver.web.presentation import presentation
 from weaver.wiki.store import WikiStore, _properties
 
@@ -209,7 +209,7 @@ def _day(value: str) -> date | None:
 class Snapshot:
     """Everything derived from Fabric and the dictionary at one database state."""
 
-    key: tuple[tuple[int, int], ...]
+    key: tuple[object, ...]
     rows: list[Thread]
     raw: list[Thread]
     threads: list[MobileThread]  # in seq order
@@ -234,30 +234,32 @@ class ReadModel:
         config: ServerConfig,
         archive: ArchiveStore | None = None,
         clock: Callable[[], datetime] | None = None,
+        *,
+        database: Database | UnitOfWork,
     ) -> None:
         self.config = config
         self.archive = archive
+        self.database = database
         self.clock = clock or (lambda: datetime.now(config.time.zone))
         self._lock = threading.Lock()
         self._snapshot_cache: Snapshot | None = None
         self._labels: dict[str, str] = {}
-        self._proposals: LocationProposals | None = None
-        self._wiki_cache: tuple[tuple[int, ...], dict[str, str]] | None = None
+        self._fabric = FabricStore(database)
+        self._dictionary = ContextDictionary(database, archive=None)
+        self._proposals = LocationProposals(database)
+        self._wiki_cache: tuple[tuple[int, int], dict[str, str]] | None = None
 
     # ---- Fabric ----------------------------------------------------------------
 
-    def _key(self) -> tuple[tuple[int, int], ...]:
-        """Cheap change detector: size and mtime of the databases and their WAL."""
-        key = []
-        for name in ("fabric.sqlite3", "context.sqlite3"):
-            for suffix in ("", "-wal"):
-                try:
-                    info = os.stat(self.config.state_root / (name + suffix))
-                    key.append((info.st_mtime_ns, info.st_size))
-                    key.append((info.st_dev, info.st_ino))
-                except OSError:
-                    key.extend(((0, 0), (0, 0)))
-        return tuple(key)
+    def _key(self) -> tuple[object, ...]:
+        """Cheap change detector: Fabric (head seq, epoch) and the
+        dictionary revision. Read before the data, so a write in between only
+        causes one extra rebuild, never a stale cache."""
+        return (
+            self._fabric.head(),
+            self._fabric.epoch(),
+            self._dictionary.revision(),
+        )
 
     def _label(self, source_id: str) -> str:
         label = self._labels.get(source_id)
@@ -287,25 +289,14 @@ class ReadModel:
             cached = self._snapshot_cache
             if cached is not None and cached.key == key:
                 return cached
-            fabric = self.config.state_root / "fabric.sqlite3"
-            raw, fabric_epoch = (
-                FabricStore.open_readonly(fabric).read_snapshot()
-                if fabric.is_file()
-                else ([], "empty")
-            )
-            rows = canonical_threads(self.config, raw)
-            context = self.config.state_root / "context.sqlite3"
-            dictionary = (
-                ContextDictionary.open_readonly(context).snapshot()
-                if context.is_file()
-                else None
-            )
+            raw, fabric_epoch = self._fabric.read_snapshot()
+            dictionary = self._dictionary.snapshot()
+            rows = canonicalize(dictionary, raw)
             kinds: dict[str, str | None] = {}
             for name in sorted({tag for t in raw for tag in t.tags}):
-                entry = dictionary.resolve(name) if dictionary else None
+                entry = dictionary.resolve(name)
                 kinds[name] = entry.kind if entry else None
-            if dictionary:
-                kinds |= {entry.name: entry.kind for entry in dictionary.entries}
+            kinds |= {entry.name: entry.kind for entry in dictionary.entries}
             parties = frozenset(n for n, k in kinds.items() if k in PARTY_KINDS)
             threads = sorted(decorate(rows, parties, self._label), key=lambda t: t.seq)
             snapshot = Snapshot(
@@ -363,15 +354,10 @@ class ReadModel:
                 "usage_count": entry["usage_count"],
                 "archived": entry["archived"],
             }
-            for entry in dictionary_entries(self.config)
+            for entry in dictionary_entries(self.database)
         ]
 
     def proposals(self, status: Status | None) -> list[LocationProposal]:
-        # Reading must not create the store, so an absent file is simply empty.
-        if not (self.config.state_root / "proposals.sqlite3").is_file():
-            return []
-        if self._proposals is None:
-            self._proposals = LocationProposals(self.config.state_root)
         return self._proposals.list(status)
 
     def tags(self) -> list[TagView]:
@@ -558,8 +544,12 @@ class ReadModel:
 
     # ---- Wiki --------------------------------------------------------------------
 
-    def _wiki(self) -> WikiStore:
+    def _wiki(self) -> WikiStore | None:
+        """The Wiki read-only, or None before a Wiki was ever written."""
+        if not (self.config.state_root / "wiki.git").is_dir():
+            return None
         return WikiStore.open_readonly(
+            self.database,
             self.config.wiki.vault_root or self.config.vault_root,
             self.config.state_root,
             wiki_root=self.config.wiki.folder,
@@ -567,7 +557,7 @@ class ReadModel:
 
     def _pages(self) -> list[tuple[str, WikiPage]]:
         store = self._wiki()
-        if not (self.config.state_root / "wiki.sqlite3").is_file():
+        if store is None:
             return []
         pages = []
         for path, data, modified in store.baseline_pages():
@@ -613,29 +603,26 @@ class ReadModel:
     def wiki_hints(self) -> dict[str, str] | None:
         """Page ID -> content sha256, or None while the Wiki baseline is unreadable.
 
-        Cached on the database's stat so a polled feed does not rehash every page.
-        None must never be read as "all pages were removed".
+        Cached on the page rows' (count, max version) so a polled feed does not
+        rehash every page. None must never be read as "all pages were removed".
         """
-        path = self.config.state_root / "wiki.sqlite3"
-        if not path.is_file():
+        store = self._wiki()
+        if store is None:
             return None
-        key: list[int] = []
-        for suffix in ("", "-wal"):
-            try:
-                info = os.stat(str(path) + suffix)
-                key += [info.st_mtime_ns, info.st_size, info.st_ino]
-            except OSError:
-                key += [0, 0, 0]
+        try:
+            key = store.pages.version()
+        except psycopg.Error:
+            return None
         with self._lock:
             cached = self._wiki_cache
-            if cached is not None and cached[0] == tuple(key):
+            if cached is not None and cached[0] == key:
                 return cached[1]
         try:
             hints = {page.id: page.sha256 for _, page in self._pages()}
-        except (OSError, sqlite3.Error):
+        except (OSError, psycopg.Error):
             return None
         with self._lock:
-            self._wiki_cache = (tuple(key), hints)
+            self._wiki_cache = (key, hints)
         return hints
 
     def wiki_page(self, page_id: str) -> WikiPage:

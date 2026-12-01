@@ -5,7 +5,6 @@ from weaver.action import ActionJob
 from .helpers import Harness, result, schedule, verdict
 
 FEED = "/mobile/v1/changes"
-REVIEW_HTTP = '[mobile.features]\nreview = "http"\n'
 
 
 def pull(h, headers, cursor=None, limit=100):
@@ -19,8 +18,8 @@ def kinds(response):
     return [(i["kind"], i["id"], i["op"]) for i in response.json()["items"]]
 
 
-def test_feed_reports_reviews_and_tombstones_them_when_applied(tmp_path):
-    h = Harness(tmp_path, REVIEW_HTTP)
+def test_feed_reports_reviews_and_tombstones_them_when_applied(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read", "review")
     first = pull(h, headers)
     assert kinds(first) == [("fabric", "threads", "upsert")]
@@ -45,13 +44,13 @@ def test_feed_reports_reviews_and_tombstones_them_when_applied(tmp_path):
         json=verdict(revision=2),
         headers={**headers, "If-Match": etag},
     )
-    h.applier.run()
+    h.tick()
     page = pull(h, headers, page.json()["next_cursor"])
     assert kinds(page) == [("review", "pkg_a", "tombstone")]
 
 
-def test_feed_is_compacted_and_from_cursor_zero_is_a_snapshot(tmp_path):
-    h = Harness(tmp_path, REVIEW_HTTP)
+def test_feed_is_compacted_and_from_cursor_zero_is_a_snapshot(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read", "review")
     for revision in (1, 2, 3):
         h.add_package("pkg_a", revision)
@@ -69,8 +68,8 @@ def test_feed_is_compacted_and_from_cursor_zero_is_a_snapshot(tmp_path):
     assert seqs == sorted(seqs)
 
 
-def test_pagination_and_scope_filtering_do_not_stall_the_cursor(tmp_path):
-    h = Harness(tmp_path, REVIEW_HTTP)
+def test_pagination_and_scope_filtering_do_not_stall_the_cursor(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     for index in range(5):
         h.add_package(f"pkg_{index}")
     reader = h.pair("read")  # no review scope: sees only the fabric hint
@@ -98,8 +97,8 @@ def test_pagination_and_scope_filtering_do_not_stall_the_cursor(tmp_path):
     assert sorted(total) == [f"pkg_{i}" for i in range(5)]
 
 
-def test_unknown_epoch_future_cursor_and_garbage_cursor(tmp_path):
-    h = Harness(tmp_path, REVIEW_HTTP)
+def test_unknown_epoch_future_cursor_and_garbage_cursor(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     good = pull(h, headers).json()["next_cursor"]
     epoch = good.split(".")[0]
@@ -111,20 +110,22 @@ def test_unknown_epoch_future_cursor_and_garbage_cursor(tmp_path):
     assert h.client.get(FEED, params={"limit": 101}, headers=headers).status_code == 422
 
 
-def test_server_restore_changes_the_epoch_so_phones_resync(tmp_path):
-    first = Harness(tmp_path / "a", REVIEW_HTTP)
+def test_server_restore_changes_the_epoch_so_phones_resync(databases, tmp_path):
+    first = Harness(databases, tmp_path / "a")
     headers = first.pair("read")
     cursor = pull(first, headers).json()["next_cursor"]
     second = Harness(
-        tmp_path / "b", REVIEW_HTTP
+        databases, tmp_path / "b"
     )  # a fresh state directory: a new feed epoch
     headers = second.pair("read")
     assert pull(second, headers, cursor).status_code == 410
     assert first.store.feed_epoch != second.store.feed_epoch
 
 
-def test_checkpoint_is_monotonic_and_validated_and_never_trusts_a_body_device(tmp_path):
-    h = Harness(tmp_path, REVIEW_HTTP)
+def test_checkpoint_is_monotonic_and_validated_and_never_trusts_a_body_device(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     h.add_package("pkg_a")
     cursor = pull(h, headers).json()["next_cursor"]
@@ -162,9 +163,9 @@ def test_checkpoint_is_monotonic_and_validated_and_never_trusts_a_body_device(tm
     )
 
 
-def test_actions_enter_the_feed_without_leaking_content(tmp_path):
-    h = Harness(tmp_path, 'transport = "http"\n')
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+def test_actions_enter_the_feed_without_leaking_content(databases, tmp_path):
+    h = Harness(databases, tmp_path)
+    job = ActionJob(h.fabric, h.outbox)
     h.fabric.append([schedule("s1")])
     job.run()
     fold = h.pair("read", "action", executor=True)
@@ -176,7 +177,7 @@ def test_actions_enter_the_feed_without_leaking_content(tmp_path):
         json=result(action["id"]),
         headers=fold,
     )
-    h.applier.run()
+    h.tick()
     later = pull(h, fold, page.json()["next_cursor"])
     assert ("action", action["id"], "tombstone") in kinds(later)
     # A device without the action scope never sees action entries.
@@ -184,16 +185,18 @@ def test_actions_enter_the_feed_without_leaking_content(tmp_path):
     assert all(i["kind"] != "action" for i in pull(h, reader).json()["items"])
 
 
-def test_feed_survives_a_restart_without_losing_or_repeating_changes(tmp_path):
+def test_feed_survives_a_restart_without_losing_or_repeating_changes(
+    databases, tmp_path
+):
     from weaver.mobile.store import MobileStore
 
-    h = Harness(tmp_path, REVIEW_HTTP)
+    h = Harness(databases, tmp_path)
     headers = h.pair("read", "review")
     h.add_package("pkg_a")
     page = pull(h, headers)
     cursor, head = page.json()["next_cursor"], h.store.feed_head()
     h.add_package("pkg_b")  # changed while the producer was not running
-    reopened = MobileStore(h.config.state_root)  # the same file after a restart
+    reopened = MobileStore(h.database)  # the same file after a restart
     assert (reopened.feed_epoch, reopened.feed_head()) == (h.store.feed_epoch, head)
     assert kinds(pull(h, headers, cursor)) == [("review", "pkg_b", "upsert")]
     assert kinds(pull(h, headers, pull(h, headers, cursor).json()["next_cursor"])) == []

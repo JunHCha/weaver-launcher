@@ -1,30 +1,35 @@
 """Discard a failed Source's derived artifacts so it is processed from scratch.
 
-Only four places are touched: the runtime ``sources`` row, Spinner ``results``
-rows, the pipeline ``items`` row and its shared-folder projection file. The
-discarded item's revision is kept in pipeline ``revision_floors``. The
-archive, Spinner ``attempts``, reviews, Fabric, Wiki and everything else stay.
-Call :func:`back_up` and :func:`apply` only while holding the resident
-server's InstanceLock.
+Only these are touched: ``spinner_result`` rows and the ``pipeline_item`` row
+are deleted (the discarded item's revision is kept in
+``pipeline_revision_floor``), and the Source is reset as ``sources retry``
+does (a new ``interpret`` attempt ``waiting``; its ``pipeline_stage_run`` rows
+are backed up and kept). The archive, Spinner attempts, reviews, Fabric, Wiki
+and everything else stay.
+Call :func:`back_up` and :func:`apply` only while holding
+``instance_lock.server_stopped`` (no worker runs); the worker's
+``pipeline.reconcile`` queues the Sources again at its next start.
 """
 
 import json
 import os
-import re
 import shutil
-import sqlite3
-from collections.abc import Iterator, Sequence
-from contextlib import closing, contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg
+
+from weaver.db.database import Database
+from weaver.fabric import FabricStore
 from weaver.loom.summary import REVISION_THRESHOLD
 from weaver.schema import Script
+from weaver.spinner.pipeline import SpinnerResults
 
-from .progress import REVISION_FLOORS
-from .source_retry import RetryTarget, query_readonly, reset_targets
+from .progress import PipelineJournal
+from .source_retry import RetryTarget, reset_targets
 
 type Row = dict[str, Any]
 
@@ -36,23 +41,22 @@ class ReprocessError(Exception):
 @dataclass(frozen=True)
 class Plan:
     targets: list[RetryTarget]
-    runtime: list[Row]
+    #: The targets' ``pipeline_stage_run`` rows (backed up, never deleted).
+    stages: list[Row]
     spinner: list[Row]
     pipeline: list[Row]
-    projections: list[Path]
 
 
-def approved_sources(state_root: Path, unreadable: list[str] | None = None) -> set[str]:
+def approved_sources(
+    database: Database, unreadable: list[str] | None = None
+) -> set[str]:
     """Sources with any Fabric Thread: their results are never discarded.
 
     Damaged Thread rows are described in ``unreadable``; they cannot protect a
     Source because its ID is unknown.
     """
-    path = state_root / "fabric.sqlite3"
-    if not path.exists():
-        return set()
     found = set()
-    for seq, raw in query_readonly(path, "SELECT seq, payload FROM threads"):
+    for seq, raw in FabricStore(database).payloads():
         try:
             sid = json.loads(raw)["source_id"]
             if not isinstance(sid, str):
@@ -65,47 +69,38 @@ def approved_sources(state_root: Path, unreadable: list[str] | None = None) -> s
     return found
 
 
-def _rows(path: Path, table: str, source_ids: list[str]) -> list[Row]:
-    if not path.exists() or not query_readonly(
-        path, f"SELECT 1 FROM sqlite_master WHERE type='table' AND name='{table}'"
-    ):
-        return []
-    columns = [
-        row[0]
-        for row in query_readonly(
-            path, f"SELECT name FROM pragma_table_info('{table}')"
-        )
+def _ordered(rows: list[Row], source_ids: list[str]) -> list[Row]:
+    return sorted(rows, key=lambda row: source_ids.index(row["source_id"]))
+
+
+def stage_rows(database: Database, source_ids: list[str]) -> list[Row]:
+    """Every stage attempt of the Sources as plain JSON values (backups)."""
+    with database.connection() as conn:
+        rows = conn.execute(
+            "SELECT id, source_id, stage, attempt, state, started_at,"
+            " finished_at, updated_at, error_code, error_detail, job_id"
+            " FROM pipeline_stage_run WHERE source_id = ANY(%s) ORDER BY id",
+            (source_ids,),
+        ).fetchall()
+    return [
+        {
+            key: value.astimezone(UTC).isoformat()
+            if isinstance(value, datetime)
+            else value
+            for key, value in row.items()
+        }
+        for row in rows
     ]
-    wanted = set(source_ids)
-    rows = (
-        dict(zip(columns, values, strict=True))
-        for values in query_readonly(path, f"SELECT {', '.join(columns)} FROM {table}")
-    )
-    found = [row for row in rows if row["source_id"] in wanted]
-    return sorted(found, key=lambda row: source_ids.index(row["source_id"]))
 
 
-def build_plan(state_root: Path, proposals: Path, targets: list[RetryTarget]) -> Plan:
+def build_plan(database: Database, targets: list[RetryTarget]) -> Plan:
     """Collect everything apply would change, without writing anything."""
     ids = [target.source_id for target in targets]
-    directory = proposals / "pipeline"
-    if directory.is_symlink():
-        raise ValueError("pipeline projection directory is a symlink")
-    projections = []
-    for sid in ids:
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
-            raise ValueError("unsafe source id")
-        path = directory / f"{sid}.json"
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise ValueError(f"pipeline projection is not a regular file: {sid}")
-        if path.exists():
-            projections.append(path)
     return Plan(
         targets,
-        _rows(state_root / "runtime.sqlite3", "sources", ids),
-        _rows(state_root / "spinner.sqlite3", "results", ids),
-        _rows(state_root / "pipeline.sqlite3", "items", ids),
-        projections,
+        _ordered(stage_rows(database, ids), ids),
+        _ordered(SpinnerResults(database).rows(ids), ids),
+        _ordered(PipelineJournal(database).rows(ids), ids),
     )
 
 
@@ -148,7 +143,7 @@ def _sync_directory(path: Path) -> None:
 
 
 def back_up(state_root: Path, plan: Plan) -> Path:
-    """Durably copy every row and file apply would change.
+    """Durably copy every row apply would change.
 
     The directory gets its final name only once complete; a failed copy is
     removed.
@@ -177,11 +172,8 @@ def discard_backup(path: Path) -> None:
 
 
 def _copy(plan: Plan, partial: Path) -> None:
-    (partial / "projections").mkdir(mode=0o700)
-    for path in plan.projections:
-        _write_private(partial / "projections" / path.name, path.read_bytes())
     tables = {
-        "runtime_sources.json": plan.runtime,
+        "stage_runs.json": plan.stages,
         "spinner_results.json": plan.spinner,
         "pipeline_items.json": plan.pipeline,
     }
@@ -196,95 +188,41 @@ def _copy(plan: Plan, partial: Path) -> None:
             for t in plan.targets
         ],
         "counts": {name: len(rows) for name, rows in tables.items()},
-        "projections": [str(path) for path in plan.projections],
     }
     for filename, value in {**tables, "manifest.json": manifest}.items():
         _write_private(
             partial / filename, json.dumps(value, ensure_ascii=False).encode()
         )
-    _sync_directory(partial / "projections")
     _sync_directory(partial)
-
-
-@contextmanager
-def _writing(path: Path) -> Iterator[sqlite3.Connection]:
-    """One durable transaction on an existing database."""
-    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)) as db:
-        db.execute("PRAGMA synchronous=FULL")
-        db.execute("PRAGMA fullfsync=ON")
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
 
 
 def _ids(rows: Sequence[Row]) -> list[str]:
     return sorted({row["source_id"] for row in rows})
 
 
-def _delete(db: sqlite3.Connection, table: str, source_ids: list[str]) -> int:
-    return sum(
-        db.execute(f"DELETE FROM {table} WHERE source_id=?", (sid,)).rowcount
-        for sid in source_ids
-    )
-
-
-def _delete_results(path: Path, rows: Sequence[Row]) -> int:
-    if not rows:
-        return 0
-    with _writing(path) as db:
-        return _delete(db, "results", _ids(rows))
-
-
-def _delete_items(path: Path, rows: Sequence[Row]) -> int:
-    """Record each item's revision in the transaction that deletes it."""
-    if not rows:
-        return 0
-    with _writing(path) as db:
-        db.execute(REVISION_FLOORS)
-        for sid in _ids(rows):
-            for (raw,) in db.execute(
-                "SELECT payload FROM items WHERE source_id=?", (sid,)
-            ).fetchall():
-                try:
-                    revision = int(json.loads(raw)["revision"])
-                except (ValueError, KeyError, TypeError):
-                    continue  # a damaged item has no revision to preserve
-                db.execute(
-                    "INSERT INTO revision_floors VALUES (?, ?) ON CONFLICT(source_id)"
-                    " DO UPDATE SET revision=max(revision, excluded.revision)",
-                    (sid, revision),
-                )
-        return _delete(db, "items", _ids(rows))
-
-
-def _remove(paths: Sequence[Path], done: list[str]) -> None:
-    removed = 0
-    try:
-        for path in paths:
-            path.unlink(missing_ok=True)
-            removed += 1
-    finally:
-        done.append(f"projection files removed: {removed}/{len(paths)}")
-
-
-def apply(state_root: Path, plan: Plan) -> list[str]:
-    """Clean artifacts first and reset runtime last.
+def apply(database: Database, plan: Plan) -> list[str]:
+    """Clean artifacts first and reset the Sources last.
 
     A failure therefore leaves the Sources failed, never retried against a
     stale cache, and running the command again finishes the work.
     """
     done: list[str] = []
     try:
-        _remove(plan.projections, done)
-        count = _delete_items(state_root / "pipeline.sqlite3", plan.pipeline)
+        count = (
+            PipelineJournal(database).discard(_ids(plan.pipeline))
+            if plan.pipeline
+            else 0
+        )
         done.append(f"pipeline items deleted: {count}")
-        count = _delete_results(state_root / "spinner.sqlite3", plan.spinner)
+        count = (
+            SpinnerResults(database).discard(_ids(plan.spinner)) if plan.spinner else 0
+        )
         done.append(f"spinner results deleted: {count}")
-        done.append(f"runtime sources reset: {reset_targets(state_root, plan.targets)}")
-    except (OSError, sqlite3.Error) as error:
+        done.append(f"sources reset: {reset_targets(database, plan.targets)}")
+    except (OSError, psycopg.Error) as error:
         raise ReprocessError(
             f"apply stopped ({type(error).__name__}). Completed: "
-            f"{'; '.join(done) or 'nothing'}. Runtime state was not reset; "
+            f"{'; '.join(done) or 'nothing'}. The Sources were not reset; "
             "run the command again."
         ) from error
     return done

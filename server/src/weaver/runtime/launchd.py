@@ -1,9 +1,13 @@
-"""User LaunchAgent plist and launchctl install/uninstall/status.
+"""User LaunchAgent plists and launchctl install/uninstall/status.
 
-The agent runs ``<python> -m weaver.app run --config <file>`` with absolute
-paths only (no shell, no PATH, no current directory). ``<python>`` is the
+Each server process is its own agent (ADR-054): ``api``, ``worker`` and
+``scheduler``, labelled ``io.github.junhcha.weaver.<process>``. An agent runs
+``<python> -m weaver.app <process> --config <file>`` with absolute paths only
+(no shell, no PATH, no current directory). ``<python>`` is the
 ``server/.venv/bin/python`` that ``uv sync --project server --locked``
-prepares; its symlink is kept unresolved so the venv stays active.
+prepares; its symlink is kept unresolved so the venv stays active. The agent
+of the removed ``weaver run`` (label ``io.github.junhcha.weaver``) is stopped
+and removed by every install and uninstall (``remove_legacy``).
 
 Restart policy: KeepAlive restarts only after an unsuccessful exit (crash,
 duplicate-instance exit 3); ThrottleInterval spaces restarts at least 30 s
@@ -24,9 +28,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from weaver.courier.atomic import write_bytes_atomic
+from weaver.fsio import write_bytes_atomic
 
+#: The removed ``weaver run`` agent's label; the processes' labels extend it.
 LABEL = "io.github.junhcha.weaver"
+PROCESSES = ("api", "worker", "scheduler")
 THROTTLE_SECONDS = 30
 EXIT_TIMEOUT_SECONDS = 300
 CONFIG_ERROR_HOLD_SECONDS = 600
@@ -47,6 +53,12 @@ class LaunchdError(RuntimeError):
     """launchctl failed; carries only the subcommand and exit status."""
 
 
+def label_of(process: str) -> str:
+    if process not in PROCESSES:
+        raise ValueError(f"unknown process: expected one of {', '.join(PROCESSES)}")
+    return f"{LABEL}.{process}"
+
+
 def plist_path(home: Path, label: str = LABEL) -> Path:
     return home / "Library" / "LaunchAgents" / f"{label}.plist"
 
@@ -57,9 +69,13 @@ def render_plist(
     config_file: Path,
     log_root: Path,
     working_directory: Path,
-    label: str = LABEL,
+    process: str = "worker",
+    label: str | None = None,
     llm_backend: str | None = None,
 ) -> bytes:
+    """``llm_backend`` (the ``--llm`` override) is for the worker only: it is
+    the one process that calls the LLM."""
+    label = label or label_of(process)
     for name, path in (
         ("python", python),
         ("config_file", config_file),
@@ -74,7 +90,7 @@ def render_plist(
             str(python),
             "-m",
             "weaver.app",
-            "run",
+            process,
             "--config",
             str(config_file),
         ],
@@ -90,12 +106,14 @@ def render_plist(
             "PYTHONDONTWRITEBYTECODE": "1",
             SUPERVISED_ENV: "1",
         },
-        "StandardOutPath": str(log_root / "launchd.out.log"),
-        "StandardErrorPath": str(log_root / "launchd.err.log"),
+        "StandardOutPath": str(log_root / f"launchd-{process}.out.log"),
+        "StandardErrorPath": str(log_root / f"launchd-{process}.err.log"),
     }
     if llm_backend is not None:
         if llm_backend not in {"anthropic", "claude_cli", "codex_cli"}:
             raise ValueError("unsupported LLM override")
+        if process != "worker":
+            raise ValueError("the LLM override applies to the worker only")
         job["ProgramArguments"] += ["--llm", llm_backend]
     return plistlib.dumps(job, fmt=plistlib.FMT_XML, sort_keys=True)
 
@@ -148,6 +166,16 @@ def install(
     if result.returncode != 0:
         raise LaunchdError(f"bootstrap exited {result.returncode}")
     return target
+
+
+def remove_legacy(
+    *,
+    home: Path,
+    launchctl: Launchctl = run_launchctl,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Stop and remove the agent of the removed ``weaver run``, if present."""
+    return uninstall(home=home, launchctl=launchctl, label=LABEL, sleep=sleep)
 
 
 def uninstall(

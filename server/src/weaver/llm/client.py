@@ -42,6 +42,7 @@ from .errors import (
 from .keys import KeyUnavailable, resolve_api_key
 from .ledger import NANO_USD, Ledger
 from .policy import LlmPolicy
+from .prompts import identify
 from .types import BackendReply, Request, Transport
 
 MODEL = "claude-sonnet-5-5"
@@ -124,12 +125,12 @@ class AnthropicClient:
         except AuthenticationError:
             record["status"] = AuthenticationError.code
             record["elapsed_seconds"] = time.monotonic() - started
-            self.ledger.reserve(record, 0)
+            self.ledger.reserve(record, 0, prompt=identify(task, system))
             raise
         except Exception:
             record["status"] = UnsupportedStructuredOutput.code
             record["elapsed_seconds"] = time.monotonic() - started
-            self.ledger.reserve(record, 0)
+            self.ledger.reserve(record, 0, prompt=identify(task, system))
             raise UnsupportedStructuredOutput() from None
         request = Request(MODEL, system, user, self.max_tokens, json_schema)
         # A UTF-8 byte upper bound plus conservative envelope overhead, never
@@ -146,7 +147,10 @@ class AnthropicClient:
             ).encode("utf-8")
         )
         per_attempt = (wire_bytes + 8192) * 2000 + self.max_tokens * 10000
-        call_id = self.ledger.reserve(record, per_attempt * 2)
+        # Committed before any request; when it cannot be written, none is sent.
+        call_id = self.ledger.reserve(
+            record, per_attempt * 2, prompt=identify(task, system)
+        )
         charge = 0
         known_cost = 0
         unknown_cost = False
@@ -269,4 +273,4 @@ class AnthropicClient:
             if record["attempts"] and not unknown_cost and record["usage"]:
                 record["cost_usd"] = known_cost / NANO_USD
                 record["cost_source"] = "usage_calculated"
-            self.ledger.finish(call_id, record, charge)
+            self.ledger.settle(call_id, record, charge)

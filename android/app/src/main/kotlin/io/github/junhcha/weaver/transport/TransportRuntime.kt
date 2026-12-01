@@ -31,6 +31,35 @@ object TransportRuntime {
     @Volatile internal var apiFactory: (Pairing) -> MobileApi = { HttpsMobileApi(it) }
     @Volatile internal var secretBox: () -> SecretBox = { KeystoreSecretBox() }
 
+    /** Tests replace the stream's clock and threads; production uses [ChangeStream.threads]. */
+    @Volatile internal var streamThreads: () -> Pair<StreamTimer, java.util.concurrent.Executor> = { ChangeStream.threads() }
+    @Volatile private var stream: ChangeStream? = null
+
+    /** The one change stream of this process (see [ChangeStream]); a new process starts with none open. */
+    fun changeStream(context: Context): ChangeStream = stream ?: synchronized(this) {
+        stream ?: run {
+            val app = context.applicationContext
+            val (timer, reader) = streamThreads()
+            ChangeStream({ streamApi(app) }, { kick(app) }, { _, repair -> if (repair) settings(app).needsRepair = true }, timer, reader)
+        }.also { stream = it }
+    }
+
+    /** Forgets the process's stream object (tests only; production keeps one for the life of the process). */
+    internal fun resetChangeStream() = synchronized(this) { stream?.close(); stream = null }
+
+    /** The API the stream reads, or null: not paired, a new pairing is needed, or the server does not offer `events`. */
+    internal fun streamApi(context: Context): MobileApi? {
+        val settings = settings(context)
+        if (!settings.paired || settings.needsRepair || !settings.feature(ServerFeature.EVENTS)) return null
+        return settings.pairing()?.let(apiFactory)
+    }
+
+    /** A screen of the app became visible. */
+    fun foreground(context: Context) = changeStream(context).foreground()
+
+    /** A screen of the app is no longer visible. */
+    fun background(context: Context) = changeStream(context).background()
+
     fun settings(context: Context): TransportSettings = TransportSettings(
         context.applicationContext.getSharedPreferences("transport", Context.MODE_PRIVATE), secretBox(),
     )
@@ -141,6 +170,8 @@ object TransportRuntime {
             val capabilities = apiFactory(pairing).capabilities()
             val identityBefore = routed(context, MissingFolder).identity
             applyServerCapabilities(context, pairing.serverId, capabilities)?.let { summary.fail(it, false) }
+            // `features.events` may have just turned on: a visible app opens the stream without waiting for the next start.
+            stream?.reconsider()
             val after = routed(context, MissingFolder).identity
             if (identityBefore != after) io.github.junhcha.weaver.review.ReviewRuntime.retarget(context, identityBefore, after)
         } catch (error: IllegalStateException) { summary.fail(error.message ?: "alert_source_conflict", false)
@@ -168,6 +199,7 @@ object TransportRuntime {
             applyServerCapabilities(context, pairing.serverId, capabilities)
             context.getSharedPreferences("transport-last", Context.MODE_PRIVATE).edit().putString("server_id", pairing.serverId).commit()
         }
+        stream?.restart()
         return PairResult(pairing.serverId, otherServerQueue(context), settings.alertError?.let(::alertPairingWarning))
     }
 
@@ -211,6 +243,7 @@ object TransportRuntime {
             if (before != after) io.github.junhcha.weaver.review.ReviewRuntime.retarget(context, before, after)
             migrateOrphans(context, CourierRuntime.files(context))
         }
+        stream?.restart()
     }
 
     fun queue(context: Context): QueueCounts = synchronized(CourierRuntime.lock) {

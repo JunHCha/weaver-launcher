@@ -22,7 +22,6 @@ from .test_read import seed as seed_read
 
 BASE = "/mobile/v1"
 NOW = datetime(2026, 11, 12, 8, 0, tzinfo=ZoneInfo("Asia/Seoul"))
-HTTP = 'transport = "http"\n'
 
 
 def auth(headers: dict[str, str], **extra: str) -> dict[str, str]:
@@ -31,16 +30,14 @@ def auth(headers: dict[str, str], **extra: str) -> dict[str, str]:
 
 def with_tree(h: Harness) -> Harness:
     """A vault tree turns on the results and feedback features."""
-    ContextDictionary(h.config.state_root).sync_tree(
+    ContextDictionary(h.database, archive=None).sync_tree(
         "회사", [TreeNode(n, node_kind(n)) for n in ("회사", "회사/infra")]
     )
     return h
 
 
-def capabilities(tmp: Path) -> Recorder:
-    h = with_tree(
-        Harness(tmp, '[mobile.features]\ncapture = "http"\n', clock=lambda: NOW)
-    )
+def capabilities(databases, tmp: Path) -> Recorder:
+    h = with_tree(Harness(databases, tmp, clock=lambda: NOW))
     headers = h.pair("read", "capture", "review", "edit")
     r = Recorder(
         h,
@@ -53,13 +50,13 @@ def capabilities(tmp: Path) -> Recorder:
         f"{BASE}/capabilities",
         headers=headers,
         note="transports is the single source of truth for which path each feature uses; "
-        "features.alerts/pipeline=false means keep reading those folders through files.",
+        "every feature is http.",
     )
     return r
 
 
-def errors(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def errors(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     plain = h.pair("read", label="reader")
     r = Recorder(
         h,
@@ -129,11 +126,65 @@ def errors(tmp: Path) -> Recorder:
     revoked = h.pair("read", label="gone")
     h.store.revoke(h.device.device_id)
     r.call("token_revoked", "GET", f"{BASE}/capabilities", headers=revoked)
+    busy_and_failed_writes(h, r)
     return r
 
 
-def captures(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def busy_and_failed_writes(h: Harness, r: Recorder) -> None:
+    """503s a phone write may answer, from a held store lock and a Fabric
+    conflict (both leave nothing behind; send the same request again)."""
+    from fastapi.testclient import TestClient
+
+    from weaver.action.outbox import execution_thread_id
+    from weaver.api.app import build_api
+    from weaver.db.database import Database
+    from weaver.db.store import lock
+
+    from .helpers import schedule, thread
+
+    reader = h.pair("read", label="busy")
+    cursor = h.client.get(f"{BASE}/changes", headers=reader).json()["next_cursor"]
+    phone = h.client
+    with (
+        Database(h.database.url, lock_timeout=0.2) as impatient,
+        Database(h.database.url) as other,
+        other.uow() as writer,
+    ):
+        lock(writer.conn, "mobile")  # another writer holds the phone journal
+        h.client = TestClient(
+            build_api(h.config, impatient, clock=lambda: NOW).tailnet(h.whois),
+            base_url="https://127.0.0.1:8787",
+            client=("100.108.10.0", 40000),
+        )
+        try:
+            r.call(
+                "store_busy",
+                "PUT",
+                f"{BASE}/devices/self/checkpoint",
+                headers=reader,
+                json_body={"cursor": cursor},
+                note="Another writer held a store past the lock limit; nothing was "
+                "written. Retry the same request later.",
+            )
+        finally:
+            h.client = phone
+    h.fabric.append([schedule("s1")])
+    ActionJob(h.fabric, h.outbox).run()
+    (record,) = h.outbox.all()
+    # A different row already holds the execution Thread's ID: Fabric refuses.
+    h.fabric.append([thread(execution_thread_id(record.action_id))])
+    r.call(
+        "fabric_failed",
+        "PUT",
+        f"{BASE}/actions/{record.action_id}/result",
+        headers=h.pair("read", "action", executor=True, label="runner"),
+        json_body=result(record.action_id),
+        note="Fabric refused the result; nothing was kept. Retry the same result.",
+    )
+
+
+def captures(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("capture")
     r = Recorder(
         h,
@@ -229,8 +280,8 @@ def captures(tmp: Path) -> Recorder:
     return r
 
 
-def reviews(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def reviews(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("review")
     h.add_package("pkg_a")
     r = Recorder(
@@ -275,7 +326,7 @@ def reviews(tmp: Path) -> Recorder:
     )
     op = f"{BASE}/operations/{first.json()['operation_id']}"
     r.call("operation_queued", "GET", op, headers=headers)
-    h.decisions.fail = RuntimeError("x")
+    h.llm.fail = RuntimeError("x")
     h.tick()
     r.call(
         "operation_waiting",
@@ -284,7 +335,7 @@ def reviews(tmp: Path) -> Recorder:
         headers=headers,
         note="state stays queued while code says why it waits (apply_waiting, apply_failed, ...).",
     )
-    h.decisions.fail = None
+    h.llm.fail = None
     h.tick(10)
     r.call("operation_applied", "GET", op, headers=headers)
     h.add_package("pkg_b")
@@ -306,12 +357,32 @@ def reviews(tmp: Path) -> Recorder:
     r.call(
         "operation_not_found", "GET", f"{BASE}/operations/op_missing", headers=headers
     )
+    r.call(
+        "verdict_resent_after_applied",
+        "PUT",
+        url,
+        headers=auth(headers, **{"If-Match": etag}),
+        json_body=verdict(),
+        note="The operation is final: 200 with the same operation (202 while queued).",
+    )
+    h.add_package("pkg_c")
+    reject_tag = h.client.get(
+        f"{BASE}/reviews/pkg_c/revisions/1", headers=headers
+    ).headers["etag"]
+    r.call(
+        "verdict_rejected",
+        "PUT",
+        f"{BASE}/reviews/pkg_c/revisions/1/verdict",
+        headers=auth(headers, **{"If-Match": reject_tag}),
+        json_body=verdict("pkg_c", action="reject"),
+        note="A rejection is finished in the request: 200, state applied.",
+    )
     return r
 
 
-def actions(tmp: Path) -> Recorder:
-    h = Harness(tmp, HTTP, clock=lambda: NOW)
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+def actions(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
+    job = ActionJob(h.fabric, h.outbox)
     from .helpers import schedule
 
     h.fabric.append([schedule("s1")])
@@ -332,7 +403,8 @@ def actions(tmp: Path) -> Recorder:
         url,
         headers=fold,
         json_body=result(action_id),
-        note="202; ActionResult is final once the operation is applied.",
+        note="200: applied inside the request (state applied, Location kept). "
+        "ActionResult is final once the operation is applied.",
     )
     r.call("result_resent", "PUT", url, headers=fold, json_body=result(action_id))
     r.call(
@@ -342,7 +414,7 @@ def actions(tmp: Path) -> Recorder:
         headers=fold,
         json_body=result(action_id, "failed"),
     )
-    h.applier.run()
+    h.tick()
     r.call(
         "operation_applied",
         "GET",
@@ -361,26 +433,8 @@ def actions(tmp: Path) -> Recorder:
     return r
 
 
-def actions_files(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
-    fold = h.pair("read", "action", executor=True)
-    r = Recorder(
-        h,
-        "actions_files",
-        "While actions use the files transport, HTTP dispatch is closed.",
-    )
-    r.call(
-        "transport_files",
-        "GET",
-        f"{BASE}/actions",
-        headers=fold,
-        note="Follow capabilities.transports.action; do not execute from files and HTTP at once.",
-    )
-    return r
-
-
-def changes(tmp: Path) -> Recorder:
-    h = Harness(tmp, '[mobile.features]\nreview = "http"\n', clock=lambda: NOW)
+def changes(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read", "review")
     r = Recorder(
         h, "changes", "Change feed (epoch.seq cursor, compacted) and device checkpoint."
@@ -424,7 +478,7 @@ def changes(tmp: Path) -> Recorder:
         json=verdict(),
         headers=auth(headers, **{"If-Match": etag}),
     )
-    h.applier.run()
+    h.tick()
     r.call(
         "tombstone",
         "GET",
@@ -451,8 +505,8 @@ def changes(tmp: Path) -> Recorder:
     return r
 
 
-def read(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def read(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     seed_read(h, deadline="2026-11-10T12:00:00+09:00")
     headers = h.pair("read", "capture")
     # Two archived sources, so Thread.source shows a call partner and "메모".
@@ -550,7 +604,7 @@ def read(tmp: Path) -> Recorder:
         params={"subject": "네트워크", "history": "true"},
     )
     r.call("dictionary", "GET", f"{BASE}/read/dictionary", headers=headers)
-    proposals = LocationProposals(h.config.state_root)
+    proposals = LocationProposals(h.database)
     proposals.propose(
         kind="location",
         reason="unknown_path",
@@ -580,11 +634,14 @@ def read(tmp: Path) -> Recorder:
     return r
 
 
-def wiki(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def wiki(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read")
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     store.write(
         "pages/방화벽 교체.md",
@@ -617,7 +674,7 @@ def wiki(tmp: Path) -> Recorder:
     return r
 
 
-def results(tmp: Path) -> Recorder:
+def results(databases, tmp: Path) -> Recorder:
     """Result read models over an invented tree, one compiled document and one Digest."""
     from weaver.context import ContextDictionary
     from weaver.context.tree import TreeNode, node_kind
@@ -625,8 +682,8 @@ def results(tmp: Path) -> Recorder:
     from .helpers import put_manifest, thread, upload
 
     network, storage = "회사/infra/network", "회사/infra/storage"
-    h = Harness(tmp, clock=lambda: NOW)
-    ContextDictionary(h.config.state_root).sync_tree(
+    h = Harness(databases, tmp, clock=lambda: NOW)
+    ContextDictionary(h.database, archive=None).sync_tree(
         "회사",
         [
             TreeNode(n, node_kind(n))
@@ -684,7 +741,10 @@ def results(tmp: Path) -> Recorder:
         ]
     )
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     zone = ZoneInfo("Asia/Seoul")
     path = f"pages/{network}.md"
@@ -892,7 +952,7 @@ def results(tmp: Path) -> Recorder:
     return r
 
 
-def read_shapes(tmp: Path) -> Recorder:
+def read_shapes(databases, tmp: Path) -> Recorder:
     """Synthetic complex values and Unicode; never copied from a user vault."""
     import unicodedata
 
@@ -900,10 +960,10 @@ def read_shapes(tmp: Path) -> Recorder:
 
     from .helpers import thread
 
-    h = Harness(tmp, clock=lambda: NOW)
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read")
     area = unicodedata.normalize("NFD", "테스트 영역")
-    dictionary = ContextDictionary(h.config.state_root)
+    dictionary = ContextDictionary(h.database, archive=None)
     dictionary.add_entry(area, "area")
     dictionary.add_entry("보관 프로젝트", "project")
     dictionary.set_project_lifecycle("보관 프로젝트", archived=True)
@@ -954,7 +1014,10 @@ def read_shapes(tmp: Path) -> Recorder:
         ]
     )
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     store.write(
         "pages/합성 문서.md",
@@ -984,8 +1047,8 @@ def read_shapes(tmp: Path) -> Recorder:
     return r
 
 
-def edits(tmp: Path) -> Recorder:
-    h = Harness(tmp, clock=lambda: NOW)
+def edits(databases, tmp: Path) -> Recorder:
+    h = Harness(databases, tmp, clock=lambda: NOW)
     seed_edits(h)
     headers = h.pair("edit")
     r = Recorder(
@@ -1115,10 +1178,10 @@ def edits(tmp: Path) -> Recorder:
     return r
 
 
-def crashes(tmp: Path) -> Recorder:
+def crashes(databases, tmp: Path) -> Recorder:
     from .test_crashes import PATH, REPORT
 
-    h = Harness(tmp)
+    h = Harness(databases, tmp)
     headers = h.pair("read")
     r = Recorder(
         h,
@@ -1146,10 +1209,10 @@ def crashes(tmp: Path) -> Recorder:
     return r
 
 
-def request_handling(tmp: Path) -> Recorder:
+def request_handling(databases, tmp: Path) -> Recorder:
     from .helpers import thread
 
-    h = Harness(tmp, clock=lambda: NOW)
+    h = Harness(databases, tmp, clock=lambda: NOW)
     h.fabric.append(
         [
             thread(
@@ -1225,13 +1288,11 @@ def request_handling(tmp: Path) -> Recorder:
     return r
 
 
-def alerts(tmp: Path) -> Recorder:
+def alerts(databases, tmp: Path) -> Recorder:
     from weaver.alert import AlertHistory
     from weaver.schema import Alert
 
-    h = with_tree(
-        Harness(tmp, '[mobile.features]\nalert = "http"\n', clock=lambda: NOW)
-    )
+    h = with_tree(Harness(databases, tmp, clock=lambda: NOW))
     headers = h.pair("review")
     other = h.pair("review", label="second phone")
     body = Alert(
@@ -1242,7 +1303,7 @@ def alerts(tmp: Path) -> Recorder:
         message="합성 일정 알림",
         created_at=NOW,
     )
-    history = AlertHistory(h.config.state_root / "alerts.sqlite3")
+    history = AlertHistory(h.database)
     history.stage(body, "thr_1")
     history.projected(body.alert_id)
     r = Recorder(
@@ -1272,20 +1333,60 @@ def alerts(tmp: Path) -> Recorder:
     history.collect(30, [h.device.device_id], NOW + timedelta(days=31))
     r.call("expired_body", "GET", f"{BASE}/alerts/{body.alert_id}", headers=headers)
     r.call("expired_ack", "PUT", f"{BASE}/alerts/{body.alert_id}/ack", headers=headers)
+    r.cases.extend(wiki_updated_alert(databases, tmp / "wiki", body.alert_id).cases)
     return r
 
 
-def changes_kinds(tmp: Path) -> Recorder:
+def wiki_updated_alert(databases, tmp: Path, alert_id: str) -> Recorder:
+    """A protected wiki page edited twice: its open alert gains a second revision.
+
+    Recorded on a server of its own, so the merged alert keeps ``alert_id`` (the
+    first edit's ID, which the phone already stores) while the schedule alert
+    above has expired under the same ID.
+    """
+    from weaver.alert import AlertHistory
+    from weaver.schema import Alert
+    from weaver.wiki.checkbox import MESSAGE
+
+    h = Harness(databases, tmp, clock=lambda: NOW)
+    headers = h.pair("review")
+    store = WikiStore(
+        h.database, h.config.vault_root, h.config.state_root, wiki_root="Weaver"
+    )
+    title, page = "사람별 연락", "사람별 연락.md"
+    first = Alert(
+        schema_version=2,
+        alert_id=alert_id,
+        package_id="wiki:" + store.page_id(page),
+        thread_id="wiki-overwrite",
+        message=MESSAGE.format(title=title),
+        created_at=NOW,
+        subject_title=title,
+        subject_kind="wiki_page",
+        wiki_path=f"Weaver/{page}",
+    )
+    history = AlertHistory(h.database)
+    history.stage_wiki(first)
+    history.stage_wiki(
+        first.model_copy(
+            update={
+                "alert_id": "alt_01ARZ3NDEKTSV4RRFFQ69G5FA1",
+                "created_at": NOW + timedelta(days=17, hours=9),
+            }
+        )
+    )
+    r = Recorder(h, "alerts", "")
+    r.call("wiki_updated_body", "GET", f"{BASE}/alerts/{alert_id}", headers=headers)
+    return r
+
+
+def changes_kinds(databases, tmp: Path) -> Recorder:
     from weaver.alert import AlertHistory
     from weaver.schema import Alert
 
     from .helpers import receive_pipeline
 
-    h = Harness(
-        tmp,
-        '[mobile.features]\nreview = "http"\nalert = "http"\npipeline = "http"\n',
-        clock=lambda: NOW,
-    )
+    h = Harness(databases, tmp, clock=lambda: NOW)
     headers = h.pair("read", "review")
     body = Alert(
         schema_version=2,
@@ -1295,12 +1396,15 @@ def changes_kinds(tmp: Path) -> Recorder:
         message="합성 일정 알림",
         created_at=NOW,
     )
-    history = AlertHistory(h.config.state_root / "alerts.sqlite3")
+    history = AlertHistory(h.database)
     history.stage(body, "thr_1")
     history.projected(body.alert_id)
     receive_pipeline(h, at=NOW)
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     store.write("pages/네트워크.md", {"kind": "area"}, "사내망 영역", None)
     r = Recorder(
@@ -1355,34 +1459,17 @@ def changes_kinds(tmp: Path) -> Recorder:
             "kinds": "review,action,alert,pipeline,wiki,fabric",
             "cursor": snapshot.json()["next_cursor"],
         },
-        note="Expiry of a retained body tombstones the alert hint. Leaving a route back to "
-        "files never writes a tombstone: the kind just disappears from the feed.",
-    )
-    files = with_tree(Harness(tmp / "files", clock=lambda: NOW))
-    other = files.pair("read", "review")
-    r.h = files
-    r.call(
-        "review_on_files",
-        "GET",
-        f"{BASE}/changes",
-        headers=other,
-        params={"kinds": "review,fabric"},
-        note="While review runs over files the review kind leaves the feed (and "
-        "capabilities.feed_kinds) without a tombstone; read proposals/ instead. When it "
-        "returns to http every current review entry is announced again under new seq values.",
+        note="Expiry of a retained body tombstones the alert hint.",
     )
     return r
 
 
-def pipeline(tmp: Path) -> Recorder:
+def pipeline(databases, tmp: Path) -> Recorder:
     from .helpers import receive_pipeline
 
-    h = with_tree(
-        Harness(tmp, '[mobile.features]\npipeline = "http"\n', clock=lambda: NOW)
-    )
+    h = with_tree(Harness(databases, tmp, clock=lambda: NOW))
     headers = h.pair("read")
     receive_pipeline(h, at=NOW)
-    files = with_tree(Harness(tmp / "files", clock=lambda: NOW))
     r = Recorder(
         h,
         "pipeline",
@@ -1424,14 +1511,54 @@ def pipeline(tmp: Path) -> Recorder:
         headers=headers,
         params={"cursor": "x"},
     )
-    other = files.pair("read")
-    r.h = files
+    return r
+
+
+def events(databases, tmp: Path) -> Recorder:
+    from weaver.mobile.events import PhoneStreams
+
+    # Recorded with a stream that ends right after its first frame; a real one
+    # stays open for lifetime_seconds (10 minutes) with keep-alives.
+    h = Harness(
+        databases,
+        tmp,
+        clock=lambda: NOW,
+        phone_streams=PhoneStreams(lifetime_seconds=0),
+    )
+    r = Recorder(
+        h,
+        "events",
+        "Signal to read /changes again (SSE): `event: changed` with `data: {}` and no "
+        "id, at once and then at most once per second; `: keep-alive` comments while "
+        "idle. Read scope; one stream per device; ends after 10 minutes.",
+    )
     r.call(
-        "files_route",
+        "stream",
         "GET",
-        f"{BASE}/read/pipeline",
-        headers=other,
-        note="While pipeline is on files the HTTP body is closed; keep reading proposals/pipeline.",
+        f"{BASE}/events",
+        headers=h.pair("read", label="reader"),
+        note="Recorded with the stream's lifetime cut to its first frame. Reconnect "
+        "when it ends; read /changes after every `changed`.",
+    )
+    r.call(
+        "scope_denied",
+        "GET",
+        f"{BASE}/events",
+        headers=h.pair("capture", label="collector"),
+    )
+    r.h = Harness(
+        databases,
+        tmp / "full",
+        clock=lambda: NOW,
+        phone_streams=PhoneStreams(capacity=0),
+    )
+    r.call(
+        "too_many_streams",
+        "GET",
+        f"{BASE}/events",
+        headers=r.h.pair("read", label="reader"),
+        note="Every place is taken (4 phones, one stream each): retry after "
+        "Retry-After seconds and poll /changes meanwhile.",
     )
     return r
 
@@ -1444,7 +1571,6 @@ GROUPS = [
     captures,
     reviews,
     actions,
-    actions_files,
     changes,
     changes_kinds,
     pipeline,
@@ -1454,10 +1580,11 @@ GROUPS = [
     edits,
     read_shapes,
     crashes,
+    events,
 ]
 
 
-def pairing(tmp: Path) -> Recorder:
+def pairing(databases: Any, tmp: Path) -> Recorder:
     """The QR payload printed by ``mobile pair --print-json`` (not an HTTP call)."""
     from typer.testing import CliRunner
 
@@ -1465,7 +1592,7 @@ def pairing(tmp: Path) -> Recorder:
 
     from .helpers import write_config
 
-    write_config(tmp)
+    write_config(tmp, f'[database]\nurl = "{databases(tmp).url}"\n')
     out = CliRunner().invoke(
         cli,
         [
@@ -1493,11 +1620,11 @@ def pairing(tmp: Path) -> Recorder:
     return recorder
 
 
-def all_groups(root: Path) -> dict[str, dict[str, Any]]:
+def all_groups(databases: Any, root: Path) -> dict[str, dict[str, Any]]:
     documents = {}
     for index, build in enumerate([*GROUPS, pairing]):
         directory = root / f"{index:02d}"
         directory.mkdir()
-        recorder = build(directory)
+        recorder = build(databases, directory)
         documents[recorder.group] = recorder.document()
     return documents

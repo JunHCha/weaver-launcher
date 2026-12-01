@@ -1,0 +1,84 @@
+{
+  "items": [
+    {
+      "source_id": "src_01JF0000000000000000000013",
+      "channel": "share_text",
+      "captured_at": "2026-11-29T10:30:00+09:00",
+      "title": "외부 행사 참가 문의",
+      "current": {
+        "stage": "review",
+        "state": "done",
+        "since": "2026-11-29T12:10:00+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "done",
+        "summarize": "done",
+        "review": "done",
+        "approve": null,
+        "fabric": null,
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": null,
+      "package_id": "pkg_0000000000000000000000000000000d",
+      "thread_count": 1,
+      "llm_calls": 2,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000001",
+      "channel": "call",
+      "captured_at": "2026-11-28T09:00:00+09:00",
+      "title": "분기 예산 검토 회의",
+      "current": {
+        "stage": "wiki",
+        "state": "done",
+        "since": "2026-11-28T11:08:20+09:00"
+      },
+      "stages": {
+        "collect": "done",
+        "interpret": "done",
+        "summarize": "done",
+        "review": "done",
+        "approve": "done",
+        "fabric": "done",
+        "wiki": "done"
+      },
+      "attempts": 1,
+      "error_code": null,
+      "package_id": "pkg_00000000000000000000000000000001",
+      "thread_count": 3,
+      "llm_calls": 4,
+      "batched": false
+    },
+    {
+      "source_id": "src_01JF0000000000000000000009",
+      "channel": "call",
+      "captured_at": "2026-11-12T15:00:00+09:00",
+      "title": "지난달 운영 회의",
+      "current": {
+        "stage": "fabric",
+        "state": "done",
+        "since": "2026-11-12T18:00:00+09:00"
+      },
+      "stages": {
+        "collect": null,
+        "interpret": null,
+        "summarize": "done",
+        "review": "done",
+        "approve": "done",
+        "fabric": "done",
+        "wiki": null
+      },
+      "attempts": 1,
+      "error_code": null,
+      "package_id": "pkg_00000000000000000000000000000009",
+      "thread_count": 2,
+      "llm_calls": 0,
+      "batched": false
+    }
+  ],
+  "next_cursor": null,
+  "total": 13
+}

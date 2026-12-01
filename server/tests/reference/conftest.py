@@ -6,8 +6,7 @@ import pytest
 
 from weaver.config import ServerConfig, load_config
 
-ROOTS = ("sync_root", "archive_root", "vault_root", "state_root", "log_root")
-CHANNELS = ("outbox", "receipts", "proposals", "decisions")
+ROOTS = ("archive_root", "vault_root", "state_root", "log_root")
 IDENT = ["-c", "user.name=t", "-c", "user.email=t@t"]
 
 
@@ -59,8 +58,6 @@ def make_config(tmp_path: Path) -> ConfigFactory:
         path.write_text("\n".join(f'{k} = "{k}"' for k in ROOTS) + "\n" + extra)
         for key in ROOTS:
             (base / key).mkdir(exist_ok=True)
-        for channel in CHANNELS:
-            (base / "sync_root" / channel).mkdir(exist_ok=True)
         return load_config(path, environ={}), path
 
     return build

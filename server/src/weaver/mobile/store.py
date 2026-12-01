@@ -1,23 +1,24 @@
 """Durable phone-API state: devices, the operation journal and the change feed.
 
-One SQLite file (``mobile.sqlite3``, mode 0600) in ``state_root``. Tokens are
-stored only as SHA-256 hashes. Journal rows keep opaque IDs, hashes and codes;
-the validated request body is kept only until the operation is applied, so
-that the resident runtime can finish it after a restart.
+PostgreSQL tables ``mobile_*`` (migration 0002). Tokens are stored only as
+SHA-256 hashes. Journal rows keep opaque IDs, hashes and codes; the validated
+request body is kept only until the operation is applied, so that the resident
+runtime can finish it after a restart. Timestamps are returned as UTC ISO
+strings with microseconds, as the phone contract shows them.
 """
 
 import hashlib
 import json
-import os
 import secrets
-import sqlite3
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+
+from weaver.db.conn import Conn
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store
 
 SCOPES = ("read", "capture", "review", "action", "edit")
 OperationKind = Literal[
@@ -85,107 +86,107 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def now_iso() -> str:
-    return datetime.now(UTC).isoformat(timespec="microseconds")
+def iso(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 def content_hash(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-class MobileStore:
-    def __init__(self, state_root: Path) -> None:
-        self.path = state_root / "mobile.sqlite3"
-        state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        os.close(fd)
-        os.chmod(self.path, 0o600)
-        with self._connect() as db:
-            db.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS devices (
-                    device_id TEXT PRIMARY KEY, label TEXT NOT NULL,
-                    node_id TEXT NOT NULL, login_name TEXT,
-                    token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
-                    executor INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL, revoked_at TEXT);
-                CREATE TABLE IF NOT EXISTS shepherds (
-                    instance_id TEXT PRIMARY KEY, device_id TEXT NOT NULL UNIQUE,
-                    transport TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS operations (
-                    operation_id TEXT PRIMARY KEY, kind TEXT NOT NULL,
-                    device_id TEXT NOT NULL, key TEXT NOT NULL,
-                    content_hash TEXT NOT NULL, status TEXT NOT NULL,
-                    error TEXT, target_id TEXT NOT NULL, target_revision INTEGER,
-                    payload TEXT, result TEXT,
-                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                    UNIQUE (kind, key));
-                CREATE TABLE IF NOT EXISTS feed (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
-                    resource_id TEXT NOT NULL, revision INTEGER, op TEXT NOT NULL,
-                    digest TEXT NOT NULL, body TEXT);
-                CREATE UNIQUE INDEX IF NOT EXISTS feed_resource
-                    ON feed (kind, resource_id);
-                CREATE TABLE IF NOT EXISTS checkpoints (
-                    device_id TEXT PRIMARY KEY, epoch TEXT NOT NULL,
-                    seq INTEGER NOT NULL, updated_at TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS transports (
-                    feature TEXT PRIMARY KEY, transport TEXT NOT NULL,
-                    changed_at TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS staged (
-                    capture_id TEXT PRIMARY KEY, device_id TEXT NOT NULL,
-                    sha256 TEXT NOT NULL, size INTEGER NOT NULL,
-                    created_at TEXT NOT NULL);
-                """
-            )
-            db.execute(
-                "INSERT OR IGNORE INTO meta VALUES ('server_id', ?)",
-                ("srv_" + uuid.uuid4().hex,),
-            )
-            db.execute(
-                "INSERT OR IGNORE INTO meta VALUES ('feed_epoch', ?)",
-                ("ep_" + uuid.uuid4().hex,),
-            )
-            db.execute(
-                "INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
+_DEVICE_COLUMNS = (
+    "device_id, label, node_id, login_name, token_hash, scopes, executor,"
+    " created_at, revoked_at"
+)
+_OP_COLUMNS = (
+    "operation_id, kind, device_id, key, content_hash, status, error, target_id,"
+    " target_revision, payload, result, created_at, updated_at"
+)
+_FEED_COLUMNS = "seq, kind, resource_id, revision, op, digest, body"
+
+
+def _device(row: Mapping[str, Any]) -> Device:
+    return Device(
+        device_id=str(row["device_id"]),
+        label=str(row["label"]),
+        node_id=str(row["node_id"]),
+        login_name=None if row["login_name"] is None else str(row["login_name"]),
+        scopes=frozenset(str(row["scopes"]).split(",")),
+        executor=bool(row["executor"]),
+        created_at=iso(row["created_at"]),
+        revoked_at=None if row["revoked_at"] is None else iso(row["revoked_at"]),
+    )
+
+
+def _operation(row: Mapping[str, Any]) -> Operation:
+    return Operation(
+        operation_id=str(row["operation_id"]),
+        kind=row["kind"],
+        device_id=str(row["device_id"]),
+        key=str(row["key"]),
+        content_hash=str(row["content_hash"]),
+        status=row["status"],
+        error=None if row["error"] is None else str(row["error"]),
+        target_id=str(row["target_id"]),
+        target_revision=(
+            None if row["target_revision"] is None else int(row["target_revision"])
+        ),
+        payload=None if row["payload"] is None else str(row["payload"]),
+        result=None if row["result"] is None else str(row["result"]),
+        created_at=iso(row["created_at"]),
+        updated_at=iso(row["updated_at"]),
+    )
+
+
+def _feed_item(row: Mapping[str, Any]) -> FeedItem:
+    return FeedItem(
+        int(row["seq"]),
+        str(row["kind"]),
+        str(row["resource_id"]),
+        None if row["revision"] is None else int(row["revision"]),
+        row["op"],
+        str(row["digest"]),
+        None if row["body"] is None else str(row["body"]),
+    )
+
+
+class MobileStore(Store):
+    lock_name = "mobile"
+
+    def __init__(self, source: Database | UnitOfWork) -> None:
+        super().__init__(source)
+        # The one constructor that writes (see AGENTS.md): server identity is
+        # created on first start. Insert-if-missing needs no store lock.
+        with self._tx() as conn, conn.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO mobile_meta (key, value) VALUES (%s, %s)"
+                " ON CONFLICT (key) DO NOTHING",
+                [
+                    ("server_id", "srv_" + uuid.uuid4().hex),
+                    ("feed_epoch", "ep_" + uuid.uuid4().hex),
+                    ("schema_version", str(SCHEMA_VERSION)),
+                ],
             )
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
-        try:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA synchronous=FULL")
-            yield db
-        finally:
-            db.close()
+    def _meta(self, conn: Conn, key: str) -> str | None:
+        row = conn.execute(
+            "SELECT value FROM mobile_meta WHERE key=%s", (key,)
+        ).fetchone()
+        return None if row is None else str(row["value"])
 
-    @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                yield db
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
-            db.execute("COMMIT")
-
-    def _meta(self, key: str) -> str:
-        with self._connect() as db:
-            return str(
-                db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()[0]
-            )
+    def _required_meta(self, key: str) -> str:
+        with self._read() as conn:
+            value = self._meta(conn, key)
+        assert value is not None, "created by MobileStore()"
+        return value
 
     @property
     def server_id(self) -> str:
-        return self._meta("server_id")
+        return self._required_meta("server_id")
 
     @property
     def feed_epoch(self) -> str:
-        return self._meta("feed_epoch")
+        return self._required_meta("feed_epoch")
 
     # ---- devices -------------------------------------------------------------
 
@@ -205,16 +206,17 @@ class MobileStore:
             raise DeviceError("invalid_scope")
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)  # 256 bits
         device_id = "dev_" + uuid.uuid4().hex
-        with self._write() as db:
+        with self._write() as conn:
             if executor:
-                if db.execute(
-                    "SELECT 1 FROM devices WHERE executor=1 AND revoked_at IS NULL"
+                if conn.execute(
+                    "SELECT 1 FROM mobile_device WHERE executor AND revoked_at IS NULL"
                 ).fetchone():
                     raise DeviceError("executor_exists")
                 if "action" not in scopes:
                     raise DeviceError("executor_needs_action_scope")
-            db.execute(
-                "INSERT INTO devices VALUES (?,?,?,?,?,?,?,?,NULL)",
+            conn.execute(
+                f"INSERT INTO mobile_device ({_DEVICE_COLUMNS})"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NULL)",
                 (
                     device_id,
                     label,
@@ -222,116 +224,139 @@ class MobileStore:
                     login_name,
                     hash_token(token),
                     ",".join(sorted(scopes)),
-                    int(executor),
-                    now_iso(),
+                    executor,
+                    self.clock(),
                 ),
             )
         device = self.device(device_id)
         assert device is not None
         return device, token
 
-    @staticmethod
-    def _device(row: tuple[object, ...]) -> Device:
-        return Device(
-            device_id=str(row[0]),
-            label=str(row[1]),
-            node_id=str(row[2]),
-            login_name=None if row[3] is None else str(row[3]),
-            scopes=frozenset(str(row[5]).split(",")),
-            executor=bool(row[6]),
-            created_at=str(row[7]),
-            revoked_at=None if row[8] is None else str(row[8]),
-        )
-
-    _DEVICE_COLUMNS = (
-        "device_id, label, node_id, login_name, token_hash, scopes, executor,"
-        " created_at, revoked_at"
-    )
-
     def device(self, device_id: str) -> Device | None:
-        with self._connect() as db:
-            row = db.execute(
-                f"SELECT {self._DEVICE_COLUMNS} FROM devices WHERE device_id=?",
+        with self._read() as conn:
+            row = conn.execute(
+                f"SELECT {_DEVICE_COLUMNS} FROM mobile_device WHERE device_id=%s",
                 (device_id,),
             ).fetchone()
-        return None if row is None else self._device(row)
+        return None if row is None else _device(row)
 
     def device_for_token(self, token: str) -> Device | None:
         """Look up by hash; revoked devices are returned so callers can say why."""
         digest = hash_token(token)
-        with self._connect() as db:
-            row = db.execute(
-                f"SELECT {self._DEVICE_COLUMNS} FROM devices WHERE token_hash=?",
+        with self._read() as conn:
+            row = conn.execute(
+                f"SELECT {_DEVICE_COLUMNS} FROM mobile_device WHERE token_hash=%s",
                 (digest,),
             ).fetchone()
-        if row is None or not secrets.compare_digest(str(row[4]), digest):
+        if row is None or not secrets.compare_digest(str(row["token_hash"]), digest):
             return None
-        return self._device(row)
+        return _device(row)
 
     def devices(self) -> list[Device]:
-        with self._connect() as db:
-            rows = db.execute(
-                f"SELECT {self._DEVICE_COLUMNS} FROM devices ORDER BY created_at"
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {_DEVICE_COLUMNS} FROM mobile_device"
+                " ORDER BY created_at, row_id"
             ).fetchall()
-        return [self._device(row) for row in rows]
+        return [_device(row) for row in rows]
 
     def revoke(self, device_id: str) -> bool:
-        with self._write() as db:
-            cursor = db.execute(
-                "UPDATE devices SET revoked_at=?, executor=0"
-                " WHERE device_id=? AND revoked_at IS NULL",
-                (now_iso(), device_id),
+        with self._write() as conn:
+            cursor = conn.execute(
+                "UPDATE mobile_device SET revoked_at=%s, executor=false"
+                " WHERE device_id=%s AND revoked_at IS NULL",
+                (self.clock(), device_id),
             )
             return cursor.rowcount == 1
 
     def executor(self) -> Device | None:
-        with self._connect() as db:
-            row = db.execute(
-                f"SELECT {self._DEVICE_COLUMNS} FROM devices"
-                " WHERE executor=1 AND revoked_at IS NULL"
+        with self._read() as conn:
+            row = conn.execute(
+                f"SELECT {_DEVICE_COLUMNS} FROM mobile_device"
+                " WHERE executor AND revoked_at IS NULL"
             ).fetchone()
-        return None if row is None else self._device(row)
+        return None if row is None else _device(row)
+
+    # ---- Shepherd instances (capture-only devices) ----------------------------
+
+    def register_shepherd(
+        self,
+        instance_id: str,
+        token_hash: str,
+        *,
+        node_id: str,
+        login_name: str | None,
+        transport: str,
+        publish: Callable[[], None],
+    ) -> str:
+        """Create or rotate the capture-only device of a Shepherd instance.
+
+        ``publish`` writes the credential inside the transaction, before COMMIT,
+        so an interrupted registration fails closed.
+        """
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT device_id FROM mobile_shepherd WHERE instance_id=%s",
+                (instance_id,),
+            ).fetchone()
+            device_id = str(row["device_id"]) if row else "dev_" + uuid.uuid4().hex
+            publish()
+            conn.execute(
+                f"INSERT INTO mobile_device ({_DEVICE_COLUMNS})"
+                " VALUES (%s,%s,%s,%s,%s,'capture',false,%s,NULL)"
+                " ON CONFLICT (device_id) DO UPDATE SET node_id=excluded.node_id,"
+                " login_name=excluded.login_name, token_hash=excluded.token_hash,"
+                " scopes='capture', executor=false, revoked_at=NULL",
+                (
+                    device_id,
+                    instance_id,
+                    node_id,
+                    login_name,
+                    token_hash,
+                    self.clock(),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO mobile_shepherd (instance_id, device_id, transport)"
+                " VALUES (%s,%s,%s) ON CONFLICT (instance_id) DO UPDATE"
+                " SET device_id=excluded.device_id, transport=excluded.transport",
+                (instance_id, device_id, transport),
+            )
+        return device_id
+
+    def shepherd_transport(self, device_id: str) -> str | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT transport FROM mobile_shepherd WHERE device_id=%s",
+                (device_id,),
+            ).fetchone()
+        return None if row is None else str(row["transport"])
+
+    def shepherd_device(self, instance_id: str) -> str | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT device_id FROM mobile_shepherd WHERE instance_id=%s",
+                (instance_id,),
+            ).fetchone()
+        return None if row is None else str(row["device_id"])
 
     # ---- operation journal ---------------------------------------------------
 
-    _OP_COLUMNS = (
-        "operation_id, kind, device_id, key, content_hash, status, error, target_id,"
-        " target_revision, payload, result, created_at, updated_at"
-    )
-
-    @staticmethod
-    def _operation(row: tuple[object, ...]) -> Operation:
-        return Operation(
-            operation_id=str(row[0]),
-            kind=str(row[1]),  # type: ignore[arg-type]
-            device_id=str(row[2]),
-            key=str(row[3]),
-            content_hash=str(row[4]),
-            status=str(row[5]),  # type: ignore[arg-type]
-            error=None if row[6] is None else str(row[6]),
-            target_id=str(row[7]),
-            target_revision=None if row[8] is None else int(str(row[8])),
-            payload=None if row[9] is None else str(row[9]),
-            result=None if row[10] is None else str(row[10]),
-            created_at=str(row[11]),
-            updated_at=str(row[12]),
-        )
-
     def operation(self, operation_id: str) -> Operation | None:
-        with self._connect() as db:
-            row = db.execute(
-                f"SELECT {self._OP_COLUMNS} FROM operations WHERE operation_id=?",
+        with self._read() as conn:
+            row = conn.execute(
+                f"SELECT {_OP_COLUMNS} FROM mobile_operation WHERE operation_id=%s",
                 (operation_id,),
             ).fetchone()
-        return None if row is None else self._operation(row)
+        return None if row is None else _operation(row)
 
     def find_operation(self, kind: OperationKind, key: str) -> Operation | None:
-        with self._connect() as db:
-            row = db.execute(
-                f"SELECT {self._OP_COLUMNS} FROM operations WHERE kind=? AND key=?",
+        with self._read() as conn:
+            row = conn.execute(
+                f"SELECT {_OP_COLUMNS} FROM mobile_operation WHERE kind=%s AND key=%s",
                 (kind, key),
             ).fetchone()
-        return None if row is None else self._operation(row)
+        return None if row is None else _operation(row)
 
     def enqueue(
         self,
@@ -351,26 +376,28 @@ class MobileStore:
         conflicting retry. The row is the durable inbox: it commits before the
         request is acknowledged.
         """
-        stamp = now_iso()
-        with self._write() as db:
-            row = db.execute(
-                f"SELECT {self._OP_COLUMNS} FROM operations WHERE kind=? AND key=?",
+        stamp = self.clock()
+        with self._write() as conn:
+            row = conn.execute(
+                f"SELECT {_OP_COLUMNS} FROM mobile_operation WHERE kind=%s AND key=%s",
                 (kind, key),
             ).fetchone()
             if row is not None:
-                existing = self._operation(row)
+                existing = _operation(row)
                 if existing.device_id != device_id:
                     # A resend from the current device takes over the operation
                     # (for example after re-pairing), so it can poll it.
-                    db.execute(
-                        "UPDATE operations SET device_id=? WHERE operation_id=?",
+                    conn.execute(
+                        "UPDATE mobile_operation SET device_id=%s"
+                        " WHERE operation_id=%s",
                         (device_id, existing.operation_id),
                     )
                     existing = replace(existing, device_id=device_id)
                 return existing, False
             operation_id = "op_" + uuid.uuid4().hex
-            db.execute(
-                "INSERT INTO operations VALUES (?,?,?,?,?,?,NULL,?,?,?,NULL,?,?)",
+            conn.execute(
+                f"INSERT INTO mobile_operation ({_OP_COLUMNS})"
+                " VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,NULL,%s,%s)",
                 (
                     operation_id,
                     kind,
@@ -393,9 +420,9 @@ class MobileStore:
         """Hand an operation to the device that resent it (for example re-paired)."""
         if operation.device_id == device_id:
             return operation
-        with self._write() as db:
-            db.execute(
-                "UPDATE operations SET device_id=? WHERE operation_id=?",
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE mobile_operation SET device_id=%s WHERE operation_id=%s",
                 (device_id, operation.operation_id),
             )
         return replace(operation, device_id=device_id)
@@ -409,74 +436,62 @@ class MobileStore:
         result: str | None = None,
         drop_payload: bool = False,
     ) -> None:
-        with self._write() as db:
-            db.execute(
-                "UPDATE operations SET status=?, error=?, updated_at=?,"
-                " result=COALESCE(?, result),"
-                " payload=CASE WHEN ? THEN NULL ELSE payload END"
-                " WHERE operation_id=?",
-                (status, error, now_iso(), result, int(drop_payload), operation_id),
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE mobile_operation SET status=%s, error=%s, updated_at=%s,"
+                " result=COALESCE(%s, result),"
+                " payload=CASE WHEN %s THEN NULL ELSE payload END"
+                " WHERE operation_id=%s",
+                (status, error, self.clock(), result, drop_payload, operation_id),
             )
 
     def stopped(self) -> list[Operation]:
-        with self._connect() as db:
-            rows = db.execute(
-                f"SELECT {self._OP_COLUMNS} FROM operations"
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {_OP_COLUMNS} FROM mobile_operation"
                 " WHERE kind='verdict' AND status='failed' AND error='apply_stopped'"
+                " ORDER BY row_id"
             ).fetchall()
-        return [self._operation(row) for row in rows]
+        return [_operation(row) for row in rows]
 
     def pending(self, kind: OperationKind) -> list[Operation]:
-        with self._connect() as db:
-            rows = db.execute(
-                f"SELECT {self._OP_COLUMNS} FROM operations"
-                " WHERE kind=? AND status IN ('queued','applying')"
-                " ORDER BY created_at, operation_id",
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {_OP_COLUMNS} FROM mobile_operation"
+                " WHERE kind=%s AND status IN ('queued','applying')"
+                " ORDER BY created_at, row_id",
                 (kind,),
             ).fetchall()
-        return [self._operation(row) for row in rows]
+        return [_operation(row) for row in rows]
 
     # ---- change feed ---------------------------------------------------------
 
     def feed_head(self) -> int:
-        with self._connect() as db:
-            row = db.execute("SELECT COALESCE(MAX(seq), 0) FROM feed").fetchone()
-            seq = int(row[0])
-            floor = db.execute(
-                "SELECT value FROM meta WHERE key='feed_floor'"
+        with self._snapshot() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS seq FROM mobile_feed"
             ).fetchone()
-        return max(seq, int(floor[0]) if floor else 0)
+            assert row is not None
+            floor = self._meta(conn, "feed_floor")
+        return max(int(row["seq"]), int(floor) if floor else 0)
 
     def feed_current(self) -> dict[tuple[str, str], FeedItem]:
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT seq, kind, resource_id, revision, op, digest, body FROM feed"
-            ).fetchall()
-        return {
-            (str(r[1]), str(r[2])): FeedItem(
-                int(r[0]),
-                str(r[1]),
-                str(r[2]),
-                None if r[3] is None else int(r[3]),
-                r[4],
-                str(r[5]),
-                None if r[6] is None else str(r[6]),
-            )
-            for r in rows
-        }
+        with self._read() as conn:
+            rows = conn.execute(f"SELECT {_FEED_COLUMNS} FROM mobile_feed").fetchall()
+        items = [_feed_item(row) for row in rows]
+        return {(item.kind, item.resource_id): item for item in items}
 
     def feed_hidden(self) -> frozenset[str]:
         """Kinds the producer last found handed back to files (not served)."""
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT value FROM meta WHERE key='feed_hidden'"
-            ).fetchone()
-        return frozenset(filter(None, str(row[0]).split(","))) if row else frozenset()
+        with self._read() as conn:
+            value = self._meta(conn, "feed_hidden")
+        return frozenset(filter(None, value.split(","))) if value else frozenset()
 
     def set_feed_hidden(self, kinds: frozenset[str]) -> None:
-        with self._write() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO meta VALUES ('feed_hidden', ?)",
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO mobile_meta (key, value) VALUES ('feed_hidden', %s)"
+                " ON CONFLICT (key) DO UPDATE SET value=excluded.value",
                 (",".join(sorted(kinds)),),
             )
 
@@ -484,19 +499,21 @@ class MobileStore:
         """Replace the latest entry of each resource in one transaction.
 
         Superseded rows are deleted (log compaction), so the feed from cursor 0
-        is always a complete, bounded snapshot.
+        is always a complete, bounded snapshot. The store lock makes sequence
+        numbers commit in order, so a reader never skips a lower one.
         """
         if not items:
             return
-        with self._write() as db:
+        with self._write() as conn:
             for item in items:
-                db.execute(
-                    "DELETE FROM feed WHERE kind=? AND resource_id=?",
+                conn.execute(
+                    "DELETE FROM mobile_feed WHERE kind=%s AND resource_id=%s",
                     (item.kind, item.resource_id),
                 )
-                db.execute(
-                    "INSERT INTO feed (kind, resource_id, revision, op, digest, body)"
-                    " VALUES (?,?,?,?,?,?)",
+                conn.execute(
+                    "INSERT INTO mobile_feed"
+                    " (kind, resource_id, revision, op, digest, body)"
+                    " VALUES (%s,%s,%s,%s,%s,%s)",
                     (
                         item.kind,
                         item.resource_id,
@@ -508,86 +525,71 @@ class MobileStore:
                 )
 
     def feed_page(self, after: int, limit: int) -> tuple[list[FeedItem], bool]:
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT seq, kind, resource_id, revision, op, digest, body FROM feed"
-                " WHERE seq > ? ORDER BY seq LIMIT ?",
+        with self._read() as conn:
+            rows = conn.execute(
+                f"SELECT {_FEED_COLUMNS} FROM mobile_feed"
+                " WHERE seq > %s ORDER BY seq LIMIT %s",
                 (after, limit + 1),
             ).fetchall()
-        items = [
-            FeedItem(
-                int(r[0]),
-                str(r[1]),
-                str(r[2]),
-                None if r[3] is None else int(r[3]),
-                r[4],
-                str(r[5]),
-                None if r[6] is None else str(r[6]),
-            )
-            for r in rows
-        ]
+        items = [_feed_item(row) for row in rows]
         return items[:limit], len(items) > limit
 
     def checkpoint(self, device_id: str) -> tuple[str, int] | None:
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT epoch, seq FROM checkpoints WHERE device_id=?", (device_id,)
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT epoch, seq FROM mobile_checkpoint WHERE device_id=%s",
+                (device_id,),
             ).fetchone()
-        return None if row is None else (str(row[0]), int(row[1]))
+        return None if row is None else (str(row["epoch"]), int(row["seq"]))
 
     def set_checkpoint(self, device_id: str, epoch: str, seq: int) -> None:
-        with self._write() as db:
-            db.execute(
-                "INSERT INTO checkpoints VALUES (?,?,?,?) ON CONFLICT(device_id)"
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO mobile_checkpoint (device_id, epoch, seq, updated_at)"
+                " VALUES (%s,%s,%s,%s) ON CONFLICT (device_id)"
                 " DO UPDATE SET epoch=excluded.epoch, updated_at=excluded.updated_at,"
-                " seq=CASE WHEN checkpoints.epoch=excluded.epoch"
-                " THEN MAX(checkpoints.seq, excluded.seq) ELSE excluded.seq END",
-                (device_id, epoch, seq, now_iso()),
+                " seq=CASE WHEN mobile_checkpoint.epoch=excluded.epoch"
+                " THEN GREATEST(mobile_checkpoint.seq, excluded.seq)"
+                " ELSE excluded.seq END",
+                (device_id, epoch, seq, self.clock()),
             )
 
     # ---- staging records ---------------------------------------------------------
 
     def stage(self, capture_id: str, device_id: str, sha256: str, size: int) -> None:
-        with self._write() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO staged VALUES (?,?,?,?,?)",
-                (capture_id, device_id, sha256, size, now_iso()),
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO mobile_staged"
+                " (capture_id, device_id, sha256, size, created_at)"
+                " VALUES (%s,%s,%s,%s,%s) ON CONFLICT (capture_id) DO UPDATE"
+                " SET device_id=excluded.device_id, sha256=excluded.sha256,"
+                " size=excluded.size, created_at=excluded.created_at",
+                (capture_id, device_id, sha256, size, self.clock()),
             )
 
     def staged(self, capture_id: str) -> tuple[str, str, int] | None:
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT device_id, sha256, size FROM staged WHERE capture_id=?",
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT device_id, sha256, size FROM mobile_staged WHERE capture_id=%s",
                 (capture_id,),
             ).fetchone()
-        return None if row is None else (str(row[0]), str(row[1]), int(row[2]))
+        if row is None:
+            return None
+        return (str(row["device_id"]), str(row["sha256"]), int(row["size"]))
 
     def unstage(self, capture_id: str) -> None:
-        with self._write() as db:
-            db.execute("DELETE FROM staged WHERE capture_id=?", (capture_id,))
+        with self._write() as conn:
+            conn.execute("DELETE FROM mobile_staged WHERE capture_id=%s", (capture_id,))
 
     def expired_staged(self, older_than: str) -> list[str]:
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT capture_id FROM staged WHERE created_at < ?", (older_than,)
+        """Staged captures created before the ISO timestamp ``older_than``."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT capture_id FROM mobile_staged WHERE created_at < %s"
+                ' ORDER BY capture_id COLLATE "C"',
+                (datetime.fromisoformat(older_than),),
             ).fetchall()
-        return [str(r[0]) for r in rows]
-
-    # ---- transports ----------------------------------------------------------
-
-    def recorded_transport(self, feature: str) -> str | None:
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT transport FROM transports WHERE feature=?", (feature,)
-            ).fetchone()
-        return None if row is None else str(row[0])
-
-    def record_transport(self, feature: str, transport: str) -> None:
-        with self._write() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO transports VALUES (?,?,?)",
-                (feature, transport, now_iso()),
-            )
+        return [str(row["capture_id"]) for row in rows]
 
 
 def canonical(value: object) -> str:

@@ -13,7 +13,7 @@ import kotlinx.serialization.json.Json
  */
 @Serializable
 data class TransportData(
-    /** Verdict file name -> operation ID once the server answered 202. */
+    /** Verdict file name -> operation ID once the server accepted it (202, or 200 with a final state). */
     val verdictOps: Map<String, String> = emptyMap(),
     /** Action ID -> operation ID once the server accepted the result. */
     val resultOps: Map<String, String> = emptyMap(),

@@ -5,19 +5,18 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 from weaver.config import ReferenceVault, ServerConfig, reference_clone_dir
-from weaver.context import ContextDictionary
+from weaver.context import ContextDictionary, WebexPresence
 from weaver.context.tree import expand, home_path
+from weaver.db.database import Database, UnitOfWork
 from weaver.reference.git import (
     ReferenceSyncError,
     changes,
     sync_clone,
 )
 from weaver.reference.index import (
-    DB_NAME,
     Mapper,
     ReferenceIndex,
     SyncReport,
-    fts5_trigram_available,
     walk,
 )
 from weaver.wiki.store import normalize_path
@@ -123,21 +122,20 @@ def _sync_home(
 
 def sync_all(
     config: ServerConfig,
+    database: Database | UnitOfWork,
     *,
     sphere: str | None = None,
     full: bool = False,
     reclone: bool = False,
+    archive: WebexPresence | None = None,
 ) -> list[SyncReport]:
+    """``archive`` (the archive index) decides whether unknown dictionary
+    lineage may be Webex; without it such lineage is treated as Webex."""
     vaults = [v for v in config.reference.vaults if sphere in (None, v.sphere)]
     if sphere is not None and not vaults:
         raise ReferenceSyncError("unknown reference sphere")
-    if not fts5_trigram_available():
-        raise ReferenceSyncError(
-            "SQLite FTS5 trigram tokenizer is unavailable; "
-            "reference sync needs SQLite 3.34+ with FTS5"
-        )
-    index = ReferenceIndex(config.state_root / DB_NAME)
-    dictionary = ContextDictionary(config.state_root, archive_root=config.archive_root)
+    index = ReferenceIndex(database)
+    dictionary = ContextDictionary(database, archive=archive)
     reports: list[SyncReport] = []
     for vault in vaults:
         if vault.source == "git":

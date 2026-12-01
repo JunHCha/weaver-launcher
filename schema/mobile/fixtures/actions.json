@@ -122,20 +122,20 @@
         }
       },
       "response": {
-        "status": 202,
+        "status": 200,
         "headers": {
           "location": "/mobile/v1/operations/op_00000000000000000000000000000001"
         },
         "body": {
           "operation_id": "op_00000000000000000000000000000001",
-          "state": "queued",
+          "state": "applied",
           "kind": "action_result",
           "target_id": "act_33e7c09122402846bba400b277ee6339",
           "target_revision": null,
           "updated_at": "2026-11-19T00:00:00Z"
         }
       },
-      "note": "202; ActionResult is final once the operation is applied."
+      "note": "200: applied inside the request (state applied, Location kept). ActionResult is final once the operation is applied."
     },
     {
       "name": "result_resent",
@@ -156,13 +156,13 @@
         }
       },
       "response": {
-        "status": 202,
+        "status": 200,
         "headers": {
           "location": "/mobile/v1/operations/op_00000000000000000000000000000001"
         },
         "body": {
           "operation_id": "op_00000000000000000000000000000001",
-          "state": "queued",
+          "state": "applied",
           "kind": "action_result",
           "target_id": "act_33e7c09122402846bba400b277ee6339",
           "target_revision": null,

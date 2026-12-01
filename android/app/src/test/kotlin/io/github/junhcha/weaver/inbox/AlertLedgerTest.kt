@@ -151,12 +151,14 @@ class AlertLedgerTest {
         }
         val settings = TransportSettings(app.getSharedPreferences("alert-route", 0), box)
         settings.pair(Pairing("https://synthetic", server, device, "synthetic-token", "0".repeat(64), byteArrayOf(1)))
-        val old = Fx.json("capabilities.capabilities")
+        // Servers from before the files transport was removed: one without the alert route, one with it.
+        val old = FakeMobileServer.olderCapabilities(mapOf("capture" to "http", "review" to "files", "action" to "files"))
         val reviewOnly = kotlinx.serialization.json.JsonObject(old + ("transports" to kotlinx.serialization.json.JsonObject(
             mapOf("review" to kotlinx.serialization.json.JsonPrimitive("http")))))
         settings.applyCapabilities(reviewOnly)
         assertEquals(TransportRoute.FILES, settings.route(TransportFeature.ALERT))
-        val enabled = Fx.json("alerts.enabled_capabilities")
+        val enabled = FakeMobileServer.olderCapabilities(
+            mapOf("capture" to "files", "review" to "files", "action" to "files", "alert" to "http"))
         settings.applyCapabilities(kotlinx.serialization.json.JsonObject(enabled - "schema_versions"))
         assertEquals(TransportRoute.FILES, settings.route(TransportFeature.ALERT))
         settings.applyCapabilities(enabled)

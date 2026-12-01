@@ -1,0 +1,112 @@
+{
+  "thread": {
+    "thread_id": "thr_0000000000000000000000000000000000000000000000000000000000000007",
+    "kind": "거절",
+    "content": null,
+    "occurred_at": "2026-11-29T11:00:00+09:00",
+    "recorded_at": "2026-11-29T12:10:00+09:00",
+    "tags": [
+      "협력사"
+    ],
+    "counterpart": null,
+    "field": null,
+    "value": null,
+    "source_id": "src_01JF0000000000000000000013",
+    "actor": "human",
+    "direction": null,
+    "resolves": null,
+    "retracts": null,
+    "correction": null,
+    "blocked_by": null,
+    "executes": null,
+    "updates": null,
+    "amends": null,
+    "seq": 46
+  },
+  "origin": "rejection",
+  "lineage": {
+    "nodes": [
+      {
+        "id": "source:src_01JF0000000000000000000013",
+        "kind": "source",
+        "ref": "src_01JF0000000000000000000013",
+        "label": "외부 행사 참가 문의",
+        "at": "2026-11-29T10:30:00+09:00",
+        "source_id": null,
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": null,
+        "seq": null
+      },
+      {
+        "id": "package_revision:pkg_0000000000000000000000000000000d:1",
+        "kind": "package_revision",
+        "ref": "pkg_0000000000000000000000000000000d",
+        "label": "revision 1",
+        "at": "2026-11-29T11:01:00+09:00",
+        "source_id": "src_01JF0000000000000000000013",
+        "revision": 1,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": null,
+        "seq": null
+      },
+      {
+        "id": "verdict:pkg_0000000000000000000000000000000d:1",
+        "kind": "verdict",
+        "ref": "pkg_0000000000000000000000000000000d",
+        "label": "거절",
+        "at": null,
+        "source_id": "src_01JF0000000000000000000013",
+        "revision": 1,
+        "action": "reject",
+        "state": "applied",
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": null,
+        "seq": null
+      },
+      {
+        "id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000007",
+        "kind": "thread",
+        "ref": "thr_0000000000000000000000000000000000000000000000000000000000000007",
+        "label": "거절",
+        "at": "2026-11-29T12:10:00+09:00",
+        "source_id": null,
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": "거절",
+        "seq": 46
+      }
+    ],
+    "edges": [
+      {
+        "from_id": "source:src_01JF0000000000000000000013",
+        "to_id": "package_revision:pkg_0000000000000000000000000000000d:1",
+        "kind": "summarized"
+      },
+      {
+        "from_id": "package_revision:pkg_0000000000000000000000000000000d:1",
+        "to_id": "verdict:pkg_0000000000000000000000000000000d:1",
+        "kind": "decided"
+      },
+      {
+        "from_id": "verdict:pkg_0000000000000000000000000000000d:1",
+        "to_id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000007",
+        "kind": "recorded"
+      }
+    ]
+  },
+  "confidence": {
+    "review": "exact",
+    "llm_call": "none"
+  }
+}

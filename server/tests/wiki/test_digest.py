@@ -1,7 +1,8 @@
 import re
-import sqlite3
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
+
+from server.tests.wiki.sql import run
 
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.schema import ThreadDraft
@@ -33,13 +34,18 @@ def draft(key, at, **changes):
     return ThreadDraft.model_validate(data)
 
 
-def setup(tmp_path):
-    fabric = FabricStore(tmp_path / "fabric.db")
-    wiki = WikiStore(tmp_path / "vault", tmp_path / "wiki-state", settle_seconds=0)
+def setup(database, tmp_path):
+    fabric = FabricStore(database)
+    wiki = WikiStore(
+        database,
+        tmp_path / "vault",
+        tmp_path / "wiki-state",
+        settle_seconds=0,
+    )
     deferred = []
     builder = DigestBuilder(
         wiki,
-        tmp_path / "digest.db",
+        database,
         ZoneInfo("Asia/Seoul"),
         lambda source: f"Events/{source}",
         deferred.append,
@@ -66,8 +72,8 @@ def entries(targets):
     ]
 
 
-def test_late_arrival_regenerates_changed_periods_and_skips_empty(tmp_path):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_late_arrival_regenerates_changed_periods_and_skips_empty(database, tmp_path):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     fabric.append([draft("first", datetime(2025, 1, 10, tzinfo=UTC))])
     targets = plan(fabric, builder)
     assert len(targets) == 3
@@ -83,8 +89,8 @@ def test_late_arrival_regenerates_changed_periods_and_skips_empty(tmp_path):
     assert not (wiki.root / "Digest/2025/01/2025-01-08.md").exists()
 
 
-def test_schedule_value_day_is_not_a_digest_day(tmp_path):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_schedule_value_day_is_not_a_digest_day(database, tmp_path):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     at = datetime(2025, 1, 1, tzinfo=UTC)
     fabric.append(
         [
@@ -113,8 +119,8 @@ def request(key, at, **changes):
     return draft(key, at, **data)
 
 
-def test_future_deadline_never_creates_future_digest(tmp_path):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_future_deadline_never_creates_future_digest(database, tmp_path):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     fabric.append(
         [
             request(
@@ -135,8 +141,8 @@ def test_future_deadline_never_creates_future_digest(tmp_path):
     assert re.search(r"- \[ \] req 📅 2026-12-05 \^w-[0-9a-f]{10}\n", body)
 
 
-def test_resolved_request_renders_checked_without_llm(tmp_path):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_resolved_request_renders_checked_without_llm(database, tmp_path):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     fabric.append([request("req", datetime(2026, 11, 20, 3, tzinfo=UTC))])
     targets = plan(fabric, builder)
     builder.apply(targets, entries(targets), 1)
@@ -162,8 +168,8 @@ def test_resolved_request_renders_checked_without_llm(tmp_path):
     assert builder.refresh_tasks(threads, max(t.seq for t in threads)) == []
 
 
-def test_cards_validated_and_stored(tmp_path, caplog):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_cards_validated_and_stored(database, tmp_path, caplog):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     fabric.append([draft("first", datetime(2025, 1, 1, tzinfo=UTC))])
     targets = plan(fabric, builder)
     day = next(t for t in targets if t.period == "daily")
@@ -186,7 +192,7 @@ def test_cards_validated_and_stored(tmp_path, caplog):
     with caplog.at_level("WARNING"):
         others = [e for e in entries(targets) if e.path != day.path]
         builder.apply(targets, [response, *others], 1)
-    stored = card_texts(builder.state_path)
+    stored = card_texts(database)
     assert list(stored) == [("2025-01-01", keys[0])]
     assert stored["2025-01-01", keys[0]].headline == "회의실 예약 시스템 교체"
     assert stored["2025-01-01", keys[0]].bullets == ["견적 대기"]
@@ -194,8 +200,8 @@ def test_cards_validated_and_stored(tmp_path, caplog):
     assert "없는 대상" not in caplog.text
 
 
-def test_one_line_per_request(tmp_path):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_one_line_per_request(database, tmp_path):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     at = datetime(2026, 11, 20, 3, tzinfo=UTC)
     fabric.append([request("a", at), request("b", at, direction="보냄")])
     targets = plan(fabric, builder)
@@ -206,8 +212,8 @@ def test_one_line_per_request(tmp_path):
     assert len({line.rsplit("^", 1)[1] for line in lines}) == 2
 
 
-def test_partial_sentence_validation_and_missing_target(tmp_path, caplog):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_partial_sentence_validation_and_missing_target(database, tmp_path, caplog):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     fabric.append([draft("first", datetime(2025, 1, 1, tzinfo=UTC))])
     targets = plan(fabric, builder)
     day = next(t for t in targets if t.period == "daily")
@@ -231,8 +237,8 @@ def test_partial_sentence_validation_and_missing_target(tmp_path, caplog):
     }
 
 
-def test_human_edit_deferred_without_preventing_other_targets(tmp_path):
-    fabric, wiki, builder, deferred = setup(tmp_path)
+def test_human_edit_deferred_without_preventing_other_targets(database, tmp_path):
+    fabric, wiki, builder, deferred = setup(database, tmp_path)
     at = datetime(2025, 1, 1, tzinfo=UTC)
     fabric.append([draft("first", at)])
     targets = plan(fabric, builder)
@@ -250,8 +256,8 @@ def test_human_edit_deferred_without_preventing_other_targets(tmp_path):
     assert "사람 수정" in next(t.previous for t in targets if t.path == path)
 
 
-def test_request_with_deadline_appears_once_without_source_link(tmp_path):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_request_with_deadline_appears_once_without_source_link(database, tmp_path):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     builder.source_link = lambda _: None
     fabric.append(
         [
@@ -299,8 +305,8 @@ def execution(key, executes, at):
     )
 
 
-def test_digest_never_plans_a_day_for_an_execution(tmp_path):
-    fabric, _, builder, _ = setup(tmp_path)
+def test_digest_never_plans_a_day_for_an_execution(database, tmp_path):
+    fabric, _, builder, _ = setup(database, tmp_path)
     fabric.append([draft("first", datetime(2025, 1, 10, tzinfo=UTC))])
     targets = plan(fabric, builder)
     builder.apply(targets, entries(targets), 1)
@@ -311,8 +317,8 @@ def test_digest_never_plans_a_day_for_an_execution(tmp_path):
     assert builder.plan(raw, max(t.seq for t in raw)) == []
 
 
-def test_overlong_card_text_is_clipped_not_fatal(tmp_path, caplog):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_overlong_card_text_is_clipped_not_fatal(database, tmp_path, caplog):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     at = datetime(2025, 1, 1, tzinfo=UTC)
     fabric.append([draft("a", at, tags=["홍길동"]), draft("b", at, tags=["김철수"])])
     targets = plan(fabric, builder)
@@ -336,13 +342,13 @@ def test_overlong_card_text_is_clipped_not_fatal(tmp_path, caplog):
     others = [e for e in entries(targets) if e.path != day.path]
     builder.apply(targets, [response, *others], 1)
     assert (wiki.root / day.path).exists()
-    card = card_texts(builder.state_path)["2025-01-01", keys[0]]
+    card = card_texts(database)["2025-01-01", keys[0]]
     assert card.headline == "가" * 40
     assert card.bullets == ["나" * 80, "b"]
 
 
-def test_empty_headline_card_is_dropped(tmp_path):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_empty_headline_card_is_dropped(database, tmp_path):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     fabric.append([draft("a", datetime(2025, 1, 1, tzinfo=UTC))])
     targets = plan(fabric, builder)
     day = next(t for t in targets if t.period == "daily")
@@ -356,34 +362,34 @@ def test_empty_headline_card_is_dropped(tmp_path):
     )
     others = [e for e in entries(targets) if e.path != day.path]
     builder.apply(targets, [response, *others], 1)
-    assert card_texts(builder.state_path) == {}
+    assert card_texts(database) == {}
 
 
-def _legacy_future(wiki, builder, path):
+def _legacy_future(database, wiki, builder, path):
     wiki.write(path, {}, "# 옛 일정\n", None, metadata="old", readonly=True)
-    with sqlite3.connect(builder.state_path) as db:
-        db.execute("INSERT OR REPLACE INTO pages VALUES (?, 'old')", (path,))
+    run(
+        database,
+        "INSERT INTO wiki_digest_page (path, fingerprint) VALUES (%s, 'old')"
+        " ON CONFLICT (path) DO UPDATE SET fingerprint='old'",
+        (path,),
+    )
 
 
-def test_stale_future_digest_removed_unless_human_edited(tmp_path):
-    fabric, wiki, builder, _ = setup(tmp_path)
+def test_stale_future_digest_removed_unless_human_edited(database, tmp_path):
+    fabric, wiki, builder, _ = setup(database, tmp_path)
     fabric.append([draft("first", datetime(2025, 1, 10, tzinfo=UTC))])
     untouched, edited = "Digest/2025/02/2025-02-03.md", "Digest/2025/02/2025-02-04.md"
-    _legacy_future(wiki, builder, untouched)
-    _legacy_future(wiki, builder, edited)
+    _legacy_future(database, wiki, builder, untouched)
+    _legacy_future(database, wiki, builder, edited)
     (wiki.root / edited).write_text((wiki.root / edited).read_text() + "\n사람 수정\n")
     plan(fabric, builder)
     assert not (wiki.root / untouched).exists()
     assert (wiki.root / edited).exists()
-    with sqlite3.connect(builder.state_path) as db:
-        assert (
-            db.execute("SELECT 1 FROM pages WHERE path=?", (untouched,)).fetchone()
-            is None
-        )
+    assert builder.state.fingerprint(untouched) is None
 
 
-def test_refresh_keeps_human_checkbox_toggle(tmp_path):
-    fabric, wiki, builder, deferred = setup(tmp_path)
+def test_refresh_keeps_human_checkbox_toggle(database, tmp_path):
+    fabric, wiki, builder, deferred = setup(database, tmp_path)
     fabric.append([request("req", datetime(2026, 11, 20, 3, tzinfo=UTC))])
     targets = plan(fabric, builder)
     builder.apply(targets, entries(targets), 1)

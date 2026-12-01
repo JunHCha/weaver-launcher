@@ -1,13 +1,11 @@
 """Read-only, no-model measurement of bounded Wiki planning cycles."""
 
 import json
-import sqlite3
-import tempfile
-from contextlib import closing
-from pathlib import Path
 
 from weaver.context import DictionarySnapshot
+from weaver.db.database import Database, UnitOfWork
 from weaver.schema import Thread
+from weaver.wiki.compiler import CompilerState
 from weaver.wiki.document import MEMO, sections
 from weaver.wiki.selection import (
     MAX_NEW_THREADS,
@@ -39,8 +37,7 @@ def measure(
     sources = sources or {}
     cycles: list[dict[str, object]] = []
     pending = sorted((t for t in threads if t.seq > after_seq), key=lambda t: t.seq)
-    with tempfile.TemporaryDirectory(prefix="weaver-wiki-measure-") as directory:
-        index = EvidenceIndex(Path(directory) / "index.db", threads, dictionary)
+    with EvidenceIndex(threads, dictionary) as index:
         for offset in range(0, len(pending), MAX_NEW_THREADS):
             new = pending[offset : offset + MAX_NEW_THREADS]
             selected = {}
@@ -133,8 +130,6 @@ def measure(
     }
 
 
-def bookmark(path: Path) -> int:
-    if not path.exists():
-        return 0
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
-        return int(db.execute("SELECT seq FROM bookmark").fetchone()[0])
+def bookmark(database: Database | UnitOfWork) -> int:
+    """The section compiler's saved bookmark (0 before its first run)."""
+    return CompilerState(database, "wiki-compiler").bookmark()

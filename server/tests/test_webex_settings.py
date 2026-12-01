@@ -6,7 +6,7 @@ import pytest
 
 from weaver.config import ConfigError, load_config
 
-ROOTS = ("sync_root", "archive_root", "vault_root", "state_root", "log_root")
+ROOTS = ("archive_root", "vault_root", "state_root", "log_root")
 
 
 def config_file(tmp_path: Path, extra: str) -> Path:
@@ -60,7 +60,6 @@ attachments = "metadata_only"
         'auth = "fake-sensitive"',
         "credentials_file = 42",
         'credentials_file = "vault_root/oauth.json"',
-        'credentials_file = "sync_root/oauth.json"',
     ],
 )
 def test_invalid_settings_do_not_leak_values(tmp_path: Path, field: str) -> None:

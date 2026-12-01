@@ -3,10 +3,10 @@ snapshot reuse, owner takeover and idempotent retries after 5xx."""
 
 import re
 
-from fastapi import HTTPException
 from typer.testing import CliRunner
 
 from weaver.app import cli
+from weaver.db.store import StoreBusy
 from weaver.fabric import ThreadQuery
 from weaver.mobile import edits as edits_module
 from weaver.mobile import read as read_module
@@ -42,8 +42,8 @@ def datetimes(value, found=None):
     return found
 
 
-def test_operation_shape_and_states(tmp_path):
-    h = Harness(tmp_path)
+def test_operation_shape_and_states(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     etag = h.client.get(
@@ -61,13 +61,13 @@ def test_operation_shape_and_states(tmp_path):
         1,
     )
     assert Z.match(queued["updated_at"])
-    h.decisions.fail = RuntimeError("x")
+    h.llm.fail = RuntimeError("x")
     h.tick()
     waiting = h.client.get(
         f"/mobile/v1/operations/{queued['operation_id']}", headers=headers
     ).json()
     assert (waiting["state"], waiting["code"]) == ("queued", "apply_failed")
-    h.decisions.fail = None
+    h.llm.fail = None
     h.tick(10)
     done = h.client.get(
         f"/mobile/v1/operations/{queued['operation_id']}", headers=headers
@@ -75,8 +75,8 @@ def test_operation_shape_and_states(tmp_path):
     assert done["state"] == "applied" and "code" not in done
 
 
-def test_refused_and_stopped_operations_have_distinct_states(tmp_path):
-    h = Harness(tmp_path)
+def test_refused_and_stopped_operations_have_distinct_states(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair()
     h.add_package()
     etag = h.client.get(
@@ -88,7 +88,7 @@ def test_refused_and_stopped_operations_have_distinct_states(tmp_path):
         headers={**headers, "If-Match": etag},
     ).json()
     h.add_package("pkg_a", 2)
-    h.applier.run()  # a newer revision arrived before the decision was applied
+    h.tick()  # a newer revision arrived before the decision was applied
     refused = h.client.get(
         f"/mobile/v1/operations/{first['operation_id']}", headers=headers
     ).json()
@@ -100,8 +100,8 @@ def test_refused_and_stopped_operations_have_distinct_states(tmp_path):
     assert (stopped["state"], stopped["code"]) == ("failed", "apply_stopped")
 
 
-def test_every_datetime_in_responses_is_utc_with_z(tmp_path):
-    h = Harness(tmp_path)
+def test_every_datetime_in_responses_is_utc_with_z(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed_read(h)
     h.add_package()
     headers = h.pair("read", "review", "capture")
@@ -121,8 +121,8 @@ def test_every_datetime_in_responses_is_utc_with_z(tmp_path):
     assert first["occurred_at"] == "2026-11-05T00:00:00Z"
 
 
-def test_thread_source_label_and_mentions_come_from_the_server(tmp_path):
-    h = Harness(tmp_path)
+def test_thread_source_label_and_mentions_come_from_the_server(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed_read(h)
     headers = h.pair("read")
     by_id = {
@@ -142,10 +142,10 @@ def test_thread_source_label_and_mentions_come_from_the_server(tmp_path):
     )
 
 
-def test_source_labels_follow_the_archived_channel(tmp_path):
+def test_source_labels_follow_the_archived_channel(databases, tmp_path):
     from .helpers import manifest, put_manifest, upload
 
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     headers = h.pair("read", "capture")
     upload(h, headers)
     receipt = put_manifest(
@@ -167,8 +167,8 @@ def test_source_labels_follow_the_archived_channel(tmp_path):
     assert items == {"c1": "이서준", "c2": "알 수 없음"}
 
 
-def test_dictionary_read_endpoint(tmp_path):
-    h = Harness(tmp_path)
+def test_dictionary_read_endpoint(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed_edits(h)
     headers = h.pair("read")
     page = h.client.get("/mobile/v1/read/dictionary", headers=headers).json()
@@ -185,26 +185,34 @@ def test_dictionary_read_endpoint(tmp_path):
     assert by_name["Beta"]["kind"] == "person"
 
 
-def test_capabilities_features_flag_alerts_and_pipeline_as_files_only(tmp_path):
-    h = Harness(tmp_path)
+def test_capabilities_name_http_for_every_feature(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
-    features = h.client.get("/mobile/v1/capabilities", headers=headers).json()[
-        "features"
-    ]
-    assert features["alerts"] is False and features["pipeline"] is False
+    caps = h.client.get("/mobile/v1/capabilities", headers=headers).json()
+    assert caps["transports"] == {
+        "capture": "http",
+        "review": "http",
+        "action": "http",
+        "alert": "http",
+        "pipeline": "http",
+    }
+    features = caps["features"]
+    assert features["alerts"] is True and features["pipeline"] is True
     assert features["capture"] and features["review"] and features["action"]
     assert features["read"] and features["dictionary"] and features["edits"]
 
 
-def test_thread_pages_reuse_one_snapshot_until_the_data_changes(tmp_path, monkeypatch):
-    h = Harness(tmp_path)
+def test_thread_pages_reuse_one_snapshot_until_the_data_changes(
+    databases, tmp_path, monkeypatch
+):
+    h = Harness(databases, tmp_path)
     seed_read(h)
     headers = h.pair("read")
     calls = []
-    real = read_module.canonical_threads
+    real = read_module.canonicalize
     monkeypatch.setattr(
         read_module,
-        "canonical_threads",
+        "canonicalize",
         lambda *a, **k: calls.append(1) or real(*a, **k),
     )
     cursor, pages = None, 0
@@ -230,22 +238,22 @@ def test_thread_pages_reuse_one_snapshot_until_the_data_changes(tmp_path, monkey
     assert [t["thread_id"] for t in last["items"]] == ["later"] and len(calls) == 2
 
 
-def test_now_reads_the_snapshot_once(tmp_path, monkeypatch):
-    h = Harness(tmp_path)
+def test_now_reads_the_snapshot_once(databases, tmp_path, monkeypatch):
+    h = Harness(databases, tmp_path)
     seed_read(h)
     calls = []
-    real = read_module.canonical_threads
+    real = read_module.canonicalize
     monkeypatch.setattr(
         read_module,
-        "canonical_threads",
+        "canonicalize",
         lambda *a, **k: calls.append(1) or real(*a, **k),
     )
-    read_module.ReadModel(h.config).now(at("12", 8))
+    read_module.ReadModel(h.config, database=h.database).now(at("12", 8))
     assert len(calls) == 1
 
 
-def test_resend_takes_over_the_operation_for_the_current_device(tmp_path):
-    h = Harness(tmp_path)
+def test_resend_takes_over_the_operation_for_the_current_device(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     old = h.pair(label="old phone")
     h.add_package()
     etag = h.client.get("/mobile/v1/reviews/pkg_a/revisions/1", headers=old).headers[
@@ -283,10 +291,13 @@ def test_resend_takes_over_the_operation_for_the_current_device(tmp_path):
     assert h.store.operation(edit["operation_id"]).device_id == h.device.device_id
 
 
-def test_pair_prints_a_qr_only_unless_print_json_is_given(tmp_path):
+def test_pair_prints_a_qr_only_unless_print_json_is_given(
+    database, tmp_path, monkeypatch
+):
     from .helpers import write_config
 
     write_config(tmp_path)
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config = str(tmp_path / "config.toml")
     runner = CliRunner()
     quiet = runner.invoke(
@@ -331,17 +342,17 @@ def test_pair_prints_a_qr_only_unless_print_json_is_given(tmp_path):
     assert refused.exit_code != 0
     from weaver.mobile.store import MobileStore
 
-    assert [d.label for d in MobileStore(tmp_path / "state").devices()] == [
+    assert [d.label for d in MobileStore(database).devices()] == [
         "a",
         "b",
     ]  # c issued nothing
 
 
-def test_single_action_lookup_does_not_scan_every_lineage(tmp_path):
+def test_single_action_lookup_does_not_scan_every_lineage(databases, tmp_path):
     from weaver.action import ActionJob
 
-    h = Harness(tmp_path, 'transport = "http"\n')
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+    h = Harness(databases, tmp_path)
+    job = ActionJob(h.fabric, h.outbox)
     h.fabric.append([schedule("s1"), schedule("s2", tags=("다른 사람",))])
     job.run()
     fold = h.pair("read", "action", executor=True)
@@ -359,11 +370,11 @@ def test_single_action_lookup_does_not_scan_every_lineage(tmp_path):
     )
 
 
-def test_a_later_action_in_a_lineage_is_not_offered_individually(tmp_path):
+def test_a_later_action_in_a_lineage_is_not_offered_individually(databases, tmp_path):
     from weaver.action import ActionJob
 
-    h = Harness(tmp_path, 'transport = "http"\n')
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+    h = Harness(databases, tmp_path)
+    job = ActionJob(h.fabric, h.outbox)
     h.fabric.append([schedule("s1")])
     job.run()
     h.fabric.append(
@@ -397,20 +408,20 @@ def test_a_later_action_in_a_lineage_is_not_offered_individually(tmp_path):
 # ---- retries after 5xx never duplicate Fabric rows ----------------------------
 
 
-def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
-    tmp_path, monkeypatch
+def test_tag_edit_failing_after_its_fabric_write_keeps_nothing_and_retries_once(
+    databases, tmp_path, monkeypatch
 ):
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     seed_edits(h)
     headers = h.pair("edit")
     real = edits_module.apply_tags
     attempts = []
 
     def commit_then_fail(*args, **kwargs):
-        done = real(*args, **kwargs)  # Fabric rows are written...
+        done = real(*args, **kwargs)  # Fabric rows are written in the unit...
         if not attempts:
             attempts.append(1)
-            raise HTTPException(503, "busy")  # ...but the answer is lost
+            raise StoreBusy("busy")  # ...which then fails before it commits
         return done
 
     monkeypatch.setattr(edits_module, "apply_tags", commit_then_fail)
@@ -424,7 +435,7 @@ def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
         503,
         {"code": "dictionary_busy", "retryable": True},
     )
-    assert len(corrections(h)) == 2  # committed once already
+    assert corrections(h) == []  # the unit rolled back as a whole
     for _ in range(3):  # the phone keeps retrying the same request
         retry = h.client.post("/mobile/v1/edits/tags", json=body, headers=headers)
         assert retry.status_code == 200 and retry.json()["state"] == "applied"
@@ -436,22 +447,24 @@ def test_tag_edit_retry_after_a_503_following_the_commit_never_duplicates(
     )  # 3 seed + 2
 
 
-def test_tag_edit_retry_after_an_unhandled_502_style_failure_never_duplicates(
-    tmp_path, monkeypatch
+def test_tag_edit_failing_before_its_journal_result_keeps_nothing_and_retries_once(
+    databases, tmp_path, monkeypatch
 ):
-    h = Harness(tmp_path)
+    from weaver.mobile.store import MobileStore
+
+    h = Harness(databases, tmp_path)
     seed_edits(h)
     headers = h.pair("edit")
-    real_update = h.store.update_operation
+    real_update = MobileStore.update_operation
     failed = []
 
-    def lose_the_journal_once(*args, **kwargs):
+    def lose_the_journal_once(self, *args, **kwargs):
         if not failed and kwargs.get("result"):
             failed.append(1)
-            raise RuntimeError("process died after the Fabric commit")
-        return real_update(*args, **kwargs)
+            raise RuntimeError("failed after the Fabric write")
+        return real_update(self, *args, **kwargs)
 
-    monkeypatch.setattr(h.store, "update_operation", lose_the_journal_once)
+    monkeypatch.setattr(MobileStore, "update_operation", lose_the_journal_once)
     body = {"client_id": "client-502-0001", "thread_ids": ["record"], "add": ["Beta"]}
     from fastapi.testclient import TestClient
 
@@ -463,24 +476,26 @@ def test_tag_edit_retry_after_an_unhandled_502_style_failure_never_duplicates(
     )
     boom = quiet.post("/mobile/v1/edits/tags", json=body, headers=headers)
     assert boom.status_code == 500 and boom.json()["retryable"] is True
-    assert len(corrections(h)) == 1
+    assert corrections(h) == []
     retry = h.client.post("/mobile/v1/edits/tags", json=body, headers=headers)
     assert retry.status_code == 200 and retry.json()["state"] == "applied"
     assert len(corrections(h)) == 1
 
 
-def test_dictionary_edit_retry_after_a_busy_503_applies_once(tmp_path, monkeypatch):
-    h = Harness(tmp_path)
+def test_dictionary_edit_retry_after_a_busy_503_applies_once(
+    databases, tmp_path, monkeypatch
+):
+    h = Harness(databases, tmp_path)
     seed_edits(h)
     headers = h.pair("edit")
     real = edits_module.add_alias
     calls = []
 
-    def busy_once(config, edit):
+    def busy_once(config, edit, *, archive):
         if not calls:
             calls.append(1)
-            raise HTTPException(503, "daemon holds the lock")
-        return real(config, edit)
+            raise StoreBusy("another writer holds the store lock")
+        return real(config, edit, archive=archive)
 
     monkeypatch.setattr(edits_module, "add_alias", busy_once)
     body = {"client_id": "client-alias-001", "entry": "Alpha", "alias": "AA"}
@@ -506,11 +521,13 @@ def test_dictionary_edit_retry_after_a_busy_503_applies_once(tmp_path, monkeypat
     assert entry["aliases"].count("AA") == 1
 
 
-def test_retry_after_the_503_response_of_a_result_put_is_the_same_operation(tmp_path):
+def test_retry_after_the_503_response_of_a_result_put_is_the_same_operation(
+    databases, tmp_path
+):
     from weaver.action import ActionJob
 
-    h = Harness(tmp_path, 'transport = "http"\n')
-    job = ActionJob(h.fabric, h.outbox, h.actions)
+    h = Harness(databases, tmp_path)
+    job = ActionJob(h.fabric, h.outbox)
     h.fabric.append([schedule("s1")])
     job.run()
     fold = h.pair("read", "action", executor=True)
@@ -522,7 +539,6 @@ def test_retry_after_the_503_response_of_a_result_put_is_the_same_operation(tmp_
         ]
         for _ in range(3)
     }
-    h.applier.run()
     ids |= {
         h.client.put(url, json=result(record.action_id), headers=fold).json()[
             "operation_id"
@@ -532,8 +548,8 @@ def test_retry_after_the_503_response_of_a_result_put_is_the_same_operation(tmp_
     assert len(h.fabric.entries(ThreadQuery(kind="실행"))) == 1
 
 
-def test_results_and_feedback_flags_need_a_vault_tree(tmp_path):
-    h = Harness(tmp_path)
+def test_results_and_feedback_flags_need_a_vault_tree(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     headers = h.pair("read")
     features = h.client.get("/mobile/v1/capabilities", headers=headers).json()[
         "features"

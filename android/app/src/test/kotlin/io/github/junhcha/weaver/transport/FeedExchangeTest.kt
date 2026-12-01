@@ -61,8 +61,11 @@ class FeedExchangeTest {
 
     private val sourceId = "src_00000000000000000000000001"
 
+    /** A server from before the files transport was removed that served only the map over http. */
+    private val pipelineOnly = mapOf("capture" to "files", "review" to "files", "action" to "files", "pipeline" to "http")
+
     @Test fun theMapRouteIsIndependentOfReviewAndFillsTheCacheWithoutAnySyncthingFolder() {
-        server.capabilitiesFrom("pipeline.enabled_capabilities")
+        server.olderServer(pipelineOnly)
         server.serve("pipeline.list", "changes_kinds.negotiated_snapshot")
         pair()
         val settings = TransportRuntime.settings(context)
@@ -80,7 +83,7 @@ class FeedExchangeTest {
     }
 
     @Test fun routedAwayKindsAreNotRequestedAndTheServerIsNotAskedForThem() {
-        server.capabilitiesFrom("pipeline.enabled_capabilities")
+        server.olderServer(pipelineOnly)
         pair()
         val settings = TransportRuntime.settings(context)
         assertFalse("review is not served on the feed while it runs over files", "review" in settings.feedKinds)
@@ -89,7 +92,7 @@ class FeedExchangeTest {
     }
 
     @Test fun anOlderServerWithoutPipelineKeepsTheLegacyBehaviourAndHasNoFeed() {
-        server.capabilities(mapOf("capture" to "files", "review" to "http", "action" to "files"))
+        server.olderServer(mapOf("capture" to "files", "review" to "http", "action" to "files"))
         server.serve("reviews.list", "reviews.get_revision")
         pair()
         val settings = TransportRuntime.settings(context)
@@ -102,7 +105,7 @@ class FeedExchangeTest {
 
     @Test fun reviewOverHttpStillPullsItsListWhenTheFeedDoesNotCarryReviewAndTheMapStillShowsWithoutSyncthing() {
         // The server serves only fabric/pipeline/wiki on the feed here: review must keep using its own list.
-        server.capabilitiesFrom("pipeline.enabled_capabilities")
+        server.olderServer(pipelineOnly)
         server.capabilities(mapOf("review" to "http"))
         server.serve("reviews.list", "reviews.get_revision", "pipeline.list", "pipeline.older_apk_list", "changes_kinds.negotiated_snapshot")
         pair()
@@ -114,7 +117,7 @@ class FeedExchangeTest {
     }
 
     @Test fun theMapIdentityStaysTheSelectedFolderWhileReviewRunsOverFiles() {
-        server.capabilitiesFrom("pipeline.enabled_capabilities")
+        server.olderServer(pipelineOnly)
         context.getSharedPreferences("courier", Context.MODE_PRIVATE).edit().putString("tree", "content://test/root").commit()
         pair()
         assertEquals(TransportRoute.FILES, TransportRuntime.settings(context).route(TransportFeature.VERDICT))
@@ -122,7 +125,7 @@ class FeedExchangeTest {
     }
 
     @Test fun theMapIdentityIsTheSpoolWithPipelineAndReviewOverHttpAndNoFolderPermission() {
-        server.capabilitiesFrom("pipeline.enabled_capabilities")
+        server.olderServer(pipelineOnly)
         server.capabilities(mapOf("review" to "http"))
         pair()
         assertNull("no Courier folder was ever selected", io.github.junhcha.weaver.courier.CourierRuntime.tree(context))
@@ -133,7 +136,7 @@ class FeedExchangeTest {
     }
 
     @Test fun unpairingKeepsTheFeedPositionTheCachedMapAndTheQueuedItemsAndSendsNothing() {
-        server.capabilitiesFrom("pipeline.enabled_capabilities")
+        server.olderServer(pipelineOnly)
         server.serve("pipeline.list", "changes_kinds.negotiated_snapshot")
         pair()
         run()
@@ -155,7 +158,7 @@ class FeedExchangeTest {
     }
 
     @Test fun retryNowTakesANewSnapshotSoBlockedWorkRunsAgain() {
-        server.capabilitiesFrom("pipeline.enabled_capabilities")
+        server.olderServer(pipelineOnly)
         server.serve("pipeline.list", "changes_kinds.negotiated_snapshot")
         pair()
         run()
@@ -166,13 +169,13 @@ class FeedExchangeTest {
     }
 
     @Test fun anotherServerNeverSharesTheFeedPositionOrTheCache() {
-        server.capabilitiesFrom("pipeline.enabled_capabilities")
+        server.olderServer(pipelineOnly)
         server.serve("pipeline.list", "changes_kinds.negotiated_snapshot")
         pair()
         run()
         val other = FakeMobileServer().also { it.serverId = "srv_00000000000000000000000000000002" }
         try {
-            other.capabilitiesFrom("pipeline.enabled_capabilities")
+            other.olderServer(pipelineOnly)
             other.capabilities(serverId = "srv_00000000000000000000000000000002")
             TransportRuntime.pair(context, FakeMobileServer.code(other))
             assertNull(TransportRuntime.feedStore(context).load().cursor)

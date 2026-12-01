@@ -3,30 +3,39 @@
 import hashlib
 import json
 import os
-import sqlite3
 import unicodedata
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import psycopg
 from pydantic import BaseModel, Field
 
 from weaver.action.calendar import baseline_schedule_ids, derive_calendar_actions
-from weaver.action.outbox import ActionRecord, _record
+from weaver.action.outbox import ActionOutbox, ActionRecord
 from weaver.config import ServerConfig
-from weaver.context import ContextDictionary, ContextEntry, DictionarySnapshot, _key
+from weaver.context import (
+    ContextDictionary,
+    ContextEntry,
+    DictionarySnapshot,
+    WebexPresence,
+    _key,
+)
 from weaver.context.proposals import LocationProposals, ProposalDraft
 from weaver.context.tree import UNCLASSIFIED
+from weaver.db.database import Database, UnitOfWork
+from weaver.db.store import Store
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.llm.policy import UNKNOWN_WIKI_SOURCE, ScopedClient
 from weaver.llm.types import LlmClient
 from weaver.loom.summary_review import ApprovalExtractor, MissingApprovalTime, Prepared
-from weaver.loom.summary_state import read_contact_name, read_source_reference
+from weaver.loom.summary_state import (
+    SummaryJournal,
+    read_contact_name,
+    read_source_reference,
+)
 from weaver.loom.tagging import NewEntry, clean_name
-from weaver.readonly import connect_snapshot
 from weaver.schema import (
     ReviewPackage,
     ScheduleValue,
@@ -35,6 +44,7 @@ from weaver.schema import (
     ThreadDraft,
     Verdict,
 )
+from weaver.spinner.pipeline import SpinnerResults
 from weaver.wiki.provenance import source_ids as wiki_source_ids
 from weaver.wiki.store import WikiStore, _properties
 
@@ -57,46 +67,10 @@ def _id(key: str) -> str:
     return "thr_" + hashlib.sha256(key.encode()).hexdigest()
 
 
-def _read(path: Path) -> sqlite3.Connection:
-    return connect_snapshot(path)
-
-
-class SnapshotFabric(FabricStore):
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(_read(self.path)) as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] != 2:
-                raise ValueError("unsupported Fabric schema version")
-            yield db
-
-
-class SnapshotDictionary(ContextDictionary):
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(_read(self._path)) as db:
-            yield db
-
-
 def _digest(value: object) -> str:
     return hashlib.sha256(
         json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()
     ).hexdigest()
-
-
-def _db_fingerprint(path: Path) -> str:
-    if not path.is_file():
-        return "missing"
-    with closing(_read(path)) as db:
-        db.execute("BEGIN")
-        tables = db.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name"
-        ).fetchall()
-        content = []
-        for name, sql in tables:
-            quoted = '"' + name.replace('"', '""') + '"'
-            rows = db.execute(f"SELECT * FROM {quoted}").fetchall()
-            content.append((name, sql, sorted(rows, key=repr)))
-        return _digest((db.execute("PRAGMA user_version").fetchone(), content))
 
 
 class _CountingClient:
@@ -117,17 +91,117 @@ class _CountingClient:
         return self.inner.generate_text(task, system, user)
 
 
-def _signatures(root: Path) -> dict[str, str]:
-    threads = SnapshotFabric.open_readonly(root / "fabric.sqlite3").entries(
-        ThreadQuery(include_executions=True)
-    )
+BOOTSTRAP_PROMPT = (
+    "기존 태그를 프로젝트·사람·조직·주제의 짧은 표준 이름 사전으로 정리한다."
+    " area는 지속 책임 영역이며 topic은 PARA resource다. 영역은 적고 넓게 유지한다."
+    " 새 project는 만들지 않는다. Wiki project는 사람이 편집하기 전까지 태그 후보가 아니다."
+    " TODO/확인 같은 상태는 버린다. wiki 이름과 사람의 편집은 유지한다."
+    " aliases는 실제 다른 호칭(약칭·영문/한글 표기·별명)만이다."
+    " 오타·오인식·띄어쓰기·대소문자 변형은 aliases에 넣지 않고"
+    " tag_corrections의 observed → canonical로만 매핑한다."
+    " 학습된 미편집 사람·조직 이름의 직함·소속·메모를 떼고"
+    " renames의 observed → canonical에 깨끗한 이름을 제안한다."
+    " 기존 학습 표기는 녹취 교정으로만 보존하며 태그 별칭으로 만들지 않는다."
+    " 정리한 결과가 이름이 아니면 entries와 renames에서 제외한다."
+    " entries, renames, tag_corrections를 반환한다."
+)
+
+
+def _signatures(
+    database: Database | UnitOfWork, outbox: ActionOutbox, spinner: SpinnerResults
+) -> dict[str, str]:
+    """Fingerprints of every store a plan reads; any change invalidates it."""
     return {
-        "fabric_head": str(max((t.seq for t in threads), default=0)),
-        "dictionary": _db_fingerprint(root / "context.sqlite3"),
-        "summary": _db_fingerprint(root / "summary.sqlite3"),
-        "spinner": _db_fingerprint(root / "spinner.sqlite3"),
-        "outbox": _db_fingerprint(root / "action-outbox.sqlite3"),
+        "fabric_head": str(FabricStore(database).head()),
+        "dictionary": _digest(
+            ContextDictionary(database, archive=None).fingerprint_rows()
+        ),
+        "summary": _digest(SummaryJournal(database).fingerprint_rows()),
+        "spinner": _digest(spinner.fingerprint_rows()),
+        "outbox": _digest(outbox.fingerprint_rows()),
     }
+
+
+class ReextractJournal(Store):
+    """Applied plan units and run checkpoints (``reextract_plan``/``_run``).
+
+    Rebuilt, not imported (ADR-054): an old plan is simply made again.
+    """
+
+    lock_name = "reextract"
+
+    def plan(self, key: str) -> "SourcePlan | None":
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT payload, done FROM reextract_plan WHERE key=%s", (key,)
+            ).fetchone()
+        if row is None:
+            return None
+        plan = SourcePlan.model_validate_json(row["payload"])
+        plan.done = bool(row["done"])
+        return plan
+
+    def begin(self, plan: "SourcePlan") -> None:
+        """Record the unit before its first write (kept if already there)."""
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO reextract_plan (key, payload, done)"
+                " VALUES (%s, %s, false) ON CONFLICT (key) DO NOTHING",
+                (plan.key, plan.model_dump_json()),
+            )
+
+    def finish(self, key: str) -> None:
+        with self._write() as conn:
+            conn.execute("UPDATE reextract_plan SET done=true WHERE key=%s", (key,))
+
+    def checkpoint(self, plan_id: str) -> dict[str, str] | None:
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT checkpoint FROM reextract_run WHERE id=%s", (plan_id,)
+            ).fetchone()
+        return None if row is None else dict(json.loads(row["checkpoint"]))
+
+    def start_run(self, plan_id: str, checkpoint: dict[str, str]) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO reextract_run (id, checkpoint) VALUES (%s, %s)"
+                " ON CONFLICT (id) DO NOTHING",
+                (plan_id, json.dumps(checkpoint)),
+            )
+
+    def set_checkpoint(self, plan_id: str, checkpoint: dict[str, str]) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE reextract_run SET checkpoint=%s WHERE id=%s",
+                (json.dumps(checkpoint), plan_id),
+            )
+
+    def discard(self, existing: set[str], source: str | None) -> int:
+        """Clear pending units; already appended ones become completed."""
+        count = 0
+        with self._write() as conn:
+            rows = conn.execute(
+                "SELECT key, payload FROM reextract_plan WHERE NOT done"
+                ' ORDER BY key COLLATE "C"'
+            ).fetchall()
+            for row in rows:
+                plan = SourcePlan.model_validate_json(row["payload"])
+                if source and plan.source_id != source:
+                    continue
+                # Already appended atomic batches become completed tombstones;
+                # discarding never retracts facts or permits conflicting IDs.
+                if any(t.thread_id in existing for t in plan.batch):
+                    conn.execute(
+                        "UPDATE reextract_plan SET done=true WHERE key=%s",
+                        (row["key"],),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM reextract_plan WHERE key=%s", (row["key"],)
+                    )
+                count += 1
+            conn.execute("DELETE FROM reextract_run")
+        return count
 
 
 class NameChange(BaseModel):
@@ -279,19 +353,6 @@ class MemoryDictionary:
         return operations
 
 
-def _removed_aliases(root: Path) -> dict[str, set[str]]:
-    path = root / "context.sqlite3"
-    if not path.exists():
-        return {}
-    with closing(_read(path)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='edited'").fetchone():
-            return {}
-        return {
-            name: {_key(a) for a in json.loads(payload).get("removed", [])}
-            for name, payload in db.execute("SELECT name, payload FROM edited")
-        }
-
-
 def _wiki_entries(root: Path, errors: list[str]) -> list[NewEntry]:
     result = []
     directory = root / "pages"
@@ -389,20 +450,7 @@ def _bootstrap(
         return []
     response = llm.generate_json(
         "loom.reextract_bootstrap",
-        (
-            "기존 태그를 프로젝트·사람·조직·주제의 짧은 표준 이름 사전으로 정리한다."
-            " area는 지속 책임 영역이며 topic은 PARA resource다. 영역은 적고 넓게 유지한다."
-            " 새 project는 만들지 않는다. Wiki project는 사람이 편집하기 전까지 태그 후보가 아니다."
-            " TODO/확인 같은 상태는 버린다. wiki 이름과 사람의 편집은 유지한다."
-            " aliases는 실제 다른 호칭(약칭·영문/한글 표기·별명)만이다."
-            " 오타·오인식·띄어쓰기·대소문자 변형은 aliases에 넣지 않고"
-            " tag_corrections의 observed → canonical로만 매핑한다."
-            " 학습된 미편집 사람·조직 이름의 직함·소속·메모를 떼고"
-            " renames의 observed → canonical에 깨끗한 이름을 제안한다."
-            " 기존 학습 표기는 녹취 교정으로만 보존하며 태그 별칭으로 만들지 않는다."
-            " 정리한 결과가 이름이 아니면 entries와 renames에서 제외한다."
-            " entries, renames, tag_corrections를 반환한다."
-        ),
+        BOOTSTRAP_PROMPT,
         json.dumps(payload, ensure_ascii=False),
         Bootstrap,
     )
@@ -644,15 +692,11 @@ def _replace(
 
 
 def _calendar_summary(
-    root: Path, threads: list[Thread], report: Report, baseline: int
+    outbox: ActionOutbox, threads: list[Thread], report: Report, baseline: int
 ) -> None:
     history: dict[str, list[ActionRecord]] = {}
-    path = root / "action-outbox.sqlite3"
-    if path.exists():
-        with closing(_read(path)) as db:
-            for row in db.execute("SELECT * FROM actions ORDER BY lineage, position"):
-                record = _record(row)
-                history.setdefault(record.lineage, []).append(record)
+    for record in sorted(outbox.all(), key=lambda r: (r.lineage, r.position)):
+        history.setdefault(record.lineage, []).append(record)
     projected = threads.copy()
     high = max((t.seq for t in threads), default=0)
     for plan in report.sources:
@@ -696,41 +740,23 @@ def _calendar_summary(
                 effect.effect = "유지"
 
 
-def _saved(root: Path, key: str) -> SourcePlan | None:
-    path = root / "reextract.sqlite3"
-    if not path.exists():
-        return None
-    with closing(_read(path)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='plans'").fetchone():
-            return None
-        row = db.execute(
-            "SELECT payload, done FROM plans WHERE key=?", (key,)
-        ).fetchone()
-    if not row:
-        return None
-    plan = SourcePlan.model_validate_json(row[0])
-    plan.done = bool(row[1])
-    return plan
-
-
 def _reviews(
-    root: Path, report: Report, source: str | None
+    database: Database | UnitOfWork, report: Report, source: str | None
 ) -> tuple[
     dict[str, tuple[ReviewPackage, str, Verdict, Prepared]], dict[str, set[str]]
 ]:
     selected: dict[str, tuple[ReviewPackage, str, Verdict, Prepared]] = {}
     old_ids: dict[str, set[str]] = {}
     try:
-        with closing(_read(root / "summary.sqlite3")) as db:
-            rows = db.execute(
-                "SELECT p.id, p.package, p.script, r.verdict, r.prepared FROM packages p JOIN reviews r ON p.id=r.id AND p.revision=r.revision WHERE r.stage='APPLIED' ORDER BY p.revision DESC, p.id"
-            ).fetchall()
-    except (OSError, sqlite3.Error):
-        report.errors.append("summary.sqlite3: missing or unreadable; 다시 계획 필요")
+        rows = SummaryJournal(database).applied_reviews()
+    except psycopg.Error:
+        report.errors.append("review journal: unreadable; 다시 계획 필요")
         report.valid = False
         return selected, old_ids
     broken = set()
-    for package_id, raw, script, raw_verdict, raw_prepared in rows:
+    for row in rows:
+        package_id, raw, script = row.package_id, row.package, row.script
+        raw_verdict, raw_prepared = row.verdict, row.prepared
         source_id = f"package:{package_id}"
         try:
             raw_package = json.loads(raw)
@@ -785,6 +811,9 @@ def reextract(
     wiki: Path,
     llm: LlmClient,
     *,
+    outbox: ActionOutbox,
+    spinner: SpinnerResults,
+    database: Database | UnitOfWork,
     apply: bool = False,
     source: str | None = None,
     timezone: str = "Asia/Seoul",
@@ -805,7 +834,7 @@ def reextract(
         )
     report = Report(state_root=str(root.resolve()))
     try:
-        report.fingerprints = _signatures(root)
+        report.fingerprints = _signatures(database, outbox, spinner)
         if resume is not None and (
             resume.fingerprints != report.fingerprints or resume.run_key != RUN_KEY
         ):
@@ -813,17 +842,11 @@ def reextract(
                 "상태가 바뀌었습니다: --resume 없이 다시 계획"
                 " (계획과 적용이 끝날 때까지 daemon을 계속 중지해야 합니다)"
             )
-        threads = SnapshotFabric.open_readonly(root / "fabric.sqlite3").entries(
-            ThreadQuery(include_executions=True)
-        )
-        path = root / "context.sqlite3"
-        entries = (
-            SnapshotDictionary.open_readonly(path).snapshot().list_entries()
-            if path.exists()
-            else []
-        )
-        blocked = _removed_aliases(root)
-    except (OSError, ValueError, sqlite3.Error) as error:
+        threads = FabricStore(database).entries(ThreadQuery(include_executions=True))
+        dictionary = ContextDictionary(database, archive=None)
+        entries = dictionary.snapshot().list_entries()
+        blocked = dictionary.removed_aliases()
+    except (OSError, ValueError, psycopg.Error) as error:
         if isinstance(error, ValueError) and str(error).startswith(
             "상태가 바뀌었습니다"
         ):
@@ -836,10 +859,11 @@ def reextract(
         report.errors.append(f"state: {reason}")
         report.valid = False
         return _seal(report)
-    selected, extracted_ids = _reviews(root, report, source)
+    selected, extracted_ids = _reviews(database, report, source)
+    journal = ReextractJournal(database)
     try:
         wiki_origins = wiki_source_ids(
-            WikiStore.open_readonly(wiki.parent, root, wiki_root=wiki.name),
+            WikiStore.open_readonly(database, wiki.parent, root, wiki_root=wiki.name),
             {t.thread_id: t.source_id for t in threads},
         )
     except Exception:
@@ -883,12 +907,12 @@ def reextract(
             else []
         )
         try:
-            plan = _saved(root, key)
+            plan = journal.plan(key)
             if plan is None and key in reusable:
                 plan = reusable[key].model_copy(deep=True)
                 reused.add(key)
             plan = plan or SourcePlan(source_id=source_id, key=key, old=old)
-        except (ValueError, TypeError, OSError, sqlite3.Error) as error:
+        except (ValueError, TypeError, OSError, psycopg.Error) as error:
             report.sources.append(
                 SourcePlan(
                     source_id=source_id,
@@ -962,19 +986,12 @@ def reextract(
                 for plan in pending:
                     plan.error = f"bootstrap: {type(error).__name__}"
                 return _seal(report)
-            baseline = 0
-            outbox_path = root / "action-outbox.sqlite3"
-            if outbox_path.exists():
-                try:
-                    with closing(_read(outbox_path)) as db:
-                        row = db.execute(
-                            "SELECT value FROM meta WHERE key='baseline'"
-                        ).fetchone()
-                        baseline = int(row[0]) if row else 0
-                except (ValueError, OSError, sqlite3.Error) as error:
-                    report.errors.append(f"Action baseline: {type(error).__name__}")
-                    report.valid = False
-                    return _seal(report)
+            try:
+                baseline = outbox.baseline() or 0
+            except (ValueError, psycopg.Error) as error:
+                report.errors.append(f"Action baseline: {type(error).__name__}")
+                report.valid = False
+                return _seal(report)
             for plan in pending:
                 try:
                     now = datetime.now(UTC)
@@ -1003,7 +1020,9 @@ def reextract(
                         approved_at = original.applied_at
                         if approved_at is None and original.summary is not None:
                             approved_at = original.summary.created_at
-                        reference = read_source_reference(root, package)
+                        reference = read_source_reference(
+                            database, package, spinner=spinner
+                        )
                         plan.source_time_estimated = reference.is_fallback
                         prepared = ApprovalExtractor(
                             counter,
@@ -1016,7 +1035,10 @@ def reextract(
                             source_occurred_at=reference.occurred_at,
                             source_time_is_fallback=reference.is_fallback,
                             contact_name=read_contact_name(
-                                root, package.package_id, package.source_id
+                                database,
+                                package.package_id,
+                                package.source_id,
+                                spinner=spinner,
                             ),
                         ).prepare(package, script, verdict, now=now)
                         plan.additions.extend(memory.add(prepared.new_entries))
@@ -1146,8 +1168,8 @@ def reextract(
                 if e.name in used_names
             ]
             try:
-                _calendar_summary(root, threads, report, baseline)
-            except (ValueError, OSError, sqlite3.Error) as error:
+                _calendar_summary(outbox, threads, report, baseline)
+            except (ValueError, OSError, psycopg.Error) as error:
                 report.errors.append(f"Action preview: {type(error).__name__}")
                 report.valid = False
         finally:
@@ -1156,10 +1178,10 @@ def reextract(
             _seal(report)  # early returns sealed before this count was written
     report.unclassified = len(_unclassified_ids(report))
     try:
-        if _signatures(root) != report.fingerprints:
+        if _signatures(database, outbox, spinner) != report.fingerprints:
             report.errors.append("계획 중 상태 변경: 다시 계획 필요")
             report.valid = False
-    except (ValueError, OSError, sqlite3.Error) as error:
+    except (ValueError, OSError, psycopg.Error) as error:
         report.errors.append(
             f"계획 중 상태 변경: {type(error).__name__}; 다시 계획 필요"
         )
@@ -1187,37 +1209,18 @@ def load_plan(path: Path) -> Report:
     return report
 
 
-def _journal_db(root: Path) -> sqlite3.Connection:
-    path = root / "reextract.sqlite3"
-    path.touch(mode=0o600, exist_ok=True)
-    path.chmod(0o600)
-    db = sqlite3.connect(path)
-    db.execute("PRAGMA synchronous=FULL")
-    db.execute("PRAGMA fullfsync=ON")
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS plans (key TEXT PRIMARY KEY, payload TEXT NOT NULL, done INTEGER NOT NULL)"
-    )
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, checkpoint TEXT NOT NULL)"
-    )
-    return db
-
-
 def _apply(
-    root: Path,
+    database: Database | UnitOfWork,
+    journal: ReextractJournal,
     fabric: FabricStore,
     plan: SourcePlan,
     *,
-    archive_root: Path | None = None,
+    archive: WebexPresence | None = None,
 ) -> None:
-    with closing(_journal_db(root)) as db, db:
-        db.execute(
-            "INSERT OR IGNORE INTO plans VALUES (?, ?, 0)",
-            (plan.key, plan.model_dump_json()),
-        )
+    journal.begin(plan)
     # Dictionary operations precede the atomic Fabric batch, so no committed
     # fact can reference a dictionary entry that has not yet been persisted.
-    context = ContextDictionary(root, archive_root=archive_root)
+    context = ContextDictionary(database, archive=archive)
     for change in plan.renames:
         if context.resolve(change.canonical) is None:
             context.rename(
@@ -1240,18 +1243,19 @@ def _apply(
                 actual.name, alias, human_edited=False, source_ids=(plan.source_id,)
             )
     fabric.append(plan.batch)
-    with closing(_journal_db(root)) as db, db:
-        db.execute("UPDATE plans SET done=1 WHERE key=?", (plan.key,))
+    journal.finish(plan.key)
     plan.done = True
 
 
-def _propose(root: Path, report: Report, default_sphere: str) -> None:
+def _propose(
+    database: Database | UnitOfWork, report: Report, default_sphere: str
+) -> None:
     """Location proposals and one summary, written only after every Fabric append."""
     if any(p.error for p in report.sources) or any(
         not p.done and not p.skipped for p in report.sources
     ):
         return
-    proposals = LocationProposals(root)
+    proposals = LocationProposals(database)
     now = datetime.now(UTC)
     for plan in report.sources:
         if plan.skipped:
@@ -1277,10 +1281,13 @@ def apply_report(
     root: Path,
     supplied: Report,
     *,
-    archive_root: Path | None = None,
+    database: Database | UnitOfWork,
+    outbox: ActionOutbox,
+    spinner: SpinnerResults,
+    archive: WebexPresence | None = None,
     default_sphere: str = "회사",
 ) -> Report:
-    """No model dependency; caller holds InstanceLock for validation and apply."""
+    """No model dependency; caller holds ``server_stopped`` for validation and apply."""
     if (
         not supplied.valid
         or supplied.state_root != str(root.resolve())
@@ -1289,34 +1296,22 @@ def apply_report(
         raise ValueError("유효한 계획이 없습니다: 다시 계획 필요")
     if supplied.pending_sources:
         raise ValueError("계획이 끝나지 않았습니다: --resume으로 이어서 계획")
-    current = _signatures(root)
-    expected = supplied.fingerprints
-    path = root / "reextract.sqlite3"
-    if path.exists():
-        with closing(_read(path)) as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone():
-                row = db.execute(
-                    "SELECT checkpoint FROM runs WHERE id=?", (supplied.plan_id,)
-                ).fetchone()
-                if row:
-                    expected = json.loads(row[0])
+    journal = ReextractJournal(database)
+    current = _signatures(database, outbox, spinner)
+    expected = journal.checkpoint(supplied.plan_id) or supplied.fingerprints
     if current != expected:
         raise ValueError("Fabric/사전/승인/Action 상태가 바뀌었습니다: 다시 계획 필요")
     report = supplied.model_copy(deep=True)
     report.applied = True
     if not any(not p.done and not p.skipped and not p.error for p in report.sources):
-        _propose(root, report, default_sphere)
+        _propose(database, report, default_sphere)
         return report
-    with closing(_journal_db(root)) as db, db:
-        db.execute(
-            "INSERT OR IGNORE INTO runs VALUES (?, ?)",
-            (report.plan_id, json.dumps(current)),
-        )
-    fabric = FabricStore(root / "fabric.sqlite3")
+    journal.start_run(report.plan_id, current)
+    fabric = FabricStore(database)
     for plan in report.sources:
         if plan.done or plan.skipped or plan.error:
             continue
-        saved = _saved(root, plan.key)
+        saved = journal.plan(plan.key)
         if saved and saved.done:
             plan.done = True
             continue
@@ -1324,47 +1319,23 @@ def apply_report(
             plan.error = "journal conflict: --discard-plan 후 다시 계획 필요"
             continue
         try:
-            _apply(root, fabric, plan, archive_root=archive_root)
+            _apply(database, journal, fabric, plan, archive=archive)
         except Exception as error:
             plan.error = type(error).__name__
         # A normal failure records its exact resulting state for safe retries.
         # A process death between writes/checkpoint deliberately fails closed;
         # re-planning retains the original prepared batch from the journal.
-        with closing(_journal_db(root)) as db, db:
-            db.execute(
-                "UPDATE runs SET checkpoint=? WHERE id=?",
-                (json.dumps(_signatures(root)), report.plan_id),
-            )
-    _propose(root, report, default_sphere)
+        journal.set_checkpoint(report.plan_id, _signatures(database, outbox, spinner))
+    _propose(database, report, default_sphere)
     return report
 
 
-def discard_plan(root: Path, source: str | None = None) -> int:
-    path = root / "reextract.sqlite3"
-    if not path.exists():
-        return 0
+def discard_plan(database: Database | UnitOfWork, source: str | None = None) -> int:
     existing = {
         t.thread_id
-        for t in SnapshotFabric.open_readonly(root / "fabric.sqlite3").entries(
-            ThreadQuery(include_executions=True)
-        )
+        for t in FabricStore(database).entries(ThreadQuery(include_executions=True))
     }
-    count = 0
-    with closing(_journal_db(root)) as db, db:
-        rows = db.execute("SELECT key, payload FROM plans WHERE done=0").fetchall()
-        for key, payload in rows:
-            plan = SourcePlan.model_validate_json(payload)
-            if source and plan.source_id != source:
-                continue
-            # Already appended atomic batches become completed tombstones;
-            # discarding never retracts facts or permits conflicting IDs.
-            if any(t.thread_id in existing for t in plan.batch):
-                db.execute("UPDATE plans SET done=1 WHERE key=?", (key,))
-            else:
-                db.execute("DELETE FROM plans WHERE key=?", (key,))
-            count += 1
-        db.execute("DELETE FROM runs")
-    return count
+    return ReextractJournal(database).discard(existing, source)
 
 
 def _today_calls(report: Report) -> int:

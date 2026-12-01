@@ -7,18 +7,15 @@ again; accepting one (creating the node, moving Threads) is the caller's job.
 import hashlib
 import json
 import logging
-import os
-import sqlite3
 import unicodedata
-from collections.abc import Iterator
-from contextlib import closing, contextmanager, suppress
 from datetime import datetime
-from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel
 
 from weaver.context import DictionarySnapshot
+from weaver.db.conn import Conn
+from weaver.db.store import Store
 from weaver.schema.models import LocationProposal
 
 logger = logging.getLogger(__name__)
@@ -62,36 +59,10 @@ def _fingerprint(
     ).hexdigest()
 
 
-class LocationProposals:
-    def __init__(self, state_root: Path) -> None:
-        self.path = state_root / "proposals.sqlite3"
-        state_root.mkdir(parents=True, exist_ok=True)
-        with self._connect() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS location_proposals ("
-                "fingerprint TEXT PRIMARY KEY, "
-                "proposal_id TEXT NOT NULL UNIQUE, "
-                "status TEXT NOT NULL, "
-                "updated_at TEXT NOT NULL, "
-                "payload TEXT NOT NULL)"
-            )
+class LocationProposals(Store):
+    """Proposals in PostgreSQL (``proposal_location``)."""
 
-    def _secure(self) -> None:
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        for suffix in ("-wal", "-shm", "-journal"):
-            with suppress(FileNotFoundError):
-                os.chmod(f"{self.path}{suffix}", 0o600)
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        self._secure()
-        with closing(sqlite3.connect(self.path, timeout=5, isolation_level=None)) as db:
-            yield db
-        self._secure()
+    lock_name = "proposals"
 
     def propose(
         self,
@@ -110,10 +81,9 @@ class LocationProposals:
         """Record or merge a pending proposal; None when it was rejected before."""
         path = unicodedata.normalize("NFC", path) if path else None
         fingerprint = _fingerprint(kind, path, sphere, reason, key)
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT payload FROM location_proposals WHERE fingerprint=?",
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT payload FROM proposal_location WHERE fingerprint=%s",
                 (fingerprint,),
             ).fetchone()
             if row is None:
@@ -133,22 +103,18 @@ class LocationProposals:
                     created_at=now,
                     updated_at=now,
                 )
-                self._save(db, fingerprint, created)
-                db.execute("COMMIT")
+                _save(conn, fingerprint, created)
                 return created
-            current = LocationProposal.model_validate_json(row[0])
+            current = LocationProposal.model_validate_json(row["payload"])
             if current.status == "rejected":
-                db.execute("ROLLBACK")
                 return None
             if current.status == "accepted":
-                db.execute("ROLLBACK")
                 if set(thread_ids) - set(current.thread_ids):
                     logger.info("new evidence for an accepted location proposal")
                 return current
             threads = list(dict.fromkeys([*current.thread_ids, *thread_ids]))
             sources = list(dict.fromkeys([*current.source_ids, *source_ids]))
             if threads == current.thread_ids and sources == current.source_ids:
-                db.execute("ROLLBACK")
                 return current
             merged = current.model_copy(
                 update={
@@ -158,32 +124,18 @@ class LocationProposals:
                     "updated_at": max(now, current.updated_at),
                 }
             )
-            self._save(db, fingerprint, merged)
-            db.execute("COMMIT")
+            _save(conn, fingerprint, merged)
             return merged
 
-    @staticmethod
-    def _save(db: sqlite3.Connection, fingerprint: str, item: LocationProposal) -> None:
-        db.execute(
-            "INSERT OR REPLACE INTO location_proposals VALUES (?, ?, ?, ?, ?)",
-            (
-                fingerprint,
-                item.proposal_id,
-                item.status,
-                item.updated_at.isoformat(),
-                item.model_dump_json(),
-            ),
-        )
-
     def _list(self, status: Status | None) -> list[LocationProposal]:
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT payload FROM location_proposals "
-                "WHERE (?1 IS NULL OR status=?1) "
-                "ORDER BY updated_at DESC, proposal_id",
-                (status,),
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM proposal_location"
+                " WHERE (%(status)s::text IS NULL OR status=%(status)s)"
+                ' ORDER BY updated_at DESC, proposal_id COLLATE "C"',
+                {"status": status},
             ).fetchall()
-        return [LocationProposal.model_validate_json(r[0]) for r in rows]
+        return [LocationProposal.model_validate_json(r["payload"]) for r in rows]
 
     def pending(self) -> list[LocationProposal]:
         return self._list("pending")
@@ -192,12 +144,12 @@ class LocationProposals:
         return self._list(status)
 
     def get(self, proposal_id: str) -> LocationProposal | None:
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT payload FROM location_proposals WHERE proposal_id=?",
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT payload FROM proposal_location WHERE proposal_id=%s",
                 (proposal_id,),
             ).fetchone()
-        return LocationProposal.model_validate_json(row[0]) if row else None
+        return LocationProposal.model_validate_json(row["payload"]) if row else None
 
     def decide(
         self,
@@ -206,26 +158,38 @@ class LocationProposals:
         now: datetime,
     ) -> LocationProposal:
         """Mark a pending proposal; repeating the same decision is a no-op."""
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT fingerprint, payload FROM location_proposals "
-                "WHERE proposal_id=?",
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT fingerprint, payload FROM proposal_location"
+                " WHERE proposal_id=%s",
                 (proposal_id,),
             ).fetchone()
             if row is None:
-                db.execute("ROLLBACK")
                 raise KeyError(proposal_id)
-            current = LocationProposal.model_validate_json(row[1])
+            current = LocationProposal.model_validate_json(row["payload"])
             if current.status == status:
-                db.execute("ROLLBACK")
                 return current
             if current.status != "pending":
-                db.execute("ROLLBACK")
                 raise ValueError("proposal already decided")
             decided = current.model_copy(
                 update={"status": status, "updated_at": max(now, current.updated_at)}
             )
-            self._save(db, row[0], decided)
-            db.execute("COMMIT")
+            _save(conn, row["fingerprint"], decided)
             return decided
+
+
+def _save(conn: Conn, fingerprint: str, item: LocationProposal) -> None:
+    conn.execute(
+        "INSERT INTO proposal_location"
+        " (fingerprint, proposal_id, status, updated_at, payload)"
+        " VALUES (%s, %s, %s, %s, %s) ON CONFLICT (fingerprint) DO UPDATE SET"
+        " proposal_id=excluded.proposal_id, status=excluded.status,"
+        " updated_at=excluded.updated_at, payload=excluded.payload",
+        (
+            fingerprint,
+            item.proposal_id,
+            item.status,
+            item.updated_at,
+            item.model_dump_json(),
+        ),
+    )

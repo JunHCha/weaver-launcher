@@ -18,13 +18,13 @@ from weaver.context.proposals import (
     nearest_parent,
 )
 from weaver.context.tree import UNCLASSIFIED, root_of
-from weaver.courier.atomic import write_json_atomic
-from weaver.fabric import ThreadQuery
+from weaver.db.database import Database, UnitOfWork
+from weaver.fabric import FabricStore, ThreadQuery
+from weaver.fsio import write_json_atomic
 from weaver.llm.policy import ScopedClient
 from weaver.llm.types import LlmClient
-from weaver.loom.projection import ReviewProjection
 from weaver.loom.schedules import schedule_title, valid_title
-from weaver.loom.summary_state import SummaryState, read_source_reference
+from weaver.loom.summary_state import SpinnerSources, SummaryJournal, SummaryState
 from weaver.loom.tagging import (
     FACT_RULES,
     MAX_NEW_ENTRIES,
@@ -47,6 +47,7 @@ from weaver.schema import (
     Verdict,
 )
 from weaver.schema.models import NonEmpty, Timestamp
+from weaver.tracking.llm import call_context
 
 logger = logging.getLogger(__name__)
 
@@ -144,9 +145,11 @@ class ApprovedResponse(BaseModel):
 
 
 class Prepared(BaseModel):
-    """Stable side-effect payload retained across retries."""
+    """What applying a Verdict wrote (``received_at`` alone while received)."""
 
     summary: EventSummary | None = None
+    #: When the Verdict was received: the person's approval time.
+    received_at: datetime | None = None
     package: ReviewPackage | None = None
     diff: str = ""
     applied_at: datetime | None = None
@@ -167,6 +170,75 @@ class MissingApprovalTime(ValueError):
         super().__init__(
             "원래 승인 시각을 복원할 수 없어 피드백 할 일을 재추출할 수 없습니다"
         )
+
+
+def approve_prompt(action: str, dictionary_rules: str) -> str:
+    """The ``loom.approve`` system prompt; only ``dictionary_rules`` varies per call."""
+    return (
+        "사람이 작성한 본문에 검토 답과 추가 피드백을 반영하고 사실만 추출한다."
+        if action == "edit"
+        else "검토 답과 추가 피드백을 문서에 반영하고 승인된 사실과 명시된 이름 교정만 추출한다."
+    ) + (
+        "\n"
+        + FACT_RULES
+        + "\n"
+        + dictionary_rules
+        + "\n검토 질문과 답은 Thread가 아니지만, feedback의 검토자 본인에게 향한 확인·등록·처리 등 할 일 지시는 예외로 요청 Thread 하나로 만든다."
+        " direction=받음(내가 할 일), from_feedback=true로 쓴다."
+        " content는 출처의 어떤 일을 해야 하는지 알 수 있는 개조식 한 줄이고 태그와 영역은 대상 출처를 따른다."
+        " answers와 일반 의견·감상·사실 교정만인 feedback은 독립 Thread로 만들지 않는다."
+        " 그 외 출처 업무 Thread는 from_feedback=false이다."
+        " 피드백 요청의 occurred_at은 approved_at이다."
+        " 피드백의 오늘·내일 등 상대 날짜는 today가 아닌 approval_today와 timezone을 기준으로 푼다."
+        " approved_at/approval_today가 null이면 승인 날짜를 추측하지 않는다."
+        + "\n기록 주인(화자 본인)은 태그하지 않는다. contact_name은 통화 상대다."
+        + " counterpart는 업무를 주고받은 상대 한 명/조직의 표준 이름 또는 null이다."
+        " 통화 상대(contact_name), 받음 요청의 요청자, 보냄 요청의 수신자를 쓴다."
+        " 목록으로 쓰지 말고 불명확하면 null이다."
+        + (
+            " 오인식은 corrections(observed → canonical)로만 제안한다."
+            " observed는 원문에 실제로 있는 표기이고 canonical은 검토 답 하나와 정확히 일치해야 한다."
+            if action == "approve"
+            else " edit에서는 corrections를 비운다."
+        )
+        + (
+            " 일정은 field=schedule, value={start,end,timezone}으로 추출한다."
+            " 시각은 ISO 8601로 쓰고 종료나 시간대가 없으면 null로 둔다."
+            " 일정 value에는 title(날짜·시각 없는 짧은 명사구, 30자 이하,"
+            " 예: ACME 서버 정기점검 방문)과 description(세부 맥락·근거를"
+            " 개조식 줄 '- '로)을 쓴다. title에는 날짜·시각을 넣지 않는다."
+            " 날짜·시각은 start/end에만 쓴다. 모르면 null로 둔다."
+            " 문서에 요청 완료가 일정의 선행 조건으로 명시된 경우에만"
+            " blocked_by_index에 같은 응답 threads 배열의 요청 인덱스(0부터)를 쓴다."
+            " 의존 관계를 추측하지 말고 없거나 불확실하면 null로 둔다."
+            " 요청에만 direction을 받음/보냄으로 쓰고 나머지는 null로 둔다."
+            " open_requests는 활성 미해결 요청이다. 문서가 해당 요청의 완료·응답·취소를"
+            " 명시한 결정에만 resolves로 그 id를 쓴다. 유사성만으로 연결하지 않는다."
+            " 그 외 resolves는 null로 둔다."
+            " field가 없으면 value도 null이다. deadline/status 값은 문자열,"
+            " assignees 값은 {add: [이름], remove: [이름]} 집합 연산이다."
+            " content, tags 항목, resolves/retracts ID는 공백뿐이면 안 된다."
+            " source_occurred_at은 출처의 발생 시각(없으면 수집·검토 시각의 추정치)이다."
+            " 출처 업무의 occurred_at은 그 사실이 일어난 시각을 시간대 포함 RFC 3339로 쓰며,"
+            " 근거가 없으면 source_occurred_at을 쓰되 서버 현재 시각을 넘지 않는다."
+            " 출처 업무의 오늘·내일·다음 주·18일 등 상대 날짜는 본문의 명시적 날짜와 날짜 머리글을"
+            " source_occurred_at보다 우선하여 해석하고, 그러한 근거가 없으면"
+            " source_occurred_at과 timezone을 기준으로 해석한다. 재처리 날짜를 쓰지 않는다."
+            " source_time_is_fallback=true이면 수집 이전의 과거 이력일 수 있으므로"
+            " 발생·마감·일정을 출처 추정치에 맞춰 옮기지 않는다."
+            " 일정의 예정 시각은 occurred_at이 아니라 schedule 값에 쓴다."
+            " deadline은 ISO 8601 날짜 또는 시각이다."
+            " 일정 start는 유효한 ISO 8601 시각이며 end는 start보다 늦어야 한다."
+            " timezone은 유효한 IANA 이름이나 null이고 null은 설정 시간대를 쓴다."
+            " 해당 시간대에 존재하지 않는 현지 시각을 만들지 않는다."
+            " blocked_by_index는 반드시 이 배열 범위 안의 요청을 가리킨다."
+            " existing_schedules는 이미 승인된 일정이다. 문서가 그중 하나의 변경"
+            "(시각 이동 등)이라고 명시한 일정에만 updates에 그 id를 쓴다."
+            " 제목이나 태그가 비슷하다는 이유로 연결하지 말고, 새 일정이거나"
+            " 불확실하면 null로 둔다. 일정이 아닌 Thread의 updates는 항상 null이다."
+            " 태그정정/거절 Thread는 추출하지 않는다. correction은 서버가 null로 둔다."
+        )
+    )
 
 
 class ApprovalExtractor:
@@ -295,105 +367,43 @@ class ApprovalExtractor:
             shared=True,
             requester=package.source_id,
         )
-        response = llm.generate_json(
-            "loom.approve",
-            (
-                "사람이 작성한 본문에 검토 답과 추가 피드백을 반영하고 사실만 추출한다."
-                if verdict.action == "edit"
-                else "검토 답과 추가 피드백을 문서에 반영하고 승인된 사실과 명시된 이름 교정만 추출한다."
+        with call_context(source_id=package.source_id, stage="approve"):
+            response = llm.generate_json(
+                "loom.approve",
+                approve_prompt(verdict.action, tag_rules(full_dictionary)),
+                json.dumps(
+                    {
+                        **hints,
+                        "contact_name": self.contact_name,
+                        "timezone": self.timezone,
+                        "approved_at": approval.isoformat() if approval else None,
+                        "approval_today": approval.date().isoformat()
+                        if approval
+                        else None,
+                        "source_occurred_at": reference.isoformat(),
+                        "source_time_is_fallback": is_fallback,
+                        "today": reference.date().isoformat(),
+                        "open_requests": open_requests,
+                        "existing_schedules": [
+                            {
+                                "id": t.thread_id,
+                                "title": _hint_title(t),
+                                "value": t.value,
+                                "tags": t.tags,
+                            }
+                            for t in existing_active
+                        ],
+                        "body": verdict.edited_body
+                        if verdict.action == "edit"
+                        else package.draft_body,
+                        "questions": [q.model_dump() for q in package.questions],
+                        "answers": verdict.answers,
+                        "feedback": verdict.feedback,
+                    },
+                    ensure_ascii=False,
+                ),
+                ApprovedResponse,
             )
-            + (
-                "\n"
-                + FACT_RULES
-                + "\n"
-                + tag_rules(full_dictionary)
-                + "\n검토 질문과 답은 Thread가 아니지만, feedback의 검토자 본인에게 향한 확인·등록·처리 등 할 일 지시는 예외로 요청 Thread 하나로 만든다."
-                " direction=받음(내가 할 일), from_feedback=true로 쓴다."
-                " content는 출처의 어떤 일을 해야 하는지 알 수 있는 개조식 한 줄이고 태그와 영역은 대상 출처를 따른다."
-                " answers와 일반 의견·감상·사실 교정만인 feedback은 독립 Thread로 만들지 않는다."
-                " 그 외 출처 업무 Thread는 from_feedback=false이다."
-                " 피드백 요청의 occurred_at은 approved_at이다."
-                " 피드백의 오늘·내일 등 상대 날짜는 today가 아닌 approval_today와 timezone을 기준으로 푼다."
-                " approved_at/approval_today가 null이면 승인 날짜를 추측하지 않는다."
-                + "\n기록 주인(화자 본인)은 태그하지 않는다. contact_name은 통화 상대다."
-                + " counterpart는 업무를 주고받은 상대 한 명/조직의 표준 이름 또는 null이다."
-                " 통화 상대(contact_name), 받음 요청의 요청자, 보냄 요청의 수신자를 쓴다."
-                " 목록으로 쓰지 말고 불명확하면 null이다."
-                + (
-                    " 오인식은 corrections(observed → canonical)로만 제안한다."
-                    " observed는 원문에 실제로 있는 표기이고 canonical은 검토 답 하나와 정확히 일치해야 한다."
-                    if verdict.action == "approve"
-                    else " edit에서는 corrections를 비운다."
-                )
-                + (
-                    " 일정은 field=schedule, value={start,end,timezone}으로 추출한다."
-                    " 시각은 ISO 8601로 쓰고 종료나 시간대가 없으면 null로 둔다."
-                    " 일정 value에는 title(날짜·시각 없는 짧은 명사구, 30자 이하,"
-                    " 예: ACME 서버 정기점검 방문)과 description(세부 맥락·근거를"
-                    " 개조식 줄 '- '로)을 쓴다. title에는 날짜·시각을 넣지 않는다."
-                    " 날짜·시각은 start/end에만 쓴다. 모르면 null로 둔다."
-                    " 문서에 요청 완료가 일정의 선행 조건으로 명시된 경우에만"
-                    " blocked_by_index에 같은 응답 threads 배열의 요청 인덱스(0부터)를 쓴다."
-                    " 의존 관계를 추측하지 말고 없거나 불확실하면 null로 둔다."
-                    " 요청에만 direction을 받음/보냄으로 쓰고 나머지는 null로 둔다."
-                    " open_requests는 활성 미해결 요청이다. 문서가 해당 요청의 완료·응답·취소를"
-                    " 명시한 결정에만 resolves로 그 id를 쓴다. 유사성만으로 연결하지 않는다."
-                    " 그 외 resolves는 null로 둔다."
-                    " field가 없으면 value도 null이다. deadline/status 값은 문자열,"
-                    " assignees 값은 {add: [이름], remove: [이름]} 집합 연산이다."
-                    " content, tags 항목, resolves/retracts ID는 공백뿐이면 안 된다."
-                    " source_occurred_at은 출처의 발생 시각(없으면 수집·검토 시각의 추정치)이다."
-                    " 출처 업무의 occurred_at은 그 사실이 일어난 시각을 시간대 포함 RFC 3339로 쓰며,"
-                    " 근거가 없으면 source_occurred_at을 쓰되 서버 현재 시각을 넘지 않는다."
-                    " 출처 업무의 오늘·내일·다음 주·18일 등 상대 날짜는 본문의 명시적 날짜와 날짜 머리글을"
-                    " source_occurred_at보다 우선하여 해석하고, 그러한 근거가 없으면"
-                    " source_occurred_at과 timezone을 기준으로 해석한다. 재처리 날짜를 쓰지 않는다."
-                    " source_time_is_fallback=true이면 수집 이전의 과거 이력일 수 있으므로"
-                    " 발생·마감·일정을 출처 추정치에 맞춰 옮기지 않는다."
-                    " 일정의 예정 시각은 occurred_at이 아니라 schedule 값에 쓴다."
-                    " deadline은 ISO 8601 날짜 또는 시각이다."
-                    " 일정 start는 유효한 ISO 8601 시각이며 end는 start보다 늦어야 한다."
-                    " timezone은 유효한 IANA 이름이나 null이고 null은 설정 시간대를 쓴다."
-                    " 해당 시간대에 존재하지 않는 현지 시각을 만들지 않는다."
-                    " blocked_by_index는 반드시 이 배열 범위 안의 요청을 가리킨다."
-                    " existing_schedules는 이미 승인된 일정이다. 문서가 그중 하나의 변경"
-                    "(시각 이동 등)이라고 명시한 일정에만 updates에 그 id를 쓴다."
-                    " 제목이나 태그가 비슷하다는 이유로 연결하지 말고, 새 일정이거나"
-                    " 불확실하면 null로 둔다. 일정이 아닌 Thread의 updates는 항상 null이다."
-                    " 태그정정/거절 Thread는 추출하지 않는다. correction은 서버가 null로 둔다."
-                )
-            ),
-            json.dumps(
-                {
-                    **hints,
-                    "contact_name": self.contact_name,
-                    "timezone": self.timezone,
-                    "approved_at": approval.isoformat() if approval else None,
-                    "approval_today": approval.date().isoformat() if approval else None,
-                    "source_occurred_at": reference.isoformat(),
-                    "source_time_is_fallback": is_fallback,
-                    "today": reference.date().isoformat(),
-                    "open_requests": open_requests,
-                    "existing_schedules": [
-                        {
-                            "id": t.thread_id,
-                            "title": _hint_title(t),
-                            "value": t.value,
-                            "tags": t.tags,
-                        }
-                        for t in existing_active
-                    ],
-                    "body": verdict.edited_body
-                    if verdict.action == "edit"
-                    else package.draft_body,
-                    "questions": [q.model_dump() for q in package.questions],
-                    "answers": verdict.answers,
-                    "feedback": verdict.feedback,
-                },
-                ensure_ascii=False,
-            ),
-            ApprovedResponse,
-        )
         fields = {
             "schema_version": 2,
             "source_id": package.source_id,
@@ -414,8 +424,8 @@ class ApprovalExtractor:
             "thr_" + hashlib.sha256(f"{digest}:{index}".encode()).hexdigest()
             for index in range(len(response.threads))
         ]
-        # Validate proposals without mutating the real dictionary until PREPARED
-        # is durable. First declaration owns a spelling; existing names win.
+        # Validate proposals without mutating the real dictionary until the
+        # approval commits. First declaration owns a spelling; existing names win.
         new_entries, proposed_names = proposals(full_dictionary, response.new_entries)
         feedback_origins: list[bool] = []
         seen_feedback = False
@@ -442,7 +452,7 @@ class ApprovalExtractor:
             for thread in response.threads
         ]
         validated_tags = [decision.tags for decision in decisions]
-        # Only drafted here; SummaryReview.apply writes them after the Fabric append.
+        # Only drafted here; SummaryReview.commit writes them after the Fabric append.
         drafted: dict[str, ProposalDraft] = {}
         for position, decision in enumerate(decisions):
             for unknown in decision.unknown_paths:
@@ -682,8 +692,119 @@ class ApprovalExtractor:
         )
 
 
+#: Store locks of a Unit of Work that applies an approval (name order).
+REVIEW_LOCKS = ("context", "fabric", "proposals", "summary")
+
+
+def check_verdict(package: ReviewPackage, verdict: Verdict) -> None:
+    """A Verdict that can never apply to this package (``ValueError``)."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", package.package_id):
+        raise ValueError("invalid package id")
+    if (package.package_id, package.revision) != (
+        verdict.package_id,
+        verdict.revision,
+    ):
+        raise ValueError("verdict does not match this revision")
+    if verdict.action == "approve" and len(verdict.answers) != len(package.questions):
+        raise ValueError("answers must include one nonblank answer for each question")
+    if len(verdict.answers) > len(package.questions):
+        raise ValueError("too many answers")
+
+
+def rejection(package: ReviewPackage, now: datetime) -> Prepared:
+    """What a rejection writes: one ``거절`` Thread with a deterministic ID."""
+    key = hashlib.sha256(
+        f"{package.package_id}:{package.revision}:reject".encode()
+    ).hexdigest()
+    return Prepared(
+        applied_at=now,
+        threads=[
+            ThreadDraft(
+                thread_id=f"thr_{key}",
+                kind="거절",
+                content=None,
+                occurred_at=now,
+                recorded_at=now,
+                tags=[],
+                field=None,
+                value=None,
+                source_id=package.source_id,
+                actor="human",
+                direction=None,
+                resolves=None,
+                retracts=None,
+                correction=None,
+            )
+        ],
+    )
+
+
+def summary_file(archive: Path, summary: EventSummary) -> Path:
+    return archive / summary.summary_id[:2] / f"{summary.summary_id}.json"
+
+
+def write_summary(archive: Path, summary: EventSummary) -> bool:
+    """Write the approved summary's content-addressed file once; True if written.
+
+    Called only after the review is committed APPLIED, so no file exists for
+    a summary that was never approved (``SummaryLookup`` reads these files).
+    """
+    target = summary_file(archive, summary)
+    if target.exists():
+        if EventSummary.model_validate_json(target.read_bytes()) != summary:
+            raise ValueError("summary archive conflict")
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_json_atomic(target, summary)
+    return True
+
+
+def restore_summaries(journal: SummaryJournal, archive: Path) -> int:
+    """Write the file of every applied summary that has none (a process that
+    died between the commit and the file write); how many were written.
+
+    A review whose file cannot be written (a conflicting or damaged file, an
+    unreadable row) is logged and skipped; the others are still written.
+    """
+    written = failed = 0
+    for review in journal.applied_reviews():
+        try:
+            prepared = Prepared.model_validate_json(review.prepared)
+            if prepared.summary is not None and write_summary(
+                archive, prepared.summary
+            ):
+                written += 1
+        except Exception as error:
+            failed += 1
+            logger.error(
+                "summary file not restored: %s %s",
+                review.package_id,
+                type(error).__name__,
+            )
+    if written:
+        logger.warning("restored approved summary files: %d", written)
+    if failed:
+        logger.error("approved summary files left unrestored: %d", failed)
+    return written
+
+
 class SummaryReview(ApprovalExtractor):
-    """Approve one package using the model and a ThreadSink boundary."""
+    """Approve one package using the model and a ThreadSink boundary.
+
+    Applying a Verdict is two steps:
+
+    - ``prepare_review`` (no transaction, no writes): the approval extraction
+      by the model, or the rejection Thread;
+    - ``commit(uow, ...)``: in the caller's Unit of Work, which holds the
+      ``REVIEW_LOCKS`` (and whatever else it writes): the new dictionary
+      entries, the Fabric Threads, the learned corrections, the location
+      proposals (a savepoint: their failure is logged, never fatal) and the
+      review row ``APPLIED``. The summary file is written after the commit.
+
+    ``apply`` runs both for callers without a job (evaluations, tests). A
+    Verdict that was not committed leaves nothing: running it again calls the
+    model again.
+    """
 
     def __init__(
         self,
@@ -692,23 +813,21 @@ class SummaryReview(ApprovalExtractor):
         sink: ThreadSink,
         archive: Path,
         *,
-        state_root: Path,
-        proposals: Path | None = None,
-        publish_files: bool = True,
+        database: Database | UnitOfWork,
+        state_root: Path | None = None,
         timezone: str = "Asia/Seoul",
         default_sphere: str = "회사",
         location_proposals: LocationProposals | None = None,
+        spinner: SpinnerSources | None = None,
     ) -> None:
         super().__init__(
             llm, context, sink, timezone=timezone, default_sphere=default_sphere
         )
-        # ``proposals`` is already the review-file projection directory.
         self.location_proposals = location_proposals
         self.context: ContextDictionary = context
         self.archive = archive
-        self.state = SummaryState(state_root)
-        self.proposals = proposals or state_root / "proposals"
-        self.projection = ReviewProjection(self.proposals, enabled=publish_files)
+        self.database = database
+        self.state = SummaryState(database, state_root, spinner=spinner)
 
     def approve(
         self,
@@ -735,163 +854,128 @@ class SummaryReview(ApprovalExtractor):
         now: datetime | None = None,
         replaces: str | None = None,
     ) -> EventSummary | ReviewPackage | None:
-        """Apply one verdict, replaying durable side effects safely after interruption."""
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", package.package_id):
-            raise ValueError("invalid package id")
-        if (package.package_id, package.revision) != (
-            verdict.package_id,
-            verdict.revision,
-        ):
-            raise ValueError("verdict does not match this revision")
-        if verdict.action == "approve" and len(verdict.answers) != len(
-            package.questions
-        ):
-            raise ValueError(
-                "answers must include one nonblank answer for each question"
-            )
-        if len(verdict.answers) > len(package.questions):
-            raise ValueError("too many answers")
-        with self.state.lock():
-            self.state.save_package(package, script)
-            with self.state.connect() as db:
-                row = db.execute(
-                    "SELECT verdict, prepared, stage FROM reviews WHERE id=? AND revision=?",
-                    (package.package_id, package.revision),
-                ).fetchone()
-            if row is not None:
-                if json.loads(row[0]) != verdict.model_dump(mode="json"):
-                    raise ValueError("conflicting verdict")
-                prepared = Prepared.model_validate_json(row[1])
-                if row[2] == "APPLIED":
-                    return prepared.summary or prepared.package
-            else:
-                timestamp = now or datetime.now(UTC)
-                prepared = self._prepare_action(
-                    package, script, verdict, timestamp, replaces
-                )
-                prepared.applied_at = timestamp
-                with self.state.connect() as db:
-                    db.execute(
-                        "INSERT INTO reviews VALUES (?, ?, ?, ?, 'PREPARED')",
-                        (
-                            package.package_id,
-                            package.revision,
-                            verdict.model_dump_json(),
-                            prepared.model_dump_json(),
-                        ),
-                    )
-            if prepared.summary is not None:
-                target = (
-                    self.archive
-                    / prepared.summary.summary_id[:2]
-                    / f"{prepared.summary.summary_id}.json"
-                )
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                if target.exists():
-                    if (
-                        EventSummary.model_validate_json(target.read_bytes())
-                        != prepared.summary
-                    ):
-                        raise ValueError("summary archive conflict")
-                else:
-                    write_json_atomic(target, prepared.summary)
-            for entry in prepared.new_entries:
-                self.context.add_entry(
-                    entry.name,
-                    entry.kind,
-                    tuple(entry.aliases),
-                    human_edited=False,
-                    drop_conflicting_aliases=True,
-                    source_ids=(package.source_id,),
-                )
-            if prepared.threads:
-                self.sink.append(prepared.threads)
-            for correction in prepared.corrections:
-                self.context.learn(
-                    correction.observed,
-                    correction.canonical,
-                    correction.kind,
-                    source_ids=(package.source_id,),
-                )
-            if self.location_proposals is not None:
-                # Proposals are advisory: a failure must not undo dictionary
-                # learning or leave the review unapplied.
-                try:
-                    for draft in prepared.location_proposals:
-                        self.location_proposals.propose(
-                            **draft.model_dump(),
-                            now=prepared.applied_at or datetime.now(UTC),
-                        )
-                except Exception:
-                    logger.exception("location proposal write failed; continuing")
-            if prepared.package is not None:
-                self.state.save_package(prepared.package, script)
-            with self.state.connect() as db:
-                db.execute(
-                    "UPDATE reviews SET stage='APPLIED' WHERE id=? AND revision=?",
-                    (package.package_id, package.revision),
-                )
-                if self.projection.enabled:
-                    finished = package.model_copy(
-                        update={
-                            "stage": "반영",
-                            "stage_times": package.stage_times
-                            | {"반영": prepared.applied_at or datetime.now(UTC)},
-                        }
-                    )
-                    db.execute(
-                        "INSERT OR REPLACE INTO pending_projections VALUES (?, ?, ?)",
-                        (
-                            package.package_id,
-                            package.revision,
-                            finished.model_dump_json(),
-                        ),
-                    )
-        # Recover takes the journal lock itself; shared I/O must follow its release.
-        self.projection.recover(self.state)
-        return prepared.summary or prepared.package
+        """Prepare and commit one Verdict; an applied revision returns its result."""
+        check_verdict(package, verdict)
+        self.state.save_package(package, script)  # a conflicting snapshot raises
+        record = self.state.review(package.package_id, package.revision)
+        if record is not None:
+            if json.loads(record.verdict) != verdict.model_dump(mode="json"):
+                raise ValueError("conflicting verdict")
+            if record.stage == "APPLIED":
+                done = Prepared.model_validate_json(record.prepared)
+                return done.summary or done.package
+        timestamp = now or datetime.now(UTC)
+        prepared = self.prepare_review(
+            package, script, verdict, now=timestamp, replaces=replaces
+        )
+        if isinstance(self.database, UnitOfWork):
+            self.database.lock_stores(*REVIEW_LOCKS)
+            return self.commit(self.database, package, script, verdict, prepared)
+        with self.database.uow() as uow:
+            uow.lock_stores(*REVIEW_LOCKS)
+            return self.commit(uow, package, script, verdict, prepared)
 
-    def republish(self) -> None:
-        """Recover unfinished file projections from the durable journal."""
-        self.projection.recover(self.state)
-
-    def _prepare_action(
+    def prepare_review(
         self,
         package: ReviewPackage,
         script: str,
         verdict: Verdict,
-        now: datetime | None,
-        replaces: str | None,
+        *,
+        now: datetime,
+        approved_at: datetime | None = None,
+        replaces: str | None = None,
     ) -> Prepared:
-        timestamp = now or datetime.now(UTC)
+        """What applying ``verdict`` writes (the model call for approvals).
+
+        ``approved_at`` is when the person decided (the reception of the
+        Verdict); without it the approval clock is ``now``.
+        """
+        check_verdict(package, verdict)
         if verdict.action == "reject":
-            key = hashlib.sha256(
-                f"{package.package_id}:{package.revision}:reject".encode()
-            ).hexdigest()
-            return Prepared(
-                threads=[
-                    ThreadDraft(
-                        thread_id=f"thr_{key}",
-                        kind="거절",
-                        content=None,
-                        occurred_at=timestamp,
-                        recorded_at=timestamp,
-                        tags=[],
-                        field=None,
-                        value=None,
-                        source_id=package.source_id,
-                        actor="human",
-                        direction=None,
-                        resolves=None,
-                        retracts=None,
-                        correction=None,
-                    )
-                ]
-            )
+            return rejection(package, now)
         self.contact_name = self.state.contact_name(
             package.package_id, package.source_id
         )
-        reference = read_source_reference(self.state.path.parent, package)
+        reference = self.state.source_reference(package)
         self.source_occurred_at = reference.occurred_at
         self.source_time_is_fallback = reference.is_fallback
-        return self._prepare(package, script, verdict, timestamp, replaces)
+        self.approved_at = approved_at
+        prepared = self._prepare(package, script, verdict, now, replaces)
+        prepared.applied_at = now
+        return prepared
+
+    def commit(
+        self,
+        uow: UnitOfWork,
+        package: ReviewPackage,
+        script: str,
+        verdict: Verdict,
+        prepared: Prepared,
+    ) -> EventSummary | ReviewPackage | None:
+        """Write ``prepared`` in ``uow`` (which holds ``REVIEW_LOCKS``).
+
+        The review must be unrecorded or ``RECEIVED`` with the same Verdict; an
+        applied one returns its result and writes nothing. ``ValueError`` on a
+        conflicting Verdict. The summary file follows the commit.
+        """
+        journal = SummaryJournal(uow)
+        raw = verdict.model_dump_json()
+        record = journal.review(package.package_id, package.revision)
+        if record is not None:
+            if json.loads(record.verdict) != verdict.model_dump(mode="json"):
+                raise ValueError("conflicting verdict")
+            if record.stage == "APPLIED":
+                done = Prepared.model_validate_json(record.prepared)
+                return done.summary or done.package
+            received = Prepared.model_validate_json(record.prepared).received_at
+            if prepared.received_at is None:
+                prepared = prepared.model_copy(update={"received_at": received})
+            raw = record.verdict
+        context = self.context.bound(uow)
+        for entry in prepared.new_entries:
+            # Idempotent; an entry added meanwhile is kept and only gains the
+            # Source, a racing alias is dropped instead of failing the approval.
+            context.add_entry(
+                entry.name,
+                entry.kind,
+                tuple(entry.aliases),
+                human_edited=False,
+                drop_conflicting_aliases=True,
+                source_ids=(package.source_id,),
+            )
+        if prepared.threads:
+            self._sink(uow).append(prepared.threads)
+        for correction in prepared.corrections:
+            context.learn(
+                correction.observed,
+                correction.canonical,
+                correction.kind,
+                source_ids=(package.source_id,),
+            )
+        if self.location_proposals is not None and prepared.location_proposals:
+            proposals = LocationProposals(uow)
+            # Proposals are advisory: a failure must not undo dictionary
+            # learning or leave the review unapplied.
+            try:
+                with uow.savepoint():
+                    for draft in prepared.location_proposals:
+                        proposals.propose(
+                            **draft.model_dump(),
+                            now=prepared.applied_at or uow.clock(),
+                        )
+            except Exception:
+                logger.exception("location proposal write failed; continuing")
+        journal.record_applied(
+            package.package_id, package.revision, raw, prepared.model_dump_json()
+        )
+        summary = prepared.summary
+        if summary is not None:
+            archive = self.archive
+            uow.after_commit(lambda: write_summary(archive, summary))
+        return prepared.summary or prepared.package
+
+    def _sink(self, uow: UnitOfWork) -> ThreadSink:
+        """The Fabric of ``uow`` (another sink, a test's, is used as given)."""
+        if isinstance(self.sink, FabricStore):
+            return FabricStore(uow)
+        return self.sink

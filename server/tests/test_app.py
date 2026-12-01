@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def run_isolated(tmp_path: Path, code: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
@@ -77,7 +79,7 @@ def test_installed_package_and_boundaries(tmp_path: Path) -> None:
         tmp_path,
         "import importlib\n"
         "import weaver\n"
-        "for name in ('schema', 'courier', 'archive', 'spinner', 'llm', "
+        "for name in ('schema', 'mobile', 'archive', 'spinner', 'llm', "
         "'loom', 'fabric', 'wiki', 'alert', 'runtime'):\n"
         "    importlib.import_module('weaver.' + name)\n",
     )
@@ -107,11 +109,23 @@ def test_module_help_has_no_side_effects(tmp_path: Path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-def test_runtime_requires_valid_configuration(tmp_path: Path) -> None:
+@pytest.mark.parametrize("process", ["api", "worker", "scheduler"])
+def test_server_processes_require_valid_configuration(
+    tmp_path: Path, process: str
+) -> None:
+    result = run_isolated(
+        tmp_path,
+        f'import runpy, sys\nsys.argv = ["weaver.app", "{process}"]\n'
+        'runpy.run_module("weaver.app", run_name="__main__")\n',
+    )
+    assert result.returncode == 78  # EX_CONFIG
+    assert "cannot read configuration" in result.stderr
+
+
+def test_the_resident_run_command_is_gone(tmp_path: Path) -> None:
     result = run_isolated(
         tmp_path,
         'import runpy, sys\nsys.argv = ["weaver.app", "run"]\n'
         'runpy.run_module("weaver.app", run_name="__main__")\n',
     )
-    assert result.returncode == 78  # EX_CONFIG
-    assert "cannot read configuration" in result.stderr
+    assert result.returncode == 2  # usage error: no such command

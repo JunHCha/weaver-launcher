@@ -1,13 +1,16 @@
-"""Synthetic archived text only; no live LLM, speech runtime or user vault."""
+"""Spinner turns an archived text Source into one committed Script.
+
+Results and attempt records are durable checkpoints in PostgreSQL: a restart
+reuses committed parsing, never reports an interrupted attempt as success and
+never stores content or error messages in attempt records. Synthetic archived
+text only; no live LLM, speech runtime or user vault.
+"""
 
 import hashlib
 import json
 import logging
-import sqlite3
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import Event
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -93,27 +96,44 @@ class Reviser:
         )
 
 
-def pipeline(tmp_path, src=None, **kwargs):
+def pipeline(tmp_path, database, src=None, **kwargs):
     src = src or source()
     store = Store(tmp_path, src)
     return (
         Spinner(
-            store, tmp_path, configuration_version="parser1:model1:prompt1", **kwargs
+            store,
+            tmp_path,
+            database=database,
+            configuration_version="parser1:model1:prompt1",
+            **kwargs,
         ),
         store,
         src,
     )
 
 
-def records(spinner):
-    with sqlite3.connect(spinner.path) as db:
-        db.row_factory = sqlite3.Row
-        return [dict(r) for r in db.execute("SELECT * FROM attempts ORDER BY id")]
+def query(database, sql, *params):
+    with database.connection() as conn:
+        return conn.execute(sql, params).fetchall()
 
 
-def test_share_text_exact_bytes_and_cached_result(tmp_path):
+def records(database):
+    return query(database, "SELECT * FROM spinner_attempt ORDER BY id")
+
+
+def left_running(database, source_id, version):
+    """An attempt whose owner died while it ran."""
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO spinner_attempt (source_id, version, attempt, stage, status)"
+            " VALUES (%s, %s, 1, 'parse', 'running')",
+            (source_id, version),
+        )
+
+
+def test_share_text_exact_bytes_and_cached_result(tmp_path, database):
     reviser = Reviser([AssertionError("must not revise")])
-    spin, store, src = pipeline(tmp_path, reviser=reviser)
+    spin, store, src = pipeline(tmp_path, database, reviser=reviser)
     result = spin.spin(src)
     assert result.text == TEXT
     assert len(result.segments) == 1
@@ -124,16 +144,18 @@ def test_share_text_exact_bytes_and_cached_result(tmp_path):
     assert result.source_id == src.source_id and result.occurred_at == src.occurred_at
     assert spin.spin(src) == result
     assert store.calls == 1 and reviser.calls == 0
-    assert spin.path.stat().st_mode & 0o777 == 0o600
-    assert Path(str(spin.path) + ".lock").stat().st_mode & 0o777 == 0o600
 
 
-def test_kakao_uses_existing_parser_without_revision(tmp_path):
+def test_kakao_uses_existing_parser_without_revision(tmp_path, database):
     text = "2026년 11월 7일 토요일\n[홍길동] [오전 9:00] 합성\n"
     src = source("kakao", text)
     store = Store(tmp_path, src, text)
     spin = Spinner(
-        store, tmp_path, configuration_version="v1", reviser=Reviser([AssertionError()])
+        store,
+        tmp_path,
+        database=database,
+        configuration_version="v1",
+        reviser=Reviser([AssertionError()]),
     )
     assert spin.spin(src) == TextSpinner(store, timezone=ZoneInfo("Asia/Seoul")).spin(
         src
@@ -149,28 +171,33 @@ def test_kakao_uses_existing_parser_without_revision(tmp_path):
         (source("voice_memo"), "unsupported_text_channel"),
     ],
 )
-def test_unsupported_paths_fail_explicitly(tmp_path, src, error):
-    spin, store, _ = pipeline(tmp_path, src)
+def test_unsupported_paths_fail_explicitly(tmp_path, database, src, error):
+    spin, store, _ = pipeline(tmp_path, database, src)
     with pytest.raises(SpinnerError, match=error):
         spin.spin(src)
     assert store.calls == 0
-    assert all(r["status"] == "failed" for r in records(spin))
+    assert all(r["status"] == "failed" for r in records(database))
 
 
-def test_call_revision_hints_retry_and_checkpoint(tmp_path, caplog):
+def test_call_revision_hints_retry_and_checkpoint(tmp_path, database, caplog):
     caplog.set_level(logging.INFO)
     src = source("call", hints={"counterpart": "합성 비공개 상대"})
     parser, reviser = Parser(), Reviser([SpinnerTransientError("private details")])
     sleeps = []
     spin, store, _ = pipeline(
-        tmp_path, src, parsers={"call": parser}, reviser=reviser, sleep=sleeps.append
+        tmp_path,
+        database,
+        src,
+        parsers={"call": parser},
+        reviser=reviser,
+        sleep=sleeps.append,
     )
     result = spin.spin(src)
     assert result.text == TEXT + "!"
     assert reviser.hints.counterpart == src.hints.counterpart
     assert parser.calls == store.calls == 1 and reviser.calls == 2
     assert sleeps == [0.25]
-    assert [r["stage"] for r in records(spin)] == [
+    assert [r["stage"] for r in records(database)] == [
         "spin",
         "total",
         "parse",
@@ -179,24 +206,24 @@ def test_call_revision_hints_retry_and_checkpoint(tmp_path, caplog):
         "revise",
     ]
     for private in ("private details", TEXT, src.hints.counterpart):
-        assert private not in str(records(spin))
+        assert private not in str(records(database))
         assert private not in caplog.text
 
 
-def test_llm_failure_no_nested_retry_and_restart_reuses_parsing(tmp_path):
+def test_llm_failure_no_nested_retry_and_restart_reuses_parsing(tmp_path, database):
     parser, reviser = Parser(), Reviser([RateLimited()])
     spin, store, src = pipeline(
-        tmp_path, source("call"), parsers={"call": parser}, reviser=reviser
+        tmp_path, database, source("call"), parsers={"call": parser}, reviser=reviser
     )
     with pytest.raises(RateLimited):
         spin.spin(src)
     assert reviser.calls == 1
-    with sqlite3.connect(spin.path) as db:
-        parsed, completed = db.execute("SELECT parsed,thread FROM results").fetchone()
-    assert parsed and completed is None
+    [row] = query(database, "SELECT parsed, thread FROM spinner_result")
+    assert row["parsed"] and row["thread"] is None
     again = Spinner(
         store,
         tmp_path,
+        database=database,
         configuration_version="parser1:model1:prompt1",
         parsers={"call": Parser([AssertionError()])},
         reviser=reviser,
@@ -205,12 +232,13 @@ def test_llm_failure_no_nested_retry_and_restart_reuses_parsing(tmp_path):
     assert store.calls == 1
 
 
-def test_parser_retry_exhaustion_backoff_cap_and_times(tmp_path):
+def test_parser_retry_exhaustion_backoff_cap_and_times(tmp_path, database):
     parser = Parser([SpinnerTransientError() for _ in range(5)])
     sleeps = []
     ticks = iter(range(100))
     spin, _, src = pipeline(
         tmp_path,
+        database,
         parsers={"share_text": parser},
         settings=SpinnerSettings(5, 0.25, 0.5),
         sleep=sleeps.append,
@@ -219,7 +247,7 @@ def test_parser_retry_exhaustion_backoff_cap_and_times(tmp_path):
     with pytest.raises(SpinnerTransientError):
         spin.spin(src)
     assert parser.calls == 5 and sleeps == [0.25, 0.5, 0.5, 0.5]
-    rows = records(spin)
+    rows = records(database)
     assert all(
         r["elapsed_seconds"] == ({"parse": 1, "total": 3, "spin": 21}[r["stage"]])
         for r in rows
@@ -228,91 +256,61 @@ def test_parser_retry_exhaustion_backoff_cap_and_times(tmp_path):
 
 
 @pytest.mark.parametrize("error", [ValueError("secret"), RateLimited()])
-def test_permanent_parser_errors_not_retried(tmp_path, error):
+def test_permanent_parser_errors_not_retried(tmp_path, database, error):
     parser = Parser([error])
-    spin, _, src = pipeline(tmp_path, parsers={"share_text": parser})
+    spin, _, src = pipeline(tmp_path, database, parsers={"share_text": parser})
     with pytest.raises(type(error)):
         spin.spin(src)
     assert parser.calls == 1
 
 
-def test_reprocess_preserves_history_and_version_change_preserves_results(tmp_path):
-    spin, store, src = pipeline(tmp_path)
+def test_reprocess_preserves_history_and_version_change_preserves_results(
+    tmp_path, database
+):
+    spin, store, src = pipeline(tmp_path, database)
     spin.spin(src)
     spin.spin(src, reprocess=True)
-    assert store.calls == 2 and len(records(spin)) == 6
-    other = Spinner(store, tmp_path, configuration_version="v2")
+    assert store.calls == 2 and len(records(database)) == 6
+    other = Spinner(store, tmp_path, database=database, configuration_version="v2")
     other.spin(src)
-    with sqlite3.connect(spin.path) as db:
-        assert (
-            db.execute(
-                "SELECT count(*) FROM results WHERE thread IS NOT NULL"
-            ).fetchone()[0]
-            == 2
-        )
-    assert len(records(spin)) == 9
+    assert query(
+        database, "SELECT count(*) AS n FROM spinner_result WHERE thread IS NOT NULL"
+    ) == [{"n": 2}]
+    assert len(records(database)) == 9
 
 
-def test_reprocess_failure_removes_old_success(tmp_path):
-    spin, store, src = pipeline(tmp_path)
+def test_reprocess_failure_removes_old_success(tmp_path, database):
+    spin, store, src = pipeline(tmp_path, database)
     spin.spin(src)
     store.path.write_text("corrupted")
     with pytest.raises(SpinnerError, match="payload_mismatch"):
         spin.spin(src, reprocess=True)
-    with sqlite3.connect(spin.path) as db:
-        assert db.execute("SELECT parsed,thread FROM results").fetchone() == (
-            None,
-            None,
-        )
+    assert query(database, "SELECT parsed, thread FROM spinner_result") == [
+        {"parsed": None, "thread": None}
+    ]
 
 
-def test_interrupted_attempt_is_not_success(tmp_path):
-    spin, store, src = pipeline(tmp_path)
-    with sqlite3.connect(spin.path) as db:
-        db.execute(
-            "INSERT INTO attempts(source_id,version,attempt,stage,status) VALUES(?,?,1,'parse','running')",
-            (src.source_id, "parser1:model1:prompt1"),
-        )
-    recovered = Spinner(store, tmp_path, configuration_version="parser1:model1:prompt1")
-    assert records(recovered)[0]["status"] == "interrupted"
-    assert records(recovered)[0]["elapsed_seconds"] is None
-    assert recovered.spin(src).text == TEXT
-
-
-def test_parallel_spins_serialize_and_publish_once(tmp_path):
-    entered, release = Event(), Event()
-
-    class Blocking(Parser):
-        def parse(self, src, text):
-            entered.set()
-            assert release.wait(5)
-            return super().parse(src, text)
-
-    parser = Blocking()
-    spin, store, src = pipeline(tmp_path, parsers={"share_text": parser})
-    other = Spinner(
+def test_interrupted_attempt_is_not_success(tmp_path, database):
+    spin, store, src = pipeline(tmp_path, database)
+    left_running(database, src.source_id, "parser1:model1:prompt1")
+    recovered = Spinner(
         store,
         tmp_path,
+        database=database,
         configuration_version="parser1:model1:prompt1",
-        parsers={"share_text": parser},
     )
-    with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(spin.spin, src)
-        assert entered.wait(5)
-        second = pool.submit(other.spin, src)
-        with sqlite3.connect(spin.path) as db:
-            assert db.execute("SELECT thread FROM results").fetchone()[0] is None
-        release.set()
-        assert first.result() == second.result()
-    assert parser.calls == store.calls == 1
+    recovered.results.recover()  # what a worker start does before any job
+    assert recovered.spin(src).text == TEXT
+    assert records(database)[0]["status"] == "interrupted"
+    assert records(database)[0]["elapsed_seconds"] is None
 
 
-def test_provenance_contract_rejected(tmp_path):
+def test_provenance_contract_rejected(tmp_path, database):
     class Wrong(Parser):
         def parse(self, src, text):
             return super().parse(src, text).model_copy(update={"channel": "kakao"})
 
-    spin, _, src = pipeline(tmp_path, parsers={"share_text": Wrong()})
+    spin, _, src = pipeline(tmp_path, database, parsers={"share_text": Wrong()})
     with pytest.raises(SpinnerError, match="provenance"):
         spin.spin(src)
 
@@ -332,7 +330,9 @@ def test_retry_settings_validate(updates):
         replace(SpinnerSettings(), **updates)
 
 
-def test_process_death_during_revision_recovers_committed_checkpoint(tmp_path):
+def test_process_death_during_revision_recovers_committed_checkpoint(
+    tmp_path, database
+):
     import subprocess
     import sys
 
@@ -341,35 +341,41 @@ import os
 import sys
 from pathlib import Path
 from server.tests.spinner.test_spinner import Parser, Store, source
+from weaver.db.database import Database
 from weaver.spinner import Spinner
 src = source("call")
 class KilledReviser:
     def revise(self, thread, hints):
         os._exit(23)
 root = Path(sys.argv[1])
-Spinner(Store(root, src), root, configuration_version="v1",
+Spinner(Store(root, src), root, database=Database(sys.argv[2]),
+        configuration_version="v1",
         parsers={"call": Parser()}, reviser=KilledReviser()).spin(src)
 """
-    result = subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=False)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), database.url], check=False
+    )
     assert result.returncode == 23
-    with sqlite3.connect(tmp_path / "spinner.sqlite3") as db:
-        parsed, thread = db.execute("SELECT parsed,thread FROM results").fetchone()
-        assert parsed and thread is None
+    [row] = query(database, "SELECT parsed, thread FROM spinner_result")
+    assert row["parsed"] and row["thread"] is None
     src = source("call")
     parser = Parser([AssertionError("must reuse persisted parse")])
     spin = Spinner(
         Store(tmp_path, src),
         tmp_path,
+        database=database,
         configuration_version="v1",
         parsers={"call": parser},
         reviser=Reviser(),
     )
-    assert sum(r["status"] == "interrupted" for r in records(spin)) == 3
+    spin.results.recover()  # what a worker start does before any job
     assert spin.spin(src).text == TEXT + "!"
     assert parser.calls == 0
+    # The killed run's spin, total and revise attempts were recovered.
+    assert sum(r["status"] == "interrupted" for r in records(database)) == 3
 
 
-def test_call_with_llm_reviser_adapter(tmp_path):
+def test_call_with_llm_reviser_adapter(tmp_path, database):
     from pydantic import BaseModel
 
     from weaver.spinner.reviser import LlmReviser
@@ -394,30 +400,42 @@ def test_call_with_llm_reviser_adapter(tmp_path):
 
     src = source("call")
     spin, _, _ = pipeline(
-        tmp_path, src, parsers={"call": Parser()}, reviser=LlmReviser(Client())
+        tmp_path,
+        database,
+        src,
+        parsers={"call": Parser()},
+        reviser=LlmReviser(Client()),
     )
     assert spin.spin(src).text == TEXT + "!"
 
 
-def test_timezone_change_creates_independent_result(tmp_path):
+def test_timezone_change_creates_independent_result(tmp_path, database):
     text = "--------------- 2026년 11월 7일 토요일 ---------------\n[합성] [오전 9:00] 테스트\n"
     src = source("kakao", text)
     store = Store(tmp_path, src, text)
     seoul = Spinner(
-        store, tmp_path, configuration_version="v1", timezone=ZoneInfo("Asia/Seoul")
+        store,
+        tmp_path,
+        database=database,
+        configuration_version="v1",
+        timezone=ZoneInfo("Asia/Seoul"),
     )
-    utc = Spinner(store, tmp_path, configuration_version="v1", timezone=ZoneInfo("UTC"))
+    utc = Spinner(
+        store,
+        tmp_path,
+        database=database,
+        configuration_version="v1",
+        timezone=ZoneInfo("UTC"),
+    )
     assert (
         seoul.spin(src).segments[-1].occurred_at
         != utc.spin(src).segments[-1].occurred_at
     )
-    with sqlite3.connect(seoul.path) as db:
-        assert (
-            db.execute(
-                "SELECT count(DISTINCT version) FROM results WHERE thread IS NOT NULL"
-            ).fetchone()[0]
-            == 2
-        )
+    assert query(
+        database,
+        "SELECT count(DISTINCT version) AS n FROM spinner_result"
+        " WHERE thread IS NOT NULL",
+    ) == [{"n": 2}]
     assert store.calls == 2
 
 
@@ -425,7 +443,9 @@ def test_timezone_change_creates_independent_result(tmp_path):
     "component",
     ["parser", "reviser", "builtin_parser", "prompt", "model", "prompt_text"],
 )
-def test_internal_version_changes_invalidate_cache(tmp_path, monkeypatch, component):
+def test_internal_version_changes_invalidate_cache(
+    tmp_path, database, monkeypatch, component
+):
     import weaver.spinner.pipeline as module
     import weaver.spinner.reviser as revision
     from weaver.llm import AnthropicClient
@@ -451,7 +471,7 @@ def test_internal_version_changes_invalidate_cache(tmp_path, monkeypatch, compon
     client = Client()
     adapter = LlmReviser(client) if component in {"model", "prompt_text"} else reviser
     spin, store, src = pipeline(
-        tmp_path, source("call"), parsers={"call": parser}, reviser=adapter
+        tmp_path, database, source("call"), parsers={"call": parser}, reviser=adapter
     )
     spin.spin(src)
     if component == "parser":
@@ -469,6 +489,7 @@ def test_internal_version_changes_invalidate_cache(tmp_path, monkeypatch, compon
     other = Spinner(
         store,
         tmp_path,
+        database=database,
         configuration_version="parser1:model1:prompt1",
         parsers={"call": parser},
         reviser=adapter,
@@ -476,43 +497,38 @@ def test_internal_version_changes_invalidate_cache(tmp_path, monkeypatch, compon
     other.spin(src)
     assert parser.calls == 2
     assert (client.calls if isinstance(adapter, LlmReviser) else reviser.calls) == 2
-    with sqlite3.connect(spin.path) as db:
-        assert (
-            db.execute(
-                "SELECT count(*) FROM results WHERE thread IS NOT NULL"
-            ).fetchone()[0]
-            == 2
-        )
+    assert query(
+        database, "SELECT count(*) AS n FROM spinner_result WHERE thread IS NOT NULL"
+    ) == [{"n": 2}]
 
 
 @pytest.mark.parametrize(
     ("stage", "error_type"), [("parse", KeyboardInterrupt), ("revise", SystemExit)]
 )
-def test_control_flow_exceptions_are_interrupted(tmp_path, stage, error_type):
+def test_control_flow_exceptions_are_interrupted(tmp_path, database, stage, error_type):
     parser = Parser([error_type()] if stage == "parse" else [])
     reviser = Reviser([error_type()] if stage == "revise" else [])
     spin, _, src = pipeline(
-        tmp_path, source("call"), parsers={"call": parser}, reviser=reviser
+        tmp_path, database, source("call"), parsers={"call": parser}, reviser=reviser
     )
     with pytest.raises(error_type):
         spin.spin(src)
-    interrupted = [r for r in records(spin) if r["stage"] in {"spin", "total", stage}]
+    interrupted = [
+        r for r in records(database) if r["stage"] in {"spin", "total", stage}
+    ]
     assert all(r["status"] == r["error_class"] == "interrupted" for r in interrupted)
 
 
-def test_existing_instance_recovers_dead_owners_at_spin(tmp_path):
-    spin, _, src = pipeline(tmp_path)
-    with sqlite3.connect(spin.path) as db:
-        db.execute(
-            "INSERT INTO attempts(source_id,version,attempt,stage,status) VALUES(?,?,1,'parse','running')",
-            (src.source_id, "old-owner"),
-        )
+def test_a_worker_start_recovers_dead_owners_before_spinning(tmp_path, database):
+    spin, _, src = pipeline(tmp_path, database)
+    left_running(database, src.source_id, "old-owner")
+    spin.results.recover()  # the worker's start-up repair, before any job
     spin.spin(src)
-    assert records(spin)[0]["status"] == "interrupted"
+    assert records(database)[0]["status"] == "interrupted"
 
 
 @pytest.mark.parametrize("stage", ["parse", "revise", "revalidate"])
-def test_adapter_validation_errors_are_private(tmp_path, caplog, stage):
+def test_adapter_validation_errors_are_private(tmp_path, database, caplog, stage):
     import traceback
 
     from weaver.schema.models import Script
@@ -535,6 +551,7 @@ def test_adapter_validation_errors_are_private(tmp_path, caplog, stage):
 
     spin, _, src = pipeline(
         tmp_path,
+        database,
         source("call", hints={"counterpart": counterpart}),
         parsers={"call": InvalidParser()},
         reviser=InvalidReviser(),
@@ -548,51 +565,56 @@ def test_adapter_validation_errors_are_private(tmp_path, caplog, stage):
     for private in (TEXT, src.hints.counterpart):
         assert private not in rendered
         assert private not in caplog.text
-        assert private not in str(records(spin))
+        assert private not in str(records(database))
     assert caught.value.__suppress_context__
 
 
-def test_missing_reviser_fails_before_parser_or_payload(tmp_path):
+def test_missing_reviser_fails_before_parser_or_payload(tmp_path, database):
     parser = Parser()
-    spin, store, src = pipeline(tmp_path, source("call"), parsers={"call": parser})
+    spin, store, src = pipeline(
+        tmp_path, database, source("call"), parsers={"call": parser}
+    )
     with pytest.raises(SpinnerError, match="call_reviser_not_configured"):
         spin.spin(src)
     assert parser.calls == store.calls == 0
-    assert [r["stage"] for r in records(spin)] == ["spin"]
+    assert [r["stage"] for r in records(database)] == ["spin"]
 
 
-def test_missing_state_root_is_created_private_and_wal(tmp_path):
+def test_missing_state_root_is_created_private(tmp_path, database):
     src = source()
     state = tmp_path / "nested" / "state"
-    spin = Spinner(Store(tmp_path, src), state, configuration_version="v1")
+    spin = Spinner(
+        Store(tmp_path, src), state, database=database, configuration_version="v1"
+    )
     assert state.stat().st_mode & 0o777 == 0o700
     assert spin.spin(src).text == TEXT
-    with sqlite3.connect(spin.path) as db:
-        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
-def test_payload_symlink_is_rejected(tmp_path):
-    spin, store, src = pipeline(tmp_path)
+def test_payload_symlink_is_rejected(tmp_path, database):
+    spin, store, src = pipeline(tmp_path, database)
     original = tmp_path / "original"
     store.path.rename(original)
     store.path.symlink_to(original)
     with pytest.raises(OSError):
         spin.spin(src)
-    with sqlite3.connect(spin.path) as db:
-        assert db.execute("SELECT thread FROM results").fetchone()[0] is None
+    assert query(database, "SELECT thread FROM spinner_result") == [{"thread": None}]
 
 
 @pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
-def test_revision_success_and_result_commit_atomically_across_crash(tmp_path, phase):
+def test_revision_success_and_result_commit_atomically_across_crash(
+    tmp_path, database, phase
+):
     import subprocess
     import sys
 
-    # A pre-existing instance must also recover attempts left by the child.
+    # A pre-existing instance recovers attempts left by the child (as the
+    # next worker start does) and reuses what the child committed.
     src = source("call")
     reviser = Reviser()
     spin = Spinner(
         Store(tmp_path, src),
         tmp_path,
+        database=database,
         configuration_version="v1",
         parsers={"call": Parser()},
         reviser=reviser,
@@ -600,66 +622,82 @@ def test_revision_success_and_result_commit_atomically_across_crash(tmp_path, ph
     script = """
 import os
 import sys
-import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from server.tests.spinner.test_spinner import Parser, Reviser, Store, source
+from weaver.db.database import Database
 from weaver.spinner import Spinner
+from weaver.spinner.pipeline import SpinnerResults
+original = SpinnerResults._tx
+@contextmanager
+def crashing_tx(self):
+    with original(self) as conn:
+        yield conn
+        # Power loss just before COMMIT of the revise success.
+        if sys.argv[2] == "before_commit" and conn.execute(
+            "SELECT 1 FROM spinner_attempt WHERE stage='revise' AND status='succeeded'"
+        ).fetchone():
+            os._exit(23)
+SpinnerResults._tx = crashing_tx
 class CrashSpinner(Spinner):
-    @contextmanager
-    def _connect(self):
-        with super()._connect() as db:
-            yield db
-            if sys.argv[2] == "before_commit" and db.execute(
-                "SELECT 1 FROM attempts WHERE stage='revise' AND status='succeeded'"
-            ).fetchone():
-                os._exit(23)
     def _finish(self, record, started, error, **kwargs):
         super()._finish(record, started, error, **kwargs)
         if sys.argv[2] == "after_commit" and error is None:
-            with sqlite3.connect(self.path) as db:
-                stage = db.execute("SELECT stage FROM attempts WHERE id=?", (record,)).fetchone()[0]
+            with self.results._read() as conn:
+                stage = conn.execute(
+                    "SELECT stage FROM spinner_attempt WHERE id=%s", (record,)
+                ).fetchone()["stage"]
             if stage == "revise":
                 os._exit(23)
 root = Path(sys.argv[1])
 src = source("call")
-CrashSpinner(Store(root, src), root, configuration_version="v1",
+CrashSpinner(Store(root, src), root, database=Database(sys.argv[3]),
+             configuration_version="v1",
              parsers={"call": Parser()}, reviser=Reviser()).spin(src)
 """
     child = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path), phase], check=False
+        [sys.executable, "-c", script, str(tmp_path), phase, database.url],
+        check=False,
     )
     assert child.returncode == 23
-    with sqlite3.connect(spin.path) as db:
-        parsed, thread = db.execute("SELECT parsed,thread FROM results").fetchone()
-        succeeded = db.execute(
-            "SELECT count(*) FROM attempts WHERE stage='revise' AND status='succeeded'"
-        ).fetchone()[0]
-    assert parsed
-    assert bool(thread) == bool(succeeded) == (phase == "after_commit")
+    [result] = query(database, "SELECT parsed, thread FROM spinner_result")
+    [succeeded] = query(
+        database,
+        "SELECT count(*) AS n FROM spinner_attempt"
+        " WHERE stage='revise' AND status='succeeded'",
+    )
+    assert result["parsed"]
+    assert bool(result["thread"]) == bool(succeeded["n"]) == (phase == "after_commit")
+    spin.results.recover()
     assert spin.spin(src).text == TEXT + "!"
     assert reviser.calls == (0 if phase == "after_commit" else 1)
-    assert not any(r["status"] == "running" for r in records(spin))
+    assert not any(r["status"] == "running" for r in records(database))
 
 
-def test_builtin_galaxy_call_parser_in_pipeline(tmp_path):
+def test_builtin_galaxy_call_parser_in_pipeline(tmp_path, database):
     text = "나  (00:01)\n가짜 대화\n\n가상상대  (00:03)\n가짜 응답\n"
     src = source("call", text=text)
     store = Store(tmp_path, src, text)
     reviser = Reviser()
-    spin = Spinner(store, tmp_path, configuration_version="builtin", reviser=reviser)
+    spin = Spinner(
+        store,
+        tmp_path,
+        database=database,
+        configuration_version="builtin",
+        reviser=reviser,
+    )
     result = spin.spin(src)
     assert [s.speaker for s in result.segments if s.speaker] == ["나", "가상상대"]
     assert reviser.calls == 1 and reviser.hints.counterpart == src.hints.counterpart
-    with sqlite3.connect(spin.path) as db:
-        parsed = json.loads(db.execute("SELECT parsed FROM results").fetchone()[0])
+    [row] = query(database, "SELECT parsed FROM spinner_result")
+    parsed = json.loads(row["parsed"])
     messages = [s for s in parsed["segments"] if s["speaker"]]
     assert [s["start_ms"] for s in messages] == [1000, 3000]
     assert [s["end_ms"] for s in messages] == [3000, None]
     assert parsed["text"] == text
 
 
-def test_builtin_galaxy_call_parser_with_llm_reviser(tmp_path):
+def test_builtin_galaxy_call_parser_with_llm_reviser(tmp_path, database):
     from pydantic import BaseModel
 
     from weaver.spinner.reviser import LlmReviser
@@ -694,7 +732,11 @@ def test_builtin_galaxy_call_parser_with_llm_reviser(tmp_path):
     store = Store(tmp_path, src, text)
     client = Client()
     spin = Spinner(
-        store, tmp_path, configuration_version="builtin", reviser=LlmReviser(client)
+        store,
+        tmp_path,
+        database=database,
+        configuration_version="builtin",
+        reviser=LlmReviser(client),
     )
     result = spin.spin(src)
     sent = client.users[0]["segments"]

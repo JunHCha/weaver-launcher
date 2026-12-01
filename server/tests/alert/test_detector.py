@@ -1,8 +1,6 @@
 """Change alerts compare newly approved schedules with earlier approved ones."""
 
-import os
 import re
-import stat
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -62,9 +60,9 @@ def schedule(
 
 
 @pytest.fixture
-def detector(tmp_path):
+def detector(database, tmp_path):
     return ScheduleAlertDetector(
-        AlertHistory(tmp_path / "alerts.sqlite3"), timezone=SEOUL, clock=lambda: NOW
+        AlertHistory(database), timezone=SEOUL, clock=lambda: NOW
     )
 
 
@@ -82,9 +80,9 @@ def test_changed_start_alerts_without_leaking_content(detector):
     assert re.fullmatch(r"alt_[0-7][0-9A-HJKMNP-TV-Z]{25}", alert.alert_id)
 
 
-def test_http_schedule_alert_includes_structured_schedule_details(tmp_path):
+def test_http_schedule_alert_includes_structured_schedule_details(database, tmp_path):
     detector = ScheduleAlertDetector(
-        AlertHistory(tmp_path / "alerts.sqlite3"),
+        AlertHistory(database),
         timezone=SEOUL,
         clock=lambda: NOW,
         structured=True,
@@ -169,10 +167,10 @@ def test_only_earlier_threads_outside_the_package_count(detector):
     assert detector.detect(PKG, [one], [one, two]) == []
 
 
-def test_published_alerts_are_not_repeated_across_restart(tmp_path):
+def test_published_alerts_are_not_repeated_across_restart(database, tmp_path):
     def build():
         return ScheduleAlertDetector(
-            AlertHistory(tmp_path / "alerts.sqlite3"),
+            AlertHistory(database),
             timezone=SEOUL,
             clock=lambda: NOW,
         )
@@ -185,7 +183,7 @@ def test_published_alerts_are_not_repeated_across_restart(tmp_path):
     first.published(alert)
     assert detect(first, new, old) == []
     assert detect(build(), new, old) == []
-    assert AlertHistory(tmp_path / "alerts.sqlite3").basis(alert.alert_id) == "thr_1"
+    assert AlertHistory(database).basis(alert.alert_id) == "thr_1"
 
 
 def test_changed_value_is_a_new_alert(detector):
@@ -217,10 +215,3 @@ def test_alert_id_is_deterministic_and_schema_shaped():
     assert one == alert_id_for(PKG, "thr_2", "sig")
     assert one != alert_id_for(PKG, "thr_2", "other")
     assert re.fullmatch(r"alt_[0-7][0-9A-HJKMNP-TV-Z]{25}", one)
-
-
-def test_history_is_private_wal(tmp_path):
-    path = tmp_path / "state" / "alerts.sqlite3"
-    AlertHistory(path)
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700

@@ -12,12 +12,12 @@ import json
 from datetime import date, datetime, timedelta
 
 import pytest
-from server.tests.loom.test_reextract import draft, hashes, seed
+from server.tests.loom.test_reextract import draft, hashes, reextract, seed
 from server.tests.loom.test_source_time import PROCESS_TIME, verdict
 from server.tests.loom.test_summary_review import FakeSink, package
 
 from weaver.context import ContextDictionary
-from weaver.loom.reextract import reextract, render
+from weaver.loom.reextract import render
 from weaver.loom.summary_review import Prepared, SummaryReview
 from weaver.loom.summary_state import SummaryState
 
@@ -118,8 +118,8 @@ class FeedbackLlm:
         )
 
 
-def approve(root, llm, feedback, *, approval=APPROVAL, fallback=False):
-    SummaryState(root).save_package(
+def approve(database, root, llm, feedback, *, approval=APPROVAL, fallback=False):
+    SummaryState(database, root, spinner=None).save_package(
         package(),
         "합성 원문",
         source_occurred_at=SOURCE,
@@ -128,9 +128,10 @@ def approve(root, llm, feedback, *, approval=APPROVAL, fallback=False):
     sink = FakeSink()
     review = SummaryReview(
         llm,
-        ContextDictionary(root),
+        ContextDictionary(database, archive=None),
         sink,
         root / "archive",
+        database=database,
         state_root=root,
     )
     decision = verdict().model_copy(update={"feedback": feedback})
@@ -141,16 +142,18 @@ def approve(root, llm, feedback, *, approval=APPROVAL, fallback=False):
 
 
 @pytest.mark.parametrize("action_feedback", [None, "좋은 요약입니다"])
-def test_answers_and_non_task_feedback_create_no_threads(tmp_path, action_feedback):
-    assert approve(tmp_path, FeedbackLlm(), action_feedback) == []
+def test_answers_and_non_task_feedback_create_no_threads(
+    tmp_path, action_feedback, database
+):
+    assert approve(database, tmp_path, FeedbackLlm(), action_feedback) == []
 
 
 @pytest.mark.parametrize("approval", [APPROVAL, APPROVAL + timedelta(days=5)])
 def test_feedback_request_uses_approval_while_source_facts_keep_source_time(
-    tmp_path, approval
+    tmp_path, approval, database
 ):
     llm = FeedbackLlm(mixed=True)
-    feedback, source = approve(tmp_path, llm, TODO, approval=approval)
+    feedback, source = approve(database, tmp_path, llm, TODO, approval=approval)
     assert feedback.kind == "요청" and feedback.direction == "받음"
     assert feedback.value == approval.date().isoformat()
     assert feedback.occurred_at == approval and feedback.recorded_at == approval
@@ -159,74 +162,76 @@ def test_feedback_request_uses_approval_while_source_facts_keep_source_time(
     assert source.value == "2026-11-12" and source.occurred_at == SOURCE
 
 
-def test_tomorrow_uses_approval_local_date_across_utc_boundary(tmp_path):
+def test_tomorrow_uses_approval_local_date_across_utc_boundary(tmp_path, database):
     approval = datetime.fromisoformat("2026-11-16T16:19:00+00:00")
     llm = FeedbackLlm(day_offset=1)
-    (thread,) = approve(tmp_path, llm, TODO, approval=approval)
+    (thread,) = approve(database, tmp_path, llm, TODO, approval=approval)
     assert llm.inputs[0]["approval_today"] == "2026-11-17"
     assert thread.value == "2026-11-18"
 
 
 @pytest.mark.parametrize("value", ["2026-11-11", "2026-11-12T12:00:00", "invalid"])
 def test_feedback_deadline_validation_uses_approval_even_with_estimated_source(
-    tmp_path, value
+    tmp_path, value, database
 ):
-    (thread,) = approve(tmp_path, FeedbackLlm(value=value), TODO, fallback=True)
+    (thread,) = approve(
+        database, tmp_path, FeedbackLlm(value=value), TODO, fallback=True
+    )
     assert thread.field is None and thread.value is None
 
 
 @pytest.mark.parametrize("storage", ["applied_at", "summary"])
-def test_synthetic_reextract_preview_reproduces_original_approval(tmp_path, storage):
+def test_synthetic_reextract_preview_reproduces_original_approval(
+    database, tmp_path, storage
+):
     old = draft("original", occurred_at=SOURCE, recorded_at=APPROVAL)
-    seed(tmp_path, old=old)
-    state = SummaryState(tmp_path)
+    seed(database, tmp_path, old=old)
+    state = SummaryState(database, tmp_path, spinner=None)
     saved, script = state.load_package("pkg", 1)
     state.save_package(saved, script, source_occurred_at=SOURCE)
-    with state.connect() as db:
-        raw_verdict, raw_prepared = db.execute(
-            "SELECT verdict, prepared FROM reviews"
-        ).fetchone()
-        decision = json.loads(raw_verdict)
-        decision["feedback"] = TODO
-        prepared = Prepared.model_validate_json(raw_prepared)
-        if storage == "applied_at":
-            prepared.applied_at = APPROVAL
-        elif storage == "summary":
-            from weaver.schema import EventSummary
+    (record,) = state.reviews("APPLIED")
+    decision = json.loads(record.verdict)
+    decision["feedback"] = TODO
+    prepared = Prepared.model_validate_json(record.prepared)
+    if storage == "applied_at":
+        prepared.applied_at = APPROVAL
+    elif storage == "summary":
+        from weaver.schema import EventSummary
 
-            prepared.summary = EventSummary(
-                schema_version=2,
-                summary_id="a" * 64,
-                source_id=saved.source_id,
-                script=script,
-                body=saved.draft_body,
-                replaces=None,
-                created_at=APPROVAL,
-            )
-        db.execute(
-            "UPDATE reviews SET verdict=?, prepared=?",
+        prepared.summary = EventSummary(
+            schema_version=2,
+            summary_id="a" * 64,
+            source_id=saved.source_id,
+            script=script,
+            body=saved.draft_body,
+            replaces=None,
+            created_at=APPROVAL,
+        )
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE summary_review SET verdict=%s, prepared=%s",
             (json.dumps(decision), prepared.model_dump_json()),
         )
-    before = hashes(tmp_path)
+    before = hashes(tmp_path, database)
     llm = FeedbackLlm()
-    report = reextract(tmp_path, tmp_path / "wiki", llm)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm)
     assert not report.errors and not report.sources[0].error
     (thread,) = report.sources[0].new
     assert thread.kind == "요청" and thread.direction == "받음"
     assert thread.occurred_at == APPROVAL and thread.recorded_at > APPROVAL
     assert thread.tags == ["업무 운영"] and thread.value == "2026-11-12"
     assert llm.inputs[0]["approved_at"] == APPROVAL.isoformat()
-    assert hashes(tmp_path) == before
+    assert hashes(tmp_path, database) == before
     preview = render(report)
     assert 'deadline="2026-11-12"' in preview
     assert "occurred_at=2026-11-12T13:19:00+09:00" in preview
 
 
 def test_only_first_model_marked_feedback_request_keeps_approval_origin(
-    tmp_path, caplog
+    tmp_path, caplog, database
 ):
     llm = FeedbackLlm(emit_feedback=True, extra_feedback=True)
-    first, downgraded = approve(tmp_path, llm, TODO)
+    first, downgraded = approve(database, tmp_path, llm, TODO)
     assert first.occurred_at == APPROVAL and first.direction == "받음"
     # The second model-marked request gets the normal source occurrence guard,
     # rather than receiving the first request's approval timestamp.
@@ -239,10 +244,13 @@ def test_only_first_model_marked_feedback_request_keeps_approval_origin(
 
 @pytest.mark.parametrize("feedback, kind", [(None, "요청"), (TODO, "기록")])
 def test_invalid_feedback_origin_is_downgraded_without_failing_approval(
-    tmp_path, caplog, feedback, kind
+    tmp_path, caplog, feedback, kind, database
 ):
     (thread,) = approve(
-        tmp_path, FeedbackLlm(emit_feedback=True, feedback_kind=kind), feedback
+        database,
+        tmp_path,
+        FeedbackLlm(emit_feedback=True, feedback_kind=kind),
+        feedback,
     )
     assert thread.kind == kind and thread.occurred_at == SOURCE
     assert thread.direction == ("보냄" if kind == "요청" else None)
@@ -253,12 +261,13 @@ def test_invalid_feedback_origin_is_downgraded_without_failing_approval(
 
 @pytest.mark.parametrize("mixed", [False, True])
 def test_feedback_area_follows_source_threads_with_real_dictionary_areas(
-    tmp_path, caplog, mixed
+    tmp_path, caplog, mixed, database
 ):
-    context = ContextDictionary(tmp_path)
+    context = ContextDictionary(database, archive=None)
     context.add_entry("개인 행정", "area")
     context.add_entry("고객 업무", "area")
     threads = approve(
+        database,
         tmp_path,
         FeedbackLlm(mixed=mixed, feedback_area="개인 행정", source_area="고객 업무"),
         TODO,
@@ -277,22 +286,22 @@ def test_feedback_area_follows_source_threads_with_real_dictionary_areas(
     [(TODO, True), ("좋은 요약입니다", False)],
 )
 def test_reextract_without_saved_approval_time_only_fails_for_emitted_feedback_request(
-    tmp_path, feedback, emits
+    database, tmp_path, feedback, emits
 ):
     # Even old Threads with plausible recorded_at must not restore approval time:
     # their recorded_at could have been produced by an earlier re-extraction.
-    seed(tmp_path, old=draft("earlier_reextract", recorded_at=APPROVAL))
-    state = SummaryState(tmp_path)
+    seed(database, tmp_path, old=draft("earlier_reextract", recorded_at=APPROVAL))
+    state = SummaryState(database, tmp_path, spinner=None)
     saved, script = state.load_package("pkg", 1)
     state.save_package(saved, script, source_occurred_at=SOURCE)
-    with state.connect() as db:
-        (raw,) = db.execute("SELECT verdict FROM reviews").fetchone()
-        decision = json.loads(raw)
-        decision["feedback"] = feedback
-        db.execute("UPDATE reviews SET verdict=?", (json.dumps(decision),))
+    (record,) = state.reviews("APPLIED")
+    decision = json.loads(record.verdict)
+    decision["feedback"] = feedback
+    with database.connection() as conn:
+        conn.execute("UPDATE summary_review SET verdict=%s", (json.dumps(decision),))
     llm = FeedbackLlm(emit_feedback=emits, mixed=True)
-    before = hashes(tmp_path)
-    report = reextract(tmp_path, tmp_path / "wiki", llm)
+    before = hashes(tmp_path, database)
+    report = reextract(database, tmp_path, tmp_path / "wiki", llm)
     assert not report.errors
     assert llm.inputs[0]["approved_at"] is None
     assert llm.inputs[0]["approval_today"] is None
@@ -304,11 +313,12 @@ def test_reextract_without_saved_approval_time_only_fails_for_emitted_feedback_r
     else:
         assert plan.error is None
         assert len(plan.new) == 1 and plan.new[0].occurred_at == SOURCE
-    assert hashes(tmp_path) == before
+    assert hashes(tmp_path, database) == before
 
 
-def test_downgraded_feedback_deadline_uses_source_validation(tmp_path):
+def test_downgraded_feedback_deadline_uses_source_validation(tmp_path, database):
     first, extra = approve(
+        database,
         tmp_path,
         FeedbackLlm(extra_feedback=True, value="2026-11-13"),
         TODO,

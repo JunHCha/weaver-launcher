@@ -3,8 +3,6 @@
 Every name and value is invented.
 """
 
-import sqlite3
-from contextlib import closing
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -24,6 +22,8 @@ from weaver.schema.models import (
     TreeNodeView,
 )
 from weaver.wiki import layout
+from weaver.wiki.compiler import CompilerState
+from weaver.wiki.digest import DigestState
 from weaver.wiki.layout import block_id
 from weaver.wiki.store import WikiStore
 
@@ -42,36 +42,17 @@ def when(day: str, hour: int = 9) -> datetime:
     return datetime.fromisoformat(f"2026-11-{day}T{hour:02d}:00:00+09:00")
 
 
-def setup(tmp_path):
-    h = Harness(tmp_path)
-    ContextDictionary(h.config.state_root).sync_tree(
+def setup(databases, tmp_path):
+    h = Harness(databases, tmp_path)
+    ContextDictionary(h.database, archive=None).sync_tree(
         "회사", [TreeNode(n, node_kind(n)) for n in TREE]
     )
     return h, h.pair("read")
 
 
-def state_db(h, name, statements):
-    with closing(sqlite3.connect(h.config.state_root / name)) as db, db:
-        for sql, args in statements:
-            db.execute(sql, args)
-
-
 def bookmarks(h, documents, digest):
-    for name, seq in (
-        ("wiki-documents.sqlite3", documents),
-        ("wiki-digest.sqlite3", digest),
-    ):
-        state_db(
-            h,
-            name,
-            [
-                (
-                    "CREATE TABLE IF NOT EXISTS bookmark (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL)",
-                    (),
-                ),
-                ("INSERT OR REPLACE INTO bookmark VALUES (1, ?)", (seq,)),
-            ],
-        )
+    CompilerState(h.database, "wiki-documents").set_bookmark(documents)
+    DigestState(h.database).set_bookmark(digest)
 
 
 def cards(h, headers, window="today", at=NOON):
@@ -82,8 +63,8 @@ def cards(h, headers, window="today", at=NOON):
     return response.json()
 
 
-def test_today_cards_merge_same_case_same_day(tmp_path):
-    h, headers = setup(tmp_path)
+def test_today_cards_merge_same_case_same_day(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             thread("a1", tags=[NETWORK], counterpart="김철수", occurred_at=when("20")),
@@ -108,9 +89,9 @@ def test_today_cards_merge_same_case_same_day(tmp_path):
 
 
 def test_card_uses_latest_thread_kind_and_distinct_source_metadata(
-    tmp_path, monkeypatch
+    databases, tmp_path, monkeypatch
 ):
-    h, headers = setup(tmp_path)
+    h, headers = setup(databases, tmp_path)
     monkeypatch.setattr(
         ResultModel,
         "_channel",
@@ -137,8 +118,8 @@ def test_card_uses_latest_thread_kind_and_distinct_source_metadata(
     assert card["source_channels"] == {SID: "call", SRC_B: "share_text"}
 
 
-def test_card_omits_unavailable_source_metadata(tmp_path):
-    h, headers = setup(tmp_path)
+def test_card_omits_unavailable_source_metadata(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append([thread("a1", tags=[NETWORK], occurred_at=when("20"))])
     [card] = cards(h, headers)["items"]
     assert "occurred_at" not in card
@@ -147,8 +128,8 @@ def test_card_omits_unavailable_source_metadata(tmp_path):
     assert card["kind"] == "기록"
 
 
-def test_unclassified_never_merges(tmp_path):
-    h, headers = setup(tmp_path)
+def test_unclassified_never_merges(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             thread("u1", occurred_at=when("20")),
@@ -161,8 +142,8 @@ def test_unclassified_never_merges(tmp_path):
     assert {c["sphere"] for c in items} == {"회사"}
 
 
-def test_card_text_from_digest_or_fallback_and_reflecting(tmp_path):
-    h, headers = setup(tmp_path)
+def test_card_text_from_digest_or_fallback_and_reflecting(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             thread("a1", content="견적서 수령", tags=[NETWORK], occurred_at=when("20")),
@@ -178,27 +159,8 @@ def test_card_text_from_digest_or_fallback_and_reflecting(tmp_path):
         ]
     )
     bookmarks(h, documents=2, digest=2)
-    state_db(
-        h,
-        "wiki-digest.sqlite3",
-        [
-            (
-                "CREATE TABLE IF NOT EXISTS cards (day TEXT NOT NULL, key TEXT NOT NULL, "
-                "headline TEXT NOT NULL, bullets TEXT NOT NULL, thread_ids TEXT NOT NULL, "
-                "PRIMARY KEY (day, key))",
-                (),
-            ),
-            (
-                "INSERT INTO cards VALUES (?, ?, ?, ?, ?)",
-                (
-                    "2026-11-20",
-                    NETWORK,
-                    "네트워크 견적 도착",
-                    '["장비 2종"]',
-                    '["a1","a2"]',
-                ),
-            ),
-        ],
+    DigestState(h.database).replace_cards(
+        "2026-11-20", [(NETWORK, "네트워크 견적 도착", '["장비 2종"]', '["a1","a2"]')]
     )
     by_key = {c["key"]: c for c in cards(h, headers)["items"]}
     assert by_key[NETWORK]["headline"] == "네트워크 견적 도착"
@@ -209,8 +171,8 @@ def test_card_text_from_digest_or_fallback_and_reflecting(tmp_path):
     assert by_key[STORAGE]["reflecting"] is True
 
 
-def test_around_window_and_due_label(tmp_path):
-    h, headers = setup(tmp_path)
+def test_around_window_and_due_label(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             thread(
@@ -272,7 +234,10 @@ def test_around_window_and_due_label(tmp_path):
 
 def write_document(h, page_key, bullets, title):
     store = WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
     path = f"pages/{page_key}.md"
     store.write(path, {"kind": "area"}, "# 문서\n", None)
@@ -283,8 +248,8 @@ def write_document(h, page_key, bullets, title):
     return store.page_id(path), store.page_id("Digest/2026/11/2026-11-20.md")
 
 
-def test_card_link_document_else_digest(tmp_path):
-    h, headers = setup(tmp_path)
+def test_card_link_document_else_digest(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             thread(
@@ -322,8 +287,8 @@ def test_card_link_document_else_digest(tmp_path):
     assert other["bullet_id"] is None and other["block_id"] == block_id("t2")
 
 
-def test_tasks_only_received_open(tmp_path):
-    h, headers = setup(tmp_path)
+def test_tasks_only_received_open(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             thread(
@@ -385,8 +350,8 @@ def test_tasks_only_received_open(tmp_path):
     }
 
 
-def test_results_validate_against_schema(tmp_path):
-    h, headers = setup(tmp_path)
+def test_results_validate_against_schema(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             thread(
@@ -418,8 +383,8 @@ def test_results_validate_against_schema(tmp_path):
             model.model_validate(item)
 
 
-def test_results_flag_and_bad_instant(tmp_path):
-    h, headers = setup(tmp_path)
+def test_results_flag_and_bad_instant(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     features = h.client.get("/mobile/v1/capabilities", headers=headers).json()[
         "features"
     ]
@@ -435,8 +400,8 @@ def snapshot_files(root):
     return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
 
 
-def test_read_endpoints_create_no_files(tmp_path):
-    h, headers = setup(tmp_path)
+def test_read_endpoints_create_no_files(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             thread(
@@ -449,7 +414,6 @@ def test_read_endpoints_create_no_files(tmp_path):
         ]
     )
     root = h.config.state_root
-    assert not (root / "wiki-digest.sqlite3").exists()
     assert not (root / "wiki.git").exists()
     # The first request may build lazily created stores shared with other routes
     # (Fabric, dictionary); only the wiki and compile state must stay absent.
@@ -470,13 +434,22 @@ def test_read_endpoints_create_no_files(tmp_path):
         response = h.client.get(f"{READ}/{route}", headers=headers, params=params)
         assert response.status_code in (200, 404), (route, response.text)
     assert snapshot_files(root) == before
-    assert not (root / "wiki-digest.sqlite3").exists()
-    assert not (root / "wiki-documents.sqlite3").exists()
     assert not (root / "wiki.git").exists()
+    with h.database.connection() as conn:
+        for table in (
+            "wiki_binding",
+            "wiki_page",
+            "wiki_compiler_bookmark",
+            "wiki_digest_bookmark",
+            "wiki_digest_card",
+        ):
+            assert conn.execute(f"SELECT count(*) AS n FROM {table}").fetchone() == {
+                "n": 0
+            }, table
 
 
-def test_zone_boundary_is_the_next_day_in_seoul(tmp_path):
-    h, headers = setup(tmp_path)
+def test_zone_boundary_is_the_next_day_in_seoul(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             thread("early", tags=[NETWORK], occurred_at=when("20", 0)),
@@ -501,7 +474,10 @@ DAILY = "Digest/2026/11/2026-11-20.md"
 
 def doc_store(h):
     return WikiStore(
-        h.config.vault_root, h.config.state_root, wiki_root=h.config.wiki.folder
+        h.database,
+        h.config.vault_root,
+        h.config.state_root,
+        wiki_root=h.config.wiki.folder,
     )
 
 
@@ -615,8 +591,8 @@ def request_thread(tid, content="견적 회신", tags=(NETWORK,), at=None, **kw)
     )
 
 
-def test_tree_lists_nodes_with_documents(tmp_path):
-    h, headers = setup(tmp_path)
+def test_tree_lists_nodes_with_documents(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             request_thread("t1"),
@@ -638,8 +614,8 @@ def test_tree_lists_nodes_with_documents(tmp_path):
     assert "회사/미분류" not in nodes
 
 
-def test_document_sections_live_remaining(tmp_path):
-    h, headers = setup(tmp_path)
+def test_document_sections_live_remaining(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             request_thread("t1"),
@@ -697,8 +673,8 @@ def test_document_sections_live_remaining(tmp_path):
     assert after["reflecting"] is True
 
 
-def test_digest_document_tasks(tmp_path):
-    h, headers = setup(tmp_path)
+def test_digest_document_tasks(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             request_thread("t1", at=when("20")),
@@ -754,8 +730,8 @@ def put_summary(h, source_id, script, digest="a" * 64):
     (folder / f"{digest}.json").write_text(summary.model_dump_json())
 
 
-def test_evidence_bullet_to_threads_to_whole_source(tmp_path):
-    h, headers = setup(tmp_path)
+def test_evidence_bullet_to_threads_to_whole_source(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             request_thread("t1"),
@@ -785,8 +761,8 @@ def test_evidence_bullet_to_threads_to_whole_source(tmp_path):
     assert len(cut["text"]) == 20000 and cut["truncated"] is True
 
 
-def test_evidence_unknown_bullet_404(tmp_path):
-    h, headers = setup(tmp_path)
+def test_evidence_unknown_bullet_404(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append([request_thread("t1")])
     document_id = put_document(h, NETWORK, "네트워크", [("현황", ["t1"])])
     missing = get(h, headers, f"documents/{document_id}/bullets/b9/evidence")
@@ -798,7 +774,7 @@ def test_evidence_unknown_bullet_404(tmp_path):
 
 
 def seed_sources(h):
-    ContextDictionary(h.config.state_root).sync_tree(
+    ContextDictionary(h.database, archive=None).sync_tree(
         "가족", [TreeNode(n, node_kind(n)) for n in ("가족", "가족/집안일")]
     )
     src_c = "src_01ARZ3NDEKTSV4RRFFQ69G5FAX"
@@ -831,8 +807,8 @@ def seed_sources(h):
     return src_c
 
 
-def test_sources_grouped_one_row_per_source_with_used_in(tmp_path):
-    h, headers = setup(tmp_path)
+def test_sources_grouped_one_row_per_source_with_used_in(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     seed_sources(h)
     document_id = put_document(h, NETWORK, "네트워크", [("현황", ["a2"])])
     digest_id = put_digest(
@@ -866,8 +842,8 @@ def test_sources_grouped_one_row_per_source_with_used_in(tmp_path):
     assert [e["source_id"] for e in body["items"]][0] == SRC_B
 
 
-def test_sources_filters_and_paging(tmp_path):
-    h, headers = setup(tmp_path)
+def test_sources_filters_and_paging(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     src_c = seed_sources(h)
 
     def ids(**params):
@@ -892,8 +868,8 @@ def test_sources_filters_and_paging(tmp_path):
     assert bad.status_code == 422 and bad.json()["code"] == "invalid_cursor"
 
 
-def test_document_etag_304(tmp_path):
-    h, headers = setup(tmp_path)
+def test_document_etag_304(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append([request_thread("t1")])
     document_id = put_document(h, NETWORK, "네트워크", [("현황", ["t1"])])
     first = get(h, headers, f"documents/{document_id}", at=NOON)
@@ -924,14 +900,14 @@ def test_document_etag_304(tmp_path):
     assert changed.status_code == 200 and changed.headers["etag"] != tag
 
 
-def test_references_route_without_index_is_empty(tmp_path):
-    h, headers = setup(tmp_path)
+def test_references_route_without_index_is_empty(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     response = get(h, headers, "references", path=NETWORK)
     assert response.status_code == 200 and response.json() == {"items": []}
 
 
-def test_result_models_validate_against_schema(tmp_path):
-    h, headers = setup(tmp_path)
+def test_result_models_validate_against_schema(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     seed_sources(h)
     put_summary(h, SID, FULL_SCRIPT)
     document_id = put_document(
@@ -976,8 +952,8 @@ def retract(tid, target, hour=12):
     )
 
 
-def test_evidence_drops_retracted_threads_and_their_source_text(tmp_path):
-    h, headers = setup(tmp_path)
+def test_evidence_drops_retracted_threads_and_their_source_text(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append(
         [
             request_thread("t1"),
@@ -998,8 +974,8 @@ def test_evidence_drops_retracted_threads_and_their_source_text(tmp_path):
     assert "철회된 원본 전문" not in str(only)
 
 
-def test_unmatched_caution_line_does_not_shift_later_ones(tmp_path):
-    h, headers = setup(tmp_path)
+def test_unmatched_caution_line_does_not_shift_later_ones(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append([request_thread("t1"), request_thread("t2", content="다른 일")])
     document_id = put_document(
         h,
@@ -1020,8 +996,8 @@ def test_unmatched_caution_line_does_not_shift_later_ones(tmp_path):
     ]
 
 
-def test_december_caution_on_january_page_gets_previous_year(tmp_path):
-    h, headers = setup(tmp_path)
+def test_december_caution_on_january_page_gets_previous_year(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     h.fabric.append([request_thread("t1")])
     document_id = put_document(
         h,
@@ -1037,8 +1013,8 @@ def test_december_caution_on_january_page_gets_previous_year(tmp_path):
     assert caution["day"] == "2025-12-30"
 
 
-def test_sources_cursor_rejects_non_ascii_digits(tmp_path):
-    h, headers = setup(tmp_path)
+def test_sources_cursor_rejects_non_ascii_digits(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     for cursor in ("o²", "o-1", "o"):
         response = get(h, headers, "sources", cursor=cursor)
         assert response.status_code == 422, cursor
@@ -1048,8 +1024,8 @@ def feedback_headers(h):
     return h.pair("read", "edit", label="feedback")
 
 
-def test_feedback_endpoints_journaled(tmp_path):
-    h, headers = setup(tmp_path)
+def test_feedback_endpoints_journaled(databases, tmp_path):
+    h, headers = setup(databases, tmp_path)
     headers = feedback_headers(h)
     h.fabric.append([request_thread("t1")])
     document_id = put_document(h, NETWORK, "네트워크", [("현황", ["t1"])])

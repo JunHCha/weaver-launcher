@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from weaver.context import ContextDictionary
+from weaver.db.database import Database, UnitOfWork
 from weaver.llm.types import LlmClient
 from weaver.loom.summary import SummaryDrafts
 from weaver.loom.summary_review import SummaryReview
@@ -29,8 +30,31 @@ class _Sink:
         ]
 
 
-def evaluate_summary(case: dict[str, Any], client: LlmClient) -> dict[str, Any]:
-    """Run the production draft and approve stages against one independent case."""
+class _Discard(Exception):
+    """Rolls the evaluation's Unit of Work back."""
+
+
+def evaluate_summary(
+    case: dict[str, Any], client: LlmClient, database: Database
+) -> dict[str, Any]:
+    """Run the production draft and approve stages against one independent case.
+
+    Every store write joins one Unit of Work that is rolled back afterwards,
+    so ``database`` is left exactly as it was.
+    """
+    result: dict[str, Any] = {}
+    try:
+        with database.uow() as uow:
+            result = _evaluate(case, client, uow)
+            raise _Discard
+    except _Discard:
+        pass
+    return result
+
+
+def _evaluate(
+    case: dict[str, Any], client: LlmClient, uow: UnitOfWork
+) -> dict[str, Any]:
     traced = TracedClient(client)
     source_time = (
         datetime.fromisoformat(case["source_occurred_at"])
@@ -39,9 +63,13 @@ def evaluate_summary(case: dict[str, Any], client: LlmClient) -> dict[str, Any]:
     )
     with TemporaryDirectory(prefix="weaver-summary-eval-") as directory:
         root = Path(directory)
-        context = ContextDictionary(root / "state")
+        # No archive index offline: unknown lineage counts as Webex (fail-closed).
+        context = ContextDictionary(uow, archive=None)
         package, script = SummaryDrafts(
-            traced, context, root / "proposals", state_root=root / "state"
+            traced,
+            context,
+            database=uow,
+            state_root=root / "state",
         ).create(
             case["source_id"],
             case["script"],
@@ -60,7 +88,12 @@ def evaluate_summary(case: dict[str, Any], client: LlmClient) -> dict[str, Any]:
             feedback=None,
         )
         final = SummaryReview(
-            traced, context, sink, root / "archive", state_root=root / "state"
+            traced,
+            context,
+            sink,
+            root / "archive",
+            database=uow,
+            state_root=root / "state",
         ).approve(package, script, verdict, now=source_time)
         threads = [
             {key: getattr(thread, key) for key in ("kind", "content", "tags")}

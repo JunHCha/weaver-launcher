@@ -221,6 +221,57 @@
           "retryable": false
         }
       }
+    },
+    {
+      "name": "store_busy",
+      "request": {
+        "method": "PUT",
+        "path": "/mobile/v1/devices/self/checkpoint",
+        "headers": {
+          "authorization": "Bearer <token>"
+        },
+        "body": {
+          "cursor": "ep_00000000000000000000000000000001.1.2fb8b948"
+        }
+      },
+      "response": {
+        "status": 503,
+        "headers": {
+          "retry-after": "1"
+        },
+        "body": {
+          "code": "store_busy",
+          "retryable": true
+        }
+      },
+      "note": "Another writer held a store past the lock limit; nothing was written. Retry the same request later."
+    },
+    {
+      "name": "fabric_failed",
+      "request": {
+        "method": "PUT",
+        "path": "/mobile/v1/actions/act_33e7c09122402846bba400b277ee6339/result",
+        "headers": {
+          "authorization": "Bearer <token>"
+        },
+        "body": {
+          "schema_version": 2,
+          "action_id": "act_33e7c09122402846bba400b277ee6339",
+          "outcome": "completed",
+          "external_id": "content://calendar/events/7",
+          "attempts": 1,
+          "finished_at": "2026-11-07T15:45:00+09:00",
+          "error": null
+        }
+      },
+      "response": {
+        "status": 503,
+        "body": {
+          "code": "fabric_failed",
+          "retryable": true
+        }
+      },
+      "note": "Fabric refused the result; nothing was kept. Retry the same result."
     }
   ]
 }

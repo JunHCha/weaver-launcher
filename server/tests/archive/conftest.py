@@ -1,9 +1,8 @@
-"""Archive fixtures. Everything lives in pytest's temporary directory: no
-Syncthing, vault, LLM or speech model is touched."""
+"""Archive fixtures. Bodies live in pytest's temporary directory and the index
+in a fresh PostgreSQL database: no vault, LLM or speech model is touched."""
 
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -32,27 +31,18 @@ def manifest(capture_id=CAP, body=TEXT, ext="txt", **overrides) -> Manifest:
     return Manifest.model_validate(raw)
 
 
-def outbox_file(outbox: Path, m: Manifest, body: bytes) -> Path:
-    path = outbox / m.payload
+def staged_file(staging: Path, m: Manifest, body: bytes) -> Path:
+    """A received body waiting to be archived, as the phone API stages it."""
+    path = staging / m.payload
     path.write_bytes(body)
     return path
-
-
-class Clock:
-    def __init__(self):
-        self.now = datetime(2026, 11, 7, 6, 32, tzinfo=UTC)
-
-    def __call__(self):
-        self.now += timedelta(seconds=1)
-        return self.now
 
 
 @pytest.fixture
 def dirs(tmp_path):
     layout = {
         "archive": tmp_path / "archive",
-        "receipts": tmp_path / "sync" / "receipts",
-        "outbox": tmp_path / "sync" / "outbox",
+        "staging": tmp_path / "staging",
     }
     for path in layout.values():
         path.mkdir(parents=True)
@@ -60,14 +50,9 @@ def dirs(tmp_path):
 
 
 @pytest.fixture
-def clock():
-    return Clock()
-
-
-@pytest.fixture
-def open_store(dirs, clock):
+def open_store(dirs, database):
     def factory(**kwargs):
-        return ArchiveStore(dirs["archive"], dirs["receipts"], clock=clock, **kwargs)
+        return ArchiveStore(database, dirs["archive"], **kwargs)
 
     return factory
 

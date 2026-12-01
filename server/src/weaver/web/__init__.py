@@ -1,18 +1,23 @@
-"""Local HTTP views and authenticated human tag edits.
+"""Local HTTP views, authenticated human edits and the event stream.
 
-GETs open existing databases read-only; normal WAL sidecars are permitted.
-The web command sets umask 077, including for files created by explicit writes.
+GETs only read PostgreSQL (and log files); each write is one Unit of Work
+(``weaver.web.editing``). ``GET /api/events`` streams outbox events as SSE.
+``GET /api/pipeline/*`` is the pipeline dashboard (``weaver.web.pipeline``).
+``weaver api`` serves this app on its loopback listener only and sets umask
+077, including for files created by explicit writes.
 """
 
 import logging
 import re
-import sqlite3
+import secrets
+import threading
 from collections.abc import Iterator
-from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
+import anyio.to_thread
+import psycopg
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -23,17 +28,50 @@ from starlette.types import Scope
 
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
-from weaver.context import SchemaVersionError as ContextSchemaError
+from weaver.db.database import Database
+from weaver.events.feed import EventFeed
+from weaver.events.sse import Feed, sse_response
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.fabric.requests import request_values
 from weaver.fabric.state import project
-from weaver.fabric.store import SchemaVersionError as FabricSchemaError
+from weaver.runtime.logs import log_name
+from weaver.runtime.progress import PipelineJournal
 from weaver.schema import PipelineItem, Thread
+from weaver.tracking.sources import SourceStates
 
-from .editing import canonical_threads, editing_router
+from .editing import (
+    canonical_threads,
+    editing_router,
+    loopback_source,
+    session_check,
+)
 from .presentation import presentation
 
 logger = logging.getLogger(__name__)
+
+
+#: Open ``/api/events`` subscriptions per process (each one LISTEN connection).
+MAX_SUBSCRIBERS = 8
+
+
+class Slots:
+    """A counted, thread-safe number of places."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self.taken = 0
+        self._lock = threading.Lock()
+
+    def take(self) -> bool:
+        with self._lock:
+            if self.taken >= self.size:
+                return False
+            self.taken += 1
+            return True
+
+    def give_back(self) -> None:
+        with self._lock:
+            self.taken = max(0, self.taken - 1)
 
 
 class PresentedThread(Thread):
@@ -67,35 +105,17 @@ class SourceView(BaseModel):
     stage_times: dict[str, str]
 
 
-def _rows(path: Path, sql: str) -> list[tuple[object, ...]]:
-    """Read runtime databases without creating files, migrating or chmodding."""
-    if not path.is_file():
-        return []
-    try:
-        with closing(
-            sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.1)
-        ) as db:
-            return list(db.execute(sql))
-    except sqlite3.OperationalError as error:
-        if str(error).startswith("no such table:"):
-            return []
-        raise
-
-
 def sources(
-    config: ServerConfig, stage: Stage, *, limit: int | None = 500
+    config: ServerConfig,
+    database: Database,
+    stage: Stage,
+    *,
+    limit: int | None = 500,
 ) -> list[SourceView]:
-    ledger = {
-        str(sid): (str(status), str(at))
-        for sid, status, at in _rows(
-            config.state_root / "runtime.sqlite3",
-            "SELECT source_id, status, updated_at FROM sources",
-        )
-    }
+    # Retry, final failure and LLM waits come from the stage rows and jobs.
+    states = SourceStates(database).all()
     result = []
-    for (raw,) in _rows(
-        config.state_root / "pipeline.sqlite3", "SELECT payload FROM items"
-    ):
+    for _, raw in PipelineJournal(database).payloads():
         try:
             item = PipelineItem.model_validate_json(str(raw))
         except ValidationError:
@@ -124,20 +144,20 @@ def sources(
                 ),
             )
         at = activity.astimezone(config.time.zone).isoformat()
-        progress = ledger.get(item.source_id)
+        progress = states.get(item.source_id)
         if progress and (stage == "loom" or item.location == "spinner"):
-            code, ledger_at = progress
-            if code in ("retry", "failed", "waiting_llm"):
+            if progress.state in ("retry", "failed", "waiting_llm"):
                 status = {
                     "retry": "재시도 대기",
                     "failed": "중지됨",
                     "waiting_llm": "처리 중",
-                }[code]
-                at = (
-                    max(datetime.fromisoformat(at), datetime.fromisoformat(ledger_at))
-                    .astimezone(config.time.zone)
-                    .isoformat()
-                )
+                }[progress.state]
+                if progress.updated_at is not None:
+                    at = (
+                        max(datetime.fromisoformat(at), progress.updated_at)
+                        .astimezone(config.time.zone)
+                        .isoformat()
+                    )
         result.append(
             SourceView(
                 id=item.source_id,
@@ -187,8 +207,10 @@ def read_logs(
 ) -> list[LogLine]:
     result: list[LogLine] = []
     prefix = f"weaver.{component}"
+    # Spinner and Loom log from the worker process (ADR-054).
+    name = log_name("worker")
     for suffix in ("", ".1", ".2", ".3", ".4", ".5"):
-        path = config.log_root / f"weaver.log{suffix}"
+        path = config.log_root / f"{name}{suffix}"
         if not path.is_file():
             continue
         for line in _reverse_lines(path):
@@ -222,19 +244,42 @@ class ExportFiles(StaticFiles):
                 raise
         if path == "api" or path.startswith("api/"):
             raise HTTPException(404)
+        # resolve()/is_file() touch the disk: keep them off the event loop.
+        page, not_found = await anyio.to_thread.run_sync(self._fallback, path)
+        if page is not None:
+            return FileResponse(page)
+        if not_found is not None:
+            return FileResponse(not_found, status_code=404)
+        raise HTTPException(404)
+
+    def _fallback(self, path: str) -> tuple[Path | None, Path | None]:
+        """The exported ``<path>.html`` page, else the export's 404 page."""
         root = Path(str(self.directory)).resolve()
         page = (root / f"{path.rstrip('/')}.html").resolve()
         if not page.is_relative_to(root):
             raise HTTPException(404)
         if not Path(path).suffix and page.is_file():
-            return FileResponse(page)
+            return page, None
         not_found = root / "404.html"
-        if not_found.is_file():
-            return FileResponse(not_found, status_code=404)
-        raise HTTPException(404)
+        return None, not_found if not_found.is_file() else None
 
 
-def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
+def create_app(
+    config: ServerConfig,
+    database: Database,
+    static_dir: Path | None = None,
+    *,
+    events: Feed | None = None,
+    stopping: threading.Event | None = None,
+    keepalive_seconds: float = 15.0,
+    max_subscribers: int = MAX_SUBSCRIBERS,
+) -> FastAPI:
+    """``events`` defaults to the outbox feed; each subscription holds its own
+    LISTEN connection outside the pool, so at most ``max_subscribers`` are
+    open at once (more get 503 + ``Retry-After``). Streams end soon after
+    ``stopping`` is set, so an open browser tab never holds up a shutdown."""
+    feed = events or EventFeed(database.url)
+    subscribers = Slots(max_subscribers)
     app = FastAPI(title="weaver", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         TrustedHostMiddleware,
@@ -242,17 +287,7 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
         www_redirect=False,
     )
 
-    @app.exception_handler(FabricSchemaError)
-    @app.exception_handler(ContextSchemaError)
-    async def schema_error(_request: Request, _error: Exception) -> JSONResponse:
-        return JSONResponse(
-            {
-                "detail": "Unsupported state database schema; update Weaver before viewing this state."
-            },
-            status_code=503,
-        )
-
-    @app.exception_handler(sqlite3.OperationalError)
+    @app.exception_handler(psycopg.OperationalError)
     async def state_unavailable(_request: Request, _error: Exception) -> JSONResponse:
         return JSONResponse(
             {"detail": "State database is temporarily unavailable."},
@@ -261,8 +296,6 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
         )
 
     def snapshot(include_executions: bool = False) -> list[Thread]:
-        if not (config.state_root / "fabric.sqlite3").is_file():
-            return []
         return [
             t.model_copy(
                 update={
@@ -270,14 +303,14 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
                     "recorded_at": t.recorded_at.astimezone(config.time.zone),
                 }
             )
-            for t in FabricStore.open_readonly(
-                config.state_root / "fabric.sqlite3"
-            ).entries(ThreadQuery(include_executions=include_executions))
+            for t in FabricStore(database).entries(
+                ThreadQuery(include_executions=include_executions)
+            )
         ]
 
     @app.get("/api/threads")
     def threads(include_executions: bool = False) -> list[PresentedThread]:
-        rows = canonical_threads(config, snapshot(include_executions))
+        rows = canonical_threads(database, snapshot(include_executions))
         deadlines, _ = request_values(rows)
         return [
             PresentedThread(
@@ -291,15 +324,10 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
     @app.get("/api/tags")
     def tags() -> list[dict[str, str | bool | None]]:
         names = sorted({tag for thread in snapshot(True) for tag in thread.tags})
-        context = (
-            ContextDictionary.open_readonly(config.state_root / "context.sqlite3")
-            if (config.state_root / "context.sqlite3").is_file()
-            else None
-        )
-        dictionary = context.snapshot() if context else None
+        dictionary = ContextDictionary(database, archive=None).snapshot()
         result: list[dict[str, str | bool | None]] = []
         for name in names:
-            entry = dictionary.resolve(name) if dictionary else None
+            entry = dictionary.resolve(name)
             result.append(
                 {
                     "name": name,
@@ -315,7 +343,7 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
     def states(
         tag: Annotated[list[str] | None, Query()] = None,
     ) -> dict[str, JsonValue]:
-        full = canonical_threads(config, snapshot(True))
+        full = canonical_threads(database, snapshot(True))
         result: dict[str, JsonValue] = {}
         for name in tag or sorted({tag for t in full for tag in t.tags}):
             state = project(name, full)
@@ -331,7 +359,7 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/sources")
     def source_list(stage: Stage) -> list[SourceView]:
-        return sources(config, stage)
+        return sources(config, database, stage)
 
     @app.get("/api/logs")
     def logs(
@@ -346,7 +374,7 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
     def status() -> dict[str, JsonValue]:
         result: dict[str, JsonValue] = {}
         for stage in ("spinner", "loom"):
-            rows = sources(config, stage, limit=None)
+            rows = sources(config, database, stage, limit=None)
             logs = read_logs(config, stage, limit=1)
             times = [datetime.fromisoformat(item.updated_at) for item in rows]
             times.extend(
@@ -364,7 +392,38 @@ def create_app(config: ServerConfig, static_dir: Path | None = None) -> FastAPI:
             }
         return result
 
-    app.include_router(editing_router(config))
+    @app.get("/api/events", response_model=None)
+    async def event_stream(request: Request) -> Response:
+        # A page from another origin must not hold a subscription open (a
+        # no-cors fetch or EventSource): same rule as the write routes.
+        if "origin" in request.headers and not loopback_source(request):
+            return JSONResponse(
+                {"detail": "같은 loopback 출처만 구독할 수 있습니다."}, status_code=403
+            )
+        if not subscribers.take():
+            return JSONResponse(
+                {"detail": "Too many event subscriptions."},
+                status_code=503,
+                headers={"Retry-After": "5"},
+            )
+        try:
+            return sse_response(
+                request,
+                feed,
+                keepalive_seconds=keepalive_seconds,
+                stopping=stopping,
+                on_close=subscribers.give_back,
+            )
+        except BaseException:
+            subscribers.give_back()
+            raise
+
+    token = secrets.token_urlsafe(32)
+    app.include_router(editing_router(database, token=token))
+    # Imported here: the dashboard's read model imports this package's models.
+    from .pipeline import pipeline_router
+
+    app.include_router(pipeline_router(config, database, session_check(token)))
 
     if static_dir is not None:
         app.mount("/", ExportFiles(directory=static_dir, html=True))

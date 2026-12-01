@@ -122,7 +122,7 @@ and **You**. Tap a node for its items or open **You** for pending approvals. Lan
 windows keep the map beside a right panel; portrait windows use a bottom sheet.
 The map replays changes since the last visit once, with no live movement loop.
 
-The server keeps additive progress observations in private `pipeline.sqlite3` and
+The server keeps additive progress observations in private PostgreSQL `pipeline_item` rows and
 optionally projects them under `proposals/pipeline/` in file mode. Archive receipts
 confirm Mac arrival; HTTP returns the journaled Receipt without a shared-folder write.
 Today's Thread results, wiki pages
@@ -134,9 +134,12 @@ See [the data flow map](docs/pipeline-map.md) for state and synchronization rule
 
 Merged implementation:
 
-- Resident server runtime with restart recovery and launchd management via
-  `python -m weaver.app` subcommands `run`, `install-agent`, `uninstall-agent`,
-  and `status`; Courier file handling and SourceStore archiving.
+- Server processes `python -m weaver.app api` (phone API, web UI, collector),
+  `worker` (one per database: the capture → interpret → summarize job chain,
+  approvals, the Wiki, Actions and alerts, the LLM gate, repair) and
+  `scheduler` (periodic jobs), with launchd
+  management via `install-agent` (one agent per process), `uninstall-agent`
+  and `status` (read from the database); SourceStore archiving.
 - Spinner text parsing, Galaxy call revision, persistent checkpoints and retries;
   Loom event summary drafting with bounded questions, one-time review
   (approve, edit, feedback, reject), content-addressed approved summaries and
@@ -243,7 +246,8 @@ interval_seconds = 60
 ```
 
 The settle period protects recent human edits; pending pages are retried on a
-later wiki interval. Keep the state directory outside the wiki vault.
+later wiki pass. A pass also runs right after every approval or edit, and at
+00:01 in the wiki timezone so date-dependent pages follow the date. Keep the state directory outside the wiki vault.
 
 Start at `Weaver/index.md`. Wiki generation reads the complete Fabric snapshot and
 approved summaries in one structured LLM call, organizing pages around projects,
@@ -264,17 +268,20 @@ checks arrival in the phone's synchronized vault before opening a result.
 ### 서버 웹 UI
 
 `pnpm --dir web install --frozen-lockfile && pnpm --dir web build` 후
-`uv run --project server python -m weaver.app web --config /path/to/config.toml`을
-실행하면 `http://127.0.0.1:8765`에서 Fabric·Spinner·Loom을 읽기 전용으로
-확인할 수 있습니다. `weaver web`은 loopback 호스트만 허용하며 쓰기 API가
-없습니다. `--port`, `--static-dir` 또는 `WEAVER_WEB_DIR`로 포트와 정적 파일
-위치를 지정할 수 있고, 빌드가 없으면 경고와 함께 API만 제공합니다.
+`uv run --project server python -m weaver.app api --config /path/to/config.toml`을
+실행하면 `http://127.0.0.1:8765`에서 Fabric·Spinner·Loom을 확인할 수 있습니다.
+`weaver api` 한 프로세스가 폰 API(아래), 웹 UI, 수집기 캡처 리스너를 함께 띄웁니다.
+웹 UI 리스너는 loopback 주소와 loopback 접속만 받고 `/mobile/v1`은 없습니다.
+쓰기(태그·사전 편집)는 세션 토큰이 필요합니다. `--web-port`, `--web-host`,
+`--static-dir` 또는 `WEAVER_WEB_DIR`로 포트와 정적 파일 위치를 지정할 수 있고,
+빌드가 없으면 경고와 함께 API만 제공합니다.
 
 ### 폰 전용 HTTPS API (Tailscale)
 
 폰이 Syncthing 없이 Mac(또는 개인 서버)에 직접 접속하는 `/mobile/v1` API다
 ([ADR-040](docs/domain/decisions/040-tailscale-courier-http-transport.md)).
-`weaver web`(loopback)과 별개의 리스너·앱이며 세션 토큰을 공유하지 않는다.
+`weaver api`가 웹 UI와 같은 프로세스에서 따로 띄우는 리스너이며, 이 리스너에는
+`/mobile/v1` 밖의 경로(웹 UI, `/api`, 정적 파일)가 없고 세션 토큰을 공유하지 않는다.
 서버 위치는 Mac이든 개인 클라우드든 상관없고, 폰에는 서버 주소 하나만 설정한다.
 
 **1. 설정.** `[mobile]`에 이 서버의 tailnet 주소를 적는다. 와일드카드(`0.0.0.0`, `::`)와
@@ -287,20 +294,34 @@ port = 8787
 whois = "cli"                # 기본: `tailscale whois --json`(App Store판 앱 번들 CLI 자동 사용). "localapi"는 소켓이 있는 배포판용
 # tailscale_cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 # whois_socket = "/var/run/tailscaled.socket"   # localapi일 때
-transport = "files"          # 기본값: Syncthing 경로 유지. "http"면 폰 HTTP 경로
-[mobile.features]            # 선택: 기능별로 덮어쓰기 (capture, review, action)
-# action = "http"
 ```
+
+폰과 서버 사이의 전송은 이 API 하나다. 예전 `transport = "http"` 설정은 그대로 받지만
+`transport = "files"`(또는 `[mobile.features]`의 `files`)는 설정 오류이고, 남은 `sync_root`는 경고와 함께 무시한다.
 
 tailnet ACL에서 폰 → 서버 `tcp:8787`만 허용한다. tailscaled가 꺼졌거나 주소가 바뀌면
 리스너는 시작하지 않고(닫힌 채 실패) 와일드카드로 대체하지 않는다.
 
-**2. 실행.** 데몬(`weaver run`)과 별도 프로세스로 API를 띄운다. 데몬은 접수된
-Verdict·ActionResult를 기존 도메인 journal로 적용하므로 둘 다 떠 있어야 한다.
+**2. 실행.** `api`, `worker`, `scheduler` 세 프로세스를 띄운다. 편집·실행 결과·알림
+수신·거절은 요청 안에서 반영되고, 캡처의 해석·요약, 승인·편집의 반영(LLM 추출), Wiki,
+Action과 알림은 worker가 하므로 api와 worker가 함께 떠 있어야 한다. 승인은 접수 즉시
+기록되고 worker가 사전·Fabric·검토를 한 트랜잭션으로 반영한다. 반영이 `[review]
+max_attempts`번(옛 이름 `[courier]`도 경고와 함께 읽는다) 실패하면 멈추고(폰에 `apply_stopped`) 저절로 다시 시도하지 않는다.
+원인을 고친 뒤 `weaver jobs retry <작업 ID>`로 다시 시도한다. scheduler는 주기 작업
+(Wiki, 파이프라인 수리, LLM 게이트 재확인, 알림 보존 정리 등)을 등록한다. worker는 DB 하나에 하나만 뜬다(두 번째는 코드 3으로 끝난다).
+리스너 하나라도 시작하지 못하면(포트 사용 중, tailnet 주소 없음) 아무것도 띄우지 않고
+0이 아닌 코드로 끝난다. SIGTERM·SIGINT 한 번이면 진행 중 요청을 끝낸 뒤 모두 내려간다.
 
 ```sh
-uv run --project server python -m weaver.app mobile serve --config server.toml
+uv run --project server python -m weaver.app api --config server.toml
+uv run --project server python -m weaver.app worker --config server.toml
+uv run --project server python -m weaver.app scheduler --config server.toml
+uv run --project server python -m weaver.app status --config server.toml  # worker·게이트·작업·Source 상태
 ```
+
+`status --json`은 같은 내용을 JSON 한 줄로 낸다(데스크톱 제어판용). worker 생존은
+`pg_locks`로 읽으므로 status가 worker lock을 잡지 않는다. Source 상태(`done`·`failed`·
+`retry`·`waiting_llm`·`processing`)는 `pipeline_stage_run`과 작업 표에서 계산한다.
 
 첫 실행이나 `pair`가 `state_root/mobile/tls/`에 로컬 CA와 서버 인증서를 만든다
 (0600, CA 10년·서버 인증서 1년). 공개 인증서(ts.net)를 쓰지 않으므로 기기 이름이
@@ -325,25 +346,9 @@ review edit`, `--executor`면 `action` 추가). QR에는 서버 주소, token, �
 peer를 확인해 등록된 node와 대조하고(확인 불가면 거부), (2) 그 node에 묶인 앱 토큰을
 확인한다. 브라우저 `Origin`, 다른 `Host`, CORS, 쿠키는 허용하지 않는다.
 
-**4. 전송 경로와 복귀.** `transport`(또는 `[mobile.features]`)가 기능별 쓰기 경로를
-고른다. 설정을 바꾼 뒤 데몬을 재시작하면(또는 `mobile reconcile`) 적용된다.
-
-- `capture`: 폰이 업로드한 capture는 파일 경로와 같은 archive에 들어간다. 어느 경로로
-  보내든 늦게 도착한 재전송은 같은 capture ID·sha로 흡수된다.
-- `review`: HTTP로 온 Verdict는 파일 경로와 같은 결정 journal로 한 번만 적용된다.
-- `action`: `http`일 때만 `GET /actions`가 Action을 내려 주고 `actions/` 폴더는 비워 둔다
-  (실행기 두 대가 같은 Action을 받지 않게 하려는 것이다). `files`로 돌아오면 outbox의
-  미결 Action을 폴더에 다시 게시한다. 이미 보낸 결과는 어느 경로로 늦게 와도 한 번만
-  반영된다.
-
-`http → files` 복귀 절차: ① `transport = "files"`(또는 기능별 값)로 바꾸고 ② 데몬을
-재시작하거나 `mobile reconcile`을 실행한다. 미결 검토 패키지는 `proposals/`에, 미결
-Action은 `actions/`에 다시 게시된다. ③ 폰 앱도 파일 경로로 바꾼다. 폰이 보낸 뒤 응답을 받지
-못한 capture·Verdict·결과는 원래 ID로 다시 보내도 공통 journal이 중복을 막는다.
-`mobile status`가 기능별 설정값·기록값과 미결 작업 수를 보여 준다.
-
-**재시작 순서.** 설정을 바꾼 뒤 `files → http`는 데몬 → `mobile serve`, `http → files`는 `mobile serve` → 데몬 순으로
-재시작한다(실행기 중복 방지; 이유는 mobile README의 "전송 전환 시 재시작 순서").
+**4. 한 번만 반영.** 폰이 응답을 받지 못한 capture·Verdict·Action 결과는 원래 ID로 다시
+보내도 공통 journal이 중복을 막는다. `GET /actions`가 Action을 내려 주는 실행 폰은 한 대다.
+`mobile status`가 미결 작업 수를 보여 준다.
 
 로그에는 불투명 ID와 오류 코드만 남긴다. 계약 상세와 한계는
 [`server/src/weaver/mobile/README.md`](server/src/weaver/mobile/README.md)에 있다.
@@ -390,7 +395,7 @@ Wiki CLI 호출을 중지한다. 예를 들어 한도가 30이면 시간 초과 
 홀수 한도는 올림한다. 이 집계에는 소스 호출의 시간 초과와 **배포 전에 오늘
 이미 기록된 CLI 시간 초과**도 포함한다. 차단 중에는 Wiki 컴파일을 건너뛰며
 호출 ledger 행을 추가하지 않고 차단 경고는 하루 한 번만 남긴다. 집계는
-`state_root/llm.sqlite3`에 보관해 재시작 뒤에도 적용하며, 호출을 시작한 서버 현지
+PostgreSQL `llm_ledger_*` 테이블에 보관해 재시작 뒤에도 적용하며, 호출을 시작한 서버 현지
 날짜를 기준으로 다음 날 다시 허용한다. 소스 처리는 남은 일일 한도 안에서 계속한다.
 경고 로그에는 원문·프롬프트·응답을 남기지 않는다.
 

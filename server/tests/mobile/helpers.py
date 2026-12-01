@@ -11,20 +11,22 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from weaver.action import ActionOutbox
-from weaver.action.courier import ActionCourier
+from weaver.action import ActionDispatch, ActionOutbox
+from weaver.alert.delivery import AlertDelivery
+from weaver.api.app import build_api
 from weaver.archive import ArchiveStore
-from weaver.config import CourierSettings, ServerConfig, load_config
-from weaver.courier import Courier
+from weaver.config import ReviewRetrySettings, ServerConfig, load_config
+from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore
-from weaver.ingest import VerdictIngest
+from weaver.jobs.worker import Worker
+from weaver.loom.summary_review import SummaryReview
 from weaver.loom.summary_state import SummaryState
-from weaver.mobile.api import create_app
-from weaver.mobile.applier import MobileApplier
 from weaver.mobile.reviews import ReviewService
 from weaver.mobile.store import MobileStore
 from weaver.mobile.whois import PeerIdentity, WhoisUnavailable
-from weaver.schema import Manifest, ReviewPackage, ThreadDraft, Verdict
+from weaver.schema import Manifest, ReviewPackage, ThreadDraft
+from weaver.work.gate import GatedLlm
+from weaver.work.reviews import APPLY, ReviewWork
 
 ROOT = Path(__file__).resolve().parents[3]
 SID = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -51,37 +53,38 @@ class FakeWhois:
         return self.identity
 
 
-class Decisions:
-    """The decision journal behind Courier, backed by the real review table."""
+class ApprovalLlm:
+    """The approval model at the provider boundary: a summary body and no
+    Thread, or ``fail`` raised (counted in ``calls``)."""
 
-    def __init__(self, summary: SummaryState) -> None:
-        self.summary = summary
-        self.applied: list[Verdict] = []
+    def __init__(self) -> None:
         self.fail: Exception | None = None
+        self.calls = 0
 
-    def is_applied(self, package_id: str, rev: int) -> bool:
-        with self.summary.connect() as db:
-            row = db.execute(
-                "SELECT stage FROM reviews WHERE id=? AND revision=?",
-                (package_id, rev),
-            ).fetchone()
-        return row is not None and row[0] == "APPLIED"
-
-    def apply(self, verdict: Verdict) -> None:
+    def generate_json(self, task: str, system: str, user: str, schema: Any) -> Any:
+        self.calls += 1
         if self.fail is not None:
             raise self.fail
-        self.applied.append(verdict)
-        with self.summary.connect() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,?)",
-                (
-                    verdict.package_id,
-                    verdict.revision,
-                    verdict.model_dump_json(),
-                    "{}",
-                    "APPLIED",
-                ),
-            )
+        return schema.model_validate(
+            {"body": "합성 승인 요약", "corrections": [], "threads": []}
+        )
+
+    def generate_text(self, task: str, system: str, user: str) -> str:
+        raise AssertionError("unexpected text call")
+
+
+def record_review(
+    database: Any, package_id: str, revision: int, verdict: Any, stage="APPLIED"
+) -> None:
+    """A decision as the review journal records it (whatever delivered it)."""
+    raw = verdict if isinstance(verdict, str) else verdict.model_dump_json()
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO summary_review (id, revision, verdict, prepared, stage)"
+            " VALUES (%s, %s, %s, '{}', %s) ON CONFLICT (id, revision)"
+            " DO UPDATE SET verdict=excluded.verdict, stage=excluded.stage",
+            (package_id, revision, raw, stage),
+        )
 
 
 def write_config(root: Path, mobile: str = "") -> ServerConfig:
@@ -89,8 +92,7 @@ def write_config(root: Path, mobile: str = "") -> ServerConfig:
     path = root / "config.toml"
     path.write_text(
         "\n".join(
-            f'{name}_root = "{name}"'
-            for name in ("sync", "archive", "vault", "state", "log")
+            f'{name}_root = "{name}"' for name in ("archive", "vault", "state", "log")
         )
         + '\n[mobile]\nbind = "127.0.0.1"\nport = 8787\n'
         + mobile
@@ -99,51 +101,59 @@ def write_config(root: Path, mobile: str = "") -> ServerConfig:
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, mobile: str = "", clock: Any = None) -> None:
+    """One phone API server; ``databases(tmp_path)`` gives its PostgreSQL state."""
+
+    def __init__(
+        self,
+        databases: Any,
+        tmp_path: Path,
+        mobile: str = "",
+        clock: Any = None,
+        phone_streams: Any = None,
+    ) -> None:
         self.config = write_config(tmp_path, mobile)
-        # These fixtures also exercise explicit rollback/file replay in HTTP mode.
-        for directory in ("outbox", "receipts", "proposals", "decisions"):
-            (self.config.sync_root / directory).mkdir(parents=True, exist_ok=True)
+        self.database = databases(tmp_path)
         self.whois = FakeWhois()
-        self.store = MobileStore(self.config.state_root)
-        self.archive = ArchiveStore.from_config(self.config)
-        self.summary = SummaryState(self.config.state_root)
-        self.fabric = FabricStore.from_config(self.config)
-        self.outbox = ActionOutbox(self.config.state_root / "action-outbox.sqlite3")
-        self.actions = ActionCourier(
-            self.config.sync_root,
-            self.outbox,
-            self.fabric,
-            publish_files=lambda: self.config.mobile.transport_for("action") == "files",
+        self.store = MobileStore(self.database)
+        self.archive = ArchiveStore.from_config(self.database, self.config)
+        self.summary = SummaryState(self.database, self.config.state_root, spinner=None)
+        self.fabric = FabricStore(self.database)
+        self.outbox = ActionOutbox(self.database)
+        self.actions = ActionDispatch(self.outbox, self.fabric)
+        self.reviews = ReviewService(
+            self.summary, self.store, database=self.database, failure_limit=3
         )
-        self.reviews = ReviewService(self.summary, self.store)
-        self.decisions = Decisions(self.summary)
-        self.clock = [1000.0]
-        self.ingest = VerdictIngest(
-            self.reviews,
-            self.decisions,
-            retry=CourierSettings(
+        self.alerts = AlertDelivery(self.database)
+        # The worker's review.apply over the real stores; only the model is fake.
+        self.llm = ApprovalLlm()
+        self.worker = Worker(self.database, worker_id="harness")
+        work = ReviewWork(
+            database=self.database,
+            review=SummaryReview(
+                GatedLlm(self.llm, self.database, backend="anthropic"),
+                ContextDictionary(self.database, archive=None),
+                self.fabric,
+                self.config.archive_root / "summaries",
+                database=self.database,
+            ),
+            lookup=None,
+            backend="anthropic",
+            retry=ReviewRetrySettings(
                 max_attempts=3, backoff_seconds=1, max_backoff_seconds=4
             ),
-            clock=lambda: self.clock[0],
+            failure_limit=3,
         )
-        self.courier = Courier(
-            self.config.courier,
-            self.archive,
-            self.reviews,
-            self.decisions,
-            ingest=self.ingest,
-        )
-        self.applier = MobileApplier(self.store, self.ingest, self.actions)
-        self.app = create_app(
+        self.worker.register(APPLY, work.apply, on_exhausted=work.on_exhausted)
+        self.api = build_api(
             self.config,
-            self.whois,
+            self.database,
             store=self.store,
             archive=self.archive,
             summary=self.summary,
-            actions=self.actions,
             clock=clock,
+            phone_streams=phone_streams,
         )
+        self.app = self.api.tailnet(self.whois)
         self.client = TestClient(
             self.app, base_url="https://127.0.0.1:8787", client=("100.108.10.0", 40000)
         )
@@ -187,8 +197,11 @@ class Harness:
         return package
 
     def tick(self, seconds: float = 0) -> None:
-        self.clock[0] += seconds
-        self.applier.run()
+        """Move the database clock, then run ``review.apply`` until idle."""
+        if seconds:
+            self.database.clock.advance(seconds=seconds)
+        while self.worker.run_once() is not None:
+            pass
 
 
 def verdict(
@@ -307,9 +320,7 @@ def receive_pipeline(
     from weaver.runtime.progress import PipelineJournal
     from weaver.schema import Source
 
-    journal = PipelineJournal(
-        h.config.state_root, h.config.courier.proposals, publish_files=False
-    )
+    journal = PipelineJournal(h.database)
     source = Source.model_validate(
         {
             "schema_version": 1,

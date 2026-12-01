@@ -2,11 +2,11 @@ from pathlib import Path
 
 import pytest
 
-from weaver.context import ContextDictionary, Page, SchemaVersionError
+from weaver.context import ContextDictionary, Page
 
 
-def test_jamo_candidates_and_limit(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+def test_jamo_candidates_and_limit(tmp_path: Path, database) -> None:
+    store = ContextDictionary(database, archive=None)
     store.sync_from_pages(
         [
             Page("홍길동", "person"),
@@ -22,15 +22,15 @@ def test_jamo_candidates_and_limit(tmp_path: Path) -> None:
     assert store.candidates("홍길동", limit=0) == []
 
 
-def test_contact_is_first_even_when_absent(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+def test_contact_is_first_even_when_absent(tmp_path: Path, database) -> None:
+    store = ContextDictionary(database, archive=None)
     store.sync_from_pages([Page("홍길동", "person")])
     result = store.candidates("홍길동", contact_name="김철수", limit=1)
     assert [(x.name, x.source) for x in result] == [("김철수", "contact")]
 
 
-def test_learn_idempotent_and_latest_collision_wins(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+def test_learn_idempotent_and_latest_collision_wins(tmp_path: Path, database) -> None:
+    store = ContextDictionary(database, archive=None)
     store.learn("홍길돈", "홍길동", "person")
     store.learn("홍길돈", "홍길동", "person")
     assert store.candidates("홍길돈")[0].misrecognitions == ("홍길돈",)
@@ -39,11 +39,16 @@ def test_learn_idempotent_and_latest_collision_wins(tmp_path: Path) -> None:
     assert result[0].name == "김철수"
     assert all("홍길돈" not in x.misrecognitions for x in result[1:])
     store.learn("홍길돈", "김철수", "person")
-    assert ContextDictionary(tmp_path).candidates("홍길돈")[0].name == "김철수"
+    assert (
+        ContextDictionary(database, archive=None).candidates("홍길돈")[0].name
+        == "김철수"
+    )
 
 
-def test_sync_updates_and_deletes_only_wiki_contributions(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+def test_sync_updates_and_deletes_only_wiki_contributions(
+    tmp_path: Path, database
+) -> None:
+    store = ContextDictionary(database, archive=None)
     store.learn("홍길돈", "홍길동", "person")
     store.sync_from_pages(
         [Page("홍길동", "person", ("길동",), "첫 설명"), Page("김철수", "person")]
@@ -67,26 +72,27 @@ def test_sync_updates_and_deletes_only_wiki_contributions(tmp_path: Path) -> Non
     )
 
 
-def test_invalid_input_and_version(tmp_path: Path) -> None:
-    import sqlite3
-
-    store = ContextDictionary(tmp_path)
+def test_invalid_input_is_refused(database) -> None:
+    store = ContextDictionary(database, archive=None)
     with pytest.raises(ValueError):
         store.learn("", "홍길동", "person")
     with pytest.raises(ValueError):
         store.candidates("text", limit=-1)
     with pytest.raises(ValueError):
         store.sync_from_pages([Page("홍길동", "person"), Page("홍길동", "person")])
-    with sqlite3.connect(tmp_path / "context.sqlite3") as db:
-        db.execute("PRAGMA user_version = 99")
-    with pytest.raises(SchemaVersionError):
-        ContextDictionary(tmp_path)
 
 
-def test_concurrent_learning_and_atomic_invalid_sync(tmp_path: Path) -> None:
+def test_constructing_the_dictionary_writes_nothing(database) -> None:
+    before = ContextDictionary(database, archive=None).revision()
+    ContextDictionary(database, archive=None)
+    assert ContextDictionary(database, archive=None).revision() == before
+    assert ContextDictionary(database, archive=None).list_entries() == []
+
+
+def test_concurrent_learning_and_atomic_invalid_sync(tmp_path: Path, database) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    store = ContextDictionary(tmp_path)
+    store = ContextDictionary(database, archive=None)
     store.sync_from_pages([Page("홍길동", "person")])
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(lambda _: store.learn("홍길돈", "홍길동", "person"), range(20)))
@@ -96,15 +102,19 @@ def test_concurrent_learning_and_atomic_invalid_sync(tmp_path: Path) -> None:
     assert store.candidates("홍길동")[0].source == "wiki"
 
 
-def test_learned_correction_precedes_colliding_wiki_alias(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+def test_learned_correction_precedes_colliding_wiki_alias(
+    tmp_path: Path, database
+) -> None:
+    store = ContextDictionary(database, archive=None)
     store.sync_from_pages([Page("김철수", "person", ("홍길돈",))])
     store.learn("홍길돈", "홍길동", "person")
     assert store.candidates("홍길돈")[0].name == "홍길동"
 
 
-def test_kind_of_prefers_wiki_and_falls_back_to_learned(tmp_path: Path) -> None:
-    store = ContextDictionary(tmp_path)
+def test_kind_of_prefers_wiki_and_falls_back_to_learned(
+    tmp_path: Path, database
+) -> None:
+    store = ContextDictionary(database, archive=None)
     store.learn("별칭", "홍길동", "person")
     assert store.kind_of("홍길동") == "person"
     store.sync_from_pages([Page("홍길동", "project")])

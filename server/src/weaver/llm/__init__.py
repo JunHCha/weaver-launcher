@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from weaver.config import LlmConfig
+from weaver.db.database import Database
 
 from .cli import ClaudeCliClient
 from .client import AnthropicClient
@@ -54,6 +55,7 @@ def create_client(
     config: LlmConfig,
     *,
     state_root: Path,
+    database: Database,
     dry_run: bool = False,
     policy: LlmPolicy | None = None,
 ) -> LlmClient:
@@ -62,14 +64,11 @@ def create_client(
     Pass settings.llm and settings.state_root from weaver.config.load_config.
     Alternative adapters are tracked by #46; never silently fall back to them.
     The state_root directory must already exist (explicit config initialization).
+    Accounting goes to ``database``; a dry run only reads it.
     """
     if config.backend not in ("anthropic", "claude_cli", "codex_cli"):
         raise UnsupportedBackend()
-    ledger = (
-        MemoryLedger(state_root / "llm.sqlite3")
-        if dry_run
-        else Ledger(state_root / "llm.sqlite3")
-    )
+    ledger = MemoryLedger(database) if dry_run else Ledger(database)
     policy = policy if policy is not None else default_policy()
     if policy.backlog is None:
         policy.backlog = LedgerBacklog(ledger)

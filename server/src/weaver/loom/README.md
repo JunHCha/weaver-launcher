@@ -7,8 +7,8 @@ into Fabric Threads. It never appends a fact the user did not approve.
    revised Script, one summary document and at most three questions with three
    choices each (`loom.summary`). Context names (`ContextDictionary.candidates`)
    are the only hints. The `ReviewPackage` revision 1 is journaled in
-   `state_root/summary.sqlite3`. In file mode, `ReviewProjection` then publishes
-   `<package_id>.r1.json` in the Courier `proposals/` folder. Extra questions are appended to the body as
+   PostgreSQL (`summary_package`, `SummaryState(database, state_root)`); the phone
+   reads it over HTTP (`GET /mobile/v1/reviews`). Extra questions are appended to the body as
    a list instead of being asked. A call Script at or below `revision_threshold`
    also gets its speech segments corrected in that same call (changed segments
    only; an invalid correction is dropped and the original is summarized). Longer
@@ -31,18 +31,9 @@ into Fabric Threads. It never appends a fact the user did not approve.
    the approved document describes as a change of a standing schedule carries
    `updates` (the model sees `existing_schedules`); an unfounded link is dropped.
 
-The summary journal and private EventSummary archive are authoritative. The runtime
-sets `publish_files=false` for HTTP review transport: creating or approving a
-review never requires the shared proposals folder. File publication runs after
-the durable commit and logs an I/O failure without changing an approval to a
-failed operation. File mode retries undecided packages from the journal each
-tick; a recorded verdict excludes a package from this recovery. A completed revision
-is atomically marked pending with APPLIED and retried until publication succeeds.
-The marker is then removed so Courier-consumed completions stay consumed. Shared
-file I/O runs outside the non-reentrant journal lock. Legacy correction diffs are
-retained in the prepared decision and recovered with the full revised package.
-The explicit HTTP-to-files rollback command propagates publication failures so
-the transport switch can be retried.
+The summary journal and private EventSummary archive are authoritative; no
+review file is written to a shared folder. Legacy correction diffs are retained
+in the prepared decision and recovered with the full revised package.
 
 Approval loads one dictionary snapshot and bounds `dictionary` plus
 `existing_tags` to 8,000 estimated tokens, conservatively charging one token per
@@ -62,17 +53,26 @@ or overwrite later human dictionary edits.
 
 ## Durability
 
-Every verdict is journaled with its prepared side effects (`Prepared`) before
-anything is written, under an advisory lock. Replaying the same verdict after a
-crash reuses the journaled summary, Thread IDs and timestamps; a different
-verdict for the same revision is rejected. Thread IDs derive from the summary
-digest and index, and `FabricStore.append` is idempotent by `thread_id`.
+A phone Verdict is recorded in its request: the review row `RECEIVED` (with the
+reception time, the approval time the prompt uses) and a `review.apply` job.
+The worker asks the model outside any transaction (`SummaryReview.prepare_review`),
+then writes in one Unit of Work the dictionary entries, the Fabric append, the
+learned corrections, the location proposals (a savepoint: their failure is only
+logged) and the review `APPLIED`, together with the phone operation, the stages
+and the progress item (`weaver.work.reviews`). A crash before that commit leaves
+nothing of the approval, and the job asks the model again; a different verdict
+for the same revision is rejected. The content-addressed summary file is written
+after the commit, so a rolled-back attempt leaves none; one lost to a crash after
+the commit is written again by `restore_summaries` (worker start, every
+`wiki.compile`). Thread IDs derive from the summary digest and index, and
+`FabricStore.append` is idempotent by `thread_id`. A rejection needs no model and
+is finished in the request.
 
 `call.py` and `kakao.py` are the Script parsers used by Spinner.
 
 ## Re-extract saved approvals
 
-Stop the resident daemon and other SQLite writers before planning. The command
+Stop the resident daemon before planning. The command
 reads only `(wiki.vault_root or vault_root)/wiki.folder/pages/*.md`, matching
 WikiStore assembly. Unrelated vault notes, summaries, queries, Digest files,
 symlinks and page bodies never enter bootstrap. Malformed page metadata is
@@ -91,11 +91,11 @@ uv run --project server python -m weaver.app reextract --config CONFIG --apply -
 `--config`/`--llm` behave like run, `--source SOURCE_ID` limits planning, and
 `--json` keeps the full report on stdout with notices on stderr. Preview shows
 old/new kind, content, tags, field/value, dictionary name/alias operations,
-human tag corrections and per-schedule calendar effects. It opens immutable
-read-only snapshots, never creating WAL/SHM, ledgers, archives or dictionary
-entries. An active, uncheckpointed SQLite journal is refused with a stop/re-plan
-instruction. `--plan-out` is the sole optional preview write: a private 0600
-file outside state_root containing the exact reviewed facts and operations.
+human tag corrections and per-schedule calendar effects. It only reads
+PostgreSQL, never creating ledgers, archives or dictionary entries; a store
+that changes while planning invalidates the plan with a re-plan instruction.
+`--plan-out` is the sole optional preview write: a private 0600 file outside
+state_root containing the exact reviewed facts and operations.
 
 LLM calls during planning can be billed. API preview has no local response
 cache; existing budget/cap reservations are copied to an in-memory ledger.
@@ -112,7 +112,7 @@ Action outbox fingerprints. Changed inputs are refused before any data-store
 write; re-plan and review again. `--yes` is required without a TTY. Never edit
 the exported plan: its integrity digest is checked when loading it.
 
-Each private journal unit persists the exact source batch, then adds dictionary
+Each journal unit (`reextract_plan`) persists the exact source batch, then adds dictionary
 entries and automatic aliases before atomically appending system retractions
 and new facts to Fabric. A failure can leave unused dictionary proposals, but
 cannot append facts with missing dictionary entries. Completed sources are
@@ -159,8 +159,8 @@ and topic belongs in the Thread tags; the record owner does not. Canonical
 person names omit titles, affiliations and notes. Deterministic structural
 checks drop malformed/titled proposed names, with content-free warnings.
 
-`contact_name` comes from optional package metadata in `summary.sqlite3`
-(`contacts`, keyed by package ID), saved from Source.hints.counterpart during
+`contact_name` comes from optional package metadata in `summary_contact`
+(keyed by package ID), saved from Source.hints.counterpart during
 drafting. Legacy packages fall back to Spinner's stored Source metadata when
 available; otherwise the input is null. No phone/schema change is needed.
 
@@ -240,7 +240,7 @@ errors per source. Count-only untagged-name warnings use emitted tags alone.
 ## Source time in approval and replay
 
 Runtime drafts persist `Source.occurred_at or Source.captured_at` and whether the
-reference is a fallback separately in `summary.sqlite3.source_times`, keyed by
+reference is a fallback separately in `summary_source_time`, keyed by
 package ID; phone contracts stay stable. Approval and re-extraction pass that
 immutable `source_occurred_at`, `source_time_is_fallback`, configured `timezone`
 and its local `today` to the shared prompt. Explicit dates and date headers in

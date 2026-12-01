@@ -4,19 +4,20 @@ Synthetic provenance/packages only; no LLM, Webex or user vault.
 """
 
 import json
-import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from weaver.loom.projection import ReviewProjection
+from weaver.db.database import Database
+from weaver.jobs.worker import Defer
+from weaver.loom.summary import Draft
 from weaver.loom.summary_state import SummaryState
 from weaver.mobile.feed import FeedProducer
 from weaver.mobile.reviews import ReviewService
 from weaver.mobile.store import MobileStore
-from weaver.runtime.summary import SummaryCorrectionLedger, SummaryProcessor
+from weaver.runtime.summary import SummaryCorrectionLedger
 from weaver.schema import ReviewPackage
 from weaver.spinner.webex import WebexMessageRef, WebexProvenance, WebexProvenanceStore
 from weaver.webex.review_rule import (
@@ -24,8 +25,10 @@ from weaver.webex.review_rule import (
     ReviewEveryCorrection,
     SupersedeUnreviewedCorrections,
 )
+from weaver.work.sources import SUMMARIZE, SourceWork
 
 from .mobile.helpers import verdict
+from .work.helpers import queued_job
 
 NOW = datetime(2026, 11, 20, tzinfo=UTC).isoformat()
 DAY = "2026-11-19"
@@ -70,12 +73,13 @@ def package(source_id: str) -> ReviewPackage:
 
 
 class World:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, database: Database) -> None:
         self.root = root
-        self.state = SummaryState(root / "state")
-        self.webex = WebexProvenanceStore(root / "state")
-        self.store = MobileStore(root / "mobile")
-        self.reviews = ReviewService(self.state, self.store)
+        self.database = database
+        self.state = SummaryState(database, root / "state", spinner=None)
+        self.webex = WebexProvenanceStore(database)
+        self.store = MobileStore(database)
+        self.reviews = ReviewService(self.state, self.store, database=database)
         self.feed = FeedProducer(self.store, self.reviews, None, lambda: 0)
 
     def add(self, value: WebexProvenance, *, packaged: bool = True) -> None:
@@ -102,62 +106,69 @@ class World:
         return {p.source_id for p in self.reviews.open_packages()}
 
     def verdict_received(self, source_id: str) -> None:
-        with self.state.connect() as db:
-            db.execute(
-                "INSERT INTO reviews VALUES (?,?,?,?,?)",
-                ("pkg_" + source_id, 1, "{}", "{}", "PREPARED"),
-            )
+        self.state.receive_review("pkg_" + source_id, 1, "{}", "{}")
 
 
 @pytest.fixture
-def world(tmp_path: Path) -> World:
-    return World(tmp_path)
+def world(tmp_path: Path, database: Database) -> World:
+    return World(tmp_path, database)
 
 
-def run(world: World, value: WebexProvenance):
-    """Process one correction Source through the real processor with fake Loom."""
-    created: list[str] = []
-
-    class Drafts:
-        state = world.state
-        projection = ReviewProjection(world.root / "proposals", enabled=False)
-
-        def create(self, source_id, *args, **kwargs):
-            created.append(source_id)
-            package_ = package(source_id)
-            world.state.save_package(package_, "script")
-            return package_, "script"
-
-    processor = SummaryProcessor(
-        SimpleNamespace(spin=lambda source: SimpleNamespace(text="t")),  # type: ignore[arg-type]
-        Drafts(),  # type: ignore[arg-type]
-        SimpleNamespace(available=True),  # type: ignore[arg-type]
-        policy=SimpleNamespace(check=lambda _: None),  # type: ignore[arg-type]
-        webex=world.webex,
-    )
+def work(world: World, drafts: object = None) -> SourceWork:
     source = SimpleNamespace(
-        source_id=value.source_id,
         channel="webex",
         hints=SimpleNamespace(counterpart=None),
         occurred_at=None,
         captured_at=datetime(2026, 11, 20, tzinfo=UTC),
     )
-    outcome = processor.process(source, threading.Event())  # type: ignore[arg-type]
-    return outcome, created
+    return SourceWork(
+        world.database,
+        SimpleNamespace(  # type: ignore[arg-type]
+            get=lambda sid: SimpleNamespace(source_id=sid, **vars(source))
+        ),
+        SimpleNamespace(spin=lambda source: SimpleNamespace(text="t")),  # type: ignore[arg-type]
+        drafts or SimpleNamespace(state=world.state),  # type: ignore[arg-type]
+        world.root,
+        "anthropic",
+        policy=SimpleNamespace(check=lambda _: None),  # type: ignore[arg-type]
+        webex=world.webex,
+    )
+
+
+def run(world: World, value: WebexProvenance):
+    """Summarize one correction Source through the real job handler, fake Loom."""
+    created: list[str] = []
+
+    class Drafts:
+        state = world.state
+
+        def draft(self, source_id, *args, **kwargs):
+            created.append(source_id)
+            return Draft(package(source_id), "script", None, None, False)
+
+    handler = work(world, Drafts())
+    try:
+        commit = handler.summarize(
+            queued_job(world.database, SUMMARIZE, value.source_id)
+        )
+    except Defer:
+        return "waiting_llm", created
+    with world.database.uow() as uow:
+        commit(uow)
+    return "done", created
 
 
 def test_default_rule_with_a_journal_is_option_a(world: World) -> None:
-    processor = SummaryProcessor(
+    assert isinstance(work(world).correction_rule, SupersedeUnreviewedCorrections)
+    baseline = SourceWork(
         None,  # type: ignore[arg-type]
-        SimpleNamespace(state=world.state),  # type: ignore[arg-type]
         None,  # type: ignore[arg-type]
-        webex=world.webex,
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        world.root,
+        "anthropic",
     )
-    assert isinstance(processor.correction_rule, SupersedeUnreviewedCorrections)
-    assert isinstance(
-        SummaryProcessor(None, None, None).correction_rule,  # type: ignore[arg-type]
-        ReviewEveryCorrection,
-    )
+    assert isinstance(baseline.correction_rule, ReviewEveryCorrection)
 
 
 def test_two_unreviewed_corrections_leave_only_the_newest_waiting(world: World) -> None:
@@ -185,6 +196,27 @@ def test_two_unreviewed_corrections_leave_only_the_newest_waiting(world: World) 
         "pkg_" + sid(0): "upsert",
         "pkg_" + sid(2): "upsert",
         "pkg_" + sid(1): "tombstone",
+    }
+
+
+def test_every_unreviewed_older_correction_is_retired_not_only_the_first(
+    world: World,
+) -> None:
+    original = provenance(0, ["m1"])
+    world.add(original)
+    for revision in (1, 2, 3):
+        world.add(provenance(revision, ["m1"]))
+    assert world.waiting() == {sid(0), sid(1), sid(2), sid(3)}
+    newest = provenance(4, ["m1"])
+    world.webex.save(newest)
+    assert set(world.decide(newest).supersedes) >= {sid(1), sid(2), sid(3)}
+    outcome, created = run(world, newest)
+    assert (outcome, created) == ("done", [sid(4)])
+    assert world.waiting() == {sid(0), sid(4)}
+    assert world.state.superseded_sources() == {
+        sid(1): sid(4),
+        sid(2): sid(4),
+        sid(3): sid(4),
     }
 
 
@@ -223,14 +255,14 @@ def test_original_revision_zero_is_never_superseded(world: World) -> None:
 
 
 def test_superseded_state_survives_a_restart_and_blocks_a_verdict(
-    world: World, tmp_path: Path
+    database, world: World, tmp_path: Path
 ) -> None:
     from weaver.mobile.errors import ApiError
 
     world.add(provenance(1, ["m1"]))
     world.add(provenance(2, ["m1"]))
     assert world.state.supersede(sid(1), sid(2))
-    reopened = World(tmp_path)  # new process, same files
+    reopened = World(tmp_path, database)  # new process, same state
     assert reopened.state.superseded_sources() == {sid(1): sid(2)}
     assert reopened.waiting() == {sid(2)}
     with pytest.raises(ApiError) as caught:
@@ -266,36 +298,10 @@ def test_other_spaces_and_days_and_parts_are_independent(world: World) -> None:
     assert world.state.superseded_sources() == {}
 
 
-def test_file_projection_stops_offering_a_superseded_review(
-    world: World, tmp_path: Path
-) -> None:
-    folder = tmp_path / "proposals"
-    projection = ReviewProjection(folder)
-    world.add(provenance(1, ["m1"]))
-    world.add(provenance(2, ["m1"]))
-    projection.recover(world.state)
-    assert {p.name for p in folder.glob("*.json")} == {
-        f"pkg_{sid(1)}.r1.json",
-        f"pkg_{sid(2)}.r1.json",
-    }
-    assert world.state.supersede(sid(1), sid(2))
-    projection.recover(world.state)
-    assert {p.name for p in folder.glob("*.json")} == {f"pkg_{sid(2)}.r1.json"}
+def test_a_superseded_review_becomes_a_feed_tombstone(world: World) -> None:
+    from weaver.mobile.feed import FeedProducer
 
-
-def test_superseded_review_follows_the_feed_transport_rules(
-    world: World,
-) -> None:
-    from weaver.mobile.feed import FeedProducer, FeedSources
-
-    http = [True]
-    feed = FeedProducer(
-        world.store,
-        world.reviews,
-        None,
-        lambda: 0,
-        sources=FeedSources(review_http=lambda: http[0]),
-    )
+    feed = FeedProducer(world.store, world.reviews, None, lambda: 0)
     world.add(provenance(1, ["m1"]))
     world.add(provenance(2, ["m1"]))
     feed.reconcile()
@@ -303,10 +309,6 @@ def test_superseded_review_follows_the_feed_transport_rules(
         k[1]: v.op for k, v in world.store.feed_current().items() if k[0] == "review"
     }
     assert reviews() == {"pkg_" + sid(1): "upsert", "pkg_" + sid(2): "upsert"}
-    http[0] = False  # review back on files: the kind is dropped, nothing tombstoned
     assert world.state.supersede(sid(1), sid(2))
-    feed.reconcile()
-    assert reviews()["pkg_" + sid(1)] == "upsert"
-    http[0] = True  # returns to http: the retired review is a tombstone
     feed.reconcile()
     assert reviews() == {"pkg_" + sid(1): "tombstone", "pkg_" + sid(2): "upsert"}

@@ -7,6 +7,7 @@ from server.tests.fake_responses import edit_response
 
 from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore, ThreadQuery
+from weaver.mobile.pipeline import pipeline_payload
 from weaver.runtime.progress import PipelineJournal
 from weaver.runtime.wiki_progress import WikiEditPublisher
 from weaver.wiki.batch import BatchCompiler
@@ -52,9 +53,10 @@ class Client:
         )
 
 
-def setup(tmp_path):
+def setup(tmp_path, database):
     clock = [2_000_000_000.0]
     store = WikiStore(
+        database,
         tmp_path / "vault",
         tmp_path / "state",
         settle_seconds=10,
@@ -66,41 +68,32 @@ def setup(tmp_path):
         "# 운영\n\n원문",
         None,
     )
-    fabric = FabricStore(tmp_path / "fabric.sqlite3")
+    fabric = FabricStore(database)
     client = Client()
 
     def no_summary(_):
         raise LookupError("no source summary for a direct edit")
 
-    context = ContextDictionary(tmp_path / "state")
+    context = ContextDictionary(database, archive=None)
     context.add_entry("점검", "topic")
     compiler = BatchCompiler(
         store,
         fabric,
         context,
         client,
-        tmp_path / "compiler.sqlite3",
+        database,
         no_summary,
     )
-    journal = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+    journal = PipelineJournal(database)
     publisher = WikiEditPublisher(journal, store, compiler, fabric, tmp_path / "vault")
     compiler.on_progress = publisher.publish
     return clock, store, fabric, client, compiler, journal, publisher
 
 
-@pytest.mark.parametrize("projection_failure", [False, True])
-def test_wait_record_publish_and_restart_preserve_reverse_history(
-    tmp_path, monkeypatch, projection_failure
-):
-    clock, store, fabric, client, compiler, journal, publisher = setup(tmp_path)
-    if projection_failure:
-
-        def fail(*args):
-            raise OSError("synthetic projection failure")
-
-        monkeypatch.setattr(
-            "weaver.runtime.pipeline_projection.write_bytes_atomic", fail
-        )
+def test_wait_record_publish_and_restart_preserve_reverse_history(database, tmp_path):
+    clock, store, fabric, client, compiler, journal, publisher = setup(
+        tmp_path, database
+    )
     page = store.root / "pages/운영.md"
     page.write_text(
         page.read_text()
@@ -143,9 +136,8 @@ def test_wait_record_publish_and_restart_preserve_reverse_history(
     assert complete.counterpart is None
     assert all(t.content for t in complete.threads)
     assert len(fabric.entries(ThreadQuery())) == 2
-    monkeypatch.undo()
     restarted = WikiEditPublisher(
-        PipelineJournal(tmp_path / "state", tmp_path / "proposals"),
+        PipelineJournal(database),
         store,
         compiler,
         fabric,
@@ -153,12 +145,12 @@ def test_wait_record_publish_and_restart_preserve_reverse_history(
     )
     restarted.publish()
     assert journal.get(waiting.source_id).revision == complete.revision
-    raw = json.loads(next((tmp_path / "proposals/pipeline").glob("*.json")).read_text())
+    raw = json.loads(json.dumps(pipeline_payload(journal.get(waiting.source_id))))
     assert raw["capture_id"] is None and raw["wiki_edit"]["state"] == "published"
 
 
-def test_more_typing_updates_one_waiting_event_and_revert_closes_it(tmp_path):
-    clock, store, _, _, _, journal, publisher = setup(tmp_path)
+def test_more_typing_updates_one_waiting_event_and_revert_closes_it(database, tmp_path):
+    clock, store, _, _, _, journal, publisher = setup(tmp_path, database)
     page = store.root / "pages/운영.md"
     baseline = page.read_bytes()
     page.write_bytes(baseline + b"\nfirst")
@@ -180,8 +172,10 @@ def test_more_typing_updates_one_waiting_event_and_revert_closes_it(tmp_path):
     assert reverted.history == ["wiki"] and not reverted.threads
 
 
-def test_formatting_only_edit_is_not_shown_as_a_fabric_transition(tmp_path):
-    clock, store, fabric, client, compiler, journal, publisher = setup(tmp_path)
+def test_formatting_only_edit_is_not_shown_as_a_fabric_transition(database, tmp_path):
+    clock, store, fabric, client, compiler, journal, publisher = setup(
+        tmp_path, database
+    )
     client.formatting_only = True
     page = store.root / "pages/운영.md"
     page.write_text(page.read_text() + "\n\n")
@@ -196,8 +190,12 @@ def test_formatting_only_edit_is_not_shown_as_a_fabric_transition(tmp_path):
     assert fabric.entries(ThreadQuery()) == []
 
 
-def test_failed_append_is_not_advertised_as_a_fabric_commit(tmp_path, monkeypatch):
-    clock, store, fabric, client, compiler, journal, publisher = setup(tmp_path)
+def test_failed_append_is_not_advertised_as_a_fabric_commit(
+    database, tmp_path, monkeypatch
+):
+    clock, store, fabric, client, compiler, journal, publisher = setup(
+        tmp_path, database
+    )
     page = store.root / "pages/운영.md"
     page.write_text(
         page.read_text().replace("## 내 메모", "현장 확인 후 진행\n\n## 내 메모")
@@ -226,9 +224,11 @@ def test_failed_append_is_not_advertised_as_a_fabric_commit(tmp_path, monkeypatc
 
 
 def test_observation_failure_never_rolls_back_commit_and_is_recovered(
-    tmp_path, monkeypatch
+    database, tmp_path, monkeypatch
 ):
-    clock, store, fabric, client, compiler, journal, publisher = setup(tmp_path)
+    clock, store, fabric, client, compiler, journal, publisher = setup(
+        tmp_path, database
+    )
     page = store.root / "pages/운영.md"
     page.write_text(
         page.read_text().replace("## 내 메모", "현장 확인 후 진행\n\n## 내 메모")
@@ -250,15 +250,15 @@ def test_observation_failure_never_rolls_back_commit_and_is_recovered(
     assert journal.wiki_edits()[0].history == ["wiki", "fabric", "wiki"]
 
 
-def test_document_compiler_keeps_wiki_edit_progress_working(tmp_path):
+def test_document_compiler_keeps_wiki_edit_progress_working(database, tmp_path):
     from datetime import UTC, datetime
 
     from weaver.context.tree import TreeNode, node_kind
     from weaver.schema import ThreadDraft
     from weaver.wiki.documents import DocumentCompiler
 
-    clock, store, fabric, client, _, journal, _ = setup(tmp_path)
-    context = ContextDictionary(tmp_path / "doc-context")
+    clock, store, fabric, client, _, journal, _ = setup(tmp_path, database)
+    context = ContextDictionary(database, archive=None)
     names = ["회사", "회사/infra", "회사/infra/network", "회사/infra/network/router"]
     context.sync_tree("회사", [TreeNode(n, node_kind(n)) for n in names])
     at = datetime(2026, 11, 20, 3, tzinfo=UTC)
@@ -306,7 +306,7 @@ def test_document_compiler_keeps_wiki_edit_progress_working(tmp_path):
         fabric,
         context,
         DocumentClient(),
-        tmp_path / "doc-compiler.sqlite3",
+        database,
         lambda _: (_ for _ in ()).throw(LookupError("none")),
     )
     publisher = WikiEditPublisher(journal, store, compiler, fabric, tmp_path / "vault")

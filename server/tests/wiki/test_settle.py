@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import sqlite3
 import unicodedata
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
@@ -15,7 +14,7 @@ from weaver.context import ContextDictionary
 from weaver.fabric import FabricStore
 from weaver.runtime.wiki import WikiJob
 from weaver.schema import ThreadDraft
-from weaver.wiki.compiler import Compiler, Summary
+from weaver.wiki.compiler import Compiler, CompilerState, Summary
 from weaver.wiki.store import HumanEditPending, WikiStore
 
 
@@ -66,30 +65,36 @@ def thread(key, tags=None):
 
 
 @pytest.fixture
-def consumer(tmp_path):
+def consumer(database, tmp_path):
     vault = tmp_path / "vault"
     vault.mkdir()
     clock = [2_000_000_000.0]
     store = WikiStore(
-        vault, tmp_path / "wiki", clock=lambda: clock[0], settle_seconds=1800
+        database,
+        vault,
+        tmp_path / "wiki",
+        clock=lambda: clock[0],
+        settle_seconds=1800,
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
+    fabric = FabricStore(database)
     llm = Llm()
-    context = ContextDictionary(tmp_path / "context")
-    state = tmp_path / "consumer.db"
+    context = ContextDictionary(database, archive=None)
 
     def make():
         return Compiler(
-            store, fabric, context, llm, state, lambda _: Summary("source", "summary")
+            store,
+            fabric,
+            context,
+            llm,
+            database,
+            lambda _: Summary("source", "summary"),
         )
 
     def run(instance):
         instance.run()
 
     def bookmark():
-        with sqlite3.connect(state) as db:
-            row = db.execute("SELECT seq FROM bookmark").fetchone()
-        return row[0] if row else 0
+        return CompilerState(database, "wiki-compiler").bookmark()
 
     path = "pages/topic.md"
     return store, fabric, llm, clock, make, run, bookmark, path
@@ -169,16 +174,18 @@ def test_changed_input_invalidates_race_cache(consumer):
     assert bookmark() == 3
 
 
-def test_deferred_logging_is_private_and_only_on_state_change(tmp_path, caplog):
+def test_deferred_logging_is_private_and_only_on_state_change(
+    database, tmp_path, caplog
+):
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", clock=lambda: 1000)
+    store = WikiStore(database, vault, tmp_path / "wiki", clock=lambda: 1000)
     job = WikiJob(
         store,
-        FabricStore(tmp_path / "fabric.db"),
-        ContextDictionary(tmp_path / "context"),
+        FabricStore(database),
+        ContextDictionary(database, archive=None),
         Llm(),
-        tmp_path,
+        database,
         ZoneInfo("UTC"),
         lambda _: Summary("source", "summary"),
     )
@@ -229,10 +236,10 @@ def test_partial_failure_preserves_completed_pages_and_bookmark(consumer, monkey
     assert bookmark() == 1
 
 
-def test_preflight_hash_mismatch_does_not_modify_page(tmp_path):
+def test_preflight_hash_mismatch_does_not_modify_page(database, tmp_path):
     vault = tmp_path / "vault"
     vault.mkdir()
-    store = WikiStore(vault, tmp_path / "wiki", settle_seconds=0)
+    store = WikiStore(database, vault, tmp_path / "wiki", settle_seconds=0)
     base = store.write("page.md", {}, "initial", None)
     target = store.root / "page.md"
     target.write_text("human content")
@@ -243,11 +250,16 @@ def test_preflight_hash_mismatch_does_not_modify_page(tmp_path):
     assert target.read_text() == "human content"
 
 
-def test_decomposed_summary_links_and_page_names_across_consumers(tmp_path):
+def test_decomposed_summary_links_and_page_names_across_consumers(database, tmp_path):
     clock = [2_000_000_000.0]
-    store = WikiStore(tmp_path / "vault", tmp_path / "wiki", clock=lambda: clock[0])
-    fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    store = WikiStore(
+        database,
+        tmp_path / "vault",
+        tmp_path / "wiki",
+        clock=lambda: clock[0],
+    )
+    fabric = FabricStore(database)
+    context = ContextDictionary(database, archive=None)
     title = "한글 요약"
     nfd_title = unicodedata.normalize("NFD", title)
 
@@ -296,7 +308,7 @@ def test_decomposed_summary_links_and_page_names_across_consumers(tmp_path):
     llm = NoHumanLlm()
     item = thread("first", ["계정잠금"]).model_copy(update={"actor": "ai_approved"})
     fabric.append([item])
-    job = WikiJob(store, fabric, context, llm, tmp_path, ZoneInfo("UTC"), Lookup())
+    job = WikiJob(store, fabric, context, llm, database, ZoneInfo("UTC"), Lookup())
     job.run()
     link = f"summaries/{title} {item.source_id}"
     assert job.source_link(item.source_id) == link
@@ -313,7 +325,19 @@ def test_decomposed_summary_links_and_page_names_across_consumers(tmp_path):
         job.run()
     assert len(llm.calls) == calls
     assert context.candidates("계정잠금")[0].name == "계정잠금"
-    with sqlite3.connect(store.db_path) as db:
-        paths = [row[0] for row in db.execute("SELECT path FROM pages")]
-        assert all(unicodedata.is_normalized("NFC", path) for path in paths)
-        assert len(paths) == len(set(paths))
+    paths = [row.path for row in store.pages.rows()]
+    assert all(unicodedata.is_normalized("NFC", path) for path in paths)
+    assert len(paths) == len(set(paths))
+
+
+def test_generated_text_with_nul_is_cached_as_written(database):
+    from weaver.wiki.generation import GenerationCache
+
+    cache = GenerationCache(database, "wiki-compiler")
+    first = cache.get("pages/a.md", {"x": 1}, lambda: "앞\x00뒤")
+    assert first == "앞�뒤"
+
+    def regenerate() -> str:
+        raise AssertionError("a cached result is reused")
+
+    assert cache.get("pages/a.md", {"x": 1}, regenerate) == first

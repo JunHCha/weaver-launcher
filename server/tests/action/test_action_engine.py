@@ -1,10 +1,10 @@
 """The engine derives calendar Actions from Fabric; replays never duplicate them."""
 
-import sqlite3
-
+import psycopg
 import pytest
 
-from weaver.action import ActionOutbox, NewAction
+from weaver.action import NewAction
+from weaver.fabric import ThreadQuery
 from weaver.schema import CalendarPayload
 
 from .action_helpers import (
@@ -18,8 +18,8 @@ from .action_helpers import (
 
 
 @pytest.fixture
-def rig(tmp_path):
-    return Rig(tmp_path)
+def rig(tmp_path, database):
+    return Rig(tmp_path, database)
 
 
 def test_new_schedule_becomes_one_register_action(rig):
@@ -72,7 +72,7 @@ def test_a_crash_before_the_cursor_commit_leaves_nothing_half_done(rig):
         NewAction("calendar.register", "a", 1, "src", payload, "root", 0),
         NewAction("calendar.update", "b", 2, "src", payload, "root", 0),
     ]
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(psycopg.IntegrityError):
         rig.outbox.commit(same_slot, 9)
     assert rig.outbox.all() == [] and rig.outbox.cursor() == 0
     rig.add(schedule("s1"))
@@ -172,7 +172,7 @@ def test_an_explicit_link_makes_one_update_and_the_event_id_is_kept(rig):
     rig.add(schedule("s2", start="2026-12-03T10:00:00+09:00", updates="s1"))
     rig.job.run()
     assert rig.kinds() == ["calendar.register", "calendar.update"]
-    (action, event) = rig.outbox.dispatchable(0)[0]
+    (action, event) = rig.outbox.dispatchable()[0]
     assert action.kind == "calendar.update"
     assert event == "content://calendar/events/7"
 
@@ -192,7 +192,7 @@ def test_actions_of_one_event_run_in_order_with_the_event_id(rig):
     rig.add(schedule("s2", start="2026-12-03T10:00:00+09:00", updates="s1"))
     rig.engine.run()
     register, update = rig.actions()
-    offered = rig.outbox.dispatchable(0)
+    offered = rig.outbox.dispatchable()
     assert [(a.action_id, e) for a, e in offered] == [(register.action_id, None)]
     rig.outbox.finish(
         register.action_id,
@@ -201,7 +201,7 @@ def test_actions_of_one_event_run_in_order_with_the_event_id(rig):
         error=None,
         attempts=1,
     )
-    offered = rig.outbox.dispatchable(0)
+    offered = rig.outbox.dispatchable()
     assert [(a.action_id, e) for a, e in offered] == [
         (update.action_id, "content://calendar/events/7")
     ]
@@ -236,23 +236,27 @@ def test_failed_register_skips_followers_and_is_not_retried_forever(rig):
 
 
 def test_schedules_before_the_baseline_are_never_enqueued(rig):
-    (rig.root / "proposals" / "schedules").mkdir(parents=True)
-    (rig.root / "proposals" / "schedules" / "s1.json").write_text("{}")
     rig.add(schedule("s1"))
+    # An outbox carried over from an install whose old phone flow may already
+    # have registered s1.
+    rig.outbox.initialize(rig.fabric.entries(ThreadQuery())[-1].seq)
     rig.job.run()
     assert rig.actions() == []
-    assert not (rig.root / "proposals" / "schedules").exists()  # retired
     rig.add(schedule("s2", title="새 일정", tags=("김철수",)))
     rig.job.run()
     assert [a.thread_id for a in rig.actions()] == ["s2"]
-    assert (rig.root / "actions" / f"{rig.actions()[0].action_id}.json").exists()
+    assert [a.thread_id for a in rig.dispatch.dispatchable()] == ["s2"]
 
 
-def test_fresh_install_without_legacy_files_starts_from_the_beginning(rig):
+def test_a_new_outbox_starts_from_the_beginning_whatever_files_remain(rig):
+    legacy = rig.root / "proposals" / "schedules"
+    legacy.mkdir(parents=True)
+    (legacy / "s1.json").write_text("{}")
     rig.add(schedule("s1"))
     rig.job.run()
     assert rig.outbox.baseline() == 0
     assert [a.thread_id for a in rig.actions()] == ["s1"]
+    assert (legacy / "s1.json").read_text() == "{}"  # never read nor removed
 
 
 def test_lost_outbox_is_rebuilt_without_running_finished_actions_again(rig):
@@ -262,21 +266,16 @@ def test_lost_outbox_is_rebuilt_without_running_finished_actions_again(rig):
     rig.report(action)
     rig.job.run()
     assert rig.outbox.get(action.action_id).status == "completed"
-    (rig.tmp_path / "action-outbox.sqlite3").unlink()
-    for suffix in ("-wal", "-shm"):
-        (rig.tmp_path / f"action-outbox.sqlite3{suffix}").unlink(missing_ok=True)
+    with rig.database.connection() as db:
+        db.execute("DELETE FROM action_outbox")
+        db.execute("DELETE FROM action_meta")
     rig.open()
     rig.job.run()
     (rebuilt,) = rig.actions()
     assert rebuilt.action_id == action.action_id
     assert rebuilt.status == "completed"
     assert rebuilt.external_id == "content://calendar/events/7"
-    assert rig.outbox.dispatchable(0) == []
-
-
-def test_outbox_is_private(tmp_path):
-    outbox = ActionOutbox(tmp_path / "state" / "action-outbox.sqlite3")
-    assert (outbox.path.stat().st_mode & 0o777) == 0o600
+    assert rig.outbox.dispatchable() == []
 
 
 def test_payload_carries_title_and_description(rig):
@@ -308,3 +307,17 @@ def test_legacy_schedule_without_title_emits_no_update(rig):
     rig.outbox.reset_cursor()
     assert rig.engine.run() == 0
     assert len(rig.actions()) == 1
+
+
+def test_phone_error_text_with_nul_is_recorded_not_lost(rig):
+    rig.add(schedule("s1"))
+    rig.engine.run()
+    (action,) = rig.actions()
+    rig.outbox.finish(
+        action.action_id,
+        outcome="failed",
+        external_id=None,
+        error="provider\x00error",
+        attempts=1,
+    )
+    assert rig.outbox.get(action.action_id).error == "provider�error"

@@ -3,16 +3,17 @@
 Shared dictionary prose lacks complete per-entry lineage. Check the superset
 of approved/prepared review and Fabric origins; unprocessed raw captures are
 not shared context. Wiki also supplies its private page/section origins.
+Everything is read from PostgreSQL; a failed read raises, so the policy treats
+it as unknown lineage and never as permission.
 """
 
-import sqlite3
-from contextlib import closing
-from pathlib import Path
-
+from weaver.archive import ArchiveIndex, SourceNotFound
 from weaver.config import ServerConfig
 from weaver.context import ContextDictionary
-from weaver.readonly import connect_snapshot
-from weaver.schema import Manifest, ReviewPackage, Source, ThreadDraft
+from weaver.db.database import Database, UnitOfWork
+from weaver.fabric import FabricStore
+from weaver.loom.summary_state import SummaryJournal
+from weaver.schema import Source, ThreadDraft
 from weaver.spinner.webex import WebexProvenanceStore
 
 from .policy import (
@@ -27,55 +28,27 @@ from .policy import (
 class ArchiveProvenanceResolver:
     def __init__(
         self,
-        archive_root: Path,
+        archive: ArchiveIndex,
+        webex: WebexProvenanceStore,
         *,
-        snapshot: bool = False,
-        state_root: Path | None = None,
+        fabric: FabricStore | None = None,
     ) -> None:
-        self.index = archive_root / "index.sqlite3"
-        self.snapshot = snapshot
-        self.state_root = state_root
+        self.archive = archive
+        self.webex = webex
+        self.fabric = fabric
 
     def _webex_space(self, source: Source) -> str | None:
-        """Space ID from Webex's private store, which is never created here."""
-        if self.state_root is None:
+        """Space ID from Webex's private store."""
+        value = self.webex.get(source.source_id)
+        if value is None:
             return None
-        path = self.state_root / "webex-provenance.sqlite3"
-        if not path.is_file():
-            return None
-        db = (
-            connect_snapshot(path)
-            if self.snapshot
-            else sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        )
-        with closing(db):
-            row = db.execute(
-                "SELECT body FROM provenance WHERE source_id=?", (source.source_id,)
-            ).fetchone()
-        if row is None:
-            return None
-        value = WebexProvenanceStore._decode(row[0])
         if value.sha256 != source.sha256:
             return None  # lineage of different content: unknown
         return value.space_id
 
     def has_webex_source(self) -> bool:
-        # A missing/unreadable index is unknown, never proof of no Webex.
-        with closing(self._connect()) as db:
-            return (
-                db.execute(
-                    "SELECT 1 FROM sources "
-                    "WHERE json_extract(source_json, '$.channel')='webex' LIMIT 1"
-                ).fetchone()
-                is not None
-            )
-
-    def _connect(self) -> sqlite3.Connection:
-        if self.snapshot:
-            return connect_snapshot(self.index)
-        # A live daemon must consume committed WAL contents. Opening mode=ro
-        # never initializes the archive, sweeps payloads or publishes Receipts.
-        return sqlite3.connect(f"{self.index.resolve().as_uri()}?mode=ro", uri=True)
+        # An unreadable index raises: unknown, never proof of no Webex.
+        return self.archive.has_webex_source()
 
     def normalize_sources(self, source_ids: frozenset[str]) -> dict[str, str]:
         """Human-only Fabric IDs without an archived Source have unknown lineage.
@@ -86,45 +59,25 @@ class ArchiveProvenanceResolver:
         """
         # These sets live for this evaluation only. Missing/read-failed archive
         # state must raise, before any human ID can be treated as non-Webex.
-        with closing(self._connect()) as db:
-            archived = {sid for (sid,) in db.execute("SELECT source_id FROM sources")}
-        if self.state_root is None:
+        archived = set(self.archive.source_ids())
+        if self.fabric is None:
             return {}
-        path = self.state_root / "fabric.sqlite3"
-        if not path.is_file():
-            return {}
-        db = (
-            connect_snapshot(path)
-            if self.snapshot
-            else sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        )
         human: set[str] = set()
         nonhuman: set[str] = set()
-        with closing(db):
-            for (raw,) in db.execute("SELECT payload FROM threads"):
-                thread = ThreadDraft.model_validate_json(raw)
-                (human if thread.actor == "human" else nonhuman).add(thread.source_id)
+        for _, raw in self.fabric.payloads():
+            thread = ThreadDraft.model_validate_json(raw)
+            (human if thread.actor == "human" else nonhuman).add(thread.source_id)
         return {
             sid: UNKNOWN_WIKI_SOURCE
             for sid in source_ids & (human - nonhuman - archived - UNKNOWN_LINEAGE)
         }
 
     def resolve(self, source_id: str) -> tuple[str, str | None] | None:
-        if not self.index.is_file():
+        try:
+            source = self.archive.get(source_id)
+        except SourceNotFound:
             return None
-        with closing(self._connect()) as db:
-            row = db.execute(
-                "SELECT source_json FROM sources WHERE source_id=?", (source_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            source = Source.model_validate_json(row[0])
-            captures = [
-                Manifest.model_validate_json(raw)
-                for (raw,) in db.execute(
-                    "SELECT manifest_json FROM captures WHERE source_id=?", (source_id,)
-                )
-            ]
+        captures = self.archive.capture_manifests(source_id)
         # Content dedup must not erase a second, differently classified origin.
         if not captures or any(c.channel != source.channel for c in captures):
             return None
@@ -136,59 +89,33 @@ class ArchiveProvenanceResolver:
         return source.channel, None
 
     def source_ids(self) -> tuple[str, ...]:
-        if not self.index.is_file():
-            return ()
-        with closing(self._connect()) as db:
-            return tuple(
-                str(sid) for (sid,) in db.execute("SELECT source_id FROM sources")
-            )
+        return tuple(self.archive.source_ids())
 
 
-def configured_policy(config: ServerConfig, *, snapshot: bool = False) -> LlmPolicy:
+def configured_policy(
+    config: ServerConfig, database: Database | UnitOfWork
+) -> LlmPolicy:
+    """The central LLM gate over this server's archive, Fabric, reviews and
+    dictionary (ADR-046)."""
+    fabric = FabricStore(database)
     resolver = ArchiveProvenanceResolver(
-        config.archive_root, snapshot=snapshot, state_root=config.state_root
+        ArchiveIndex(database), WebexProvenanceStore(database), fabric=fabric
     )
 
     def shared_sources() -> tuple[str, ...]:
-        ids: set[str] = set()
-        fabric = config.state_root / "fabric.sqlite3"
-        if fabric.is_file():
-            db = (
-                connect_snapshot(fabric)
-                if snapshot
-                else sqlite3.connect(f"{fabric.resolve().as_uri()}?mode=ro", uri=True)
-            )
-            with closing(db):
-                # Fabric stores drafts; the append sequence lives in its own column.
-                ids.update(
-                    ThreadDraft.model_validate_json(raw).source_id
-                    for (raw,) in db.execute("SELECT payload FROM threads")
-                )
-        reviews = config.state_root / "summary.sqlite3"
-        if reviews.is_file():
-            db = (
-                connect_snapshot(reviews)
-                if snapshot
-                else sqlite3.connect(f"{reviews.resolve().as_uri()}?mode=ro", uri=True)
-            )
-            with closing(db):
-                ids.update(
-                    ReviewPackage.model_validate_json(raw).source_id
-                    for (raw,) in db.execute(
-                        "SELECT p.package FROM packages p JOIN reviews r "
-                        "ON p.id=r.id AND p.revision=r.revision "
-                        "WHERE r.stage IN ('PREPARED','APPLIED') "
-                        "AND json_extract(r.verdict, '$.action') IN ('approve','edit')"
-                    )
-                )
-        dictionary = config.state_root / "context.sqlite3"
-        if dictionary.is_file():
-            origins, unknown = ContextDictionary.open_readonly(
-                dictionary
-            ).policy_origins()
-            ids.update(origins)
-            if unknown:
-                ids.add(UNKNOWN_DICTIONARY_SOURCE)
+        # Fabric stores drafts; the append sequence lives in its own column.
+        ids = {
+            ThreadDraft.model_validate_json(raw).source_id
+            for _, raw in fabric.payloads()
+        }
+        ids.update(
+            package.source_id
+            for package in SummaryJournal(database).approved_packages()
+        )
+        origins, unknown = ContextDictionary(database, archive=None).policy_origins()
+        ids.update(origins)
+        if unknown:
+            ids.add(UNKNOWN_DICTIONARY_SOURCE)
         return tuple(sorted(ids))
 
     return LlmPolicy(

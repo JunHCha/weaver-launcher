@@ -128,7 +128,7 @@ repeated by the Python models and the Kotlin classes.
 `proposals/pipeline/<source_id>.json` is an additive `PipelineItem` projection;
 existing Manifest/Receipt/ReviewPackage/Verdict shapes and versions do not change.
 The phone retains the highest source revision rather than treating a missing file
-as success or deletion. A private `pipeline.sqlite3` preserves revisions and
+as success or deletion. The private PostgreSQL `pipeline_item` table preserves revisions and
 location history across server restarts and can republish deleted projections.
 `capture_id` and the existing Receipt join local captures to a Source. `history`
 records observed location transitions, including repeated `loom`/`user` feedback

@@ -1,20 +1,25 @@
 """Select recovery targets separately from their reset step.
 
-Call reset only while holding the resident server's InstanceLock. Selection
-uses read-only connections and never constructs stores or runs migrations.
-A closed WAL database is read without creating its -wal/-shm files.
+Call reset only while holding ``instance_lock.server_stopped`` (no worker
+runs). Selection only reads PostgreSQL: each Source's state
+(``weaver.tracking.sources``), review packages and the archive index. Reset
+never deletes a stage row: a Source that has no unfinished job gets a new
+``interpret`` attempt ``waiting``, which makes it unfinished again, and the
+worker's ``pipeline.reconcile`` gives it a new ``source.interpret`` job at its
+next start; a Source whose job is still queued or held has that job start
+over instead.
 """
 
 import json
-import sqlite3
 from collections.abc import Collection
-from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
+from datetime import datetime
 
-from weaver.archive.store import INDEX_NAME
+from weaver.archive import ArchiveIndex
+from weaver.db.database import Database
+from weaver.loom.summary_state import SummaryJournal
+from weaver.tracking.sources import SOURCE_JOB_KINDS, SourceStates, unfinished_job
+from weaver.tracking.stages import StageRuns
 
 
 @dataclass(frozen=True)
@@ -24,44 +29,8 @@ class RetryTarget:
     captured_at: datetime
 
 
-def _closed_wal_state(path: Path) -> tuple[int, int] | None:
-    """Identify a WAL database that no connection has open, else None."""
-    with path.open("rb") as file:
-        header = file.read(20)
-    if header[18:20] != b"\x02\x02" or Path(f"{path}-wal").exists():
-        return None
-    stat = path.stat()
-    return stat.st_mtime_ns, stat.st_size
-
-
-def _fetch(path: Path, options: str, sql: str) -> list[tuple[Any, ...]]:
-    with closing(sqlite3.connect(f"{path.as_uri()}?{options}", uri=True)) as db:
-        return db.execute(sql).fetchall()
-
-
-def query_readonly(path: Path, sql: str) -> list[tuple[Any, ...]]:
-    """Read without writing; mode=ro alone creates -wal/-shm on a closed WAL DB.
-
-    immutable=1 ignores locks and the WAL, so its result is used only if no
-    writer appeared meanwhile. Otherwise, and for open or non-WAL databases,
-    read with mode=ro.
-    """
-    path = path.resolve()
-    before = _closed_wal_state(path)
-    if before is not None:
-        try:
-            rows = _fetch(path, "mode=ro&immutable=1", sql)
-        except sqlite3.DatabaseError:
-            pass
-        else:
-            if _closed_wal_state(path) == before:
-                return rows
-    return _fetch(path, "mode=ro", sql)
-
-
 def select_targets(
-    state_root: Path,
-    archive_root: Path,
+    database: Database,
     *,
     status: str = "failed",
     error_class: str | None = None,
@@ -76,8 +45,11 @@ def select_targets(
 ) -> list[RetryTarget]:
     """Return eligible rows in archive arrival order; dates use captured_at.
 
+    ``status`` is a ``SourceStates`` state: ``failed`` (final), ``retry``,
+    ``waiting_llm`` (``done`` never selects anything). ``error_class`` is the
+    error type of the Source's newest stage row.
     Any package revision protects its Source, regardless of review verdict.
-    Missing runtime state means there is no recovery work to do.
+    A Source without a stage row or job has no recovery work to do.
     Damaged archive rows cannot be processed again: they are left as they are
     and their IDs are appended to ``unreadable``.
     Damaged package rows are skipped and described in ``unreadable_packages``;
@@ -91,32 +63,26 @@ def select_targets(
         raise ValueError("limit must be positive")
     if since and until and since >= until:
         raise ValueError("--since must be earlier than --until")
-    reasons = dict.fromkeys(source_ids, "no runtime record")
+    reasons = dict.fromkeys(source_ids, "no processing record")
     eligible: dict[str, str | None] = {}
-    runtime = state_root / "runtime.sqlite3"
-    if runtime.exists():
-        for sid, current, error in query_readonly(
-            runtime, "SELECT source_id, status, error_class FROM sources"
-        ):
-            if source_ids and sid not in reasons:
-                continue
-            if current == "done":
-                reasons[sid] = "done"
-            elif current != status:
-                reasons[sid] = f"status is {current}, not {status}"
-            elif error_class is not None and error != error_class:
-                reasons[sid] = f"error class is {error or '(none)'}, not {error_class}"
-            else:
-                eligible[sid] = error
+    states = SourceStates(database)
+    found = states.of(list(source_ids)) if source_ids else states.all()
+    for sid, progress in found.items():
+        current, error = progress.state, progress.error_code
+        if current == "done":
+            reasons[sid] = "done"
+        elif current != status:
+            reasons[sid] = f"status is {current}, not {status}"
+        elif error_class is not None and error != error_class:
+            reasons[sid] = f"error class is {error or '(none)'}, not {error_class}"
+        else:
+            eligible[sid] = error
     for sid in approved:
         if sid in eligible:
             del eligible[sid]
             reasons[sid] = "has a Fabric Thread"
-    summary = state_root / "summary.sqlite3"
-    if eligible and summary.exists():
-        for rowid, raw in query_readonly(
-            summary, "SELECT rowid, package FROM packages"
-        ):
+    if eligible:
+        for rowid, raw in SummaryJournal(database).package_rows():
             try:
                 sid = json.loads(raw)["source_id"]
                 if not isinstance(sid, str):
@@ -131,10 +97,7 @@ def select_targets(
     targets: list[RetryTarget] = []
     if eligible:
         reasons.update(dict.fromkeys(eligible, "not in archive index"))
-        for sid, raw in query_readonly(
-            archive_root / INDEX_NAME,
-            "SELECT source_id, source_json FROM sources ORDER BY rowid",
-        ):
+        for sid, raw in ArchiveIndex(database).source_rows():
             if sid not in eligible:
                 continue
             try:
@@ -164,25 +127,42 @@ def select_targets(
     return targets
 
 
-def reset_targets(state_root: Path, targets: list[RetryTarget]) -> int:
-    """Reset runtime state in one transaction; caller holds InstanceLock.
+def reset_targets(database: Database, targets: list[RetryTarget]) -> int:
+    """Make the targets unfinished in one transaction; caller holds
+    ``server_stopped``. How many Sources changed.
 
     This is the recovery step to extend with explicit artifact cleanup later.
-    It deliberately leaves Spinner, pipeline and review artifacts untouched.
+    It deliberately leaves Spinner, pipeline and review artifacts untouched,
+    and every stage row stays. A Source without an unfinished job gets a new
+    ``interpret`` attempt ``waiting`` (``pipeline.reconcile`` queues it); the
+    unfinished Source jobs (queued, or held for the gate or the policy) start
+    over with fresh attempts; a policy hold is checked again when it runs.
+    A Source that is ``done`` meanwhile is left alone.
     """
     if not targets:
         return 0
-    with closing(sqlite3.connect(state_root / "runtime.sqlite3")) as db:
-        db.execute("PRAGMA synchronous=FULL")
-        db.execute("PRAGMA fullfsync=ON")
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            changed = 0
-            for target in targets:
-                changed += db.execute(
-                    "UPDATE sources SET status='retry', error_class=NULL, attempts=0,"
-                    " contract_failures=0, timeout_failures=0, next_attempt_at=NULL,"
-                    " updated_at=? WHERE source_id=? AND status != 'done'",
-                    (datetime.now(UTC).isoformat(), target.source_id),
-                ).rowcount
+    ids = [target.source_id for target in targets]
+    changed = 0
+    with database.uow() as uow:
+        stages = StageRuns(uow)
+        current = SourceStates(uow).of(ids)
+        for sid in ids:
+            progress = current.get(sid)
+            if progress is None or progress.state == "done":
+                continue
+            changed += 1
+            row = uow.conn.execute(
+                f"SELECT {unfinished_job('%s', '%s')} AS queued",
+                (sid, list(SOURCE_JOB_KINDS)),
+            ).fetchone()
+            if row is not None and not row["queued"]:
+                stages.waiting(sid, "interpret")
+        uow.conn.execute(
+            "UPDATE job SET state = 'queued', hold_reason = NULL, attempts = 0,"
+            " run_after = %s, locked_by = NULL, heartbeat_at = NULL"
+            " WHERE source_id = ANY(%s) AND kind LIKE 'source.%%'"
+            " AND (state = 'queued' OR (state = 'held'"
+            " AND hold_reason IS DISTINCT FROM 'exhaust'))",
+            (uow.clock(), ids),
+        )
     return changed

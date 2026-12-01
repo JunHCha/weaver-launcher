@@ -1,7 +1,8 @@
 """Captured text becomes knowledge only after its review is approved.
 
-Both file and HTTP submissions retain the original bytes outside the vault,
-produce one approved Fabric decision and publish a linked Wiki page. Reopening
+A capture sent over the phone HTTP API keeps its original bytes outside the
+vault; its approval produces one approved Fabric decision and a linked Wiki
+page. Reopening
 the same data directories preserves the result without another paid model call.
 """
 
@@ -46,48 +47,24 @@ def assert_restart_preserves_knowledge(world, package):
     assert_knowledge(world, package)
 
 
-def test_file_capture_approval_publishes_knowledge_once(world_factory):
+def test_captured_text_becomes_knowledge_once_after_approval(world_factory):
     world = world_factory()
     capture = world.capture()
-    world.step()
     receipt = world.receipt(capture)
     assert receipt.sha256 == capture.sha256
     archived = world.archive.locate(receipt.source_id).payload_path
     assert archived.read_bytes() == TEXT.encode()
     assert not archived.is_relative_to(world.config.vault_root)
+    world.step()
     package = world.read_review()
     assert package.source_id == receipt.source_id
     assert package.draft_body == TEXT
     assert world.read_threads() == []
     assert not (world.config.vault_root / "Weaver/pages/검색 운영.md").exists()
-    world.restart()  # Pending review survives an ordinary server restart.
-    world.approve(package)
-    world.run_until(
-        lambda: (world.config.vault_root / "Weaver/pages/검색 운영.md").exists()
-    )
-    assert_knowledge(world, package)
-    assert_restart_preserves_knowledge(world, package)
-
-
-def test_http_capture_approval_survives_unavailable_receipt_folder(
-    world_factory, monkeypatch
-):
-    world = world_factory(transport="http")
-    with world.receipt_io_failure(monkeypatch):
-        capture = world.capture()
-        receipt = world.receipt(capture)
-    assert receipt.sha256 == capture.sha256
-    archived = world.archive.locate(receipt.source_id).payload_path
-    assert archived.read_bytes() == TEXT.encode()
-    assert not archived.is_relative_to(world.config.vault_root)
-    world.step()
-    package = world.read_review()
-    assert package.source_id == receipt.source_id
-    assert world.read_threads() == []
-    assert not (world.config.vault_root / "Weaver/pages/검색 운영.md").exists()
+    world.restart()  # A pending review survives an ordinary server restart.
     operation = world.approve(package)
     assert world.operation(operation)["state"] == "queued"
-    world.restart()  # The accepted HTTP inbox is durable before application.
+    world.restart()  # The accepted verdict is durable before application.
     world.run_until(
         lambda: (world.config.vault_root / "Weaver/pages/검색 운영.md").exists()
     )

@@ -8,6 +8,7 @@ malformed answer) yields ``None`` so callers fail closed.
 import http.client
 import json
 import logging
+import os
 import socket
 import subprocess
 import time
@@ -116,12 +117,17 @@ class CliWhois:
             self._executable = "tailscale"
 
     def lookup(self, host: str, port: int) -> PeerIdentity | None:
+        # Without TERM (as under launchd) the App Store binary starts as the GUI,
+        # prints an error and exits 0 instead of answering as the CLI.
+        env = dict(os.environ)
+        env.setdefault("TERM", "dumb")
         try:
             done = subprocess.run(
                 [self._executable, "whois", "--json", _address(host, port)],
                 capture_output=True,
                 timeout=TIMEOUT_SECONDS + 2,
                 check=False,
+                env=env,
             )
         except (OSError, subprocess.SubprocessError):
             logger.warning("whois unavailable: cli")
@@ -132,6 +138,7 @@ class CliWhois:
             raise WhoisUnavailable
         identity = parse_whois(done.stdout)
         if identity is None:
+            logger.warning("whois unavailable: cli output")
             raise WhoisUnavailable
         return identity
 

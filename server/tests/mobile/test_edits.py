@@ -1,5 +1,7 @@
 """Tag and dictionary edits: web rules, client-ID idempotency, lost responses."""
 
+import pytest
+
 from weaver.context import ContextDictionary
 from weaver.fabric import ThreadQuery
 from weaver.mobile.edits import EditService, MobileTagEdit
@@ -11,7 +13,7 @@ DICT = "/mobile/v1/edits/dictionary"
 
 
 def seed(h):
-    dictionary = ContextDictionary(h.config.state_root)
+    dictionary = ContextDictionary(h.database, archive=None)
     dictionary.add_entry("Alpha", "project", ("A",))
     dictionary.add_entry("Beta", "person")
     dictionary.add_entry("Gamma", "person")
@@ -46,8 +48,8 @@ def edit(h, headers, client_id="client-edit-0001", **body):
     )
 
 
-def test_single_and_batch_tag_corrections_reuse_the_web_rules(tmp_path):
-    h = Harness(tmp_path)
+def test_single_and_batch_tag_corrections_reuse_the_web_rules(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("edit")
     one = edit(h, headers, add=["Beta"], remove=["Alpha"])
@@ -89,24 +91,20 @@ def test_single_and_batch_tag_corrections_reuse_the_web_rules(tmp_path):
     )
 
 
-def test_new_tags_need_a_kind_and_are_registered_as_human_entries(tmp_path):
-    h = Harness(tmp_path)
+def test_new_tags_need_a_kind_and_are_registered_as_human_entries(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("edit")
     missing = edit(h, headers, add=["Delta"])
     assert (missing.status_code, missing.json()["code"]) == (422, "kind_required")
     ok = edit(h, headers, "client-edit-0002", add=["Delta"], kinds={"Delta": "topic"})
     assert ok.status_code == 200
-    entry = (
-        ContextDictionary.open_readonly(h.config.state_root / "context.sqlite3")
-        .snapshot()
-        .resolve("Delta")
-    )
+    entry = ContextDictionary(h.database, archive=None).snapshot().resolve("Delta")
     assert entry.kind == "topic" and entry.human_edited
 
 
-def test_history_threads_cannot_be_edited_and_nothing_is_written(tmp_path):
-    h = Harness(tmp_path)
+def test_history_threads_cannot_be_edited_and_nothing_is_written(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("edit")
     before = len(h.fabric.entries(ThreadQuery(include_executions=True)))
@@ -148,8 +146,8 @@ def test_history_threads_cannot_be_edited_and_nothing_is_written(tmp_path):
     assert conflict.json()["code"] == "tag_add_remove_conflict"
 
 
-def test_retry_with_the_same_client_id_returns_the_original_result(tmp_path):
-    h = Harness(tmp_path)
+def test_retry_with_the_same_client_id_returns_the_original_result(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("edit")
     first = edit(h, headers, add=["Beta"])
@@ -168,17 +166,19 @@ def test_retry_with_the_same_client_id_returns_the_original_result(tmp_path):
     assert len(corrections(h)) == 1
 
 
-def test_a_crash_between_the_fabric_commit_and_the_journal_does_not_duplicate(tmp_path):
-    h = Harness(tmp_path)
+def test_a_crash_between_the_fabric_commit_and_the_journal_does_not_duplicate(
+    databases, tmp_path
+):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("edit")
     first = edit(h, headers, add=["Beta"])
     operation_id = first.json()["operation_id"]
     # Roll the journal back as if the process died right after the Fabric append.
     h.store.update_operation(operation_id, "queued")
-    with h.store._connect() as db:
+    with h.database.connection() as db:
         db.execute(
-            "UPDATE operations SET payload=? WHERE operation_id=?",
+            "UPDATE mobile_operation SET payload=%s WHERE operation_id=%s",
             (
                 '{"thread_ids":["record"],"add":["Beta"],"remove":[],"kinds":{}}',
                 operation_id,
@@ -189,8 +189,8 @@ def test_a_crash_between_the_fabric_commit_and_the_journal_does_not_duplicate(tm
     assert len(corrections(h)) == 1  # the deterministic ID found its own row
 
 
-def test_tag_edit_endpoint_validation(tmp_path):
-    h = Harness(tmp_path)
+def test_tag_edit_endpoint_validation(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("edit")
     for body in (
@@ -205,13 +205,11 @@ def test_tag_edit_endpoint_validation(tmp_path):
 
 
 def snapshot(h):
-    return ContextDictionary.open_readonly(
-        h.config.state_root / "context.sqlite3"
-    ).snapshot()
+    return ContextDictionary(h.database, archive=None).snapshot()
 
 
-def test_dictionary_rename_alias_kind_and_merge(tmp_path):
-    h = Harness(tmp_path)
+def test_dictionary_rename_alias_kind_and_merge(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("edit")
 
@@ -257,8 +255,8 @@ def test_dictionary_rename_alias_kind_and_merge(tmp_path):
     assert (clash.status_code, clash.json()["code"]) == (422, "invalid_edit")
 
 
-def test_dictionary_edits_are_idempotent_by_client_id(tmp_path):
-    h = Harness(tmp_path)
+def test_dictionary_edits_are_idempotent_by_client_id(databases, tmp_path):
+    h = Harness(databases, tmp_path)
     seed(h)
     headers = h.pair("edit")
     body = {"client_id": "client-dict-100", "entry": "Alpha", "name": "Alpha9"}
@@ -272,12 +270,14 @@ def test_dictionary_edits_are_idempotent_by_client_id(tmp_path):
     assert other.json()["code"] == "client_id_conflict"
 
 
-def test_edit_service_is_serialized_for_concurrent_duplicate_requests(tmp_path):
+def test_edit_service_is_serialized_for_concurrent_duplicate_requests(
+    databases, tmp_path
+):
     import threading
 
-    h = Harness(tmp_path)
+    h = Harness(databases, tmp_path)
     seed(h)
-    service = EditService(h.config, h.store)
+    service = EditService(h.database)
     results = []
 
     def run():
@@ -293,3 +293,29 @@ def test_edit_service_is_serialized_for_concurrent_duplicate_requests(tmp_path):
     for t in threads:
         t.join()
     assert len(set(results)) == 1 and len(corrections(h)) == 1
+
+
+def test_a_busy_store_answers_503_and_the_same_edit_succeeds_later(databases, tmp_path):
+    from weaver.db.database import Database
+    from weaver.db.store import lock
+    from weaver.mobile.errors import ApiError
+
+    h = Harness(databases, tmp_path)
+    seed(h)
+    h.pair("edit")
+    edit_request = MobileTagEdit(
+        client_id="client-busy-0001", thread_ids=["record"], add=["Beta"]
+    )
+    with (
+        Database(h.database.url, lock_timeout=0.2) as impatient,
+        Database(h.database.url) as other_process,
+    ):
+        service = EditService(impatient)
+        with other_process.uow() as other_writer:
+            lock(other_writer.conn, "fabric")
+            with pytest.raises(ApiError) as busy:
+                service.tags(h.device.device_id, edit_request)
+        assert busy.value.status == 503
+        assert busy.value.body() == {"code": "dictionary_busy", "retryable": True}
+        operation, _ = service.tags(h.device.device_id, edit_request)
+    assert operation.status == "applied" and len(corrections(h)) == 1

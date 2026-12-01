@@ -1,7 +1,7 @@
 # Shepherd registration and capture delivery
 
-`weaver shepherd serve --config config.toml` starts a separate HTTP loopback
-listener, using `[shepherds.courier]` (127.0.0.1:8788 by default; ::1 is also
+`weaver api --config config.toml` runs a separate HTTP loopback listener for
+collectors, using `[shepherds.courier]` (127.0.0.1:8788 by default; ::1 is also
 supported). It reuses the existing `/mobile/v1/captures` payload PUT, Manifest
 PUT and Receipt GET routes and ArchiveStore journal. Receipt still means
 archive storage, not parsing, LLM permission or review completion. The loopback
@@ -16,7 +16,7 @@ Register without printing a token:
 ```sh
 uv run --project server python -m weaver.app shepherd register mac-webex-primary \
   --token-file /absolute/private/secrets/capture.token --config config.toml
-uv run --project server python -m weaver.app shepherd serve --config config.toml
+uv run --project server python -m weaver.app api --config config.toml
 ```
 
 The token file's parent is private 0700, the file is 0600, and the server stores
@@ -103,9 +103,8 @@ summarizes received rows; `--all` also lists their IDs. After diagnosis:
 - `shepherd outbox discard INSTANCE ID` explicitly deletes that local copy and keeps
   an ID tombstone; it never deletes the user's source or unblocks corrections.
 
-This library does not start Webex polling, set account request budgets, define
-correction-review grouping, or remove the rollback file Courier. The parallel
-Archive Receipt/Loom/progress projection change owns those server projections.
+This library does not start Webex polling, set account request budgets or define
+correction-review grouping.
 
 The default web UI port 8765 is reserved against a Shepherd listener collision.
 A custom `web --port ...` rejects overlap with the configured Shepherd/mobile

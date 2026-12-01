@@ -1,7 +1,10 @@
-"""Synthetic internal bundle fixture; no claim about Webex REST response shape."""
+"""Webex bundles become Scripts without private IDs; the IDs stay in the private
+``webex_provenance`` lookup, committed before Spinner records success.
+
+Synthetic internal bundle fixture; no claim about Webex REST response shape.
+"""
 
 import json
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -39,19 +42,25 @@ def test_bundle_sorts_preserves_unicode_offsets_and_keeps_private_ids():
     assert parse_webex(source("webex", text), json.dumps(raw))[0] == script
 
 
-def test_spinner_commits_private_resolver_before_success_and_replays(tmp_path):
+def test_spinner_commits_private_resolver_before_success_and_replays(
+    tmp_path, database
+):
     text = FIXTURE.read_text()
     src = source("webex", text)
     archive = Store(tmp_path, src, text)
-    spinner = Spinner(archive, tmp_path, configuration_version="fixture")
+    spinner = Spinner(
+        archive, tmp_path, database=database, configuration_version="fixture"
+    )
     script = spinner.spin(src)
     assert spinner.was_revised(src) is False
-    resolver = WebexProvenanceStore(tmp_path)
+    resolver = WebexProvenanceStore(database)
     assert resolver.resolve(src.source_id) == ("webex", "SYNTHETIC_PRIVATE_SPACE")
     assert resolver.resolve("unknown") is None
-    assert resolver.path.stat().st_mode & 0o777 == 0o600
     assert (
-        Spinner(archive, tmp_path, configuration_version="fixture").spin(src) == script
+        Spinner(
+            archive, tmp_path, database=database, configuration_version="fixture"
+        ).spin(src)
+        == script
     )
     assert archive.calls == 1
     spinner.spin(src, reprocess=True)
@@ -109,34 +118,39 @@ def test_equal_instants_use_id_tie_break_and_offsets_sort_by_instant():
         assert all("가상 작성자] " in line for line in body.splitlines())
 
 
-def test_provenance_model_evolution_refreshes_defaults_and_mapping(tmp_path):
+def stored_body(database):
+    with database.connection() as conn:
+        [row] = conn.execute("SELECT body FROM webex_provenance").fetchall()
+    return row["body"]
+
+
+def test_provenance_model_evolution_refreshes_defaults_and_mapping(database):
     text = FIXTURE.read_text()
     _, value = parse_webex(source("webex", text), text)
-    store = WebexProvenanceStore(tmp_path)
+    store = WebexProvenanceStore(database)
     store.save(value)
     # Simulate an older model without the optional updated_at field/default.
     old = value.model_dump(mode="json")
     for message in old["messages"]:
         message.pop("updated_at")
-    with sqlite3.connect(store.path) as db:
-        db.execute("UPDATE provenance SET body=?", (json.dumps(old),))
+    with database.connection() as conn:
+        conn.execute("UPDATE webex_provenance SET body=%s", (json.dumps(old),))
     store.save(value)
     store.save(value)
     assert store.get(value.source_id) == value
-    stored = store.path.read_bytes()
+    stored = stored_body(database)
     for private in ("synthetic.pdf", "fixture.invalid", "가상 작성자", "합성 메시지"):
-        assert private.encode() not in stored
+        assert private not in stored
     assert value.format_version == 1
     for field in ("sha256", "instance_id", "space_id"):
         with pytest.raises(ValueError, match="webex_provenance_conflict"):
             store.save(value.model_copy(update={field: "changed"}))
 
 
-def test_initial_unversioned_database_is_upgraded_without_content_copies(tmp_path):
+def test_initial_unversioned_body_is_read_without_content_copies(database):
     text = FIXTURE.read_text()
     raw = json.loads(text)
     src = source("webex", text)
-    path = tmp_path / "webex-provenance.sqlite3"
     legacy = {
         "source_id": src.source_id,
         "sha256": src.sha256,
@@ -144,25 +158,44 @@ def test_initial_unversioned_database_is_upgraded_without_content_copies(tmp_pat
         "space_id": raw["space_id"],
         "messages": raw["messages"],
     }
-    with sqlite3.connect(path) as db:
-        db.execute(
-            "CREATE TABLE provenance(source_id TEXT PRIMARY KEY,body TEXT NOT NULL)"
+    with database.connection() as conn:
+        conn.execute(
+            "INSERT INTO webex_provenance (source_id, space_id, day, body)"
+            " VALUES (%s, %s, NULL, %s)",
+            (src.source_id, raw["space_id"], json.dumps(legacy)),
         )
-        db.execute(
-            "INSERT INTO provenance VALUES(?,?)", (src.source_id, json.dumps(legacy))
-        )
-    store = WebexProvenanceStore(tmp_path)
+    store = WebexProvenanceStore(database)
     assert store.resolve(src.source_id) == ("webex", raw["space_id"])
-    with sqlite3.connect(path) as db:
-        body = json.loads(db.execute("SELECT body FROM provenance").fetchone()[0])
-    assert body["format_version"] == 1
-    assert set(body["messages"][0]) == {
+    value = store.get(src.source_id)
+    assert value is not None and value.format_version == 1
+    assert set(value.model_dump()["messages"][0]) == {
         "message_id",
         "parent_id",
         "updated_at",
         "segment_id",
     }
-    assert b"synthetic.pdf" not in path.read_bytes()
+    assert "synthetic.pdf" not in value.model_dump_json()
+
+
+def test_space_day_siblings_include_every_part_and_revision(database):
+    text = FIXTURE.read_text()
+    _, value = parse_webex(source("webex", text), text)
+    store = WebexProvenanceStore(database)
+    day = {"day": "2026-11-19"}
+    parts = [
+        value.model_copy(update=day | {"source_id": "src_a", "part": 0}),
+        value.model_copy(update=day | {"source_id": "src_b", "part": 1}),
+        value.model_copy(update=day | {"source_id": "src_c", "revision": 1}),
+        value.model_copy(update={"source_id": "src_d", "day": "2026-11-20"}),
+    ]
+    for item in parts:
+        store.save(item)
+    assert [v.source_id for v in store.siblings(value.space_id, "2026-11-19")] == [
+        "src_a",
+        "src_b",
+        "src_c",
+    ]
+    assert store.siblings("another-space", "2026-11-19") == []
 
 
 def test_webex_review_title_has_no_counterpart_or_channel_placeholder():
@@ -178,11 +211,14 @@ def test_webex_review_title_has_no_counterpart_or_channel_placeholder():
     assert "알 수 없음" not in title
 
 
-def test_processor_holds_webex_and_never_reaches_drafts(tmp_path):
-    import threading
+def test_webex_is_parsed_but_held_without_a_policy_and_never_reaches_drafts(tmp_path):
+    from datetime import UTC, datetime
     from types import SimpleNamespace
 
-    from weaver.runtime.summary import SummaryProcessor
+    from server.tests.work.helpers import job_for
+
+    from weaver.jobs.worker import HoldJob
+    from weaver.work.sources import INTERPRET, SUMMARIZE, SourceWork
 
     text = FIXTURE.read_text()
     src = source("webex", text)
@@ -193,7 +229,20 @@ def test_processor_holds_webex_and_never_reaches_drafts(tmp_path):
         def state(self):
             raise AssertionError("loom must not be touched for webex")
 
-    spinner = SimpleNamespace(spin=spun.append)
-    processor = SummaryProcessor(spinner, Drafts(), None)  # type: ignore[arg-type]
-    assert processor.process(src, threading.Event()) == "waiting_llm"
+        def draft(self, *args, **kwargs):
+            raise AssertionError("loom must not be touched for webex")
+
+    work = SourceWork(
+        SimpleNamespace(clock=lambda: datetime.now(UTC)),  # type: ignore[arg-type]
+        SimpleNamespace(get=lambda sid: src),  # type: ignore[arg-type]
+        SimpleNamespace(spin=spun.append),  # type: ignore[arg-type]
+        Drafts(),  # type: ignore[arg-type]
+        tmp_path,
+        "anthropic",
+    )
+    work.interpret(job_for(INTERPRET, src.source_id))  # the local parse runs
+    # Without a policy gate a Webex Source fails closed: held for the policy.
+    with pytest.raises(HoldJob) as held:
+        work.summarize(job_for(SUMMARIZE, src.source_id))
+    assert held.value.reason == "policy"
     assert spun == [src]

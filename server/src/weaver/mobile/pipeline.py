@@ -1,26 +1,39 @@
-"""Read-only pipeline journal access; outside Courier (ADR-049).
+"""Read-only pipeline journal access for the phone (ADR-049).
 
-The progress SQLite is the source. The Courier file projection is a separate,
-rollback-only copy, so this model never reads or depends on it.
+The ``pipeline_item`` table is the source.
 """
 
-import contextlib
 import logging
-import os
-import sqlite3
 import threading
 from dataclasses import dataclass
-from pathlib import Path
 
+import psycopg
 from pydantic import ValidationError
 
-from weaver.runtime.pipeline_projection import pipeline_payload
+from weaver.db.database import Database
+from weaver.runtime.progress import PipelineJournal
 from weaver.schema import PipelineItem
 
 from .errors import ApiError
 from .store import canonical, content_hash
 
 logger = logging.getLogger("weaver.mobile")
+
+
+def pipeline_payload(item: PipelineItem) -> dict[str, object]:
+    """The v2 wire form: default-valued optional keys are omitted."""
+    payload = item.model_dump(mode="json")
+    if not item.capture_hosts or set(item.capture_hosts) == {"unknown"}:
+        payload.pop("capture_hosts", None)
+    for key, empty in (
+        ("summary", not item.summary),
+        ("counterpart", item.counterpart is None),
+        ("related_tags", not item.related_tags),
+        ("wiki_edit", item.wiki_edit is None),
+    ):
+        if empty:
+            payload.pop(key, None)
+    return payload
 
 
 @dataclass(frozen=True)
@@ -44,44 +57,24 @@ class PipelineSnapshot:
 
 
 class PipelineReadModel:
-    def __init__(self, state: Path) -> None:
-        self.path = state / "pipeline.sqlite3"
+    def __init__(self, database: Database) -> None:
+        self.journal = PipelineJournal(database)
         self._lock = threading.Lock()
-        self._cache: tuple[tuple[int, ...], PipelineSnapshot] | None = None
-
-    def available(self) -> bool:
-        return self.path.is_file()
-
-    def _key(self) -> tuple[int, ...]:
-        key: list[int] = []
-        for suffix in ("", "-wal"):
-            try:
-                info = os.stat(str(self.path) + suffix)
-                key += [info.st_mtime_ns, info.st_size, info.st_ino]
-            except OSError:
-                key += [0, 0, 0]
-        return tuple(key)
+        self._cache: tuple[tuple[int, int], PipelineSnapshot] | None = None
 
     def snapshot(self) -> PipelineSnapshot:
-        """Items ordered by source_id; reparsed only when the database changed.
+        """Items ordered by source_id; reparsed only when the journal changed.
 
         One broken row is skipped (and logged by ID and error type, never its
         content); an unreadable database raises PipelineUnavailable.
         """
         with self._lock:
-            key = self._key()
-            if self._cache is not None and self._cache[0] == key:
-                return self._cache[1]
-            if not self.path.is_file():
-                return PipelineSnapshot([], {}, frozenset())
             try:
-                with contextlib.closing(
-                    sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
-                ) as db:
-                    rows = db.execute(
-                        "SELECT source_id, payload FROM items ORDER BY source_id"
-                    ).fetchall()
-            except (sqlite3.Error, OSError) as error:
+                key = self.journal.change_key()
+                if self._cache is not None and self._cache[0] == key:
+                    return self._cache[1]
+                rows = self.journal.payloads()
+            except psycopg.Error as error:
                 logger.warning("pipeline read failed: %s", type(error).__name__)
                 raise PipelineUnavailable from error
             entries: list[PipelineEntry] = []

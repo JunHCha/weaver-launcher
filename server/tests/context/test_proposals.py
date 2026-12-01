@@ -1,5 +1,3 @@
-import os
-import stat
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -26,8 +24,8 @@ def propose(store, thread, source=SOURCE_A, *, path="회사/infra/storage/nas", 
     )
 
 
-def test_dedupe_merge_and_rejected_never_again(tmp_path):
-    store = LocationProposals(tmp_path)
+def test_dedupe_merge_and_rejected_never_again(tmp_path, database):
+    store = LocationProposals(database)
     first = propose(store, "t1")
     second = propose(store, "t2", SOURCE_B, now=NOW + timedelta(hours=1))
     assert first.proposal_id == second.proposal_id
@@ -44,8 +42,8 @@ def test_dedupe_merge_and_rejected_never_again(tmp_path):
     assert store.get(first.proposal_id).count == 2
 
 
-def test_pending_is_newest_first_and_decisions_are_final(tmp_path):
-    store = LocationProposals(tmp_path)
+def test_pending_is_newest_first_and_decisions_are_final(tmp_path, database):
+    store = LocationProposals(database)
     old = propose(store, "t1", path="회사/infra/a")
     new = propose(store, "t2", path="회사/infra/b", now=NOW + timedelta(days=1))
     assert [p.proposal_id for p in store.pending()] == [
@@ -61,8 +59,8 @@ def test_pending_is_newest_first_and_decisions_are_final(tmp_path):
     assert [p.proposal_id for p in store.pending()] == [new.proposal_id]
 
 
-def test_unclassified_fingerprint_uses_reason_and_key(tmp_path):
-    store = LocationProposals(tmp_path)
+def test_unclassified_fingerprint_uses_reason_and_key(tmp_path, database):
+    store = LocationProposals(database)
 
     def call(key):
         return store.propose(
@@ -81,15 +79,14 @@ def test_unclassified_fingerprint_uses_reason_and_key(tmp_path):
     assert call("plan-2").proposal_id != call("plan-1").proposal_id
 
 
-def test_store_is_private_and_persists(tmp_path):
-    store = LocationProposals(tmp_path)
+def test_proposals_persist_across_store_instances(database):
+    store = LocationProposals(database)
     propose(store, "t1")
-    assert stat.S_IMODE(os.stat(tmp_path / "proposals.sqlite3").st_mode) == 0o600
-    assert len(LocationProposals(tmp_path).pending()) == 1
+    assert len(LocationProposals(database).pending()) == 1
 
 
-def test_nearest_parent_walks_up_to_an_existing_tree_node(tmp_path):
-    context = ContextDictionary(tmp_path)
+def test_nearest_parent_walks_up_to_an_existing_tree_node(tmp_path, database):
+    context = ContextDictionary(database, archive=None)
     context.sync_tree("회사", expand("회사", ["회사/infra/network/router"]))
     snapshot = context.snapshot()
     assert nearest_parent(snapshot, "회사/infra/storage/nas") == "회사/infra"

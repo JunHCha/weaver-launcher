@@ -30,8 +30,12 @@ def test_legacy_rewrite_preserves_alias_and_normalizes_unicode():
     assert rewrite_links(body, {old: new}) == f"근거 [[{new}|통화]]와 [[무관]]"
 
 
-def test_repair_only_committed_files_preserves_readonly_and_human_edits(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_repair_only_committed_files_preserves_readonly_and_human_edits(
+    database, tmp_path
+):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     for path, readonly in [("pages/주제.md", False), ("조회.md", True)]:
         store.write(path, {}, "[[old]]", None, readonly=readonly)
     store.write("pages/편집중.md", {}, "[[old]]", None)
@@ -48,7 +52,7 @@ def test_repair_only_committed_files_preserves_readonly_and_human_edits(tmp_path
 
 
 @pytest.mark.parametrize("actor", ["ai_approved", "human"])
-def test_runtime_repairs_existing_hash_links_without_llm(tmp_path, actor):
+def test_runtime_repairs_existing_hash_links_without_llm(database, tmp_path, actor):
     from datetime import UTC, datetime
     from zoneinfo import ZoneInfo
 
@@ -74,8 +78,10 @@ def test_runtime_repairs_existing_hash_links_without_llm(tmp_path, actor):
         def generate_json(self, *args):
             raise AssertionError("repair must not call an LLM")
 
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
-    fabric = FabricStore(tmp_path / "fabric.db")
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
+    fabric = FabricStore(database)
     fabric.append(
         [
             ThreadDraft(
@@ -104,9 +110,9 @@ def test_runtime_repairs_existing_hash_links_without_llm(tmp_path, actor):
     job = WikiJob(
         store,
         fabric,
-        ContextDictionary(tmp_path / "context"),
+        ContextDictionary(database, archive=None),
         NoLlm(),
-        tmp_path / "state",
+        database,
         ZoneInfo("UTC"),
         Lookup(),
     )
@@ -131,22 +137,28 @@ def test_runtime_repairs_existing_hash_links_without_llm(tmp_path, actor):
     assert len(fabric.entries(ThreadQuery())) == 1
 
 
-def test_retired_summary_is_not_restored_after_restart(tmp_path):
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+def test_retired_summary_is_not_restored_after_restart(database, tmp_path):
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     old = f"summaries/이전 제목 {SOURCE}.md"
     digest = store.write(old, {}, "요약", None, readonly=True)
     store.retire_summary(old, digest)
-    restarted = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+    restarted = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     restarted.restore_readonly()
     assert not (store.root / old).exists()
     assert old not in [p for p, _, _ in restarted.published_pages()]
     assert restarted._git("ls-tree", "--name-only", "HEAD", "--", old) == ""
 
 
-def test_retire_summary_preserves_changed_or_editable_file(tmp_path):
+def test_retire_summary_preserves_changed_or_editable_file(database, tmp_path):
     from weaver.wiki.store import HumanEditPending
 
-    store = WikiStore(tmp_path / "vault", tmp_path / "state", settle_seconds=0)
+    store = WikiStore(
+        database, tmp_path / "vault", tmp_path / "state", settle_seconds=0
+    )
     old = f"summaries/이전 제목 {SOURCE}.md"
     digest = store.write(old, {}, "요약", None, readonly=True)
     (store.root / old).write_text("사람이 추가한 내용")

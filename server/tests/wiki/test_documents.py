@@ -109,15 +109,16 @@ class Llm:
         raise AssertionError("documents use one structured call")
 
 
-def setup(tmp_path, references=None, directives=None, settle=0, clock=None):
+def setup(database, tmp_path, references=None, directives=None, settle=0, clock=None):
     store = WikiStore(
+        database,
         tmp_path / "vault",
         tmp_path / "state",
         settle_seconds=settle,
         clock=clock or (lambda: FIXED_NOW),
     )
-    fabric = FabricStore(tmp_path / "fabric.db")
-    context = ContextDictionary(tmp_path / "context")
+    fabric = FabricStore(database)
+    context = ContextDictionary(database, archive=None)
     context.sync_tree("회사", [TreeNode(n, node_kind(n)) for n in TREE])
     llm = Llm()
 
@@ -134,7 +135,7 @@ def setup(tmp_path, references=None, directives=None, settle=0, clock=None):
         fabric,
         context,
         llm,
-        tmp_path / "compiler.db",
+        database,
         no_summary,
         **kwargs,
     )
@@ -153,8 +154,8 @@ def text(store, path):
     return store.read(path)[1]
 
 
-def test_pages_only_for_para_keys(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_pages_only_for_para_keys(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append(
         [
             draft("r1", [ROUTER]),
@@ -174,8 +175,8 @@ def test_pages_only_for_para_keys(tmp_path):
     assert meta["as_of"] == "2030-01-01"
 
 
-def test_document_layout_and_code_sections(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_document_layout_and_code_sections(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append(
         [
             request("mine", [PROJECT], deadline="2026-11-30"),
@@ -197,8 +198,8 @@ def test_document_layout_and_code_sections(tmp_path):
     assert "사실 mine" not in json.dumps(llm.calls[0][1]["documents"][0]["bullets"])
 
 
-def test_bullet_with_foreign_thread_id_is_dropped(tmp_path, caplog):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_bullet_with_foreign_thread_id_is_dropped(database, tmp_path, caplog):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([draft("r1", [ROUTER]), draft("p1", [PROJECT])])
 
     def edit(payload, data):
@@ -222,8 +223,8 @@ def test_bullet_with_foreign_thread_id_is_dropped(tmp_path, caplog):
     assert "document bullet rejected: foreign evidence" in caplog.text
 
 
-def test_all_bullets_invalid_keeps_previous_version(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_all_bullets_invalid_keeps_previous_version(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([draft("r1", [ROUTER]), draft("p1", [PROJECT])])
     compiler.run()
     before = {p: (store.root / p).read_bytes() for p in (NETWORK_PAGE, PROJECT_PAGE)}
@@ -245,8 +246,8 @@ def test_all_bullets_invalid_keeps_previous_version(tmp_path):
     assert (store.root / PROJECT_PAGE).read_bytes() == before[PROJECT_PAGE]
 
 
-def test_caution_section_only_with_candidates(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_caution_section_only_with_candidates(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([request("base", [ROUTER], deadline="2026-11-25")])
     compiler.run()
     assert "## 주의할 이력" not in text(store, NETWORK_PAGE)
@@ -283,7 +284,7 @@ def test_caution_section_only_with_candidates(tmp_path):
     assert [c["text_sha256"] for c in store.metadata(NETWORK_PAGE)["cautions"]]
 
 
-def test_references_are_links_without_body(tmp_path):
+def test_references_are_links_without_body(database, tmp_path):
     seen = []
 
     def references(key, title):
@@ -293,7 +294,7 @@ def test_references_are_links_without_body(tmp_path):
             layout.RefLink("회사", "network/router.md", "설정 절차", False),
         ]
 
-    store, fabric, llm, compiler, _ = setup(tmp_path, references=references)
+    store, fabric, llm, compiler, _ = setup(database, tmp_path, references=references)
     fabric.append([draft("r1", [ROUTER])])
     compiler.run()
     body = text(store, NETWORK_PAGE)
@@ -303,7 +304,7 @@ def test_references_are_links_without_body(tmp_path):
     assert "라우터 설정" not in llm.calls[0][2]
 
 
-def test_default_references_drop_chunk_bodies(tmp_path, monkeypatch):
+def test_default_references_drop_chunk_bodies(database, tmp_path, monkeypatch):
     secret = "참고자료 본문 비밀문장"
     chunks = [
         RefChunk("home", "3. Resource/네트워크/설정.md", "설정", 0, secret,
@@ -318,7 +319,7 @@ def test_default_references_drop_chunk_bodies(tmp_path, monkeypatch):
         return chunks
 
     monkeypatch.setattr("weaver.wiki.documents.find_references", fake)
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([draft("r1", [ROUTER])])
     compiler.run()
     body = text(store, NETWORK_PAGE)
@@ -328,8 +329,8 @@ def test_default_references_drop_chunk_bodies(tmp_path, monkeypatch):
     assert called[0][1:] == (["회사/infra/network"], "Network", 5)
 
 
-def test_unchanged_inputs_no_llm_but_remaining_rerenders(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_unchanged_inputs_no_llm_but_remaining_rerenders(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([request("ask", [PROJECT])])
     compiler.run()
     block = layout.block_id("ask")
@@ -342,8 +343,8 @@ def test_unchanged_inputs_no_llm_but_remaining_rerenders(tmp_path):
     assert len(llm.calls) == 1
 
 
-def test_written_readonly(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_written_readonly(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([draft("r1", [ROUTER])])
     compiler.run()
     path = store.root / NETWORK_PAGE
@@ -353,8 +354,8 @@ def test_written_readonly(tmp_path):
     assert path.read_bytes() == original
 
 
-def test_validation_clips_per_item_and_falls_back_to_default_title(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_validation_clips_per_item_and_falls_back_to_default_title(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([draft(f"r{i}", [ROUTER]) for i in range(7)])
 
     def edit(payload, data):
@@ -375,10 +376,10 @@ def test_validation_clips_per_item_and_falls_back_to_default_title(tmp_path):
     assert len(store.metadata(NETWORK_PAGE)["bullets"]) == 5
 
 
-def test_directives_reach_the_model_and_change_the_identity(tmp_path):
+def test_directives_reach_the_model_and_change_the_identity(database, tmp_path):
     notes = {"회사/infra/network": ["속도 위주로 쓴다"]}
     store, fabric, llm, compiler, _ = setup(
-        tmp_path, directives=lambda key: notes.get(key, [])
+        database, tmp_path, directives=lambda key: notes.get(key, [])
     )
     fabric.append([draft("r1", [ROUTER])])
     compiler.run()
@@ -389,11 +390,11 @@ def test_directives_reach_the_model_and_change_the_identity(tmp_path):
     assert llm.calls[1][1]["documents"][0]["directives"] == []
 
 
-def test_digest_targets_share_the_single_call(tmp_path):
-    store, fabric, llm, compiler, context = setup(tmp_path)
+def test_digest_targets_share_the_single_call(database, tmp_path):
+    store, fabric, llm, compiler, context = setup(database, tmp_path)
     compiler.digest = DigestBuilder(
         store,
-        tmp_path / "digest.db",
+        database,
         ZONE,
         lambda source: f"Events/{source}",
         dictionary=context.snapshot,
@@ -407,21 +408,23 @@ def test_digest_targets_share_the_single_call(tmp_path):
     assert len(llm.calls) == 1
 
 
-def test_wikijob_selects_compiler_by_tree(tmp_path):
+def test_wikijob_selects_compiler_by_tree(databases, tmp_path, database):
     from weaver.runtime.wiki import WikiJob
     from weaver.wiki.batch import BatchCompiler
 
     def job(root, with_tree):
-        context = ContextDictionary(root / "context")
+        # Two servers: each has its own Wiki state.
+        database = databases(root)
+        context = ContextDictionary(database, archive=None)
         if with_tree:
             context.sync_tree("회사", [TreeNode(n, node_kind(n)) for n in TREE])
-        store = WikiStore(root / "vault", root / "wstate", settle_seconds=0)
+        store = WikiStore(database, root / "vault", root / "wstate", settle_seconds=0)
         return WikiJob(
             store,
-            FabricStore(root / "fabric.db"),
+            FabricStore(database),
             context,
             Llm(),
-            root / "job-state",
+            database,
             ZONE,
             lambda _: Summary("요약", "본문"),
         )
@@ -431,7 +434,7 @@ def test_wikijob_selects_compiler_by_tree(tmp_path):
     assert type(job(tmp_path / "a", False).compiler) is BatchCompiler
     tree_job = job(tmp_path / "b", True)
     assert type(tree_job.compiler) is DocumentCompiler
-    assert tree_job.compiler.state_path.name == "wiki-documents.sqlite3"
+    assert tree_job.compiler.state.scope == "wiki-documents"
     assert tree_job.compiler.bookmark() == 0
 
 
@@ -442,8 +445,8 @@ def test_document_models_carry_no_length_or_count_limits():
 
 
 @pytest.mark.parametrize("title", ["", "a" * 41, "a^b", "a|b", "[a]", "a\\b", "a#b"])
-def test_bad_titles_use_the_default(tmp_path, title):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_bad_titles_use_the_default(database, tmp_path, title):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([draft("p1", [PROJECT])])
     llm.edit = lambda payload, data: {
         **data,
@@ -453,9 +456,11 @@ def test_bad_titles_use_the_default(tmp_path, title):
     assert text(store, PROJECT_PAGE).startswith("# 라우터 교체\n")
 
 
-def test_settle_window_defers_without_repeated_model_calls(tmp_path):
+def test_settle_window_defers_without_repeated_model_calls(database, tmp_path):
     now = [time.time()]
-    store, fabric, llm, compiler, _ = setup(tmp_path, settle=1800, clock=lambda: now[0])
+    store, fabric, llm, compiler, _ = setup(
+        database, tmp_path, settle=1800, clock=lambda: now[0]
+    )
     fabric.append([draft("r1", [ROUTER])])
     compiler.run()
     assert len(llm.calls) == 1
@@ -475,8 +480,8 @@ def test_settle_window_defers_without_repeated_model_calls(tmp_path):
     assert len(llm.calls) == 3
 
 
-def test_accepted_result_survives_a_failed_write(tmp_path, monkeypatch):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_accepted_result_survives_a_failed_write(database, tmp_path, monkeypatch):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([draft("r1", [ROUTER])])
     real = store.write
 
@@ -495,8 +500,8 @@ def test_accepted_result_survives_a_failed_write(tmp_path, monkeypatch):
     assert "현황 r1" in text(store, NETWORK_PAGE)
 
 
-def test_permanent_failure_is_retried_once_then_skipped(tmp_path, caplog):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_permanent_failure_is_retried_once_then_skipped(database, tmp_path, caplog):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     llm.fail = True
     fabric.append([draft("r1", [ROUTER])])
     with pytest.raises(SchemaMismatch):
@@ -511,9 +516,9 @@ def test_permanent_failure_is_retried_once_then_skipped(tmp_path, caplog):
     assert not pages(store)
 
 
-def test_keys_are_split_into_calls_of_eight(tmp_path):
+def test_keys_are_split_into_calls_of_eight(database, tmp_path):
     names = [f"회사/infra/net{i}/router" for i in range(10)]
-    store, fabric, llm, compiler, context = setup(tmp_path)
+    store, fabric, llm, compiler, context = setup(database, tmp_path)
     nodes = [TreeNode(n, node_kind(n)) for n in TREE]
     for i in range(10):
         nodes += [
@@ -528,8 +533,8 @@ def test_keys_are_split_into_calls_of_eight(tmp_path):
     assert len(pages(store)) == 10
 
 
-def test_old_flat_pages_are_retired_and_nested_documents_written(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_old_flat_pages_are_retired_and_nested_documents_written(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     store.write(
         "pages/네트워크 운영.md", {"kind": "topic"}, "# 네트워크 운영\n\n서술", None
     )
@@ -545,8 +550,8 @@ def test_old_flat_pages_are_retired_and_nested_documents_written(tmp_path):
     assert NETWORK_PAGE in pages(store)
 
 
-def test_dirty_key_without_valid_document_stops_retrying(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_dirty_key_without_valid_document_stops_retrying(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([draft("p1", [PROJECT])])
     compiler.run()
     assert len(llm.calls) == 1
@@ -557,11 +562,11 @@ def test_dirty_key_without_valid_document_stops_retrying(tmp_path):
         compiler.run()
     # The initial compile plus at most MAX_ATTEMPTS dirty retries.
     assert len(llm.calls) <= 3
-    assert compiler._sql("SELECT key FROM dirty") == []
+    assert compiler.state.dirty() == set()
 
 
-def test_dirty_key_with_only_invalid_evidence_is_capped(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_dirty_key_with_only_invalid_evidence_is_capped(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     fabric.append([draft("p1", [PROJECT])])
     compiler.run()
     compiler.directives = lambda key: ["나눠 주세요"]
@@ -577,14 +582,14 @@ def test_dirty_key_with_only_invalid_evidence_is_capped(tmp_path):
     for _ in range(5):
         compiler.run()
     assert len(llm.calls) <= 3
-    assert compiler._sql("SELECT key FROM dirty") == []
+    assert compiler.state.dirty() == set()
 
 
-def test_skipped_chunk_digest_is_planned_again_with_next_new_thread(tmp_path):
-    store, fabric, llm, compiler, _ = setup(tmp_path)
+def test_skipped_chunk_digest_is_planned_again_with_next_new_thread(database, tmp_path):
+    store, fabric, llm, compiler, _ = setup(database, tmp_path)
     compiler.digest = DigestBuilder(
         store,
-        tmp_path / "digest.db",
+        database,
         ZONE,
         lambda s: f"Events/{s}",
         lambda e: None,

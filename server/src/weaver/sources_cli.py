@@ -10,6 +10,7 @@ import typer
 
 if TYPE_CHECKING:
     from weaver.config import ServerConfig
+    from weaver.db.database import Database
     from weaver.runtime.source_reprocess import Plan
     from weaver.runtime.source_retry import RetryTarget
 
@@ -18,7 +19,14 @@ sources_cli = typer.Typer(add_completion=False, help="Inspect and recover Source
 ConfigOption = Annotated[str | None, typer.Option("--config")]
 ApplyOption = Annotated[bool, typer.Option("--apply")]
 ErrorClassOption = Annotated[str | None, typer.Option("--error-class")]
-StatusOption = Annotated[str, typer.Option("--status")]
+StatusOption = Annotated[
+    str,
+    typer.Option(
+        "--status",
+        help="failed (final), retry (queued after a failed attempt) or"
+        " waiting_llm (held for the LLM gate or policy)",
+    ),
+]
 SinceOption = Annotated[
     str | None, typer.Option("--since", help="Inclusive captured_at, ISO timezone")
 ]
@@ -75,6 +83,7 @@ def _preview(targets: "list[RetryTarget]", limit: int | None) -> None:
 
 def _selector(
     settings: "ServerConfig",
+    database: "Database",
     unreadable_packages: list[str],
     *,
     status: str,
@@ -94,8 +103,7 @@ def _selector(
         unreadable_packages.clear()
         excluded: dict[str, str] = {}
         targets = select_targets(
-            settings.state_root,
-            settings.archive_root,
+            database,
             status=status,
             error_class=error_class,
             since=start,
@@ -132,16 +140,16 @@ def _refuse(rows: str, risk: str, option: str) -> None:
 
 @contextmanager
 def _errors(action: str) -> Iterator[None]:
-    import sqlite3
+    import psycopg
 
-    from weaver.runtime import EXIT_ALREADY_RUNNING, AlreadyRunning
+    from weaver.instance_lock import EXIT_ALREADY_RUNNING, AlreadyRunning
 
     try:
         yield
     except AlreadyRunning:
-        typer.echo(f"Error: stop the Weaver server before applying {action}.", err=True)
+        typer.echo(f"Error: stop the Weaver worker before applying {action}.", err=True)
         raise typer.Exit(EXIT_ALREADY_RUNNING) from None
-    except (ValueError, OSError, sqlite3.Error) as error:
+    except (ValueError, OSError, psycopg.Error) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(1) from None
 
@@ -166,50 +174,53 @@ def retry(
     after restart.
     """
     from weaver.app import _load
-    from weaver.runtime import InstanceLock
+    from weaver.db.cli import open_database
+    from weaver.instance_lock import server_stopped
     from weaver.runtime.source_retry import reset_targets
 
     settings = _load(config)
-    unreadable_packages: list[str] = []
-    select = _selector(
-        settings,
-        unreadable_packages,
-        status=status,
-        error_class=error_class,
-        since=since,
-        until=until,
-        source_ids=source_ids,
-        limit=limit,
-    )
-    with _errors("retries"):
-        if not apply:
-            _preview(select(), limit)
-            typer.echo("Preview only. Use --apply to reset runtime progress.")
-            return
-        with InstanceLock(settings.state_root / "weaver.lock"):
-            targets = select()
-            _preview(targets, limit)
-            if unreadable_packages and not allow_unreadable_packages:
-                _refuse(
-                    "package",
-                    "a Source with a review package could be reset",
-                    "--allow-unreadable-packages",
-                )
-            if not targets:
+    with open_database(settings) as database:
+        unreadable_packages: list[str] = []
+        select = _selector(
+            settings,
+            database,
+            unreadable_packages,
+            status=status,
+            error_class=error_class,
+            since=since,
+            until=until,
+            source_ids=source_ids,
+            limit=limit,
+        )
+        with _errors("retries"):
+            if not apply:
+                _preview(select(), limit)
+                typer.echo("Preview only. Use --apply to reset these Sources.")
                 return
-            typer.confirm("Reset these Sources for retry?", abort=True)
-            count = reset_targets(settings.state_root, targets)
-            typer.echo(f"Reset {count} Sources. Start the server to process them.")
+            with server_stopped(settings.state_root, database.url):
+                targets = select()
+                _preview(targets, limit)
+                if unreadable_packages and not allow_unreadable_packages:
+                    _refuse(
+                        "package",
+                        "a Source with a review package could be reset",
+                        "--allow-unreadable-packages",
+                    )
+                if not targets:
+                    return
+                typer.confirm("Reset these Sources for retry?", abort=True)
+                count = reset_targets(database, targets)
+                typer.echo(f"Reset {count} Sources. Start the worker to process them.")
 
 
 def _preview_plan(plan: "Plan", limit: int | None) -> None:
     from weaver.runtime.source_reprocess import estimate_llm_calls
 
     _preview(plan.targets, limit)
-    typer.echo(f"runtime.sqlite3 sources rows to reset: {len(plan.runtime)}")
-    typer.echo(f"spinner.sqlite3 results rows to delete: {len(plan.spinner)}")
-    typer.echo(f"pipeline.sqlite3 items rows to delete: {len(plan.pipeline)}")
-    typer.echo(f"pipeline projection files to delete: {len(plan.projections)}")
+    typer.echo(f"Sources to reset: {len(plan.targets)}")
+    typer.echo(f"pipeline_stage_run rows to back up (kept): {len(plan.stages)}")
+    typer.echo(f"spinner_result rows to delete: {len(plan.spinner)}")
+    typer.echo(f"pipeline_item rows to delete: {len(plan.pipeline)}")
     low, high = estimate_llm_calls(plan)
     count = str(low) if low == high else f"{low}..{high}"
     typer.echo(
@@ -240,73 +251,74 @@ def reprocess(
     Unreadable package or Fabric rows make --apply refuse.
     """
     from weaver.app import _load
-    from weaver.runtime import InstanceLock
+    from weaver.db.cli import open_database
+    from weaver.instance_lock import server_stopped
     from weaver.runtime import source_reprocess as service
 
     settings = _load(config)
-    unreadable_packages: list[str] = []
-    unreadable_threads: list[str] = []
-    select = _selector(
-        settings,
-        unreadable_packages,
-        status=status,
-        error_class=error_class,
-        since=since,
-        until=until,
-        source_ids=source_ids,
-        limit=limit,
-    )
-
-    def plan_now() -> "Plan":
-        unreadable_threads.clear()
-        approved = service.approved_sources(settings.state_root, unreadable_threads)
-        if unreadable_threads:
-            typer.echo(
-                f"Unreadable Fabric rows: {len(unreadable_threads)} skipped"
-                f" ({', '.join(unreadable_threads)}); their Sources are not protected."
-            )
-        return service.build_plan(
-            settings.state_root, settings.courier.proposals, select(approved)
+    with open_database(settings) as database:
+        unreadable_packages: list[str] = []
+        unreadable_threads: list[str] = []
+        select = _selector(
+            settings,
+            database,
+            unreadable_packages,
+            status=status,
+            error_class=error_class,
+            since=since,
+            until=until,
+            source_ids=source_ids,
+            limit=limit,
         )
 
-    with _errors("reprocess"):
-        if not apply:
-            _preview_plan(plan_now(), limit)
-            typer.echo("Preview only. Use --apply to back up, delete and reset.")
-            return
-        with InstanceLock(settings.state_root / "weaver.lock"):
-            plan = plan_now()
-            _preview_plan(plan, limit)
-            if unreadable_packages and not allow_unreadable_packages:
-                _refuse(
-                    "package",
-                    "a Source with a review package could be reprocessed",
-                    "--allow-unreadable-packages",
+        def plan_now() -> "Plan":
+            unreadable_threads.clear()
+            approved = service.approved_sources(database, unreadable_threads)
+            if unreadable_threads:
+                typer.echo(
+                    f"Unreadable Fabric rows: {len(unreadable_threads)} skipped"
+                    f" ({', '.join(unreadable_threads)}); their Sources are not protected."
                 )
-            if unreadable_threads and not allow_unreadable_threads:
-                _refuse(
-                    "Fabric",
-                    "a Source with an approved Thread could be reprocessed",
-                    "--allow-unreadable-threads",
-                )
-            if not plan.targets:
+            return service.build_plan(database, select(approved))
+
+        with _errors("reprocess"):
+            if not apply:
+                _preview_plan(plan_now(), limit)
+                typer.echo("Preview only. Use --apply to back up, delete and reset.")
                 return
-            backup = service.back_up(settings.state_root, plan)
-            typer.echo(f"Backup: {backup}")
-            try:
-                typer.confirm(
-                    "Delete these artifacts and reset the Sources?", abort=True
-                )
-            except BaseException:  # declined, EOF or interrupt: nothing applied
-                service.discard_backup(backup)
-                typer.echo(f"거절, 백업 삭제: {backup}")
-                raise
-            try:
-                done = service.apply(settings.state_root, plan)
-            except service.ReprocessError as error:
-                typer.echo(f"Error: {error}", err=True)
-                typer.echo(f"Backup: {backup}", err=True)
-                raise typer.Exit(1) from None
-            for line in done:
-                typer.echo(line)
-            typer.echo("Start the server to process these Sources again.")
+            with server_stopped(settings.state_root, database.url):
+                plan = plan_now()
+                _preview_plan(plan, limit)
+                if unreadable_packages and not allow_unreadable_packages:
+                    _refuse(
+                        "package",
+                        "a Source with a review package could be reprocessed",
+                        "--allow-unreadable-packages",
+                    )
+                if unreadable_threads and not allow_unreadable_threads:
+                    _refuse(
+                        "Fabric",
+                        "a Source with an approved Thread could be reprocessed",
+                        "--allow-unreadable-threads",
+                    )
+                if not plan.targets:
+                    return
+                backup = service.back_up(settings.state_root, plan)
+                typer.echo(f"Backup: {backup}")
+                try:
+                    typer.confirm(
+                        "Delete these artifacts and reset the Sources?", abort=True
+                    )
+                except BaseException:  # declined, EOF or interrupt: nothing applied
+                    service.discard_backup(backup)
+                    typer.echo(f"거절, 백업 삭제: {backup}")
+                    raise
+                try:
+                    done = service.apply(database, plan)
+                except service.ReprocessError as error:
+                    typer.echo(f"Error: {error}", err=True)
+                    typer.echo(f"Backup: {backup}", err=True)
+                    raise typer.Exit(1) from None
+                for line in done:
+                    typer.echo(line)
+                typer.echo("Start the worker to process these Sources again.")

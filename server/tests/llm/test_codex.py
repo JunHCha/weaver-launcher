@@ -65,12 +65,12 @@ class FakeRunner:
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(database, tmp_path):
     binary = tmp_path / "codex"
     binary.write_text("unused")
     binary.chmod(0o700)
     config = LlmConfig("codex_cli", codex_path=binary, max_cli_calls_per_day=2)
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     return config, ledger, tmp_path
 
 
@@ -216,7 +216,7 @@ def test_errors_are_redacted_recorded_and_logged(setup, caplog, result, output, 
     assert list(client.workdir.iterdir()) == []
 
 
-def test_shared_cap_with_claude_and_factory(setup):
+def test_shared_cap_with_claude_and_factory(database, setup):
     config, ledger, state = setup
     runner = FakeRunner(output="hello")
     client = client_for(setup, runner, max_cli_calls_per_day=1)
@@ -240,7 +240,9 @@ def test_shared_cap_with_claude_and_factory(setup):
     with pytest.raises(UsageLimited):
         client.generate_text("test.call", "s", "u")
     assert len(runner.calls) == 1
-    assert isinstance(create_client(config, state_root=state), CodexCliClient)
+    assert isinstance(
+        create_client(config, state_root=state, database=database), CodexCliClient
+    )
 
 
 @pytest.mark.parametrize(
@@ -268,10 +270,10 @@ def test_login_probe(setup, code, timed_out, expected):
 
 def test_missing_binary_and_gate(setup, monkeypatch):
     from weaver.llm.cli import CliStatus
-    from weaver.runtime.pipeline import llm_status
+    from weaver.work.gate import llm_status
 
     monkeypatch.setattr(
-        "weaver.runtime.pipeline.codex_status", lambda *a: CliStatus(True, "configured")
+        "weaver.work.gate.codex_status", lambda *a: CliStatus(True, "configured")
     )
     assert llm_status(setup[0], {}).available
     assert (

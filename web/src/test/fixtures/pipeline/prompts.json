@@ -1,0 +1,485 @@
+{
+  "items": [
+    {
+      "prompt_id": "spinner.revise",
+      "purpose": "spinner.revise",
+      "stage": "interpret",
+      "path": "server/src/weaver/spinner/reviser.py",
+      "symbol": "SYSTEM_PROMPT",
+      "inputs": [
+        "segments",
+        "hints"
+      ],
+      "current_version": "ecb0c216591f93116ffd92f13335a16958cd75d70bcb3c4b816c335674672784",
+      "versions": [
+        {
+          "version": "ecb0c216591f93116ffd92f13335a16958cd75d70bcb3c4b816c335674672784",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 12,
+        "failures": 0,
+        "avg_duration_ms": 71000,
+        "input_tokens": 38400,
+        "output_tokens": 7680,
+        "last_called_at": "2026-11-30T12:01:05+09:00"
+      }
+    },
+    {
+      "prompt_id": "loom.polish",
+      "purpose": "loom.polish",
+      "stage": "summarize",
+      "path": "server/src/weaver/loom/summary.py",
+      "symbol": "POLISH_PROMPT",
+      "inputs": [
+        "script",
+        "contact_name",
+        "dictionary_context"
+      ],
+      "current_version": "fbd2358775f58318521ac0fdc691808d1e69ef251bdb9041c8e7cedac53d5888",
+      "versions": [
+        {
+          "version": "fbd2358775f58318521ac0fdc691808d1e69ef251bdb9041c8e7cedac53d5888",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 12,
+        "failures": 0,
+        "avg_duration_ms": 71000,
+        "input_tokens": 38400,
+        "output_tokens": 7680,
+        "last_called_at": "2026-11-30T12:01:05+09:00"
+      }
+    },
+    {
+      "prompt_id": "loom.summary",
+      "purpose": "loom.summary",
+      "stage": "summarize",
+      "path": "server/src/weaver/loom/summary.py",
+      "symbol": "SUMMARY_PROMPT",
+      "inputs": [
+        "script",
+        "source_text",
+        "contact_name",
+        "dictionary_context"
+      ],
+      "current_version": "84eba7c3222d469a9b41a9bc596d22f2bdb229fbe934841c151996d80d4ba577",
+      "versions": [
+        {
+          "version": "84eba7c3222d469a9b41a9bc596d22f2bdb229fbe934841c151996d80d4ba577",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        },
+        {
+          "version": "ff595c718ffa33669a2aceb6b47df9e51d2102803c9e1eb292a2451097966986",
+          "first_seen_at": "2026-11-02T09:00:00+09:00",
+          "current": false,
+          "calls": 57
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 12,
+        "failures": 1,
+        "avg_duration_ms": 71000,
+        "input_tokens": 38400,
+        "output_tokens": 7680,
+        "last_called_at": "2026-11-30T12:01:05+09:00"
+      }
+    },
+    {
+      "prompt_id": "loom.summary.call",
+      "purpose": "loom.summary",
+      "stage": "summarize",
+      "path": "server/src/weaver/loom/summary.py",
+      "symbol": "CALL_SUMMARY_PROMPT",
+      "inputs": [
+        "script",
+        "source_text",
+        "contact_name",
+        "dictionary_context",
+        "segments"
+      ],
+      "current_version": "59c2c22c88d51d7c545cb6c70a4c7fe9e549df9f8ff300c40619243cfd16787e",
+      "versions": [
+        {
+          "version": "59c2c22c88d51d7c545cb6c70a4c7fe9e549df9f8ff300c40619243cfd16787e",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        },
+        {
+          "version": "544a597213774a67015875e4e7eba80242b403d4bc5fe9244302391dc498a539",
+          "first_seen_at": "2026-11-02T09:00:00+09:00",
+          "current": false,
+          "calls": 57
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 12,
+        "failures": 0,
+        "avg_duration_ms": 71000,
+        "input_tokens": 38400,
+        "output_tokens": 7680,
+        "last_called_at": "2026-11-30T12:01:05+09:00"
+      }
+    },
+    {
+      "prompt_id": "loom.summary_batch",
+      "purpose": "loom.summary_batch",
+      "stage": "summarize",
+      "path": "server/src/weaver/loom/summary_batch.py",
+      "symbol": "SUMMARY_PROMPT + BATCH_RULES",
+      "inputs": [
+        "sources[]: script, source_text, contact_name, dictionary_context"
+      ],
+      "current_version": "7695367124438755c148c19bbfaa51997dae5c5d7c475c7f6a422f456cef17d8",
+      "versions": [
+        {
+          "version": "7695367124438755c148c19bbfaa51997dae5c5d7c475c7f6a422f456cef17d8",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 0,
+        "failures": 0,
+        "avg_duration_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_called_at": null
+      }
+    },
+    {
+      "prompt_id": "loom.summary_batch.call",
+      "purpose": "loom.summary_batch",
+      "stage": "summarize",
+      "path": "server/src/weaver/loom/summary_batch.py",
+      "symbol": "CALL_SUMMARY_PROMPT + BATCH_RULES",
+      "inputs": [
+        "sources[]: script, source_text, contact_name, dictionary_context, segments"
+      ],
+      "current_version": "bb3580ead0862ec38583d003d33849ab788c0b32541ee3393c2374649a1a5773",
+      "versions": [
+        {
+          "version": "bb3580ead0862ec38583d003d33849ab788c0b32541ee3393c2374649a1a5773",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 0,
+        "failures": 0,
+        "avg_duration_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_called_at": null
+      }
+    },
+    {
+      "prompt_id": "loom.approve",
+      "purpose": "loom.approve",
+      "stage": "approve",
+      "path": "server/src/weaver/loom/summary_review.py",
+      "symbol": "approve_prompt('approve', ...)",
+      "inputs": [
+        "dictionary_tag_rules (in the system prompt)",
+        "dictionary_tag_context",
+        "body",
+        "questions",
+        "answers",
+        "feedback",
+        "open_requests",
+        "existing_schedules",
+        "contact_name",
+        "approval_and_source_times"
+      ],
+      "current_version": "a05b01b1c0ae4b72c9f0bdc3e3ffd564eb3e14417d8c5c1e177279b4e42c8a3b",
+      "versions": [
+        {
+          "version": "a05b01b1c0ae4b72c9f0bdc3e3ffd564eb3e14417d8c5c1e177279b4e42c8a3b",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        },
+        {
+          "version": "c017fbb6f18d0c0e6e1caaec311dec36aca6cd842016b7c5ec23d27661e5257a",
+          "first_seen_at": "2026-11-02T09:00:00+09:00",
+          "current": false,
+          "calls": 57
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 12,
+        "failures": 0,
+        "avg_duration_ms": 71000,
+        "input_tokens": 38400,
+        "output_tokens": 7680,
+        "last_called_at": "2026-11-30T12:01:05+09:00"
+      }
+    },
+    {
+      "prompt_id": "loom.approve.edit",
+      "purpose": "loom.approve",
+      "stage": "approve",
+      "path": "server/src/weaver/loom/summary_review.py",
+      "symbol": "approve_prompt('edit', ...)",
+      "inputs": [
+        "dictionary_tag_rules (in the system prompt)",
+        "dictionary_tag_context",
+        "body",
+        "questions",
+        "answers",
+        "feedback",
+        "open_requests",
+        "existing_schedules",
+        "contact_name",
+        "approval_and_source_times"
+      ],
+      "current_version": "23c523fcfd1bfa8c2c84e606c36b0e739f5c14736d7e01280e8a6b7f43dc27cb",
+      "versions": [
+        {
+          "version": "23c523fcfd1bfa8c2c84e606c36b0e739f5c14736d7e01280e8a6b7f43dc27cb",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 12,
+        "failures": 0,
+        "avg_duration_ms": 71000,
+        "input_tokens": 38400,
+        "output_tokens": 7680,
+        "last_called_at": "2026-11-30T12:01:05+09:00"
+      }
+    },
+    {
+      "prompt_id": "loom.reextract_bootstrap",
+      "purpose": "loom.reextract_bootstrap",
+      "stage": "fabric",
+      "path": "server/src/weaver/loom/reextract.py",
+      "symbol": "BOOTSTRAP_PROMPT",
+      "inputs": [
+        "tags",
+        "wiki_pages",
+        "dictionary"
+      ],
+      "current_version": "917194c757b2747e5c16e2028aeb177a177e81cb844d70c7ee8395e3fe974b03",
+      "versions": [
+        {
+          "version": "917194c757b2747e5c16e2028aeb177a177e81cb844d70c7ee8395e3fe974b03",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 0,
+        "failures": 0,
+        "avg_duration_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_called_at": null
+      }
+    },
+    {
+      "prompt_id": "wiki.human_edit",
+      "purpose": "wiki.human_edit",
+      "stage": "wiki",
+      "path": "server/src/weaver/wiki/prompts.py",
+      "symbol": "HUMAN_EDIT_PROMPT",
+      "inputs": [
+        "dictionary_tag_context",
+        "hunks",
+        "threads"
+      ],
+      "current_version": "47da6513e5fd1ddad586213710f5117a39c7e23bacaf000586d36843c7a10d0b",
+      "versions": [
+        {
+          "version": "47da6513e5fd1ddad586213710f5117a39c7e23bacaf000586d36843c7a10d0b",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 0,
+        "failures": 0,
+        "avg_duration_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_called_at": null
+      }
+    },
+    {
+      "prompt_id": "wiki.human_edit.tree",
+      "purpose": "wiki.human_edit",
+      "stage": "wiki",
+      "path": "server/src/weaver/wiki/prompts.py",
+      "symbol": "HUMAN_EDIT_TREE_PROMPT",
+      "inputs": [
+        "dictionary_tag_context",
+        "hunks",
+        "threads"
+      ],
+      "current_version": "4564497e8e8d231e6ecbc81135d6feab8e765b60111f385d96351adf84e0d4eb",
+      "versions": [
+        {
+          "version": "4564497e8e8d231e6ecbc81135d6feab8e765b60111f385d96351adf84e0d4eb",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 0,
+        "failures": 0,
+        "avg_duration_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_called_at": null
+      }
+    },
+    {
+      "prompt_id": "wiki.compile",
+      "purpose": "wiki.compile",
+      "stage": "wiki",
+      "path": "server/src/weaver/wiki/compiler.py",
+      "symbol": "COMPILE_PROMPT",
+      "inputs": [
+        "page",
+        "evidence"
+      ],
+      "current_version": "108cd266c4f08cd170be538c6ebdf090a2bde00f827f085d32b270fe949a52d3",
+      "versions": [
+        {
+          "version": "108cd266c4f08cd170be538c6ebdf090a2bde00f827f085d32b270fe949a52d3",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 0,
+        "failures": 0,
+        "avg_duration_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_called_at": null
+      }
+    },
+    {
+      "prompt_id": "wiki.compile_batch",
+      "purpose": "wiki.compile_batch",
+      "stage": "wiki",
+      "path": "server/src/weaver/wiki/prompts.py",
+      "symbol": "BATCH_PROMPT",
+      "inputs": [
+        "threads",
+        "digest_targets",
+        "existing_pages",
+        "section_scope"
+      ],
+      "current_version": "8a03d5820a1156e83c60776535d320b85c4993e7ddc42f1c10202fbb8aa191bf",
+      "versions": [
+        {
+          "version": "8a03d5820a1156e83c60776535d320b85c4993e7ddc42f1c10202fbb8aa191bf",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 0,
+        "failures": 0,
+        "avg_duration_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_called_at": null
+      }
+    },
+    {
+      "prompt_id": "wiki.compile_documents",
+      "purpose": "wiki.compile_documents",
+      "stage": "wiki",
+      "path": "server/src/weaver/wiki/prompts.py",
+      "symbol": "DOCUMENT_PROMPT",
+      "inputs": [
+        "rules_version",
+        "documents",
+        "digest_targets"
+      ],
+      "current_version": "c82f8d5af73d9490517ebd08fb71ba711cf4e4183dc441e152b400e8bab942c5",
+      "versions": [
+        {
+          "version": "c82f8d5af73d9490517ebd08fb71ba711cf4e4183dc441e152b400e8bab942c5",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 0,
+        "failures": 0,
+        "avg_duration_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_called_at": null
+      }
+    },
+    {
+      "prompt_id": "wiki.feedback",
+      "purpose": "wiki.feedback",
+      "stage": "wiki",
+      "path": "server/src/weaver/wiki/prompts.py",
+      "symbol": "FEEDBACK_PROMPT",
+      "inputs": [
+        "feedback",
+        "document",
+        "bullets",
+        "threads"
+      ],
+      "current_version": "957d1ac7578c982906bd05f908412ff18d7b548bab46cb2646446e8b01eb8c3f",
+      "versions": [
+        {
+          "version": "957d1ac7578c982906bd05f908412ff18d7b548bab46cb2646446e8b01eb8c3f",
+          "first_seen_at": "2026-11-20T09:00:00+09:00",
+          "current": true,
+          "calls": 12
+        }
+      ],
+      "stats": {
+        "window_days": 7,
+        "calls": 0,
+        "failures": 0,
+        "avg_duration_ms": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "last_called_at": null
+      }
+    }
+  ]
+}

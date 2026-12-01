@@ -48,6 +48,21 @@ data class Operation(val id: String, val state: String, val code: String?, val k
 data class Page(val items: List<JsonElement>, val nextCursor: String?)
 
 /**
+ * What the server answered to a verdict or an Action result. [final] is set only when it answered 200 with a final
+ * state (`applied`, `rejected`, `failed`): the phone then needs no `/operations` read. A 202 (still `queued`, or any
+ * answer of a server from before 200 existed) leaves it null and the operation is read as before.
+ */
+data class Submitted(val operationId: String, val final: Operation?)
+
+/**
+ * One open `GET /events` stream. [next] blocks until the next event and returns its name (`changed`), or null when
+ * the server ended the stream normally. [close] may be called from another thread and makes a blocked [next] fail.
+ */
+interface EventStream : java.io.Closeable {
+    fun next(): String?
+}
+
+/**
  * Reads every page of a cursor list. A page that exceeds the response limit is not a failure: the same cursor is asked
  * again with half the page size (down to [MIN_LIMIT]), and the smaller size is kept for the rest of the list.
  */
@@ -90,6 +105,9 @@ interface MobileApi {
     fun reviews(): List<ReviewRef>
     fun review(packageId: String, revision: Long): Versioned
     fun putVerdict(packageId: String, revision: Long, verdict: ByteArray, etag: String): String
+    /** [putVerdict] with the final operation when the server answered 200; the default reads every answer as 202. */
+    fun submitVerdict(packageId: String, revision: Long, verdict: ByteArray, etag: String): Submitted =
+        Submitted(putVerdict(packageId, revision, verdict, etag), null)
     fun operation(id: String): Operation
     fun alerts(): List<JsonElement>
     fun alertPage(): AlertEnvelope = AlertEnvelope(alerts(), null)
@@ -100,6 +118,10 @@ interface MobileApi {
     fun alert(alertId: String): ByteArray = throw UnsupportedOperationException()
     fun actions(): List<JsonElement>
     fun putActionResult(actionId: String, result: ByteArray): String
+    /** [putActionResult] with the final operation when the server answered 200; the default reads every answer as 202. */
+    fun submitActionResult(actionId: String, result: ByteArray): Submitted = Submitted(putActionResult(actionId, result), null)
+    /** `GET /events` (feature `events`, scope read): a signal to read `/changes` again. Errors are [ApiException] and friends. */
+    fun events(): EventStream = throw UnsupportedOperationException()
     fun pipeline(cursor: String?, limit: Int): Page
     /** `GET /changes` for [kinds] (always named, so the server never falls back to the legacy kind set). */
     fun changes(cursor: String?, kinds: Set<String>, limit: Int): FeedEnvelope = throw UnsupportedOperationException()
@@ -151,6 +173,8 @@ class HttpsMobileApi(
     private val pairing: Pairing,
     private val connectTimeoutMs: Int = 8_000,
     private val readTimeoutMs: Int = 30_000,
+    /** Longer than the server's 15 s keep-alive, so a quiet but healthy stream never times out. */
+    private val eventsReadTimeoutMs: Int = EVENTS_READ_TIMEOUT_MS,
 ) : MobileApi {
     init { require(pairing.baseUrl.startsWith("https://")) { "https_required" } }
 
@@ -200,17 +224,21 @@ class HttpsMobileApi(
             if (status in 300..399 && status != 304) throw ApiException(status, "redirect_refused", false)
             val stream = if (status >= 400) connection.errorStream else connection.inputStream
             val bytes = stream?.use { readLimited(it, limit) } ?: ByteArray(0)
-            val reply = Reply(status, connection.headerFields.filterKeys { it != null }
-                .mapKeys { it.key.lowercase() }.mapValues { it.value.last() }, bytes)
+            val reply = Reply(status, headersOf(connection), bytes)
             if (status >= 400) throw error(reply)
             return reply
-        } catch (error: ApiException) { throw error
-        } catch (error: javax.net.ssl.SSLPeerUnverifiedException) { throw PinMismatchException()
-        } catch (error: javax.net.ssl.SSLException) {
-            throw if (generateSequence<Throwable>(error) { it.cause }.any { it is PinMismatchException }) PinMismatchException()
-            else UnreachableException(error)
-        } catch (error: IOException) { throw if (hostRefused) PinMismatchException() else UnreachableException(error)
+        } catch (error: IOException) { throw transportError(error)
         } finally { connection.disconnect() }
+    }
+
+    /** The phone's error classes for a failed exchange: a refused certificate is never just "unreachable". */
+    private fun transportError(error: IOException): IOException = when (error) {
+        is ApiException, is PinMismatchException, is InvalidResponseException, is UnreachableException -> error
+        is javax.net.ssl.SSLPeerUnverifiedException -> PinMismatchException()
+        is javax.net.ssl.SSLException ->
+            if (generateSequence<Throwable>(error) { it.cause }.any { it is PinMismatchException }) PinMismatchException()
+            else UnreachableException(error)
+        else -> if (hostRefused) PinMismatchException() else UnreachableException(error)
     }
 
     private fun error(reply: Reply): ApiException {
@@ -274,14 +302,16 @@ class HttpsMobileApi(
     }
 
     override fun putVerdict(packageId: String, revision: Long, verdict: ByteArray, etag: String): String =
-        operationId(call("PUT", "/reviews/$packageId/revisions/$revision/verdict",
+        submitVerdict(packageId, revision, verdict, etag).operationId
+
+    override fun submitVerdict(packageId: String, revision: Long, verdict: ByteArray, etag: String): Submitted =
+        submitted(call("PUT", "/reviews/$packageId/revisions/$revision/verdict",
             mapOf("Content-Type" to "application/json", "If-Match" to etag), verdict))
 
-    override fun operation(id: String): Operation {
-        val o = obj(call("GET", "/operations/$id"))
-        return Operation(id, (o["state"] as? JsonPrimitive)?.content ?: throw UnreachableException(),
-            (o["code"] as? JsonPrimitive)?.contentOrNull, (o["kind"] as? JsonPrimitive)?.contentOrNull, o["result"] as? JsonObject)
-    }
+    override fun operation(id: String): Operation = operationOf(id, obj(call("GET", "/operations/$id")))
+
+    private fun operationOf(id: String, o: JsonObject) = Operation(id, (o["state"] as? JsonPrimitive)?.content ?: throw UnreachableException(),
+        (o["code"] as? JsonPrimitive)?.contentOrNull, (o["kind"] as? JsonPrimitive)?.contentOrNull, o["result"] as? JsonObject)
 
     override fun alerts(): List<JsonElement> = alertPage().items
     override fun alertPage(): AlertEnvelope {
@@ -307,8 +337,32 @@ class HttpsMobileApi(
     override fun alert(alertId: String): ByteArray = call("GET", "/alerts/$alertId").body
     override fun actions() = items(call("GET", "/actions"))
 
-    override fun putActionResult(actionId: String, result: ByteArray): String =
-        operationId(call("PUT", "/actions/$actionId/result", mapOf("Content-Type" to "application/json"), result))
+    override fun putActionResult(actionId: String, result: ByteArray): String = submitActionResult(actionId, result).operationId
+
+    override fun submitActionResult(actionId: String, result: ByteArray): Submitted =
+        submitted(call("PUT", "/actions/$actionId/result", mapOf("Content-Type" to "application/json"), result))
+
+    override fun events(): EventStream {
+        val connection = open("GET", "/events", mapOf("Accept" to "text/event-stream"))
+        connection.readTimeout = eventsReadTimeoutMs
+        try {
+            val status = connection.responseCode
+            if (status in 300..399) throw ApiException(status, "redirect_refused", false)
+            if (status >= 400) {
+                val body = connection.errorStream?.use { readLimited(it, MAX_ERROR) } ?: ByteArray(0)
+                throw error(Reply(status, headersOf(connection), body))
+            }
+            if (status != 200) throw InvalidResponseException()
+            // Closing may be asked from the main thread; the TLS close is network I/O, so it runs on its own thread.
+            return SseStream(connection.inputStream) { Thread({ runCatching { connection.disconnect() } }, "weaver-events-close").apply { isDaemon = true }.start() }
+        } catch (error: IOException) {
+            connection.disconnect()
+            throw transportError(error)
+        }
+    }
+
+    private fun headersOf(connection: HttpsURLConnection) = connection.headerFields.filterKeys { it != null }
+        .mapKeys { it.key.lowercase() }.mapValues { it.value.last() }
 
     override fun pipeline(cursor: String?, limit: Int) = page(call("GET", cursor("/pipeline", cursor, limit), limit = MAX_PAGE))
     override fun changes(cursor: String?, kinds: Set<String>, limit: Int): FeedEnvelope {
@@ -399,8 +453,13 @@ class HttpsMobileApi(
     override fun edit(path: String, body: JsonObject): JsonObject =
         obj(call("POST", "/edits$path", mapOf("Content-Type" to "application/json"), body.toString().toByteArray()))
 
-    private fun operationId(reply: Reply): String =
-        (obj(reply)["operation_id"] as? JsonPrimitive)?.contentOrNull ?: throw UnreachableException()
+    /** 200 with a final state is the result itself; anything else (202, a queued 200) is read from `/operations`. */
+    private fun submitted(reply: Reply): Submitted {
+        val body = obj(reply)
+        val id = (body["operation_id"] as? JsonPrimitive)?.contentOrNull ?: throw UnreachableException()
+        val final = if (reply.status == 200) operationOf(id, body).takeIf { it.terminal } else null
+        return Submitted(id, final)
+    }
 
     companion object {
         const val BASE = "/mobile/v1"
@@ -408,6 +467,8 @@ class HttpsMobileApi(
         const val MAX_RESPONSE = 4 shl 20
         const val MAX_DOCUMENT = 1 shl 20
         const val MAX_PAGE = 4 shl 20
+        const val MAX_ERROR = 64 shl 10
+        const val EVENTS_READ_TIMEOUT_MS = 45_000
     }
 }
 

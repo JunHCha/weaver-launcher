@@ -1,29 +1,17 @@
-"""Resident runtime: loop, single-instance lock, logs and LaunchAgent (#16).
+"""Runtime stores and services shared by the worker and the offline commands.
 
-Importing this package has no side effects; ``weaver.runtime.assemble`` wires
-the real stores and is imported only by ``weaver.app run``.
+The phone's progress items (``progress``), the Wiki job and its progress,
+operational logs, Source recovery (``source_retry``, ``source_reprocess``) and
+the LaunchAgent. The resident 5-second loop is gone (ADR-054): the worker runs
+the jobs in ``weaver.work``; where each Source stands is read from its stage
+rows and jobs (``weaver.tracking.sources``). Importing this package has no side
+effects.
 """
 
-from .gate import Interrupted, LlmGate, LlmStatus
-from .ledger import RuntimeLedger
-from .loop import (
-    EXIT_ALREADY_RUNNING,
-    AlreadyRunning,
-    InstanceLock,
-    MaintenanceTask,
-    Outcome,
-    Runtime,
-)
+from weaver.instance_lock import EXIT_ALREADY_RUNNING, AlreadyRunning, InstanceLock
 
 __all__ = [
     "EXIT_ALREADY_RUNNING",
     "AlreadyRunning",
     "InstanceLock",
-    "Interrupted",
-    "LlmGate",
-    "LlmStatus",
-    "MaintenanceTask",
-    "Outcome",
-    "Runtime",
-    "RuntimeLedger",
 ]

@@ -1,26 +1,27 @@
-"""Capture and approval use production adapters over temporary durable stores.
+"""Capture and approval go through the phone HTTP API over temporary durable stores.
 
-Restart reopens runtime and HTTP objects over the same directories. Only the
-provider sink and peer lookup are fake; no SQL rows stand in for domain work.
-The one-pass loop hook stays here so specifications use observable outcomes.
+Restart reopens the worker process, the scheduler and the HTTP objects over
+the same directories. Only the provider sink and peer lookup are fake; no SQL
+rows stand in for domain work. ``step`` is one scheduler tick and the worker
+until no job is ready, so specifications use observable outcomes.
 """
 
 import hashlib
-import threading
 from contextlib import contextmanager
 from datetime import datetime
 
 from fastapi.testclient import TestClient
 
+from weaver.api.app import build_api
 from weaver.config import load_config
 from weaver.fabric import FabricStore, ThreadQuery
 from weaver.loom.summary_state import SummaryState
-from weaver.mobile.api import create_app
 from weaver.mobile.store import MobileStore
-from weaver.runtime.assemble import Plugins, build_runtime
 from weaver.schema import Manifest, Receipt, ReviewPackage, Verdict
+from weaver.work.assemble import Plugins
 
 from .llm import AT, TEXT, SyntheticLlm
+from .loop import start
 
 PREFIX = "/mobile/v1"
 NODE = "nSYNTHETIC01"
@@ -35,18 +36,17 @@ class SyntheticWhois:
 
 
 class World:
-    def __init__(self, root, *, transport="files"):
-        self.transport = transport
+    def __init__(self, root, database):
         self.root = root
+        self.database = database
         root.mkdir(parents=True)
         path = root / "config.toml"
         path.write_text(
             "\n".join(
-                f'{key}_root = "{key}"'
-                for key in ("sync", "archive", "vault", "state", "log")
+                f'{key}_root = "{key}"' for key in ("archive", "vault", "state", "log")
             )
             + '\n[llm]\nbackend = "none"\n'
-            + f'\n[mobile]\nbind = "127.0.0.1"\ntransport = "{transport}"\n'
+            + '\n[mobile]\nbind = "127.0.0.1"\n'
             + "\n[wiki]\nenabled = true\nsettle_seconds = 0\ninterval_seconds = 1\n"
         )
         self.config = load_config(path, environ={}, init_directories=True)
@@ -67,23 +67,20 @@ class World:
 
     def restart(self):
         self.close()
-        self.runtime = build_runtime(
-            self.config, plugins=Plugins(client=self.llm), environ={}
-        )
-        self.runtime.clock = lambda: self.now
-        self.runtime._wait = lambda delay: True
-        self.archive = self.runtime.feed
-        self.fabric = FabricStore.from_config(self.config)
-        self.mobile = MobileStore(self.config.state_root)
-        self.summary = SummaryState(self.config.state_root)
+        self.server = start(self.config, self.database, Plugins(client=self.llm))
+        self.server.now[0] = self.now
+        self.archive = self.server.archive
+        self.fabric = FabricStore(self.database)
+        self.mobile = MobileStore(self.database)
+        self.summary = SummaryState(self.database, self.config.state_root, spinner=None)
         self.http = TestClient(
-            create_app(
+            build_api(
                 self.config,
-                SyntheticWhois(),
+                self.database,
                 store=self.mobile,
                 archive=self.archive,
                 summary=self.summary,
-            ),
+            ).tailnet(SyntheticWhois()),
             base_url="https://127.0.0.1:8787",
             client=("100.108.10.0", 40000),
         )
@@ -93,12 +90,16 @@ class World:
             self.http.close()
 
     def advance(self, seconds=60):
+        """Move time on: job backoffs and schedules follow the database clock."""
         self.now += seconds
+        self.server.now[0] = self.now
+        clock = getattr(self.database.clock, "advance", None)
+        if clock is not None:
+            clock(seconds=seconds)
 
     def step(self):
         self.advance()
-        self.runtime.run(threading.Event())
-        assert self.runtime.consecutive_failures == 0
+        self.server.tick()
         assert self.human.read_text() == "합성 사람이 쓴 메모\n"
 
     def run_until(self, outcome, *, passes=5):
@@ -126,37 +127,22 @@ class World:
                 "hints": {"counterpart": None},
             }
         )
-        if self.transport == "files":
-            outbox = self.config.courier.outbox
-            (outbox / manifest.payload).write_bytes(body)
-            self._atomic_wire(outbox / f"{cap}.json", manifest)
-        else:
-            response = self.http.put(
-                f"{PREFIX}/captures/{cap}/payload",
-                content=body,
-                headers=self.headers | {"X-Content-SHA256": manifest.sha256},
-            )
-            assert response.status_code == 201, response.text
-            response = self.http.put(
-                f"{PREFIX}/captures/{cap}/manifest",
-                content=manifest.model_dump_json(),
-                headers=self.headers,
-            )
-            assert response.status_code == 201, response.text
+        response = self.http.put(
+            f"{PREFIX}/captures/{cap}/payload",
+            content=body,
+            headers=self.headers | {"X-Content-SHA256": manifest.sha256},
+        )
+        assert response.status_code == 201, response.text
+        response = self.http.put(
+            f"{PREFIX}/captures/{cap}/manifest",
+            content=manifest.model_dump_json(),
+            headers=self.headers,
+        )
+        assert response.status_code == 201, response.text
         return manifest
-
-    @staticmethod
-    def _atomic_wire(path, model):
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(model.model_dump_json())
-        temporary.replace(path)
 
     def receipt(self, manifest):
         cap = manifest.capture_id
-        if self.transport == "files":
-            return Receipt.model_validate_json(
-                (self.config.courier.receipts / f"{cap}.json").read_bytes()
-            )
         response = self.http.get(
             f"{PREFIX}/captures/{cap}/receipt", headers=self.headers
         )
@@ -164,10 +150,6 @@ class World:
         return Receipt.model_validate(response.json())
 
     def read_review(self):
-        if self.transport == "files":
-            paths = list(self.config.courier.proposals.glob("*.json"))
-            assert len(paths) == 1
-            return ReviewPackage.model_validate_json(paths[0].read_bytes())
         response = self.http.get(f"{PREFIX}/reviews", headers=self.headers)
         assert response.status_code == 200, response.text
         [entry] = response.json()["items"]
@@ -188,13 +170,6 @@ class World:
             edited_body=None,
             feedback=None,
         )
-        if self.transport == "files":
-            self._atomic_wire(
-                self.config.courier.decisions
-                / f"{package.package_id}.r{package.revision}.json",
-                verdict,
-            )
-            return None
         url = f"{PREFIX}/reviews/{package.package_id}/revisions/{package.revision}"
         response = self.http.get(url, headers=self.headers)
         assert response.status_code == 200, response.text
@@ -226,12 +201,3 @@ class World:
             yield
         finally:
             del self.llm.failures[task]
-
-    @contextmanager
-    def receipt_io_failure(self, monkeypatch):
-        def fail(*args, **kwargs):
-            raise OSError("synthetic shared-folder failure")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(self.archive.receipt_publisher, "publish", fail)
-            yield

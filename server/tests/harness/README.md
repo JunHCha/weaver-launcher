@@ -1,25 +1,26 @@
 # Synthetic server worlds
 
-Specifications exercise production runtime assembly, archive, codecs, review
+Specifications exercise the production worker assembly (`weaver.work`), archive, codecs, review
 journals, Fabric, Wiki (including private Git), and mobile ASGI routing. Existing
 tests remain intact. Import `world_factory` from `server.tests.harness.fixtures`
 in a suite's `conftest.py` to opt into isolation; it does not change legacy suites.
 
 ```python
-world = world_factory(transport="files")  # or "http"
-capture = world.capture()
-world.step()
+world = world_factory()
+capture = world.capture()  # over the phone HTTP API
 receipt = world.receipt(capture)
+world.step()
 review = world.read_review()
-operation_id = world.approve(review)  # HTTP: durable queued operation ID
+operation_id = world.approve(review)  # durable queued operation ID
 world.restart()
 world.run_until(lambda: bool(world.read_threads()))
 ```
 
-`step()` runs one complete resident-loop pass without sleeping. `advance(seconds)`
-moves its scheduling clock, and `run_until(predicate, passes=5)` bounds progress by
-an explicit observable outcome. The loop wait hook is confined to the harness.
-`restart()` reconstructs both runtime and HTTP objects with the same config/data,
+`step()` runs one scheduler tick and the worker until no job is ready, on the
+test thread and without sleeping (`harness/loop.py`). `run_until(predicate,
+passes=5)` bounds progress by an explicit observable outcome. Job backoffs and
+schedules follow the database clock. `restart()` reconstructs the worker process, scheduler and HTTP
+objects with the same config/data,
 provider sink, and device credentials. It simulates ordinary restart, not SIGKILL
 or power loss. Capture IDs are deterministic within a world, survive its restart,
 and production IDs remain production generated.
@@ -30,8 +31,7 @@ literal domain data, not generated through production projections. Raw archive
 bytes are accessible through the production archive locator.
 
 `llm_failure(task, error)` injects provider failures after the real archive-backed
-policy prepares and checks input. `receipt_io_failure(monkeypatch)` makes shared
-Receipt publication raise `OSError`; HTTP capture should not call that boundary.
+policy prepares and checks input.
 Responses in `SyntheticLlm` are explicit schema-validated fixtures, never repaired
 by the older area-completion helper. Unexpected model tasks fail the test.
 

@@ -8,14 +8,13 @@ evidence. Everything is opened read-only; nothing here writes or calls a model.
 
 import hashlib
 import re
-import sqlite3
 import subprocess
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 
+import psycopg
 from pydantic import JsonValue
 
 from weaver.archive import SourceNotFound
@@ -40,7 +39,8 @@ from weaver.schema.models import (
     UsedIn,
 )
 from weaver.wiki import layout
-from weaver.wiki.digest import CardText, _day_path, card_texts
+from weaver.wiki.compiler import CompilerState
+from weaver.wiki.digest import CardText, DigestState, _day_path, card_texts
 from weaver.wiki.document import NOTICE
 from weaver.wiki.store import WikiStore, _hash
 
@@ -62,7 +62,7 @@ _CAUTION = re.compile(
 )
 _CURSOR = re.compile(r"o[0-9]{1,9}")
 _WIKILINK = re.compile(r"\s*\[\[[^\]\n]+\]\]")
-_WIKI_ERRORS = (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError)
+_WIKI_ERRORS = (OSError, ValueError, psycopg.Error, subprocess.CalledProcessError)
 
 
 @dataclass(frozen=True)
@@ -85,12 +85,17 @@ class ResultModel:
         return self.read.snapshot().dictionary or DictionarySnapshot([])
 
     def _compiled_seq(self) -> int:
-        """The older of the two compile bookmarks, read without creating state."""
-        root = self.read.config.state_root
-        return min(
-            _bookmark(root / "wiki-documents.sqlite3"),
-            _bookmark(root / "wiki-digest.sqlite3"),
-        )
+        """The older of the two compile bookmarks (0 when unreadable)."""
+        database = self.read.database
+        if database is None:
+            return 0
+        try:
+            return min(
+                CompilerState(database, "wiki-documents").bookmark(),
+                DigestState(database).bookmark(),
+            )
+        except psycopg.Error:
+            return 0
 
     def _incoming(self, t: MobileThread) -> date:
         return t.occurred_at.astimezone(self.read.config.time.zone).date()
@@ -127,9 +132,6 @@ class ResultModel:
     # ---- wiki (read-only) --------------------------------------------------------
 
     def _store(self) -> WikiStore | None:
-        root = self.read.config.state_root
-        if not (root / "wiki.sqlite3").is_file() or not (root / "wiki.git").is_dir():
-            return None
         return self.read._wiki()
 
     @staticmethod
@@ -149,6 +151,14 @@ class ResultModel:
             except _WIKI_ERRORS:
                 cache[key] = {}
         return cache[key]
+
+    def _card_texts(self) -> dict[tuple[str, str], CardText]:
+        if self.read.database is None:
+            return {}
+        try:
+            return card_texts(self.read.database)
+        except psycopg.Error:
+            return {}
 
     # ---- cards -------------------------------------------------------------------
 
@@ -183,7 +193,7 @@ class ResultModel:
                 else (0, item[1][0].seq, item[0][1])
             ),
         )
-        texts = card_texts(self.read.config.state_root / "wiki-digest.sqlite3")
+        texts = self._card_texts()
         compiled = self._compiled_seq()
         store = self._store()
         meta: Meta = {}
@@ -422,11 +432,11 @@ class ResultModel:
 
     def references(self, path: str, limit: int = 10) -> list[RefLinkView]:
         title = layout.default_title(path)
+        if self.read.database is None:
+            return []
         try:
-            chunks = find_references(
-                self.read.config.state_root, [path], title, limit=limit
-            )
-        except (sqlite3.Error, ValueError, OSError):
+            chunks = find_references(self.read.database, [path], title, limit=limit)
+        except (psycopg.Error, ValueError, OSError):
             return []
         links: list[RefLinkView] = []
         for chunk in chunks:
@@ -1006,15 +1016,6 @@ def _task_item(
         document_title=title,
         link=link,
     )
-
-
-def _bookmark(path: Path) -> int:
-    try:
-        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
-            row = db.execute("SELECT seq FROM bookmark").fetchone()
-    except sqlite3.Error:
-        return 0
-    return int(row[0]) if row else 0
 
 
 @dataclass(frozen=True)

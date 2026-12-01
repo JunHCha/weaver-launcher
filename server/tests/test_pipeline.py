@@ -1,13 +1,22 @@
-"""Pipeline observations are durable, ordered and never expose uncommitted pages."""
+"""Pipeline observations are durable, ordered and never expose uncommitted pages.
+
+The phone reads each Source's observation (``pipeline_item``) over HTTP in the
+v2 wire form, which omits default-valued keys. An observation's revision only
+grows, a stopped approval stays stopped across restarts until it really
+recovers, and pages are linked only once the Wiki committed them.
+"""
 
 import json
 from datetime import UTC, datetime
 
 import pytest
 from server.tests.fake_responses import fixture_response
+from server.tests.harness.loop import capture, decide
 
+from weaver.mobile.pipeline import pipeline_payload
 from weaver.runtime.progress import PipelineJournal, package_title
 from weaver.schema import PipelineItem, PipelineTag, ReviewPackage, Source, ThreadDraft
+from weaver.tracking.sources import SourceStates
 
 
 def source():
@@ -27,8 +36,8 @@ def source():
     )
 
 
-def test_journal_survives_restart_and_publishes_missing_files(tmp_path):
-    journal = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+def test_journal_survives_restart(database):
+    journal = PipelineJournal(database)
     item = journal.receive(source(), datetime(2026, 1, 1, 0, 1, tzinfo=UTC))
     assert item.stage_times["수집"] == source().captured_at
     assert item.stage_times["전송"].minute == 1
@@ -37,16 +46,12 @@ def test_journal_survives_restart_and_publishes_missing_files(tmp_path):
     seen = journal.get(item.source_id)
     assert seen.history == ["spinner", "loom", "user"]
     assert journal.update(item.source_id, location="user", status="review") == seen
-    path = tmp_path / "proposals" / "pipeline" / f"{item.source_id}.json"
-    path.unlink()
-    restarted = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
-    restarted.publish()
-    assert PipelineItem.model_validate_json(path.read_bytes()) == seen
-    assert restarted.get(item.source_id).revision == seen.revision
+    restarted = PipelineJournal(database)
+    assert restarted.get(item.source_id) == seen
 
 
-def test_feedback_history_and_stopped_do_not_become_done_on_restart(tmp_path):
-    journal = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+def test_feedback_history_and_stopped_do_not_become_done_on_restart(database):
+    journal = PipelineJournal(database)
     sid = journal.receive(source(), datetime.now(UTC)).source_id
     for location, status in [
         ("loom", "working"),
@@ -56,7 +61,7 @@ def test_feedback_history_and_stopped_do_not_become_done_on_restart(tmp_path):
         ("loom", "apply_stopped"),
     ]:
         journal.update(sid, location=location, status=status)
-    restarted = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+    restarted = PipelineJournal(database)
     assert restarted.get(sid).history == [
         "spinner",
         "loom",
@@ -68,12 +73,54 @@ def test_feedback_history_and_stopped_do_not_become_done_on_restart(tmp_path):
     assert restarted.get(sid).status == "apply_stopped"
 
 
-def runtime_capture(tmp_path, failure_limit=5, counterpart=None):
+def start(config, database, llm):
+    """The worker process; ``publisher.progress`` is its progress publisher."""
+    from types import SimpleNamespace
+
+    from server.tests.harness.loop import start as start_worker
+
+    from weaver.work.assemble import Plugins
+
+    runtime = start_worker(config, database, Plugins(client=llm))
+    runtime.publisher = SimpleNamespace(progress=runtime.services.progress)  # type: ignore[attr-defined]
+    return runtime
+
+
+def step(runtime):
+    """Past every job backoff, then the scheduler and the worker until idle."""
+    runtime.database.clock.advance(seconds=10000)
+    runtime.tick()
+
+
+def retry_stopped(database):
+    """``weaver jobs retry`` of the stopped approval."""
+    from weaver.work.reviews import APPLY, reopen
+
+    with database.uow() as uow:
+        [row] = uow.conn.execute(
+            "SELECT id FROM job WHERE kind = %s AND state = 'failed'", (APPLY,)
+        ).fetchall()
+        job = uow.jobs.get(row["id"])
+        reopen(uow, job)
+        uow.jobs.retry(job.id)
+
+
+def open_package(runtime):
+    (package,) = runtime.publisher.progress.state.first_revisions()
+    return package
+
+
+def wire(runtime, source_id):
+    """The observation as the phone receives it over HTTP."""
+    item = runtime.publisher.progress.journal.get(source_id)
+    return item, json.loads(json.dumps(pipeline_payload(item)))
+
+
+def runtime_capture(database, tmp_path, failure_limit=5, counterpart=None):
     import hashlib
-    import json
 
     from weaver.config import load_config
-    from weaver.runtime.assemble import Plugins, build_runtime
+    from weaver.schema import Manifest
 
     class FakeLlm:
         model = "fake"
@@ -82,7 +129,11 @@ def runtime_capture(tmp_path, failure_limit=5, counterpart=None):
         approved_body = None
         thread_content = "가상 기록"
 
+        def __init__(self):
+            self.calls = []
+
         def generate_json(self, task, system, user, schema):
+            self.calls.append(task)
             if task == "loom.summary":
                 return fixture_response(
                     schema,
@@ -123,15 +174,15 @@ def runtime_capture(tmp_path, failure_limit=5, counterpart=None):
     config_file = tmp_path / "server.toml"
     config_file.write_text(
         "\n".join(
-            f'{key}_root = "{key}"'
-            for key in ("sync", "archive", "vault", "state", "log")
+            f'{key}_root = "{key}"' for key in ("archive", "vault", "state", "log")
         )
     )
     with config_file.open("a") as stream:
-        stream.write(f"\n[courier]\nmax_attempts = {failure_limit}\n")
+        stream.write(f"\n[review]\nmax_attempts = {failure_limit}\n")
+        stream.write('\n[mobile]\nbind = "127.0.0.1"\n')
     config = load_config(config_file, init_directories=True)
     llm = FakeLlm()
-    runtime = build_runtime(config, plugins=Plugins(client=llm))
+    runtime = start(config, database, llm)
     cap = source().capture_id
     data = "가상 메모".encode()
     manifest = {
@@ -146,69 +197,48 @@ def runtime_capture(tmp_path, failure_limit=5, counterpart=None):
         "size": len(data),
         "hints": {"counterpart": counterpart},
     }
-    (config.courier.outbox / manifest["payload"]).write_bytes(data)
-    (config.courier.outbox / (cap + ".json")).write_text(json.dumps(manifest))
+    capture(config, database, Manifest.model_validate(manifest), data)
     return runtime, config, llm
 
 
-def test_capture_stop_recovery_and_committed_wiki_outputs(tmp_path, caplog):
+def test_capture_stop_recovery_and_committed_wiki_outputs(database, tmp_path, caplog):
     import hashlib
-    import json
-    import threading
 
-    from weaver.runtime.assemble import Plugins, build_runtime
-    from weaver.schema import ReviewPackage
     from weaver.wiki.store import WikiStore
 
-    runtime, config, llm = runtime_capture(tmp_path)
-    runtime._tick(threading.Event())
-    package = ReviewPackage.model_validate_json(
-        next(config.courier.proposals.glob("*.json")).read_bytes()
-    )
-    path = config.courier.proposals / "pipeline" / f"{package.source_id}.json"
-    observed = PipelineItem.model_validate_json(path.read_bytes())
+    runtime, config, llm = runtime_capture(database, tmp_path)
+    step(runtime)
+    package = open_package(runtime)
+    observed, _ = wire(runtime, package.source_id)
     assert observed.location == "user" and observed.status == "review"
     assert observed.history == ["spinner", "loom", "user"]
     assert set(observed.stage_times) == {"수집", "전송", "정리", "질문", "검토"}
-    decision = config.courier.decisions / f"{package.package_id}.r1.json"
-    decision.write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "package_id": package.package_id,
-                "revision": 1,
-                "action": "approve",
-                "answers": [],
-                "edited_body": None,
-                "feedback": None,
-            }
-        )
-    )
-    now = [0.0]
-    runtime.scanner.ingest._clock = lambda: now[0]
+    decide(config, database, package)
     for attempt in range(5):
-        now[0] += 10000
-        runtime._tick(threading.Event())
-        observed = PipelineItem.model_validate_json(path.read_bytes())
+        step(runtime)
+        observed, _ = wire(runtime, package.source_id)
         assert observed.location == "loom"
         assert observed.status == ("apply_stopped" if attempt == 4 else "applying")
         assert observed.history == ["spinner", "loom", "user", "loom"]
     stopped_revision = observed.revision
     runtime.publisher.progress.publish()
-    assert (
-        PipelineItem.model_validate_json(path.read_bytes()).revision == stopped_revision
-    )
-    restarted = build_runtime(config, plugins=Plugins(client=llm))
-    restarted._tick(threading.Event())
-    still_stopped = PipelineItem.model_validate_json(path.read_bytes())
+    assert wire(runtime, package.source_id)[0].revision == stopped_revision
+    restarted = start(config, database, llm)
+    step(restarted)
+    still_stopped, _ = wire(restarted, package.source_id)
     assert still_stopped.status == "apply_stopped"
     assert still_stopped.revision == stopped_revision
     llm.failing = False
-    restarted.scanner.ingest._clock = lambda: 1e12
-    restarted._tick(threading.Event())
-    observed = PipelineItem.model_validate_json(path.read_bytes())
+    step(restarted)  # nothing retries a stopped approval by itself
+    assert wire(restarted, package.source_id)[0].status == "apply_stopped"
+    retry_stopped(database)
+    # Retried: the phone sees it applying again, never a smaller revision.
+    retried, _ = wire(restarted, package.source_id)
+    assert (retried.location, retried.status) == ("loom", "applying")
+    assert retried.revision > stopped_revision
+    step(restarted)
+    observed, capture_wire = wire(restarted, package.source_id)
     assert observed.location == "fabric" and observed.status == "done"
-    capture_wire = json.loads(path.read_text())
     assert "wiki_edit" not in capture_wire
     assert capture_wire["threads"][0]["content"] == "가상 기록"
     assert observed.threads[0].kind == "기록"
@@ -217,7 +247,7 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(tmp_path, caplog):
     # An Action result is recorded in Fabric but never listed as a produced fact.
     from weaver.fabric import FabricStore
 
-    fabric = FabricStore.from_config(config)
+    fabric = FabricStore(database)
     fact = observed.threads[0].thread_id
     fabric.append(
         [
@@ -249,9 +279,9 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(tmp_path, caplog):
     with caplog.at_level("WARNING"):
         restarted.publisher.progress.publish()
     assert "observation unavailable" not in caplog.text
-    after = PipelineItem.model_validate_json(path.read_bytes())
+    after, _ = wire(restarted, package.source_id)
     assert [t.kind for t in after.threads] == ["기록"]
-    store = WikiStore(config.vault_root, config.state_root, settle_seconds=0)
+    store = WikiStore(database, config.vault_root, config.state_root, settle_seconds=0)
     restarted.publisher.progress.wiki = store
     restarted.publisher.progress.vault = config.vault_root
     store.write("pages/예시.md", {}, f"가상 결과 [[summary {package.source_id}]]", None)
@@ -262,7 +292,7 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(tmp_path, caplog):
         None,
     )
     restarted.publisher.progress.publish()
-    observed = PipelineItem.model_validate_json(path.read_bytes())
+    observed, _ = wire(restarted, package.source_id)
     assert observed.location == "wiki" and observed.digest is not None
     assert "wiki갱신" in observed.stage_times
     page = observed.pages[0]
@@ -273,14 +303,14 @@ def test_capture_stop_recovery_and_committed_wiki_outputs(tmp_path, caplog):
     assert observed.digest.path.endswith("Digest/2026/01/2026-01-01.md")
     (store.root / "pages/예시.md").write_text("pending human edit")
     restarted.publisher.progress.publish()
-    assert PipelineItem.model_validate_json(path.read_bytes()).pages == observed.pages
+    assert wire(restarted, package.source_id)[0].pages == observed.pages
 
     # A complete wiki rebuild removes old paths; preserve pending edits above,
     # but do not keep links to files that no longer exist.
     (store.root / "pages/예시.md").unlink()
     store.write("pages/새 업무.md", {}, f"재생성 [[summary {package.source_id}]]", None)
     restarted.publisher.progress.publish()
-    rebuilt = PipelineItem.model_validate_json(path.read_bytes())
+    rebuilt, _ = wire(restarted, package.source_id)
     assert {p.path for p in rebuilt.pages} == {"Weaver/pages/새 업무.md"}
 
 
@@ -315,32 +345,27 @@ def test_output_path_contract_rejects_traversal_in_python_and_json_schema():
 
 @pytest.mark.parametrize("title", [None, "", "   ", "제품팀 주간 회의"])
 @pytest.mark.parametrize("action", ["approve", "reject"])
-def test_capture_card_legacy_title_and_thread_content_reach_phone_file(
-    tmp_path, title, action
+def test_capture_card_legacy_title_and_thread_content_reach_the_phone(
+    database, tmp_path, title, action
 ):
-    """Use the capture→review→Fabric path, including a pre-title package on disk."""
-    import threading
-
+    """Use the capture→review→Fabric path, including a pre-title stored package."""
     from weaver.fabric import ThreadQuery
-    from weaver.runtime.assemble import Plugins, build_runtime
-    from weaver.schema import ReviewPackage
 
-    runtime, config, llm = runtime_capture(tmp_path)
+    runtime, config, llm = runtime_capture(database, tmp_path)
     llm.summary_body = "\n  제품팀은 다음 주에 검색 시안을 검토한다.\n담당자는 민수다."
     llm.thread_content = (
         "민수와 검색 시안을 다음 주 화요일 검토하기로 했다.\n회의에서 합의했다."
     )
-    runtime._tick(threading.Event())
-    package_path = next(config.courier.proposals.glob("*.json"))
-    raw = json.loads(package_path.read_text())
+    step(runtime)
+    raw = open_package(runtime).model_dump(mode="json")
     if title is None:
         raw.pop("title", None)  # Older persisted packages omit the optional title.
     else:
         raw["title"] = title
     progress = runtime.publisher.progress
-    with progress.state.connect() as db:
-        db.execute(
-            "UPDATE packages SET package=? WHERE id=? AND revision=?",
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE summary_package SET package=%s WHERE id=%s AND revision=%s",
             (json.dumps(raw), raw["package_id"], raw["revision"]),
         )
     package = ReviewPackage.model_validate(raw)
@@ -353,25 +378,12 @@ def test_capture_card_legacy_title_and_thread_content_reach_phone_file(
     assert progress.journal.get(package.source_id).title == expected_title
     progress.journal.update(package.source_id, title="수확한 데이터")
     progress.publish()
-    path = config.courier.proposals / "pipeline" / f"{package.source_id}.json"
-    assert PipelineItem.model_validate_json(path.read_bytes()).title == expected_title
-    decision = config.courier.decisions / f"{package.package_id}.r1.json"
-    decision.write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "package_id": package.package_id,
-                "revision": 1,
-                "action": action,
-                "answers": [],
-                "edited_body": None,
-                "feedback": None,
-            }
-        )
-    )
+    assert wire(runtime, package.source_id)[0].title == expected_title
+    decide(config, database, package, action)
     llm.failing = False
-    runtime._tick(threading.Event())
-    item = PipelineItem.model_validate_json(path.read_bytes())
+    step(runtime)
+    step(runtime)  # the pass after the verdict observes the committed review
+    item, item_wire = wire(runtime, package.source_id)
     assert item.location == "fabric"
     assert item.status == ("rejected" if action == "reject" else "done")
     assert item.title == expected_title
@@ -387,16 +399,14 @@ def test_capture_card_legacy_title_and_thread_content_reach_phone_file(
     ]
     expected_content = "" if action == "reject" else llm.thread_content
     assert [t.content for t in item.threads] == [expected_content]
-    assert json.loads(path.read_text())["threads"][0]["content"] == expected_content
+    assert item_wire["threads"][0]["content"] == expected_content
     # APPLIED reconciliation must not change the title, content, or revision.
     journaled = progress.journal.get(package.source_id)
     progress._reconcile(progress.archive.get(package.source_id))
     assert progress.journal.get(package.source_id) == journaled
-    assert PipelineItem.model_validate_json(path.read_bytes()) == item
-    path.unlink()
-    restarted = build_runtime(config, plugins=Plugins(client=llm))
+    restarted = start(config, database, llm)
     restarted.publisher.progress.publish()
-    assert PipelineItem.model_validate_json(path.read_bytes()) == item
+    assert wire(restarted, package.source_id)[0] == item
 
 
 @pytest.mark.parametrize(
@@ -436,70 +446,47 @@ def test_legacy_package_title_skips_metadata_and_formats_readable_excerpt(
     assert package_title(package, "수확한 데이터") == expected
 
 
-def test_observation_write_failure_does_not_repeat_paid_summary(tmp_path, monkeypatch):
-    import threading
+def test_observation_write_failure_does_not_repeat_paid_summary(
+    database, tmp_path, monkeypatch
+):
+    runtime, config, llm = runtime_capture(database, tmp_path)
+    original = PipelineJournal._write
 
-    runtime, config, _ = runtime_capture(tmp_path)
-    progress = runtime.publisher.progress
-    original = progress.journal._write
-
-    def broken(item):
+    def broken(self):
         raise OSError("synthetic publication failure")
 
-    monkeypatch.setattr(progress.journal, "_write", broken)
-    runtime._tick(threading.Event())
-    assert len(list(config.courier.proposals.glob("*.json"))) == 1
-    assert runtime.ledger.counts()["done"] == 1
-    monkeypatch.setattr(progress.journal, "_write", original)
-    runtime._tick(threading.Event())
-    item = PipelineItem.model_validate_json(
-        next((config.courier.proposals / "pipeline").glob("*.json")).read_bytes()
-    )
+    # Every progress write fails, in the job's own unit and in the repair.
+    monkeypatch.setattr(PipelineJournal, "_write", broken)
+    step(runtime)
+    package = open_package(runtime)
+    assert SourceStates(database).counts()["done"] == 1
+    monkeypatch.setattr(PipelineJournal, "_write", original)
+    step(runtime)
+    assert [call for call in llm.calls if call == "loom.summary"] == ["loom.summary"]
+    item, _ = wire(runtime, package.source_id)
     assert item.status == "review"
     assert item.location == "user"
 
 
-def test_custom_failure_limit_is_published_without_claiming_five(tmp_path):
-    import json
-    import threading
-
-    from weaver.schema import ReviewPackage
-
-    runtime, config, _ = runtime_capture(tmp_path, failure_limit=1)
-    runtime._tick(threading.Event())
-    package = ReviewPackage.model_validate_json(
-        next(config.courier.proposals.glob("*.json")).read_bytes()
-    )
-    decision = config.courier.decisions / f"{package.package_id}.r1.json"
-    decision.write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "package_id": package.package_id,
-                "revision": 1,
-                "action": "approve",
-                "answers": [],
-                "edited_body": None,
-                "feedback": None,
-            }
-        )
-    )
-    runtime._tick(threading.Event())
-    path = config.courier.proposals / "pipeline" / f"{package.source_id}.json"
-    observed = PipelineItem.model_validate_json(path.read_bytes())
+def test_custom_failure_limit_is_published_without_claiming_five(database, tmp_path):
+    runtime, config, _ = runtime_capture(database, tmp_path, failure_limit=1)
+    step(runtime)
+    package = open_package(runtime)
+    decide(config, database, package)
+    step(runtime)
+    observed, _ = wire(runtime, package.source_id)
     assert observed.status == "apply_stopped"
     assert observed.apply_failure_limit == 1
 
 
-def test_unknown_hosts_are_omitted_from_projection(tmp_path):
-    journal = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+def test_unknown_hosts_are_omitted_from_the_wire(database):
+    journal = PipelineJournal(database)
     item = journal.receive(source(), datetime.now(UTC))
-    path = tmp_path / "proposals" / "pipeline" / f"{item.source_id}.json"
-    assert "capture_hosts" not in json.loads(path.read_text())
-    journal.update(item.source_id, capture_hosts=["unknown"])
-    assert "capture_hosts" not in json.loads(path.read_text())
-    journal.update(item.source_id, capture_hosts=["mac", "unknown"])
-    assert json.loads(path.read_text())["capture_hosts"] == ["mac", "unknown"]
+    assert "capture_hosts" not in pipeline_payload(item)
+    item = journal.update(item.source_id, capture_hosts=["unknown"])
+    assert "capture_hosts" not in pipeline_payload(item)
+    item = journal.update(item.source_id, capture_hosts=["mac", "unknown"])
+    assert pipeline_payload(item)["capture_hosts"] == ["mac", "unknown"]
 
 
 def test_pipeline_wire_keeps_counterpart_at_card_level_only():
@@ -518,41 +505,27 @@ def test_pipeline_wire_keeps_counterpart_at_card_level_only():
 
 
 def test_card_metadata_uses_approved_summary_explicit_contact_and_recovers_legacy(
+    database,
     tmp_path,
 ):
-    import threading
-
+    from weaver.archive import ArchiveIndex
     from weaver.context import ContextDictionary
     from weaver.fabric import ThreadQuery
     from weaver.runtime.progress import card_tags
 
-    runtime, config, llm = runtime_capture(tmp_path, counterpart="민수")
-    context = ContextDictionary(config.state_root)
+    runtime, config, llm = runtime_capture(database, tmp_path, counterpart="민수")
+    context = ContextDictionary(database, archive=ArchiveIndex(database))
     context.add_entry("민수", "person")
     context.add_entry("검색", "area", aliases=("검색서비스",))
     llm.summary_body = "# 승인 전 초안"
     llm.approved_body = "---\ntitle: 메타\n---\n# 승인된 검색 검토\n둘째 줄"
     llm.thread_content = "검색 시안 검토를 합의했다."
-    runtime._tick(threading.Event())
-    package = ReviewPackage.model_validate_json(
-        next(config.courier.proposals.glob("*.json")).read_bytes()
-    )
-    decision = config.courier.decisions / f"{package.package_id}.r1.json"
-    decision.write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "package_id": package.package_id,
-                "revision": 1,
-                "action": "approve",
-                "answers": [],
-                "edited_body": None,
-                "feedback": None,
-            }
-        )
-    )
+    step(runtime)
+    package = open_package(runtime)
+    decide(config, database, package)
     llm.failing = False
-    runtime._tick(threading.Event())
+    step(runtime)
+    step(runtime)  # the pass after the verdict observes the committed review
     progress = runtime.publisher.progress
     item = progress.journal.get(package.source_id)
     assert item.summary == "둘째 줄"  # the heading line is skipped
@@ -575,51 +548,40 @@ def test_card_metadata_uses_approved_summary_explicit_contact_and_recovers_legac
         ("민수", "person"),
     ]
     # Pre-summary APPLIED records recover a summary from their committed Thread.
-    with progress.state.connect() as db:
-        prepared = json.loads(
-            db.execute(
-                "SELECT prepared FROM reviews WHERE id=?", (package.package_id,)
-            ).fetchone()[0]
-        )
-        prepared.pop("summary", None)
-        db.execute(
-            "UPDATE reviews SET prepared=? WHERE id=?",
+    prepared = json.loads(progress.state.review(package.package_id, 1).prepared)
+    prepared.pop("summary", None)
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE summary_review SET prepared=%s WHERE id=%s",
             (json.dumps(prepared), package.package_id),
         )
     progress.publish()
-    recovered = progress.journal.get(package.source_id)
+    recovered, card = wire(runtime, package.source_id)
     assert recovered.summary == llm.thread_content
-    path = config.courier.proposals / "pipeline" / f"{package.source_id}.json"
-    wire = json.loads(path.read_text())
-    assert wire["summary"] == recovered.summary and wire["counterpart"] == "민수"
-    assert wire["related_tags"] == [
+    assert card["summary"] == recovered.summary and card["counterpart"] == "민수"
+    assert card["related_tags"] == [
         {"name": "예시", "kind": "topic"},
         {"name": "업무 운영", "kind": "area"},
     ]
-    path.unlink()
     progress.publish()
-    assert (
-        PipelineItem.model_validate_json(path.read_bytes()).summary == recovered.summary
-    )
-    assert progress.journal.get(package.source_id).revision == recovered.revision
+    assert progress.journal.get(package.source_id) == recovered
 
 
-def test_default_card_keys_are_omitted_and_present_when_set(tmp_path):
-    journal = PipelineJournal(tmp_path / "state", tmp_path / "proposals")
+def test_default_card_keys_are_omitted_and_present_when_set(database):
+    journal = PipelineJournal(database)
     item = journal.receive(source(), datetime.now(UTC))
-    path = tmp_path / "proposals" / "pipeline" / f"{item.source_id}.json"
-    wire = json.loads(path.read_text())
-    assert not {"summary", "counterpart", "related_tags"} & wire.keys()
-    assert PipelineItem.model_validate(wire).related_tags == []
-    journal.update(
+    card = json.loads(json.dumps(pipeline_payload(item)))
+    assert not {"summary", "counterpart", "related_tags"} & card.keys()
+    assert PipelineItem.model_validate(card).related_tags == []
+    item = journal.update(
         item.source_id,
         summary="요약",
         counterpart="민수",
         related_tags=[PipelineTag(name="검색", kind="area")],
     )
-    wire = json.loads(path.read_text())
-    assert wire["summary"] == "요약" and wire["counterpart"] == "민수"
-    assert wire["related_tags"] == [{"name": "검색", "kind": "area"}]
+    card = json.loads(json.dumps(pipeline_payload(item)))
+    assert card["summary"] == "요약" and card["counterpart"] == "민수"
+    assert card["related_tags"] == [{"name": "검색", "kind": "area"}]
 
 
 def test_card_summary_bounds_skips_headings_and_falls_through():
@@ -641,30 +603,46 @@ def test_card_summary_bounds_skips_headings_and_falls_through():
     assert [t.name for t in tags] == [f"태그{i}" for i in range(8)]
 
 
-@pytest.mark.parametrize("publish_files", [False, True])
-def test_projection_failure_does_not_interrupt_durable_observations(
-    tmp_path, monkeypatch, publish_files
+def test_wiki_edit_observation_stays_above_a_discarded_or_imported_revision(
+    database,
 ):
-    journal = PipelineJournal(
-        tmp_path / "state", tmp_path / "proposals", publish_files=publish_files
-    )
+    from weaver.runtime.wiki_progress import wiki_edit_source
 
-    def fail(*args):
-        raise OSError("synthetic shared-folder failure")
-
-    monkeypatch.setattr("weaver.runtime.pipeline_projection.write_bytes_atomic", fail)
-    first = journal.receive(source(), datetime.now(UTC))
-    updated = journal.update(
-        first.source_id, location="loom", summary="합성 요약", capture_hosts=["mac"]
+    journal = PipelineJournal(database)
+    source_id = wiki_edit_source("pages/운영.md", "rev_base")
+    item = PipelineItem.model_validate(
+        {
+            "schema_version": 2,
+            "revision": 1,
+            "capture_id": None,
+            "source_id": source_id,
+            "package_id": None,
+            "package_revision": None,
+            "source_type": "wiki_edit",
+            "title": "운영",
+            "location": "wiki",
+            "status": "working",
+            "apply_failure_limit": 5,
+            "stage_times": {},
+            "history": ["wiki"],
+            "threads": [],
+            "pages": [],
+            "digest": None,
+            "updated_at": "2026-12-01T00:00:00Z",
+            "wiki_edit": {
+                "path": "pages/운영.md",
+                "base_rev": "rev_base",
+                "new_rev": None,
+                "detected_at": None,
+                "ready_at": None,
+                "state": "settling",
+                "changes": [],
+            },
+        }
     )
-    journal.publish()
-    restarted = PipelineJournal(
-        tmp_path / "state", tmp_path / "proposals", publish_files=False
-    )
-    assert restarted.get(first.source_id) == updated
-    assert updated.revision == first.revision + 1
-    assert updated.history == ["spinner", "loom"]
-    monkeypatch.undo()
-    PipelineJournal(tmp_path / "state", tmp_path / "proposals").publish()
-    data = (tmp_path / "proposals/pipeline" / f"{first.source_id}.json").read_bytes()
-    assert PipelineItem.model_validate_json(data) == updated
+    journal.receive_wiki_edit(item)
+    journal.update(source_id, location="fabric")
+    assert journal.update(source_id, status="done").revision == 3
+    journal.discard([source_id])
+    # A phone keeps revision 3: the next observation must be newer.
+    assert journal.receive_wiki_edit(item).revision == 4

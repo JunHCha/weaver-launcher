@@ -29,9 +29,11 @@ pytestmark = pytest.mark.usefixtures("transport_policy")
 
 
 @pytest.mark.parametrize("error", [RateLimited, TransientError])
-def test_only_one_retry_and_failed_attempts_recorded(tmp_path: Path, error) -> None:
+def test_only_one_retry_and_failed_attempts_recorded(
+    database, tmp_path: Path, error
+) -> None:
     client, transport, ledger = make_client(
-        tmp_path, error(), error(), BackendReply("never")
+        database, tmp_path, error(), error(), BackendReply("never")
     )
     with pytest.raises(error):
         client.generate_text("spinner.revise", "system", "user")
@@ -48,9 +50,11 @@ def test_only_one_retry_and_failed_attempts_recorded(tmp_path: Path, error) -> N
 
 
 @pytest.mark.parametrize("error", [RateLimited, TransientError])
-def test_success_after_retry_keeps_unknown_cost_separate(tmp_path: Path, error) -> None:
+def test_success_after_retry_keeps_unknown_cost_separate(
+    database, tmp_path: Path, error
+) -> None:
     client, _, ledger = make_client(
-        tmp_path, error(), BackendReply("ok", usage=TokenUsage(100, 20))
+        database, tmp_path, error(), BackendReply("ok", usage=TokenUsage(100, 20))
     )
     assert client.generate_text("spinner.revise", "s", "u") == "ok"
     row = ledger.records()[0]
@@ -65,19 +69,23 @@ def test_success_after_retry_keeps_unknown_cost_separate(tmp_path: Path, error) 
 
 
 @pytest.mark.parametrize("error", [AuthenticationError, LlmTimeout, LlmError])
-def test_terminal_errors_are_not_retried(tmp_path: Path, error) -> None:
-    client, transport, ledger = make_client(tmp_path, error(), BackendReply("never"))
+def test_terminal_errors_are_not_retried(database, tmp_path: Path, error) -> None:
+    client, transport, ledger = make_client(
+        database, tmp_path, error(), BackendReply("never")
+    )
     with pytest.raises(error):
         client.generate_text("spinner.revise", "s", "u")
     assert len(transport.requests) == 1
     assert ledger.records()[0]["attempts"] == 1
 
 
-def test_timeout_keeps_one_attempt_reservation_after_restart(tmp_path: Path) -> None:
-    client, _, ledger = make_client(tmp_path, LlmTimeout())
+def test_timeout_keeps_one_attempt_reservation_after_restart(
+    database, tmp_path: Path
+) -> None:
+    client, _, ledger = make_client(database, tmp_path, LlmTimeout())
     with pytest.raises(LlmTimeout):
         client.generate_text("spinner.revise", "s", "u")
-    row = Ledger(ledger.path).records()[0]
+    row = Ledger(database).records()[0]
     assert row["budget_held_usd"] > 0
     assert row["cost_usd"] is None
     assert row["cost_source"] == "unavailable"
@@ -87,13 +95,13 @@ def test_timeout_keeps_one_attempt_reservation_after_restart(tmp_path: Path) -> 
         client.generate_text("spinner.revise", "s", "u")
 
 
-def test_deadline_includes_retry_backoff(tmp_path: Path, monkeypatch) -> None:
+def test_deadline_includes_retry_backoff(database, tmp_path: Path, monkeypatch) -> None:
     # Count the actual asyncio backoff, independent of fullfsync disk latency.
     monkeypatch.setattr(
         "weaver.llm.client.time", SimpleNamespace(monotonic=lambda: 0.0)
     )
     client, transport, ledger = make_client(
-        tmp_path, RateLimited(), BackendReply("never")
+        database, tmp_path, RateLimited(), BackendReply("never")
     )
     client.deadline_seconds = 0.01
     started = time.monotonic()
@@ -104,8 +112,8 @@ def test_deadline_includes_retry_backoff(tmp_path: Path, monkeypatch) -> None:
     assert ledger.records()[0]["budget_held_usd"] == 0
 
 
-def test_atomic_budget_reservations(tmp_path: Path) -> None:
-    ledger = Ledger(tmp_path / "llm.sqlite3", warn_usd=0.8, stop_usd=1)
+def test_atomic_budget_reservations(database, tmp_path: Path) -> None:
+    ledger = Ledger(database, warn_usd=0.8, stop_usd=1)
 
     def reserve():
         try:
@@ -116,50 +124,41 @@ def test_atomic_budget_reservations(tmp_path: Path) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: reserve(), range(2)))
     assert sum(item is not None for item in results) == 1
-    rows = Ledger(ledger.path).records()
+    rows = Ledger(database).records()
     assert sum(row["budget_held_usd"] for row in rows) == 0.6
     assert sum(row["status"] == "budget_exceeded" for row in rows) == 1
 
 
 def test_warning_and_unknown_crash_reservation_survive_restart(
-    tmp_path: Path, caplog
+    database, tmp_path: Path, caplog
 ) -> None:
-    ledger = Ledger(tmp_path / "llm.sqlite3", warn_usd=0.5, stop_usd=1)
+    ledger = Ledger(database, warn_usd=0.5, stop_usd=1)
     ledger.reserve({"status": "pending"}, 600_000_000)
     assert "monthly budget warning" in caplog.text
-    reopened = Ledger(ledger.path, warn_usd=0.5, stop_usd=1)
+    reopened = Ledger(database, warn_usd=0.5, stop_usd=1)
     with pytest.raises(BudgetExceeded):
         reopened.reserve({"status": "pending"}, 600_000_000)
 
 
-def test_month_rollover_and_idempotent_settlement(tmp_path: Path, monkeypatch) -> None:
-    import weaver.llm.ledger as module
-
-    class Clock(datetime):
-        month_value = 1
-
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, cls.month_value, 1, tzinfo=UTC)
-
-    monkeypatch.setattr(module, "datetime", Clock)
-    ledger = Ledger(tmp_path / "llm.sqlite3", warn_usd=0.8, stop_usd=1)
+def test_month_rollover_and_idempotent_settlement(database, db_clock) -> None:
+    db_clock.now = datetime(2026, 1, 1, tzinfo=UTC)
+    ledger = Ledger(database, warn_usd=0.8, stop_usd=1)
     call_id = ledger.reserve({"status": "pending"}, NANO_USD)
     with pytest.raises(BudgetExceeded):
         ledger.reserve({"status": "pending"}, 1)
     ledger.finish(call_id, {"status": "succeeded"}, 100)
     ledger.finish(call_id, {"status": "succeeded"}, 100)
     ledger.reserve({"status": "pending"}, NANO_USD - 100)
-    Clock.month_value = 2
+    db_clock.now = datetime(2026, 2, 1, tzinfo=UTC)
     ledger.reserve({"status": "pending"}, NANO_USD)
 
 
-def test_schema_original_constraints_still_validated(tmp_path: Path) -> None:
+def test_schema_original_constraints_still_validated(database, tmp_path: Path) -> None:
     class Constrained(BaseModel):
         count: int = Field(ge=10)
 
     client, transport, ledger = make_client(
-        tmp_path, BackendReply('{"count": 2}', usage=TokenUsage(10, 5))
+        database, tmp_path, BackendReply('{"count": 2}', usage=TokenUsage(10, 5))
     )
     with pytest.raises(SchemaMismatch):
         client.generate_json("loom.extract", "s", "u", Constrained)
@@ -169,8 +168,10 @@ def test_schema_original_constraints_still_validated(tmp_path: Path) -> None:
     assert ledger.records()[0]["budget_held_usd"] == 0.00007
 
 
-def test_sync_protocol_works_inside_existing_event_loop(tmp_path: Path) -> None:
-    client, _, _ = make_client(tmp_path, BackendReply("ok"))
+def test_sync_protocol_works_inside_existing_event_loop(
+    database, tmp_path: Path
+) -> None:
+    client, _, _ = make_client(database, tmp_path, BackendReply("ok"))
 
     async def run():
         return client.generate_text("spinner.revise", "s", "u")
@@ -178,7 +179,7 @@ def test_sync_protocol_works_inside_existing_event_loop(tmp_path: Path) -> None:
     assert asyncio.run(run()) == "ok"
 
 
-def test_env_reference_resolved_each_call(tmp_path: Path) -> None:
+def test_env_reference_resolved_each_call(database, tmp_path: Path) -> None:
     env = {}
 
     class Fake:
@@ -186,7 +187,7 @@ def test_env_reference_resolved_each_call(tmp_path: Path) -> None:
             assert api_key == "new-key"
             return BackendReply("ok")
 
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     client = AnthropicClient(
         LlmConfig(api_key_env="CUSTOM_KEY"), ledger, environ=env, transport=Fake()
     )
@@ -197,13 +198,13 @@ def test_env_reference_resolved_each_call(tmp_path: Path) -> None:
 
 
 def test_preparation_consumes_deadline_without_dispatch(
-    tmp_path: Path, monkeypatch
+    database, tmp_path: Path, monkeypatch
 ) -> None:
-    client, transport, ledger = make_client(tmp_path, BackendReply("never"))
+    client, transport, ledger = make_client(database, tmp_path, BackendReply("never"))
     original = ledger.reserve
 
-    def slow_reserve(record, amount):
-        result = original(record, amount)
+    def slow_reserve(record, amount, **options):
+        result = original(record, amount, **options)
         time.sleep(0.02)
         return result
 
@@ -218,16 +219,16 @@ def test_preparation_consumes_deadline_without_dispatch(
 
 
 def _held(ledger: Ledger) -> int:
-    month = datetime.now(UTC).strftime("%Y-%m")
-    with ledger._connect() as db:
-        return ledger._reservation_total(db, month)
+    return round(sum(r["budget_held_usd"] for r in ledger.records()) * NANO_USD)
 
 
 @pytest.mark.parametrize("error", [InsufficientCredit, UnbilledRejection])
 def test_unbilled_rejection_settles_zero_and_is_not_retried(
-    tmp_path: Path, error
+    database, tmp_path: Path, error
 ) -> None:
-    client, transport, ledger = make_client(tmp_path, error(), BackendReply("never"))
+    client, transport, ledger = make_client(
+        database, tmp_path, error(), BackendReply("never")
+    )
     with pytest.raises(error):
         client.generate_text("spinner.revise", "s", "u")
     assert len(transport.requests) == 1
@@ -238,8 +239,10 @@ def test_unbilled_rejection_settles_zero_and_is_not_retried(
     assert _held(ledger) == 0
 
 
-def test_rejected_calls_do_not_consume_monthly_budget(tmp_path: Path) -> None:
-    client, _, ledger = make_client(tmp_path, *[InsufficientCredit() for _ in range(5)])
+def test_rejected_calls_do_not_consume_monthly_budget(database, tmp_path: Path) -> None:
+    client, _, ledger = make_client(
+        database, tmp_path, *[InsufficientCredit() for _ in range(5)]
+    )
     ledger.stop_usd = 0.5  # a single held reservation would exceed this
     for _ in range(5):
         with pytest.raises(InsufficientCredit):
@@ -248,15 +251,15 @@ def test_rejected_calls_do_not_consume_monthly_budget(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("error", [LlmTimeout, TransientError, LlmError])
-def test_uncertain_failures_keep_reservation(tmp_path: Path, error) -> None:
-    client, _, ledger = make_client(tmp_path, error(), error())
+def test_uncertain_failures_keep_reservation(database, tmp_path: Path, error) -> None:
+    client, _, ledger = make_client(database, tmp_path, error(), error())
     with pytest.raises(error):
         client.generate_text("spinner.revise", "s", "u")
     assert ledger.records()[0]["budget_held_usd"] > 0
 
 
-def test_concurrent_rejections_settle_atomically(tmp_path: Path) -> None:
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+def test_concurrent_rejections_settle_atomically(database, tmp_path: Path) -> None:
+    ledger = Ledger(database)
     ids = [ledger.reserve({"status": "pending"}, 100_000_000) for _ in range(8)]
 
     def settle(call_id: str) -> None:

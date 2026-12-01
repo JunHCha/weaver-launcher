@@ -10,7 +10,7 @@ from server.tests.harness import World
 
 
 @pytest.fixture
-def world_factory(tmp_path, monkeypatch):
+def world_factory(tmp_path, monkeypatch, databases):
     home = tmp_path / "home"
     home.mkdir()
     for key in list(os.environ):
@@ -29,7 +29,7 @@ def world_factory(tmp_path, monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", forbidden)
     monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
     monkeypatch.setattr(socket, "create_connection", forbidden)
-    monkeypatch.setattr("weaver.runtime.assemble.create_client", forbidden)
+    monkeypatch.setattr("weaver.work.assemble.create_client", forbidden)
     popen = subprocess.Popen
 
     def local_git_only(args, *positional, **kwargs):
@@ -56,8 +56,9 @@ def world_factory(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", local_git_only)
     worlds = []
 
-    def create(*, transport="files"):
-        world = World(tmp_path / f"world-{len(worlds)}", transport=transport)
+    def create():
+        root = tmp_path / f"world-{len(worlds)}"
+        world = World(root, databases(root))
         worlds.append(world)
         return world
 

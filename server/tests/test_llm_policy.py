@@ -23,6 +23,7 @@ from weaver.llm.policy import (
     provenance_scope,
 )
 from weaver.llm.types import BackendReply
+from weaver.spinner.pipeline import SpinnerResults
 
 from .test_config import write_config
 
@@ -101,10 +102,10 @@ class Transport:
         return BackendReply('{"text":"derived"}')
 
 
-def api_client(tmp_path, policy, transport):
+def api_client(database, tmp_path, policy, transport):
     return AnthropicClient(
         LlmConfig(api_key_env="FAKE_KEY"),
-        Ledger(tmp_path / "llm.sqlite3"),
+        Ledger(database),
         policy=policy,
         transport=transport,
         environ={"FAKE_KEY": "fake"},
@@ -114,10 +115,15 @@ def api_client(tmp_path, policy, transport):
 @pytest.mark.parametrize("backend", ["anthropic", "claude_cli", "codex_cli"])
 @pytest.mark.parametrize("structured", [False, True])
 def test_all_external_backends_block_before_reservation_or_dispatch(
-    tmp_path, backend, structured
+    database, tmp_path, backend, structured
 ):
     policy = policy_for()
-    client = create_client(LlmConfig(backend), state_root=tmp_path, policy=policy)
+    client = create_client(
+        LlmConfig(backend),
+        state_root=tmp_path,
+        database=database,
+        policy=policy,
+    )
     with provenance_scope(["excluded"]), pytest.raises(PolicyBlocked):
         if structured:
             client.generate_json("loom.summary", "s", "sensitive", Output)
@@ -128,8 +134,10 @@ def test_all_external_backends_block_before_reservation_or_dispatch(
 
 
 @pytest.mark.parametrize("backend", ["anthropic", "claude_cli", "codex_cli"])
-def test_direct_backend_constructors_fail_closed_without_policy(tmp_path, backend):
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+def test_direct_backend_constructors_fail_closed_without_policy(
+    database, tmp_path, backend
+):
+    ledger = Ledger(database)
     config = LlmConfig(backend)
     if backend == "anthropic":
         client = AnthropicClient(config, ledger)
@@ -141,7 +149,9 @@ def test_direct_backend_constructors_fail_closed_without_policy(tmp_path, backen
     assert ledger.records() == []
 
 
-def test_api_retry_rechecks_gate_with_captured_provenance_on_worker_thread(tmp_path):
+def test_api_retry_rechecks_gate_with_captured_provenance_on_worker_thread(
+    database, tmp_path
+):
     resolver = Resolver()
 
     def close_after_first():
@@ -149,14 +159,16 @@ def test_api_retry_rechecks_gate_with_captured_provenance_on_worker_thread(tmp_p
         raise RateLimited()
 
     transport = Transport(close_after_first)
-    client = api_client(tmp_path, policy_for(resolver), transport)
+    client = api_client(database, tmp_path, policy_for(resolver), transport)
     with provenance_scope(["webex"]), pytest.raises(PolicyBlocked):
         client.generate_text("loom.summary", "s", "u")
     assert len(transport.calls) == 1
     assert client.ledger.records()[0]["attempts"] == 1
 
 
-def test_masking_occurs_once_and_only_after_policy_check(tmp_path, monkeypatch):
+def test_masking_occurs_once_and_only_after_policy_check(
+    database, tmp_path, monkeypatch
+):
     from weaver.llm import policy as module
 
     masked = []
@@ -167,7 +179,7 @@ def test_masking_occurs_once_and_only_after_policy_check(tmp_path, monkeypatch):
 
     monkeypatch.setattr(module, "mask_patterns", mask)
     transport = Transport()
-    client = api_client(tmp_path, policy_for(), transport)
+    client = api_client(database, tmp_path, policy_for(), transport)
     with provenance_scope(["excluded"]), pytest.raises(PolicyBlocked):
         client.generate_text("loom.summary", "s", "u")
     assert masked == []
@@ -180,10 +192,10 @@ def test_masking_occurs_once_and_only_after_policy_check(tmp_path, monkeypatch):
     )
 
 
-def test_derived_text_and_nested_calls_retain_original_sources(tmp_path):
+def test_derived_text_and_nested_calls_retain_original_sources(database, tmp_path):
     resolver = Resolver()
     transport = Transport()
-    client = api_client(tmp_path, policy_for(resolver), transport)
+    client = api_client(database, tmp_path, policy_for(resolver), transport)
     original = ScopedClient(client, ["webex"])
     derived = original.generate_json("loom.summary", "s", "raw", Output)
     assert derived.text == "derived"
@@ -200,15 +212,17 @@ def test_derived_text_and_nested_calls_retain_original_sources(tmp_path):
         client.generate_text("loom.summary", "s", "other")
 
 
-def test_policy_reopening_and_restart_require_bounded_backlog_approval(tmp_path):
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+def test_policy_reopening_and_restart_require_bounded_backlog_approval(
+    database, tmp_path
+):
+    ledger = Ledger(database)
     resolver = Resolver()
     policy = policy_for(resolver, backlog=LedgerBacklog(ledger))
     with provenance_scope(["excluded"]), pytest.raises(PolicyBlocked):
         policy.prepare("s", "u")
     reviewed = ledger.policy_backlog()
     resolver.origins["excluded"] = ("webex", "allowed-space")
-    restarted = policy_for(resolver, backlog=LedgerBacklog(Ledger(ledger.path)))
+    restarted = policy_for(resolver, backlog=LedgerBacklog(Ledger(database)))
     with provenance_scope(["excluded"]), pytest.raises(PolicyBlocked):
         restarted.prepare("s", "u")
     ledger.policy_block(frozenset({"webex"}))
@@ -222,16 +236,14 @@ def test_policy_reopening_and_restart_require_bounded_backlog_approval(tmp_path)
         ledger.policy_resume(reviewed)
 
 
-def test_dry_run_copies_policy_holds_without_persistent_changes(tmp_path):
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+def test_dry_run_copies_policy_holds_without_persistent_changes(database):
+    ledger = Ledger(database)
     ledger.policy_block(frozenset({"call"}))
-    before = ledger.path.read_bytes()
-    memory = MemoryLedger(ledger.path)
+    memory = MemoryLedger(database)
     policy = policy_for(backlog=LedgerBacklog(memory))
     with provenance_scope(["call"]), pytest.raises(PolicyBlocked):
         policy.prepare("s", "u")
     memory.policy_block(frozenset({"webex"}))
-    assert ledger.path.read_bytes() == before
     assert [sid for sid, _ in ledger.policy_backlog()] == ["call"]
 
 
@@ -260,10 +272,12 @@ def test_privacy_toml_defaults_and_close(tmp_path):
     assert not load_config(path, environ={}).privacy.channels.webex.llm_allowed
 
 
-def test_backlog_cli_requires_explicit_scope_and_confirmation(tmp_path):
+def test_backlog_cli_requires_explicit_scope_and_confirmation(
+    database, database_url, tmp_path, monkeypatch
+):
     path = write_config(tmp_path)
-    state = tmp_path / "state_root"
-    Ledger(state / "llm.sqlite3").policy_block(frozenset({"call"}))
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database_url)
+    Ledger(database).policy_block(frozenset({"call"}))
     runner = CliRunner()
     shown = runner.invoke(cli, ["policy-backlog", "--config", str(path)])
     assert shown.exit_code == 0
@@ -285,7 +299,7 @@ def test_backlog_cli_requires_explicit_scope_and_confirmation(tmp_path):
         ],
     )
     assert denied.exit_code == 2
-    assert Ledger(state / "llm.sqlite3").policy_backlog()
+    assert Ledger(database).policy_backlog()
 
 
 class CheckedFake:
@@ -305,7 +319,7 @@ class CheckedFake:
         return self.fake.generate_text(task, system, user)
 
 
-def test_summary_polish_and_resummary_keep_source_lineage(tmp_path):
+def test_summary_polish_and_resummary_keep_source_lineage(tmp_path, database):
     from weaver.context import ContextDictionary
     from weaver.loom.summary import SummaryDrafts
 
@@ -318,8 +332,8 @@ def test_summary_polish_and_resummary_keep_source_lineage(tmp_path):
     state = tmp_path / "state"
     drafts = SummaryDrafts(
         checked,
-        ContextDictionary(state),
-        tmp_path / "proposals",
+        ContextDictionary(database, archive=None),
+        database=database,
         state_root=state,
         revision_threshold=1,
     )
@@ -338,10 +352,10 @@ def test_summary_polish_and_resummary_keep_source_lineage(tmp_path):
     assert len(checked.inputs) == 4
 
 
-def test_wiki_batch_and_retry_keep_thread_origins(tmp_path):
+def test_wiki_batch_and_retry_keep_thread_origins(database, tmp_path):
     from .wiki.test_batch import draft, setup
 
-    _, fabric, fake, compiler = setup(tmp_path)
+    _, fabric, fake, compiler = setup(database, tmp_path)
     source_id = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     resolver = Resolver()
     resolver.origins[source_id] = ("webex", "allowed-space")
@@ -358,21 +372,29 @@ def test_wiki_batch_and_retry_keep_thread_origins(tmp_path):
     assert len(checked.inputs) == 1
 
 
-def test_reextract_bootstrap_and_approval_keep_original_source(tmp_path):
+def test_reextract_bootstrap_and_approval_keep_original_source(database, tmp_path):
+    from weaver.action import ActionOutbox
     from weaver.context import ContextDictionary
     from weaver.loom.reextract import reextract
 
     from .loom.test_reextract import SOURCE, FakeLlm, seed
 
     state = tmp_path / "state"
-    ContextDictionary(state)
+    ContextDictionary(database, archive=None)
     wiki = tmp_path / "wiki"
     wiki.mkdir()
-    seed(state)
+    seed(database, state)
     resolver = Resolver()
     resolver.origins[SOURCE] = ("webex", "allowed-space")
     checked = CheckedFake(FakeLlm(), policy_for(resolver, shared_sources=lambda: ()))
-    report = reextract(state, wiki, checked)
+    report = reextract(
+        state,
+        wiki,
+        checked,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+        database=database,
+    )
     assert report.valid
     assert [task for task, _ in checked.inputs] == [
         "loom.reextract_bootstrap",
@@ -380,7 +402,14 @@ def test_reextract_bootstrap_and_approval_keep_original_source(tmp_path):
     ]
     assert all(p.source_ids == frozenset({SOURCE}) for _, p in checked.inputs)
     resolver.origins[SOURCE] = ("webex", "private-space")
-    denied = reextract(state, wiki, checked)
+    denied = reextract(
+        state,
+        wiki,
+        checked,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+        database=database,
+    )
     assert any("PolicyBlocked" in (plan.error or "") for plan in denied.sources)
     assert len(checked.inputs) == 2
 
@@ -400,12 +429,15 @@ def test_spinner_revision_keeps_source_lineage(tmp_path):
     assert checked.inputs == []
 
 
-def test_api_preview_rechecks_policy_on_worker_without_writing_ledger(tmp_path):
-    ledger = Ledger(tmp_path / "llm.sqlite3")
-    before = ledger.path.read_bytes()
+def test_api_preview_rechecks_policy_on_worker_without_writing_ledger(
+    database, tmp_path
+):
+    ledger = Ledger(database)
+    before = ledger.records()
     client = create_client(
         LlmConfig(api_key_env="FAKE_KEY"),
         state_root=tmp_path,
+        database=database,
         dry_run=True,
         policy=policy_for(),
     )
@@ -414,7 +446,7 @@ def test_api_preview_rechecks_policy_on_worker_without_writing_ledger(tmp_path):
     with provenance_scope(["call"]):
         client.generate_text("loom.summary", "s", "u")
     assert len(client.transport.calls) == 1
-    assert ledger.path.read_bytes() == before
+    assert ledger.records() == before
 
 
 def test_source_resolver_failure_is_redacted_and_stays_closed():
@@ -436,41 +468,43 @@ def test_invalid_privacy_never_initializes_directories(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["config.toml"]
 
 
-def test_archive_adapter_checks_all_deduplicated_capture_origins(tmp_path):
+def test_archive_adapter_checks_all_deduplicated_capture_origins(database, tmp_path):
     from weaver.archive import ArchiveStore
     from weaver.llm.policy_archive import ArchiveProvenanceResolver
+    from weaver.spinner.webex import WebexProvenanceStore
 
-    from .archive.conftest import CAP2, TEXT, manifest, outbox_file
+    from .archive.conftest import CAP2, TEXT, manifest, staged_file
 
     config = load_config(write_config(tmp_path), environ={})
-    store = ArchiveStore.from_config(config)
+    store = ArchiveStore.from_config(database, config)
     first = manifest(kind="text", channel="share_text")
-    source = store.put(first, outbox_file(config.courier.outbox, first, TEXT))
-    resolver = ArchiveProvenanceResolver(config.archive_root)
+    source = store.commit(first, staged_file(config.state_root, first, TEXT))
+    resolver = ArchiveProvenanceResolver(store, WebexProvenanceStore(database))
     assert resolver.resolve(source.source_id) == ("share_text", None)
     second = manifest(CAP2, kind="text", channel="kakao")
-    assert store.put(second, outbox_file(config.courier.outbox, second, TEXT)) == source
+    assert store.commit(second, staged_file(config.state_root, second, TEXT)) == source
     assert resolver.resolve(source.source_id) is None
     assert resolver.resolve("missing") is None
     assert resolver.source_ids() == (source.source_id,)
 
 
-def test_backlog_cli_resumes_only_reviewed_known_sources(tmp_path):
+def test_backlog_cli_resumes_only_reviewed_known_sources(database, tmp_path):
     from weaver.archive import ArchiveStore
 
-    from .archive.conftest import TEXT, manifest, outbox_file
+    from .archive.conftest import TEXT, manifest, staged_file
 
     path = write_config(tmp_path)
     config = load_config(path, environ={})
     capture = manifest(kind="text", channel="share_text")
-    source = ArchiveStore.from_config(config).put(
-        capture, outbox_file(config.courier.outbox, capture, TEXT)
+    source = ArchiveStore.from_config(database, config).commit(
+        capture, staged_file(config.state_root, capture, TEXT)
     )
-    ledger = Ledger(config.state_root / "llm.sqlite3")
+    ledger = Ledger(database)
     ledger.policy_block(frozenset({source.source_id, "unknown"}))
     result = CliRunner().invoke(
         cli,
-        [
+        env={"WEAVER_DATABASE_URL": database.url},
+        args=[
             "policy-backlog",
             "--config",
             str(path),
@@ -482,14 +516,17 @@ def test_backlog_cli_resumes_only_reviewed_known_sources(tmp_path):
     )
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout.splitlines()[0])["count"] == 1
-    assert json.loads(result.stdout.splitlines()[1]) == {"resumed": 1}
+    # No job was held for it here; held ones are released and re-check the policy.
+    assert json.loads(result.stdout.splitlines()[1]) == {"resumed": 1, "jobs": 0}
     assert [sid for sid, _ in ledger.policy_backlog()] == ["unknown"]
 
 
-def test_unknown_wiki_page_provenance_is_denied_before_external_call(tmp_path):
+def test_unknown_wiki_page_provenance_is_denied_before_external_call(
+    database, tmp_path
+):
     from .wiki.test_batch import setup
 
-    store, _, fake, compiler = setup(tmp_path)
+    store, _, fake, compiler = setup(database, tmp_path)
     source_id = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     resolver = Resolver()
     resolver.origins[source_id] = ("webex", "allowed-space")
@@ -505,57 +542,76 @@ def test_unknown_wiki_page_provenance_is_denied_before_external_call(tmp_path):
     assert checked.inputs == []
 
 
-def test_closed_source_hold_is_recorded_even_without_backend_credentials(tmp_path):
-    from types import SimpleNamespace
+def test_closed_source_hold_is_recorded_even_without_backend_credentials(
+    database, tmp_path
+):
+    from weaver.archive import ArchiveStore
+    from weaver.jobs.worker import HoldJob
+    from weaver.tracking.llm import LlmGate
+    from weaver.work.assemble import Plugins, build_services
 
-    from weaver.runtime.gate import LlmGate, LlmStatus
-    from weaver.runtime.summary import SummaryProcessor
-
-    ledger = Ledger(tmp_path / "llm.sqlite3")
-    policy = policy_for(backlog=LedgerBacklog(ledger))
-    processor = SummaryProcessor(
-        None,
-        None,
-        LlmGate(lambda: LlmStatus(False, "authentication_error")),
-        policy=policy,
-    )
-    with pytest.raises(PolicyBlocked):
-        processor.process(
-            SimpleNamespace(source_id="excluded", channel="share_text"), None
-        )
-    assert [sid for sid, _ in ledger.policy_backlog()] == ["excluded"]
-
-
-def test_runtime_uses_one_policy_for_source_preflight_and_outbound_calls(tmp_path):
-    from weaver.runtime.assemble import build_runtime
+    from .archive.conftest import TEXT, manifest, staged_file
 
     config = load_config(write_config(tmp_path), environ={})
-    runtime = build_runtime(config, environ={})
-    policy = runtime.processor.policy
+    capture = manifest(kind="text", channel="share_text")
+    source = ArchiveStore.from_config(database, config).commit(
+        capture, staged_file(config.state_root, capture, TEXT)
+    )
+    resolver = Resolver()
+    resolver.origins[source.source_id] = ("webex", "private-space")
+    ledger = Ledger(database)
+    policy = policy_for(resolver, backlog=LedgerBacklog(ledger))
+    services = build_services(
+        config, database=database, plugins=Plugins(policy=policy), environ={}
+    )
+    with database.uow() as uow:
+        LlmGate(uow).close("authentication_error")
+        job_id = uow.jobs.enqueue("source.summarize", source_id=source.source_id).id
+        job = uow.jobs.get(job_id)
+    assert job is not None
+    # The policy is checked before the gate: the hold is for the policy.
+    with pytest.raises(HoldJob) as held:
+        services.sources.summarize(job)
+    assert held.value.reason == "policy"
+    assert [sid for sid, _ in ledger.policy_backlog()] == [source.source_id]
+
+
+def test_the_worker_uses_one_policy_for_source_checks_and_outbound_calls(
+    database, tmp_path
+):
+    from weaver.work.assemble import build_services
+
+    config = load_config(write_config(tmp_path), environ={})
+    services = build_services(config, database=database, environ={})
+    policy = services.sources.policy
     assert policy is not None
-    assert runtime.processor.drafts.llm.client.policy is policy
+    assert services.llm.policy is policy
+    assert services.llm.client.policy is policy  # type: ignore[union-attr]
+    assert services.sources.drafts.llm is services.llm
     assert isinstance(policy.backlog, LedgerBacklog)
 
 
-def test_unprocessed_denied_capture_does_not_taint_unrelated_shared_input(tmp_path):
+def test_unprocessed_denied_capture_does_not_taint_unrelated_shared_input(
+    database, tmp_path
+):
     from weaver.archive import ArchiveStore
     from weaver.llm.policy_archive import configured_policy
 
-    from .archive.conftest import CAP2, TEXT, manifest, outbox_file
+    from .archive.conftest import CAP2, TEXT, manifest, staged_file
 
     config = load_config(write_config(tmp_path), environ={})
-    archive = ArchiveStore.from_config(config)
+    archive = ArchiveStore.from_config(database, config)
     first = manifest(kind="text", channel="share_text")
-    source = archive.put(first, outbox_file(config.courier.outbox, first, TEXT))
+    source = archive.commit(first, staged_file(config.state_root, first, TEXT))
     second_body = TEXT + b" other"
     second = manifest(CAP2, body=second_body, kind="text", channel="share_text")
-    excluded = archive.put(
-        second, outbox_file(config.courier.outbox, second, second_body)
+    excluded = archive.commit(
+        second, staged_file(config.state_root, second, second_body)
     )
     resolver = Resolver()
     resolver.origins[source.source_id] = ("call", None)
     resolver.origins[excluded.source_id] = ("webex", "private-space")
-    policy = configured_policy(config)
+    policy = configured_policy(config, database)
     policy.resolver = resolver
     policy.excluded_space_ids = frozenset({"private-space"})
     with provenance_scope([source.source_id], shared=True):
@@ -563,14 +619,16 @@ def test_unprocessed_denied_capture_does_not_taint_unrelated_shared_input(tmp_pa
     assert excluded.source_id not in resolver.seen
 
 
-def test_wiki_maintenance_blocks_then_resumes_through_the_real_policy(tmp_path):
+def test_wiki_maintenance_blocks_then_resumes_through_the_real_policy(
+    database, tmp_path
+):
     from .wiki.test_batch import setup
 
-    _, _, fake, compiler = setup(tmp_path)
+    _, _, fake, compiler = setup(database, tmp_path)
     source_id = "src_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     resolver = Resolver()
     resolver.origins[source_id] = ("webex", "private-space")
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     policy = policy_for(
         resolver, shared_sources=lambda: (), backlog=LedgerBacklog(ledger)
     )
@@ -587,31 +645,46 @@ def test_wiki_maintenance_blocks_then_resumes_through_the_real_policy(tmp_path):
     assert checked.inputs[0][0] == "wiki.compile_batch"
 
 
-def test_loom_approval_blocks_then_resumes_through_the_real_policy(tmp_path):
+def test_loom_approval_blocks_then_resumes_through_the_real_policy(database, tmp_path):
+    from weaver.action import ActionOutbox
     from weaver.context import ContextDictionary
     from weaver.loom.reextract import reextract
 
     from .loom.test_reextract import SOURCE, FakeLlm, seed
 
     state = tmp_path / "state"
-    ContextDictionary(state)
+    ContextDictionary(database, archive=None)
     wiki = tmp_path / "wiki"
     wiki.mkdir()
-    seed(state)
+    seed(database, state)
     resolver = Resolver()
     resolver.origins[SOURCE] = ("webex", "private-space")
-    ledger = Ledger(tmp_path / "llm.sqlite3")
+    ledger = Ledger(database)
     checked = CheckedFake(
         FakeLlm(),
         policy_for(resolver, shared_sources=lambda: (), backlog=LedgerBacklog(ledger)),
     )
-    denied = reextract(state, wiki, checked)
+    denied = reextract(
+        state,
+        wiki,
+        checked,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+        database=database,
+    )
     assert any("PolicyBlocked" in (plan.error or "") for plan in denied.sources)
     assert checked.inputs == []
     assert [sid for sid, _ in ledger.policy_backlog()] == [SOURCE]
     resolver.origins[SOURCE] = ("call", None)
     ledger.policy_resume(ledger.policy_backlog())
-    assert reextract(state, wiki, checked).valid
+    assert reextract(
+        state,
+        wiki,
+        checked,
+        outbox=ActionOutbox(database),
+        spinner=SpinnerResults(database),
+        database=database,
+    ).valid
     assert "loom.approve" in [task for task, _ in checked.inputs]
 
 

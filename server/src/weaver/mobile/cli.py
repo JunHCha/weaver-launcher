@@ -1,4 +1,4 @@
-"""``weaver mobile``: serve the phone API and manage paired devices (Typer)."""
+"""``weaver mobile``: pair and manage phones (Typer). ``weaver api`` serves them."""
 
 import base64
 import json
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 mobile_cli = typer.Typer(
     add_completion=False,
     pretty_exceptions_enable=False,
-    help="Phone HTTPS API over Tailscale (ADR-040).",
+    help="Paired phones of the HTTPS API over Tailscale (ADR-040).",
 )
 ConfigOption = Annotated[
     str | None, typer.Option("--config", help="TOML file (overrides WEAVER_CONFIG)")
@@ -37,50 +37,6 @@ def build_whois(settings: "ServerConfig") -> "Whois":
     if mobile.whois == "cli":
         return CachedWhois(CliWhois(mobile.tailscale_cli))
     return CachedWhois(LocalApiWhois(mobile.whois_socket))
-
-
-@mobile_cli.command()
-def serve(config: ConfigOption = None) -> None:
-    """Listen on the configured tailnet address only, over HTTPS.
-
-    Fails closed: if the address is not assigned (tailscaled down or the
-    address changed) the listener does not start; there is no wildcard fallback.
-    """
-    import os
-
-    os.umask(0o077)
-    import uvicorn
-
-    from weaver.action import ActionOutbox
-    from weaver.action.courier import ActionCourier
-    from weaver.fabric import FabricStore
-    from weaver.mobile.api import create_app
-    from weaver.mobile.tls import ensure_certificates
-
-    settings = _settings(config)
-    mobile = settings.mobile
-    assert mobile.bind is not None
-    files = ensure_certificates(settings.state_root / "mobile" / "tls", mobile.bind)
-    whois = build_whois(settings)
-    actions = ActionCourier(
-        settings.sync_root,
-        ActionOutbox(settings.state_root / "action-outbox.sqlite3"),
-        FabricStore.from_config(settings),
-        publish_files=lambda: mobile.transport_for("action") == "files",
-    )
-    app = create_app(settings, whois, actions=actions)
-    uvicorn.run(
-        app,
-        host=mobile.bind,
-        port=mobile.port,
-        ssl_certfile=str(files.server_cert),
-        ssl_keyfile=str(files.server_key),
-        proxy_headers=False,
-        server_header=False,
-        access_log=False,
-        log_level="warning",
-        ws="none",
-    )
 
 
 @mobile_cli.command()
@@ -111,6 +67,7 @@ def pair(
     ] = False,
 ) -> None:
     """Issue a token for one phone and print the pairing QR (shown once)."""
+    from weaver.db.cli import open_database
     from weaver.mobile.store import DeviceError, MobileStore
     from weaver.mobile.tls import ensure_certificates
 
@@ -132,21 +89,23 @@ def pair(
     scopes = frozenset(scope or ["read", "capture", "review", "edit"])
     if executor:
         scopes |= {"action"}
-    store = MobileStore(settings.state_root)
-    try:
-        device, token = store.create_device(
-            label, node_id, scopes, login_name=login, executor=executor
-        )
-    except DeviceError as error:
-        typer.echo(f"Error: {error}", err=True)
-        raise typer.Exit(code=1) from None
+    with open_database(settings) as database:
+        store = MobileStore(database)
+        try:
+            device, token = store.create_device(
+                label, node_id, scopes, login_name=login, executor=executor
+            )
+        except DeviceError as error:
+            typer.echo(f"Error: {error}", err=True)
+            raise typer.Exit(code=1) from None
+        server_id = store.server_id
     files = ensure_certificates(settings.state_root / "mobile" / "tls", mobile.bind)
     host = f"[{mobile.bind}]" if ":" in mobile.bind else mobile.bind
     payload = json.dumps(
         {
             "v": 1,
             "server_url": f"https://{host}:{mobile.port}",
-            "server_id": store.server_id,
+            "server_id": server_id,
             "device_id": device.device_id,
             "token": token,
             "ca_sha256": files.ca_sha256,
@@ -167,10 +126,13 @@ def pair(
 @mobile_cli.command()
 def devices(config: ConfigOption = None) -> None:
     """List paired devices (never tokens)."""
+    from weaver.db.cli import open_database
     from weaver.mobile.store import MobileStore
 
     settings = _settings(config, need_bind=False)
-    for device in MobileStore(settings.state_root).devices():
+    with open_database(settings) as database:
+        paired = MobileStore(database).devices()
+    for device in paired:
         state = "revoked " + device.revoked_at if device.revoked_at else "active"
         typer.echo(
             f"{device.device_id}\t{device.label}\t{state}\t"
@@ -182,10 +144,13 @@ def devices(config: ConfigOption = None) -> None:
 @mobile_cli.command()
 def revoke(device_id: str, config: ConfigOption = None) -> None:
     """Revoke a device's token; its queued work stays in the journal."""
+    from weaver.db.cli import open_database
     from weaver.mobile.store import MobileStore
 
     settings = _settings(config, need_bind=False)
-    if not MobileStore(settings.state_root).revoke(device_id):
+    with open_database(settings) as database:
+        revoked = MobileStore(database).revoke(device_id)
+    if not revoked:
         typer.echo("Error: no active device with that ID", err=True)
         raise typer.Exit(code=1)
     typer.echo(f"Revoked {device_id}")
@@ -207,44 +172,16 @@ def cert(config: ConfigOption = None) -> None:
 
 @mobile_cli.command()
 def status(config: ConfigOption = None) -> None:
-    """Show per-feature transports and unfinished phone operations."""
-    from weaver.config import TRANSPORT_FEATURES
+    """Show unfinished phone operations."""
+    from weaver.db.cli import open_database
     from weaver.mobile.store import MobileStore
 
     settings = _settings(config, need_bind=False)
-    store = MobileStore(settings.state_root)
-    for feature in TRANSPORT_FEATURES:
-        typer.echo(
-            f"{feature}: configured={settings.mobile.transport_for(feature)} "
-            f"recorded={store.recorded_transport(feature) or '-'}"
-        )
-    for kind in ("verdict", "action_result"):
-        typer.echo(f"pending {kind}: {len(store.pending(kind))}")
-    typer.echo(f"server_id: {store.server_id}")
-
-
-@mobile_cli.command()
-def reconcile(config: ConfigOption = None) -> None:
-    """Apply a transport change now: republish unfinished items when back on files."""
-    from weaver.action import ActionOutbox
-    from weaver.action.courier import ActionCourier
-    from weaver.fabric import FabricStore
-    from weaver.loom.summary_state import SummaryState
-    from weaver.mobile.reviews import ReviewService
-    from weaver.mobile.store import MobileStore
-    from weaver.mobile.transport import reconcile_transports
-
-    settings = _settings(config, need_bind=False)
-    store = MobileStore(settings.state_root)
-    actions = ActionCourier(
-        settings.sync_root,
-        ActionOutbox(settings.state_root / "action-outbox.sqlite3"),
-        FabricStore.from_config(settings),
-        publish_files=lambda: settings.mobile.transport_for("action") == "files",
-    )
-    reviews = ReviewService(SummaryState(settings.state_root), store)
-    changed = reconcile_transports(settings.mobile, store, reviews, actions, settings)
-    typer.echo("republished: " + (", ".join(changed) if changed else "nothing"))
+    with open_database(settings) as database:
+        store = MobileStore(database)
+        for kind in ("verdict", "action_result"):
+            typer.echo(f"pending {kind}: {len(store.pending(kind))}")
+        typer.echo(f"server_id: {store.server_id}")
 
 
 @mobile_cli.command()

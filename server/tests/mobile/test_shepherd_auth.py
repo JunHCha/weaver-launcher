@@ -7,9 +7,9 @@ import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
+from weaver.api.app import build_api
 from weaver.app import cli
 from weaver.config import ConfigError, load_config
-from weaver.mobile.api import create_app
 from weaver.mobile.store import MobileStore
 from weaver.shepherd.registry import Registry
 
@@ -18,20 +18,21 @@ from .helpers import CAP, NODE, FakeWhois, write_config
 
 @pytest.mark.parametrize("bind", ["127.0.0.1", "::1"])
 def test_local_capture_scope_host_origin_revoke_and_rotation(
-    tmp_path: Path, bind: str
+    database, tmp_path: Path, bind: str
 ) -> None:
     config = write_config(tmp_path)
-    store = MobileStore(config.state_root)
+    store = MobileStore(database)
     registry = Registry(store)
     token_file = tmp_path / "secrets" / "courier.token"
     device = registry.register("mac-webex-primary", token_file)
     token = token_file.read_text().strip()
     assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(token_file.parent.stat().st_mode) == 0o700
-    assert token.encode() not in store.path.read_bytes()
+    with database.connection() as db:
+        assert token not in repr(db.execute("SELECT * FROM mobile_device").fetchall())
     assert device.scopes == frozenset({"capture"})
     host = f"[{bind}]" if ":" in bind else bind
-    app = create_app(config, None, store=store, local_bind=(bind, 8788))
+    app = build_api(config, database, store=store).collector((bind, 8788))
     client = TestClient(app, base_url=f"http://{host}:8788", client=(bind, 40000))
     headers = {"Authorization": f"Bearer {token}"}
     receipt = f"/mobile/v1/captures/{CAP}/receipt"
@@ -70,14 +71,16 @@ def test_local_capture_scope_host_origin_revoke_and_rotation(
     )
 
 
-def test_listener_and_real_peer_boundary_and_tailnet_whois(tmp_path: Path) -> None:
+def test_listener_and_real_peer_boundary_and_tailnet_whois(
+    database, tmp_path: Path
+) -> None:
     config = write_config(tmp_path)
-    store = MobileStore(config.state_root)
+    store = MobileStore(database)
     registry = Registry(store)
     token_file = tmp_path / "secrets" / "courier.token"
     registry.register("local", token_file)
     headers = {"Authorization": "Bearer " + token_file.read_text().strip()}
-    app = create_app(config, None, store=store, local_bind=("127.0.0.1", 8788))
+    app = build_api(config, database, store=store).collector(("127.0.0.1", 8788))
     client = TestClient(app, base_url="http://127.0.0.1:8788", client=("100.1.2.3", 2))
     assert (
         client.get(
@@ -95,7 +98,7 @@ def test_listener_and_real_peer_boundary_and_tailnet_whois(tmp_path: Path) -> No
     )
     whois = FakeWhois()
     tailnet = TestClient(
-        create_app(config, whois, store=store),
+        build_api(config, database, store=store).tailnet(whois),
         base_url="http://127.0.0.1:8787",
         client=("100.1.2.3", 2),
     )
@@ -116,8 +119,11 @@ def test_listener_and_real_peer_boundary_and_tailnet_whois(tmp_path: Path) -> No
     assert tailnet.get("/mobile/v1/capabilities", headers=headers).status_code == 503
 
 
-def test_settings_and_cli_private_registration(tmp_path: Path) -> None:
+def test_settings_and_cli_private_registration(
+    database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = write_config(tmp_path)
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     config_file = tmp_path / "config.toml"
     token_file = tmp_path / "secrets" / "token"
     runner = CliRunner()
@@ -148,7 +154,7 @@ def test_settings_and_cli_private_registration(tmp_path: Path) -> None:
             "register",
             "one",
             "--token-file",
-            str(config.sync_root / "secret"),
+            str(config.vault_root / "secret"),
             "--config",
             str(config_file),
         ],
@@ -179,6 +185,7 @@ def test_settings_and_cli_private_registration(tmp_path: Path) -> None:
 
 
 def test_loopback_upload_uses_existing_archive_journal_and_receipt(
+    database,
     tmp_path: Path,
 ) -> None:
     import hashlib
@@ -189,11 +196,11 @@ def test_loopback_upload_uses_existing_archive_journal_and_receipt(
     from weaver.shepherd.outbox import BundleKey, Outbox, OutboxLimits
 
     config = write_config(tmp_path)
-    store = MobileStore(config.state_root)
+    store = MobileStore(database)
     token_file = tmp_path / "secrets" / "token"
     Registry(store).register("one", token_file)
     local = TestClient(
-        create_app(config, None, store=store, local_bind=("127.0.0.1", 8788)),
+        build_api(config, database, store=store).collector(("127.0.0.1", 8788)),
         base_url="http://127.0.0.1:8788",
         client=("127.0.0.1", 40000),
     )
@@ -248,9 +255,9 @@ def test_loopback_upload_uses_existing_archive_journal_and_receipt(
     )
 
 
-def test_duplicate_authority_headers_are_rejected(tmp_path: Path) -> None:
+def test_duplicate_authority_headers_are_rejected(database, tmp_path: Path) -> None:
     config = write_config(tmp_path)
-    app = create_app(config, None, local_bind=("127.0.0.1", 8788))
+    app = build_api(config, database).collector(("127.0.0.1", 8788))
     client = TestClient(app, base_url="http://127.0.0.1:8788", client=("127.0.0.1", 1))
     for headers in (
         [("Host", "127.0.0.1:8788"), ("Host", "evil.example")],
@@ -262,13 +269,13 @@ def test_duplicate_authority_headers_are_rejected(tmp_path: Path) -> None:
 
 
 def test_registration_failure_keeps_previous_hash_and_rejects_unsafe_token_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from weaver.mobile.store import hash_token
     from weaver.private import PrivateFile, PrivateFileError
 
-    config = write_config(tmp_path)
-    store = MobileStore(config.state_root)
+    write_config(tmp_path)
+    store = MobileStore(database)
     registry = Registry(store)
     token_file = tmp_path / "secrets" / "token"
     device = registry.register("one", token_file)
@@ -281,10 +288,11 @@ def test_registration_failure_keeps_previous_hash_and_rejects_unsafe_token_path(
     with pytest.raises(PrivateFileError):
         registry.register("one", token_file)
     assert store.device_for_token(token) == device
-    with store._connect() as db:
+    with database.connection() as db:
         assert db.execute(
-            "SELECT token_hash FROM devices WHERE device_id=?", (device.device_id,)
-        ).fetchone()[0] == hash_token(token)
+            "SELECT token_hash FROM mobile_device WHERE device_id=%s",
+            (device.device_id,),
+        ).fetchone() == {"token_hash": hash_token(token)}
     token_file.chmod(0o644)
     # Validating a token for sending refuses permissive file modes, never repairs silently.
     with pytest.raises(PrivateFileError):
@@ -304,15 +312,15 @@ def test_registration_failure_keeps_previous_hash_and_rejects_unsafe_token_path(
     ],
 )
 def test_loopback_capture_only_allowlist(
-    tmp_path: Path, method: str, path: str
+    database, tmp_path: Path, method: str, path: str
 ) -> None:
     config = write_config(tmp_path)
-    store = MobileStore(config.state_root)
+    store = MobileStore(database)
     token_file = tmp_path / "secrets" / "token"
     Registry(store).register("one", token_file)
     headers = {"Authorization": "Bearer " + token_file.read_text().strip()}
     client = TestClient(
-        create_app(config, None, store=store, local_bind=("127.0.0.1", 8788)),
+        build_api(config, database, store=store).collector(("127.0.0.1", 8788)),
         base_url="http://127.0.0.1:8788",
         client=("127.0.0.1", 1),
     )
@@ -322,7 +330,7 @@ def test_loopback_capture_only_allowlist(
 
 @pytest.mark.parametrize("bind", ["127.0.0.1", "::1"])
 def test_real_uvicorn_loopback_scope_matches_listener(
-    tmp_path: Path, bind: str
+    database, tmp_path: Path, bind: str
 ) -> None:
     import socket
     import threading
@@ -331,7 +339,7 @@ def test_real_uvicorn_loopback_scope_matches_listener(
     import uvicorn
 
     config = write_config(tmp_path)
-    store = MobileStore(config.state_root)
+    store = MobileStore(database)
     token_file = tmp_path / "secrets" / "token"
     Registry(store).register("one", token_file)
     try:
@@ -350,7 +358,7 @@ def test_real_uvicorn_loopback_scope_matches_listener(
             pytest.skip("IPv6 loopback unavailable")
         raise
     port = sock.getsockname()[1]
-    app = create_app(config, None, store=store, local_bind=(bind, port))
+    app = build_api(config, database, store=store).collector((bind, port))
     seen = []
 
     async def observed(scope, receive, send):
@@ -407,13 +415,15 @@ def test_real_uvicorn_loopback_scope_matches_listener(
 
 
 def test_registration_commit_failure_instructs_rerun(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import sqlite3
     from contextlib import contextmanager
 
-    config = write_config(tmp_path)
-    store = MobileStore(config.state_root)
+    import psycopg
+
+    write_config(tmp_path)
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
+    store = MobileStore(database)
     token_file = tmp_path / "secrets" / "token"
     device = Registry(store).register("one", token_file)
     previous = token_file.read_text().strip()
@@ -423,7 +433,7 @@ def test_registration_commit_failure_instructs_rerun(
     def fail_commit(self):
         with write(self) as db:
             yield db
-            raise sqlite3.OperationalError("simulated_commit_failure")
+            raise psycopg.OperationalError("simulated_commit_failure")
 
     monkeypatch.setattr(MobileStore, "_write", fail_commit)
     args = [
@@ -440,6 +450,7 @@ def test_registration_commit_failure_instructs_rerun(
     assert token_file.read_text().strip() != previous
     assert store.device_for_token(previous) == device
     monkeypatch.undo()
+    monkeypatch.setenv("WEAVER_DATABASE_URL", database.url)
     assert CliRunner().invoke(cli, args).exit_code == 0
     assert (
         store.device_for_token(token_file.read_text().strip()).device_id
@@ -464,18 +475,26 @@ def test_listener_port_conflicts_are_rejected(tmp_path: Path) -> None:
         load_config(config_file)
     config_file.write_text(original)
     result = CliRunner().invoke(
-        cli, ["web", "--config", str(config_file), "--port", "8788"]
+        cli, ["api", "--config", str(config_file), "--web-port", "8788"]
     )
     assert result.exit_code == 2 and "conflicts" in result.output
     result = CliRunner().invoke(
         cli,
-        ["web", "--config", str(config_file), "--port", "8787", "--host", "localhost"],
+        [
+            "api",
+            "--config",
+            str(config_file),
+            "--web-port",
+            "8787",
+            "--web-host",
+            "localhost",
+        ],
     )
     assert result.exit_code == 2 and "conflicts" in result.output
 
 
 def test_outbox_subcommands_summary_and_operator_repair(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import httpx
 
@@ -529,7 +548,7 @@ def test_outbox_subcommands_summary_and_operator_repair(
     invoke("resume")
     assert not box.paused
     token_file = tmp_path / "secrets" / "token"
-    Registry(MobileStore(config.state_root)).register("one", token_file)
+    Registry(MobileStore(database)).register("one", token_file)
     real_client = httpx.Client
     monkeypatch.setattr(
         httpx,

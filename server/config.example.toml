@@ -1,7 +1,6 @@
 # Copy to ~/.config/weaver/config.toml, or choose a file with --config.
 # Data paths are relative to this file's resolved parent, independent of cwd.
 # This example contains no user paths or credential values.
-sync_root = "data/sync"
 archive_root = "data/archive"
 vault_root = "data/vault"
 state_root = "data/state"
@@ -30,14 +29,17 @@ api_key_env = "ANTHROPIC_API_KEY"
 # Omit these to use Codex defaults; effort support depends on the chosen model.
 # codex_model = "your-model"
 # codex_effort = "high"  # none, minimal, low, medium, high, xhigh
-# Both CLI backends share llm.sqlite3 and the same daily call counter.
+# Both CLI backends share the PostgreSQL LLM ledger and the same daily call counter.
 # Each call runs in a fresh empty state subdirectory, with ephemeral sessions,
 # read-only sandbox, approval never, and user config/rules ignored. Shell,
 # plugins, apps, hooks and agent tools are disabled. Managed system policy and
 # CLI built-in/model-provided tools can still apply; this is not an OS read jail.
 # Raw prompts/responses are excluded from the ledger and INFO call summary.
-# Recovery batching threshold (0 disables) and maximum Sources per call (2–20).
-# Batch recovery applies to subscription CLI backends only.
+# Summary batching (subscription CLI backends only): once at least
+# batch_summary_min_backlog summaries of one channel wait (0 disables), up to
+# batch_summary_max_sources (2–20) of them share one call and one daily slot.
+# Long calls, policy-refused Sources and Webex corrections not under review go
+# alone; a failed batch sends its Sources alone, and two in a day pause it.
 # batch_summary_min_backlog = 5
 # batch_summary_max_sources = 5
 # Daily call cap protecting the subscription allowance (integer >= 1):
@@ -53,20 +55,20 @@ api_key_env = "ANTHROPIC_API_KEY"
 # refreshes the inactivity timer; stderr diagnostics do not count as progress.
 # The Wiki value applies to all wiki.* calls, including compile_batch/digest.
 # Consecutive timeouts double source/Wiki retry intervals, capped at one hour.
-# Success resets the interval; Wiki backoff is process-local, source retries persist.
+# Success resets the interval; the Wiki backoff, source retries and the LLM
+# gate are kept in the database (job rows and llm_call), across restarts.
 # When CLI timeouts consume >= half the daily call cap, Wiki CLI calls stop
 # for the rest of the local day. Source calls can still use the remaining cap.
 
 # Private roots must exist (or be initialized explicitly).
-# File mode also requires sync/{outbox,receipts,proposals,decisions}; when all
-# mobile transports are HTTP, shared Courier folders are optional and not created.
+# A leftover sync_root (the removed files transport) is ignored with a warning.
 # To create missing directories explicitly (existing data is preserved):
-# uv run --project server python -m weaver.app run --config <file> --init-directories
-# Temporarily override the configured backend (also works with --check-config):
-# python -m weaver.app run --config <file> --llm codex_cli
-# install-agent --llm codex_cli persists the override in the generated plist.
+# uv run --project server python -m weaver.app config check --config <file> --init-directories
+# Temporarily override the configured backend (also works with config check):
+# python -m weaver.app worker --config <file> --llm codex_cli
+# install-agent --llm codex_cli persists the override in the worker's plist.
 # To validate without changing files:
-# uv run --project server python -m weaver.app run --config <file> --check-config
+# uv run --project server python -m weaver.app config check --config <file>
 # Add --check-llm to also report whether the LLM backend is usable (key present,
 # CLI logged in) without calling it, and --json for one JSON object on stdout
 # ({"ok": false, "field": ..., "reason": ...} on exit 78), e.g. for setup tools.
@@ -76,10 +78,9 @@ api_key_env = "ANTHROPIC_API_KEY"
 # Empty WEAVER_CONFIG is an error; empty XDG_CONFIG_HOME uses the HOME fallback.
 # Relative XDG_CONFIG_HOME is rejected rather than ignored.
 # ~ and ~/ require HOME; ~other-user is unsupported. XDG_CONFIG_HOME is absolute.
-# Sync and vault must be disjoint from each other and from all private roots.
+# The vault must be disjoint from all private roots.
 # Private roots (archive/state/log) may nest. Symlinks are resolved first;
 # existing root/ancestor identities also detect case and macOS firmlink aliases.
-# Courier child directories must stay at their fixed locations within sync.
 
 [time]
 # Shared IANA timezone for local source timestamps (Kakao, etc.).
@@ -103,9 +104,10 @@ max_backoff_seconds = 4
 # settle_seconds = 1800      # a human-edited page waits this long before rewrite
 # interval_seconds = 60
 
-# Same Verdict + same error: 5 attempts, exponential backoff, then stop.
-# Restarting resets this in-memory limit so fixes recover existing decisions.
-[courier]
+# Applying a phone Verdict (job review.apply): 5 attempts with exponential
+# backoff, then it stops (apply_stopped) until `weaver jobs retry <job id>`.
+# The old table name [courier] is still read, with a warning.
+[review]
 max_attempts = 5
 backoff_seconds = 30
 max_backoff_seconds = 1800
@@ -115,14 +117,12 @@ max_backoff_seconds = 1800
 # bind = "100.106.199.83"   # this server's tailnet IP; wildcard/LAN addresses are rejected
 # port = 8787
 # whois = "cli"            # default: tailscale whois --json (app-bundle CLI auto-detected); "localapi" needs a socket
-# transport = "files"       # "http" moves capture/review/action to the phone API
 # alert_body_days = 30       # days after all active review devices durably ack; unreceived bodies stay
-# [mobile.features]
-# action = "http"
-# alert = "http"            # enable only after the phone InboxDatabase ledger APK is installed
+# Every feature uses this API. A leftover transport = "http" (or [mobile.features]
+# entries set to "http") is accepted; "files" was removed and is a config error.
 
 # Webex OAuth/poller setup (start explicitly). Keep secret values out of TOML.
-# Paths below are relative to this TOML, outside sync/vault and backup folders.
+# Paths below are relative to this TOML, outside the vault and backup folders.
 # The private directory is created 0700 and credential files use 0600.
 # [shepherds.webex]
 # enabled = true
@@ -148,7 +148,7 @@ max_backoff_seconds = 1800
 # Run `python -m weaver.app webex configure --config ...`, then `webex consent`.
 # `webex revoke` removes local tokens; revoke the remote grant in Authorized Apps.
 
-# Separate Mac Shepherd capture listener (start with `weaver shepherd serve`).
+# Separate Mac Shepherd capture listener (served by `weaver api`).
 # Neither this listener nor its local token bypasses the phone listener's whois.
 # Limits combine pending captures, open buffers and quarantine in each spool.
 # Reaching a limit stops collection/cursor advancement; nothing is auto-deleted.

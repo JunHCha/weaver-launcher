@@ -1,7 +1,11 @@
 """Operational log under ``log_root``; separate from Fabric's domain records.
 
-``log_root/weaver.log`` rotates at 5 MiB keeping 5 old files (at most ~30 MiB),
-each 0600. launchd's StandardOutPath/StandardErrorPath (``launchd.out.log`` and
+Each process writes its own file, because a rotating handler cannot be shared
+between processes: the ``api`` writes ``weaver-api.log``, the ``worker``
+``weaver-worker.log`` (Spinner, Loom and the Wiki log there; ``/api/logs``
+reads it) and the ``scheduler`` ``weaver-scheduler.log``; a process without a
+name (commands) writes ``weaver.log``. Each rotates at 5 MiB keeping 5 old
+files (at most ~30 MiB per process), each 0600. launchd's StandardOutPath/StandardErrorPath (``launchd.out.log`` and
 ``launchd.err.log``) only catch output before this handler is installed or from
 a hard interpreter failure; uncaught exceptions are logged by type name only,
 because messages and tracebacks may quote source text.
@@ -41,14 +45,28 @@ class _NoTracebacks(logging.Formatter):
         return ""
 
 
+def log_name(process: str | None = None) -> str:
+    """The log file name of ``process`` (None: ``weaver.log``)."""
+    if process is None:
+        return LOG_NAME
+    if not process.isascii() or not process.replace("-", "").isalnum():
+        raise ValueError("process name: expected letters, digits and dashes")
+    return f"weaver-{process}.log"
+
+
 def configure_logging(
-    log_root: Path, *, level: int = logging.INFO, console: bool | None = None
+    log_root: Path,
+    *,
+    process: str | None = None,
+    level: int = logging.INFO,
+    console: bool | None = None,
 ) -> Path:
-    """Mirror to stderr for interactive foreground runs, or by explicit choice."""
+    """Log to ``process``'s own file (see ``log_name``); mirror to stderr for
+    interactive foreground runs, or by explicit choice."""
     if console is None:
         console = sys.stderr.isatty() and not os.environ.get("WEAVER_SUPERVISED")
     log_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = log_root / LOG_NAME
+    path = log_root / log_name(process)
     handler = _PrivateRotatingHandler(
         path, maxBytes=MAX_BYTES, backupCount=BACKUP_COUNT, encoding="utf-8"
     )
