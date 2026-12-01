@@ -1,0 +1,145 @@
+{
+  "items": [
+    {
+      "package_id": "pkg_0000000000000000000000000000000c",
+      "revision": 1,
+      "source_id": "src_01JF0000000000000000000012",
+      "title": "월말 정산 확인",
+      "action": "approve",
+      "state": "received",
+      "hold_reason": null,
+      "received_at": "2026-11-30T14:55:00+09:00",
+      "applied_at": null,
+      "operation_id": "op_0000000000000000000000000000000c",
+      "job": {
+        "id": 195,
+        "kind": "review.apply",
+        "state": "queued",
+        "hold_reason": null,
+        "attempts": 1,
+        "error_type": null
+      },
+      "thread_count": 0
+    },
+    {
+      "package_id": "pkg_00000000000000000000000000000008",
+      "revision": 1,
+      "source_id": "src_01JF0000000000000000000008",
+      "title": "보안 교육 안내",
+      "action": "edit",
+      "state": "held",
+      "hold_reason": "policy",
+      "received_at": "2026-11-30T09:45:00+09:00",
+      "applied_at": null,
+      "operation_id": "op_00000000000000000000000000000008",
+      "job": {
+        "id": 166,
+        "kind": "review.apply",
+        "state": "held",
+        "hold_reason": "policy",
+        "attempts": 1,
+        "error_type": "PolicyBlocked"
+      },
+      "thread_count": 0
+    },
+    {
+      "package_id": "pkg_00000000000000000000000000000007",
+      "revision": 1,
+      "source_id": "src_01JF0000000000000000000007",
+      "title": "장비 점검 결과 공유",
+      "action": "approve",
+      "state": "applying",
+      "hold_reason": null,
+      "received_at": "2026-11-30T09:40:00+09:00",
+      "applied_at": null,
+      "operation_id": "op_00000000000000000000000000000007",
+      "job": {
+        "id": 165,
+        "kind": "review.apply",
+        "state": "running",
+        "hold_reason": null,
+        "attempts": 1,
+        "error_type": null
+      },
+      "thread_count": 0
+    },
+    {
+      "package_id": "pkg_0000000000000000000000000000000b",
+      "revision": 1,
+      "source_id": "src_01JF0000000000000000000011",
+      "title": "협력사 계약 갱신",
+      "action": "approve",
+      "state": "stopped",
+      "hold_reason": null,
+      "received_at": "2026-11-29T13:00:00+09:00",
+      "applied_at": null,
+      "operation_id": "op_0000000000000000000000000000000b",
+      "job": {
+        "id": 185,
+        "kind": "review.apply",
+        "state": "failed",
+        "hold_reason": null,
+        "attempts": 5,
+        "error_type": "SchemaMismatch"
+      },
+      "thread_count": 0
+    },
+    {
+      "package_id": "pkg_0000000000000000000000000000000d",
+      "revision": 1,
+      "source_id": "src_01JF0000000000000000000013",
+      "title": "외부 행사 참가 문의",
+      "action": "reject",
+      "state": "applied",
+      "hold_reason": null,
+      "received_at": "2026-11-29T12:10:00+09:00",
+      "applied_at": "2026-11-29T12:10:00+09:00",
+      "operation_id": "op_0000000000000000000000000000000d",
+      "job": null,
+      "thread_count": 1
+    },
+    {
+      "package_id": "pkg_00000000000000000000000000000001",
+      "revision": 2,
+      "source_id": "src_01JF0000000000000000000001",
+      "title": "분기 예산 검토 회의",
+      "action": "approve",
+      "state": "applied",
+      "hold_reason": null,
+      "received_at": "2026-11-28T11:05:00+09:00",
+      "applied_at": "2026-11-28T11:06:10+09:00",
+      "operation_id": "op_00000000000000000000000000000002",
+      "job": {
+        "id": 104,
+        "kind": "review.apply",
+        "state": "succeeded",
+        "hold_reason": null,
+        "attempts": 1,
+        "error_type": null
+      },
+      "thread_count": 3
+    },
+    {
+      "package_id": "pkg_00000000000000000000000000000001",
+      "revision": 1,
+      "source_id": "src_01JF0000000000000000000001",
+      "title": "분기 예산 검토 회의",
+      "action": "edit",
+      "state": "applied",
+      "hold_reason": null,
+      "received_at": "2026-11-28T10:15:00+09:00",
+      "applied_at": "2026-11-28T10:16:30+09:00",
+      "operation_id": "op_00000000000000000000000000000001",
+      "job": {
+        "id": 103,
+        "kind": "review.apply",
+        "state": "succeeded",
+        "hold_reason": null,
+        "attempts": 1,
+        "error_type": null
+      },
+      "thread_count": 0
+    }
+  ],
+  "next_cursor": "cur_0002"
+}

@@ -1,0 +1,71 @@
+{
+  "thread": {
+    "thread_id": "thr_0000000000000000000000000000000000000000000000000000000000000006",
+    "kind": "결정",
+    "content": "예산안 마감일을 하루 늦춘다.",
+    "occurred_at": "2026-11-28T09:30:00+09:00",
+    "recorded_at": "2026-11-29T09:00:00+09:00",
+    "tags": [
+      "운영",
+      "예산"
+    ],
+    "counterpart": null,
+    "field": "deadline",
+    "value": "2026-12-05",
+    "source_id": "src_01JF0000000000000000000001",
+    "actor": "human",
+    "direction": null,
+    "resolves": null,
+    "retracts": null,
+    "correction": null,
+    "blocked_by": null,
+    "executes": null,
+    "updates": null,
+    "amends": "thr_0000000000000000000000000000000000000000000000000000000000000001",
+    "seq": 45
+  },
+  "origin": "human_edit",
+  "lineage": {
+    "nodes": [
+      {
+        "id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000001",
+        "kind": "thread",
+        "ref": "thr_0000000000000000000000000000000000000000000000000000000000000001",
+        "label": "요청",
+        "at": "2026-11-28T11:06:10+09:00",
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": "요청",
+        "seq": 41
+      },
+      {
+        "id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000006",
+        "kind": "thread",
+        "ref": "thr_0000000000000000000000000000000000000000000000000000000000000006",
+        "label": "결정",
+        "at": "2026-11-29T09:00:00+09:00",
+        "revision": null,
+        "action": null,
+        "state": null,
+        "prompt_id": null,
+        "outcome": null,
+        "thread_kind": "결정",
+        "seq": 45
+      }
+    ],
+    "edges": [
+      {
+        "from_id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000006",
+        "to_id": "thread:thr_0000000000000000000000000000000000000000000000000000000000000001",
+        "kind": "retracts"
+      }
+    ]
+  },
+  "confidence": {
+    "review": null,
+    "llm_call": null
+  }
+}
