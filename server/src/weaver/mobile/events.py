@@ -13,8 +13,10 @@ no outbox ``seq``, topic, identifier or text ever reaches the phone.
 - A keep-alive comment (``: keep-alive``) every ``keepalive_seconds`` while
   idle, as the web UI's stream does.
 - The stream ends normally after ``lifetime_seconds``; the phone reconnects
-  and authenticates again, so a revoked token does not stay subscribed. It
-  also ends within ``STOP_POLL_SECONDS`` of the server starting to stop, when
+  and authenticates again. The token is checked only when the stream opens:
+  a phone revoked meanwhile keeps its open stream until its lifetime ends
+  (it carries no data, only the moments something changed) and is refused
+  when it reconnects. It also ends within ``STOP_POLL_SECONDS`` of the server starting to stop, when
   the same phone opens a newer stream, or when the client goes away.
 
 What counts as a change: a committed outbox event whose topic is in
@@ -84,6 +86,13 @@ class PhoneStreams:
     ready_seconds: float = 5.0
     #: ``Retry-After`` of the 503 when every place is taken.
     retry_after_seconds: int = 5
+    #: How much longer than its lifetime a place may stay taken before the
+    #: hub takes it back (a request that never started streaming).
+    abandoned_margin_seconds: float = 60.0
+
+    @property
+    def abandoned_after_seconds(self) -> float:
+        return self.lifetime_seconds + self.abandoned_margin_seconds
 
 
 async def _wait(

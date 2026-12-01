@@ -124,6 +124,7 @@ def build_api(
         topics=PHONE_TOPICS,
         capacity=streams.capacity,
         idle_seconds=streams.keepalive_seconds,
+        abandoned_after_seconds=streams.abandoned_after_seconds,
     )
 
     def wake_phones(uow: UnitOfWork) -> None:

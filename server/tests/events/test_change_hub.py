@@ -3,9 +3,11 @@
 Subscribers hold no database connection. They are woken by committed events
 of the chosen topics, by a poke from any thread of the process, and every time
 the hub's connection is (re)established, since a change committed while it was
-not listening was never seen. An unreachable database is retried while anyone
-is subscribed. Places are keyed: a new subscription under the same key closes
-the older one, and none is given beyond the capacity.
+not listening was never seen. An unreachable database, or any other failure
+of the listener, is retried while anyone is subscribed. Places are keyed: a
+new subscription under the same key closes the older one, and none is given
+beyond the capacity; a place left taken longer than any stream can last is
+taken back when someone joins.
 """
 
 import asyncio
@@ -85,5 +87,53 @@ def test_places_are_keyed_and_limited(database):
         hub.leave(again)
         hub.leave(second)
         assert hub.subscribed == 0
+
+    asyncio.run(run())
+
+
+def test_an_unexpected_failure_of_the_listener_is_retried_while_anyone_is_subscribed(
+    database,
+):
+    attempts = 0
+
+    async def broken_once(url):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("not a database error")
+        return await connect(url)
+
+    async def run():
+        hub = ChangeHub(
+            database.url,
+            topics={"review.created"},
+            capacity=1,
+            retry_seconds=0.05,
+            connect=broken_once,
+        )
+        subscription = hub.join("phone")
+        assert subscription is not None
+        assert await subscription.wait(5)
+        assert hub.listening and attempts == 2
+        hub.leave(subscription)
+
+    asyncio.run(run())
+
+
+def test_a_place_left_taken_longer_than_a_stream_lasts_is_taken_back(database):
+    async def run():
+        hub = ChangeHub(
+            database.url, topics=(), capacity=1, abandoned_after_seconds=0.2
+        )
+        left_behind = hub.join("a")
+        assert left_behind is not None
+        assert hub.join("b") is None
+        await asyncio.sleep(0.3)
+        taken = hub.join("b")
+        assert taken is not None and left_behind.closed and not taken.closed
+        assert hub.subscribed == 1
+        hub.leave(left_behind)  # taken back already: frees nothing
+        assert hub.subscribed == 1
+        hub.leave(taken)
 
     asyncio.run(run())

@@ -27,12 +27,21 @@ starts it, the last one leaving closes it. A lost connection is retried every
 
 Places are limited (``capacity``) and keyed: a new subscription under a key
 that is already subscribed closes the older one (one stream per phone), and a
-subscription beyond ``capacity`` is refused. All bookkeeping runs on the event
-loop of the streams; only ``poke`` may be called from other threads.
+subscription beyond ``capacity`` is refused. A subscription older than
+``abandoned_after_seconds`` is taken back when someone joins: a stream ends
+by its lifetime and gives its place back however it ends, so an older one was
+left behind by a request that never started streaming. All bookkeeping runs
+on the event loop of the streams; only ``poke`` may be called from other
+threads.
+
+Any failure of the LISTEN connection, expected or not, is logged (its class
+name only) and retried while subscribers remain: a listener that stopped
+would leave open streams with keep-alives and no signal.
 """
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
@@ -48,11 +57,17 @@ logger = logging.getLogger("weaver.events")
 Connect = Callable[[str], Awaitable[AsyncConn]]
 #: ``application_name`` of the hub's connection (visible in ``pg_stat_activity``).
 APPLICATION_NAME = "weaver-phone-events"
+#: How long one connection attempt may take before it fails and is retried.
+CONNECT_TIMEOUT_SECONDS = 10
 
 
 async def connect(url: str) -> AsyncConn:
     conn: AsyncConn = await psycopg.AsyncConnection.connect(
-        url, autocommit=True, row_factory=dict_row, application_name=APPLICATION_NAME
+        url,
+        autocommit=True,
+        row_factory=dict_row,
+        application_name=APPLICATION_NAME,
+        connect_timeout=CONNECT_TIMEOUT_SECONDS,
     )
     return conn
 
@@ -63,6 +78,7 @@ class Subscription:
     def __init__(self, key: str) -> None:
         self.key = key
         self.closed = False
+        self.joined = time.monotonic()
         self._signal = asyncio.Event()
 
     def wake(self) -> None:
@@ -103,6 +119,7 @@ class ChangeHub:
         capacity: int,
         idle_seconds: float = 15.0,
         retry_seconds: float = 1.0,
+        abandoned_after_seconds: float | None = None,
         connect: Connect = connect,
     ) -> None:
         self.url = url
@@ -110,6 +127,7 @@ class ChangeHub:
         self.capacity = capacity
         self.idle_seconds = idle_seconds
         self.retry_seconds = retry_seconds
+        self.abandoned_after_seconds = abandoned_after_seconds
         self._connect = connect
         self._subscribers: dict[str, Subscription] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -127,7 +145,8 @@ class ChangeHub:
     def join(self, key: str) -> Subscription | None:
         """A new subscription for ``key``; None when every place is taken.
 
-        An open subscription under the same key is closed and its place reused.
+        An open subscription under the same key is closed and its place reused,
+        and so is any subscription older than ``abandoned_after_seconds``.
         """
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
@@ -136,6 +155,7 @@ class ChangeHub:
             self._task = self._stopped = None
             self.listening = False
             self._loop = loop
+        self._take_back_abandoned()
         older = self._subscribers.pop(key, None)
         if older is not None:
             older.close()
@@ -149,6 +169,16 @@ class ChangeHub:
             self._task = loop.create_task(self._listen(self._stopped))
             self._stopped = None
         return subscription
+
+    def _take_back_abandoned(self) -> None:
+        if self.abandoned_after_seconds is None:
+            return
+        oldest = time.monotonic() - self.abandoned_after_seconds
+        for key, subscription in list(self._subscribers.items()):
+            if subscription.joined < oldest:
+                del self._subscribers[key]
+                subscription.close()
+                logger.warning("phone change hub: took back an abandoned place")
 
     def leave(self, subscription: Subscription) -> None:
         """Give the place back (a replaced subscription has none left)."""
@@ -182,7 +212,7 @@ class ChangeHub:
                 await self._follow()
             except asyncio.CancelledError:
                 raise
-            except (psycopg.Error, OSError) as error:
+            except Exception as error:  # retried, never fatal
                 logger.warning("phone change hub: %s", type(error).__name__)
             self.listening = False
             if self._subscribers:

@@ -11,11 +11,14 @@ interval, and keep-alive comments while idle; unrelated events wake nobody.
 Each phone has one stream (a newer one closes the older) and at most four
 phones subscribe at once; beyond that the answer is 503 with ``Retry-After``.
 A stream that ends gives its place back. Streams end on their own after their
-lifetime, so a revoked token is not kept subscribed, and they never hold up a
-server stop. All streams share one LISTEN connection; when it is lost and
+lifetime and never hold up a server stop; the token is checked when a stream
+opens, so a phone revoked meanwhile keeps its open stream until its lifetime
+ends and is refused when it reconnects. The first ``changed`` comes once the
+hub listens, or after a short wait at the latest even if it never does. All streams share one LISTEN connection; when it is lost and
 comes back, every stream is told to read again.
 """
 
+import asyncio
 import queue
 import threading
 import time
@@ -28,9 +31,9 @@ from server.tests.api.test_listeners import bound, running
 
 from weaver.api.app import Api, build_api
 from weaver.api.serve import Listener
-from weaver.events.hub import APPLICATION_NAME
+from weaver.events.hub import APPLICATION_NAME, Subscription
 from weaver.fabric import FabricStore
-from weaver.mobile.events import PhoneStreams
+from weaver.mobile.events import PhoneStreams, change_frames
 
 from .helpers import Harness, thread
 
@@ -303,16 +306,17 @@ def test_a_stream_that_ends_gives_its_place_back(databases, tmp_path):
         wait_until(served)
 
 
-def test_a_stream_ends_after_its_lifetime_and_a_revoked_token_stays_out(
+def test_a_revoked_phone_keeps_its_open_stream_until_its_lifetime_and_cannot_reconnect(
     databases, tmp_path
 ):
     h = Harness(databases, tmp_path)
-    streams = PhoneStreams(lifetime_seconds=1.0, keepalive_seconds=0.3)
+    streams = PhoneStreams(lifetime_seconds=3.0, keepalive_seconds=0.3)
     with phone_server(h, streams) as (_, url, _stopping):
         headers = h.pair("read")
         stream = Stream(url, headers)
         assert stream.frame() == CHANGED
         assert h.store.revoke(h.device.device_id)
+        assert "<end>" not in stream.quiet_for(0.5)
         assert stream.ended(timeout=5)
         stream.close()
         again = httpx.get(url, headers=headers, timeout=5)
@@ -369,3 +373,19 @@ def test_a_server_stop_is_not_held_up_by_open_streams(databases, tmp_path):
     assert time.monotonic() - started < 30
     stream.close()
     wait_until(lambda: hub_connections(h) == 0)
+
+
+def test_the_first_frame_comes_after_the_ready_time_when_the_hub_never_listens():
+    limits = PhoneStreams(ready_seconds=0.3, keepalive_seconds=10, lifetime_seconds=5)
+
+    async def first() -> tuple[str, float]:
+        frames = change_frames(Subscription("phone"), limits)
+        started = time.monotonic()
+        frame = await anext(frames)
+        waited = time.monotonic() - started
+        await frames.aclose()
+        return frame, waited
+
+    frame, waited = asyncio.run(first())
+    assert frame.rstrip("\n") == CHANGED
+    assert waited >= 0.3
