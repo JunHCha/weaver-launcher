@@ -94,8 +94,10 @@ Store porting rules (SQLite file -> PostgreSQL, ADR-054 stage 2):
   upsert `mobile_meta` over the values `MobileStore` created; check old rows
   against new CHECK constraints first.
 - Switching a server over (once, ADR-054): unload or stop the launchd jobs and
-  confirm `run`, `mobile serve` and `web` have all exited (old `mobile serve`
-  and `web` do not hold `weaver.lock`), then `weaver db migrate`, then
+  confirm `run`, `mobile serve`, `web` and any `shepherd serve` have all
+  exited (old `mobile serve` and `web` do not hold `weaver.lock`; a
+  `shepherd serve` left running holds the collector port, and then the new
+  `weaver api` starts nothing at all), then `weaver db migrate`, then
   `weaver db import-sqlite --dry-run` (verifies in a transaction and rolls back),
   then `weaver db import-sqlite`. It reads `state_root`/`archive_root` read-only
   and refuses: leftover `-wal`/`-journal` files, a held `weaver.lock`, an old

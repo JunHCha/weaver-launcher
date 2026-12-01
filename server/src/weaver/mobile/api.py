@@ -30,6 +30,7 @@ from weaver.alert.history import (
     AlertHistory,
     AlertRevisionChanged,
 )
+from weaver.api.limits import run_write
 from weaver.archive import ArchiveStore
 from weaver.config import ServerConfig
 from weaver.db.database import Database
@@ -352,7 +353,7 @@ def create_phone_app(
         capture_id: str, request: Request, _who: CaptureScope
     ) -> JSONResponse:
         raw = await _body(request, 64 * 1024)
-        status, receipt = await _in_thread(captures.put_manifest, capture_id, raw)
+        status, receipt = await run_write(captures.put_manifest, capture_id, raw)
         return json_response(receipt, status)
 
     @router.get("/captures/{capture_id}/receipt")
@@ -383,7 +384,7 @@ def create_phone_app(
         who: ReviewScope,
     ) -> JSONResponse:
         raw = await _body(request, MAX_JSON_BYTES)
-        operation, _created = await _in_thread(
+        operation, _created = await run_write(
             reviews.submit,
             who.device.device_id,
             package_id,
@@ -427,16 +428,22 @@ def create_phone_app(
             alert, headers={"ETag": '"' + content_hash(alert.model_dump_json()) + '"'}
         )
 
+    def ack(device_id: str, alert_id: str, occurrences: int | None) -> bool:
+        with database.uow() as uow:
+            uow.lock_stores("alert")
+            return AlertHistory(uow).ack(device_id, alert_id, clock(), occurrences)
+
+    def see(alert_id: str, occurrences: int) -> bool:
+        with database.uow() as uow:
+            uow.lock_stores("alert")
+            return AlertHistory(uow).see_wiki(alert_id, occurrences)
+
     @router.put("/alerts/{alert_id}/ack")
-    def ack_alert(
+    async def ack_alert(
         alert_id: str, who: ReviewScope, occurrences: int | None = None
     ) -> JSONResponse:
         try:
-            with database.uow() as uow:
-                uow.lock_stores("alert")
-                received = AlertHistory(uow).ack(
-                    who.device.device_id, alert_id, clock(), occurrences
-                )
+            received = await run_write(ack, who.device.device_id, alert_id, occurrences)
         except AlertBodyExpired:
             raise ApiError(410, "alert_body_expired") from None
         except AlertRevisionChanged:
@@ -446,11 +453,10 @@ def create_phone_app(
         return json_response({"alert_id": alert_id, "state": "received"})
 
     @router.put("/alerts/{alert_id}/seen")
-    def seen_alert(alert_id: str, who: ReviewScope, occurrences: int) -> JSONResponse:
-        with database.uow() as uow:
-            uow.lock_stores("alert")
-            seen = AlertHistory(uow).see_wiki(alert_id, occurrences)
-        if not seen:
+    async def seen_alert(
+        alert_id: str, who: ReviewScope, occurrences: int
+    ) -> JSONResponse:
+        if not await run_write(see, alert_id, occurrences):
             raise ApiError(409, "alert_revision_changed")
         return json_response({"alert_id": alert_id, "state": "seen"})
 
@@ -479,7 +485,7 @@ def create_phone_app(
         action_id: str, request: Request, who: Executor
     ) -> JSONResponse:
         raw = await _body(request, MAX_JSON_BYTES)
-        operation = await _in_thread(
+        operation = await run_write(
             report_result, database, who.device.device_id, action_id, raw
         )
         # 202 as before; the result is already applied, so the body says so.
@@ -566,7 +572,7 @@ def create_phone_app(
         match = CURSOR.fullmatch(body.cursor)
         if match is None:
             raise ApiError(422, "invalid_cursor")
-        await _in_thread(
+        await run_write(
             save_checkpoint,
             database,
             who.device.device_id,
@@ -838,7 +844,7 @@ def create_phone_app(
     async def complete_request(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, RequestEdit)
         return edit_response(
-            *await _in_thread(
+            *await run_write(
                 request_edits.apply, who.device.device_id, "complete", edit
             )
         )
@@ -847,7 +853,7 @@ def create_phone_app(
     async def change_deadline(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, DeadlineEdit)
         return edit_response(
-            *await _in_thread(
+            *await run_write(
                 request_edits.apply, who.device.device_id, "deadline", edit
             )
         )
@@ -856,27 +862,27 @@ def create_phone_app(
     async def undo_request_edit(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, UndoEdit)
         return edit_response(
-            *await _in_thread(request_edits.apply, who.device.device_id, "undo", edit)
+            *await run_write(request_edits.apply, who.device.device_id, "undo", edit)
         )
 
     @router.post("/edits/feedback")
     async def submit_feedback(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, FeedbackEdit)
         return edit_response(
-            *await _in_thread(feedback.submit, who.device.device_id, edit)
+            *await run_write(feedback.submit, who.device.device_id, edit)
         )
 
     @router.post("/edits/feedback/undo")
     async def undo_feedback_edit(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, FeedbackUndo)
         return edit_response(
-            *await _in_thread(feedback.undo, who.device.device_id, edit)
+            *await run_write(feedback.undo, who.device.device_id, edit)
         )
 
     @router.post("/edits/tags")
     async def edit_tags(request: Request, who: EditScope) -> JSONResponse:
         edit = await parse(request, MobileTagEdit)
-        return edit_response(*await _in_thread(edits.tags, who.device.device_id, edit))
+        return edit_response(*await run_write(edits.tags, who.device.device_id, edit))
 
     @router.post("/edits/dictionary/{operation}")
     async def edit_dictionary(
@@ -895,7 +901,7 @@ def create_phone_app(
         edit = await parse(request, model)
         client_id: str = edit.client_id  # type: ignore[attr-defined]
         return edit_response(
-            *await _in_thread(
+            *await run_write(
                 edits.dictionary, who.device.device_id, operation, edit, client_id
             )
         )
@@ -920,6 +926,7 @@ async def _stream(request: Request) -> AsyncIterator[bytes]:
 
 
 async def _in_thread(function: Any, *args: Any) -> Any:
+    """Run blocking work that is not a database write (read budget)."""
     import anyio.to_thread
 
     return await anyio.to_thread.run_sync(function, *args)

@@ -164,7 +164,7 @@ Wiki 덮어쓰기 알림은 같은 페이지의 미확인 발생을 같은 ID에
 
 | 요청 | 응답 |
 |---|---|
-| `GET /actions` | `{items:[Action v2], next_cursor:null}` seq 순. Action 디스패치가 없는 앱(예: Shepherd loopback)은 503 `actions_unavailable` |
+| `GET /actions` | `{items:[Action v2], next_cursor:null}` seq 순 |
 | `GET /actions/{id}` | Action v2. 자기 lineage만 조회한다. 없거나 지금 내려 주지 않는 것은 404 `action_not_found` |
 | `PUT /actions/{id}/result` | ActionResult v2 → **202 operation**. 409 `result_conflict`, 404 `unknown_action`, 422 `invalid_result`·`id_mismatch` |
 

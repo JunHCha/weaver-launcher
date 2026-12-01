@@ -25,6 +25,7 @@ fall through from the phone routes into the web UI's static files.
 """
 
 import ipaddress
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -42,6 +43,7 @@ from weaver.mobile.api import allowed_hosts, create_phone_app
 from weaver.mobile.auth import PREFIX, AuthMiddleware
 from weaver.mobile.store import MobileStore
 from weaver.mobile.whois import Whois
+from weaver.web import MAX_SUBSCRIBERS
 from weaver.web import create_app as create_web_app
 
 LOOPBACK = ("127.0.0.1", "::1")
@@ -98,11 +100,12 @@ def build_api(
     summary: SummaryState | None = None,
     clock: Callable[[], datetime] | None = None,
     events: Feed | None = None,
-    stopping: Callable[[], bool] = lambda: False,
+    stopping: threading.Event | None = None,
     keepalive_seconds: float = 15.0,
+    max_subscribers: int = MAX_SUBSCRIBERS,
 ) -> Api:
-    """Both applications over ``database``. ``stopping`` ends event streams
-    when the server shuts down."""
+    """Both applications over ``database``. Setting ``stopping`` ends event
+    streams (the server is shutting down)."""
     store = store or MobileStore(database)
     phone = create_phone_app(
         config,
@@ -119,6 +122,7 @@ def build_api(
         events=events,
         stopping=stopping,
         keepalive_seconds=keepalive_seconds,
+        max_subscribers=max_subscribers,
     )
     return Api(config=config, store=store, phone=phone, web=web)
 

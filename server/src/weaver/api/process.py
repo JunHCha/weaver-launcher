@@ -1,7 +1,7 @@
 """The ``weaver api`` process: one pool, one application set, its listeners.
 
-The pool has ``POOL_SIZE`` connections (request handlers run on worker threads,
-each holding at most one connection) and ends a transaction left idle for
+The pool has ``POOL_SIZE`` connections, split between read and write threads
+(``weaver.api.limits``), and ends a transaction left idle for
 ``IDLE_IN_TRANSACTION_SECONDS``. Event streams use their own LISTEN connection
 outside the pool. Without ``[mobile] bind`` there is no phone listener; the web
 UI and the collector capture listener still run.
@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from weaver.api.app import LOOPBACK, Api, build_api
+from weaver.api.limits import POOL_SIZE
 from weaver.api.serve import Listener, ListenerError, serve
 
 if TYPE_CHECKING:
@@ -21,7 +22,6 @@ if TYPE_CHECKING:
     from weaver.mobile.whois import Whois
 
 logger = logging.getLogger("weaver.api")
-POOL_SIZE = 16
 IDLE_IN_TRANSACTION_SECONDS = 15.0
 
 
@@ -92,12 +92,14 @@ def run(
     import typer
 
     from weaver.db.cli import open_database
-    from weaver.mobile.actions import finish_pending_results
+    from weaver.mobile.actions import retry_pending_results
     from weaver.mobile.cli import build_whois
     from weaver.mobile.tls import ensure_certificates
 
     tls = whois = None
-    if settings.mobile.bind is not None:
+    if settings.mobile.bind is None:
+        logger.warning("phone listener disabled: [mobile] bind is not configured")
+    else:
         tls = ensure_certificates(
             settings.state_root / "mobile" / "tls", settings.mobile.bind
         )
@@ -109,11 +111,8 @@ def run(
         max_size=POOL_SIZE,
         idle_in_transaction_timeout=IDLE_IN_TRANSACTION_SECONDS,
     ) as database:
-        if finish_pending_results(database):
-            logger.info("applied Action results an older server had accepted")
-        api = build_api(
-            settings, database, static_dir=static_dir, stopping=stopping.is_set
-        )
+        retrying = retry_pending_results(database, stopping)
+        api = build_api(settings, database, static_dir=static_dir, stopping=stopping)
         listeners = plan_listeners(
             settings,
             api,
@@ -128,5 +127,9 @@ def run(
             logger.error("api not started: %s", error)
             typer.echo(f"Error: {error}; nothing was started", err=True)
             return 1
+        finally:
+            stopping.set()
+            if retrying is not None:
+                retrying.join(10)
     logger.info("api stopped")
     return 0 if healthy else 1

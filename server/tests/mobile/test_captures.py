@@ -207,6 +207,29 @@ def test_unfinished_staging_expires_but_committed_archives_do_not(databases, tmp
     assert h.archive.stored_capture(CAP) is not None
 
 
+def test_a_staged_file_left_without_its_row_expires_but_uploads_in_progress_stay(
+    databases, tmp_path
+):
+    import os
+
+    h = Harness(databases, tmp_path)
+    staging = h.config.state_root / "mobile" / "staging"
+    service = CaptureService(
+        h.database, h.archive, staging, max_payload_bytes=10**6, staging_days=1
+    )
+    # The process died after the index commit, before removing the file.
+    orphan = staging / f"{CAP}.bin"
+    orphan.write_bytes(b"left behind")
+    in_progress = staging / f".{CAP2}.0123456789abcdef.part"
+    in_progress.write_bytes(b"still arriving")
+    now = h.database.clock().timestamp()
+    assert service.collect_garbage() == []  # younger than staging_days
+    for path in (orphan, in_progress):
+        os.utime(path, (now - 3 * 86400, now - 3 * 86400))
+    assert service.collect_garbage() == [CAP]
+    assert not orphan.exists() and in_progress.exists()
+
+
 @pytest.mark.parametrize("staged", [False, True])
 def test_call_without_occurrence_is_rejected_before_archive_registration(
     databases, tmp_path, staged

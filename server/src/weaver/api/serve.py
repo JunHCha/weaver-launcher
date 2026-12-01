@@ -31,10 +31,12 @@ import socket
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import uvicorn
 from starlette.types import ASGIApp
+
+from weaver.api.limits import limit_read_threads
 
 logger = logging.getLogger("weaver.api")
 BACKLOG = 128
@@ -52,6 +54,8 @@ class Listener:
     port: int
     ssl_certfile: str | None = None
     ssl_keyfile: str | None = None
+    #: An already bound socket to serve on instead of binding host:port.
+    sock: socket.socket | None = field(default=None, compare=False)
 
     @property
     def address(self) -> str:
@@ -96,6 +100,8 @@ def _config(listener: Listener) -> uvicorn.Config:
 
 def bind(listener: Listener) -> socket.socket:
     """A bound socket for ``listener``; ``ListenerError`` names what failed."""
+    if listener.sock is not None:
+        return listener.sock
     family = socket.AF_INET6 if ":" in listener.host else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
@@ -143,6 +149,7 @@ async def _serve_all(
     stopping: threading.Event,
 ) -> bool:
     loop = asyncio.get_running_loop()
+    limit_read_threads()  # see weaver.api.limits: reads keep threads and connections
     healthy = True
 
     def stop() -> None:

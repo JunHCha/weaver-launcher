@@ -6,9 +6,10 @@ busy store (``StoreBusy``) answers 503 with ``Retry-After`` so the same request
 can simply be sent again.
 """
 
+import functools
 import secrets
 import unicodedata
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -20,6 +21,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
+from weaver.api.limits import run_write
 from weaver.archive import ArchiveIndex
 from weaver.context import (
     ContextDictionary,
@@ -400,6 +402,63 @@ def dictionary_entries(database: Database | UnitOfWork) -> list[dict[str, object
     ]
 
 
+def loopback_source(request: Request) -> bool:
+    """Whether the request's ``Origin`` (else ``Referer``) is this loopback
+    server itself (or the local development proxy in front of it)."""
+    origin = request.headers.get("origin")
+    referer = request.headers.get("referer")
+    source = origin if origin is not None else referer
+    try:
+        parsed = urlsplit(source or "")
+        expected = urlsplit(str(request.base_url))
+        # Next's development rewrite replaces Host and supplies the original
+        # loopback authority in X-Forwarded-Host. Never allow a remote origin,
+        # even with forwarding headers; the independent secret is mandatory.
+        authorities = {expected.netloc}
+        forwarded = request.headers.get("x-forwarded-host")
+        if forwarded:
+            proxy = urlsplit(f"{expected.scheme}://{forwarded}")
+            if (
+                proxy.hostname in ("127.0.0.1", "localhost", "::1")
+                and proxy.netloc == forwarded
+                and proxy.username is None
+                and proxy.password is None
+            ):
+                authorities.add(forwarded)
+        valid_origin = (
+            parsed.scheme in ("http", "https")
+            and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+            and parsed.scheme == expected.scheme
+            and parsed.netloc in authorities
+            and parsed.username is None
+            and parsed.password is None
+            and (
+                origin is None
+                or (
+                    parsed.path in ("", "/")
+                    and not parsed.query
+                    and not parsed.fragment
+                )
+            )
+        )
+    except ValueError:
+        valid_origin = False
+    return valid_origin
+
+
+def in_write_budget[**P, R](function: Callable[P, R]) -> Callable[P, Awaitable[R]]:
+    """Run a synchronous write route on a thread from the write budget
+    (``weaver.api.limits``), so writes waiting for store locks never take the
+    threads and connections that reads need."""
+
+    @functools.wraps(function)
+    async def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        result: R = await run_write(functools.partial(function, *args, **kwargs))
+        return result
+
+    return run
+
+
 #: Store locks of each web write.
 TAG_LOCKS = ("context", "fabric")
 UNDO_LOCKS = ("fabric",)
@@ -420,48 +479,10 @@ def editing_router(database: Database, *, archive: bool = True) -> APIRouter:
 
     def authorize(request: Request) -> None:
         supplied = request.headers.get("x-weaver-token", "")
-        origin = request.headers.get("origin")
-        referer = request.headers.get("referer")
-        source = origin if origin is not None else referer
-        try:
-            parsed = urlsplit(source or "")
-            expected = urlsplit(str(request.base_url))
-            # Next's development rewrite replaces Host and supplies the original
-            # loopback authority in X-Forwarded-Host. Never allow a remote origin,
-            # even with forwarding headers; the independent secret is mandatory.
-            authorities = {expected.netloc}
-            forwarded = request.headers.get("x-forwarded-host")
-            if forwarded:
-                proxy = urlsplit(f"{expected.scheme}://{forwarded}")
-                if (
-                    proxy.hostname in ("127.0.0.1", "localhost", "::1")
-                    and proxy.netloc == forwarded
-                    and proxy.username is None
-                    and proxy.password is None
-                ):
-                    authorities.add(forwarded)
-            valid_origin = (
-                parsed.scheme in ("http", "https")
-                and parsed.hostname in ("127.0.0.1", "localhost", "::1")
-                and parsed.scheme == expected.scheme
-                and parsed.netloc in authorities
-                and parsed.username is None
-                and parsed.password is None
-                and (
-                    origin is None
-                    or (
-                        parsed.path in ("", "/")
-                        and not parsed.query
-                        and not parsed.fragment
-                    )
-                )
-            )
-        except ValueError:
-            valid_origin = False
         if (
             not supplied.isascii()
             or not secrets.compare_digest(supplied, token)
-            or not valid_origin
+            or not loopback_source(request)
         ):
             raise HTTPException(
                 403, "유효한 세션 토큰과 같은 loopback 출처가 필요합니다."
@@ -478,11 +499,13 @@ def editing_router(database: Database, *, archive: bool = True) -> APIRouter:
         return dictionary_entries(database)
 
     @router.post("/api/threads/tags/batch", dependencies=writes)
+    @in_write_budget
     def batch_tags(edit: BatchTagEdit) -> dict[str, object]:
         with unit(*TAG_LOCKS) as (uow, webex):
             return apply_tags(uow, edit.thread_ids, edit, archive=webex)
 
     @router.post("/api/threads/{thread_id}/tags", dependencies=writes)
+    @in_write_budget
     def edit_tags(thread_id: str, edit: TagEdit) -> Thread:
         with unit(*TAG_LOCKS) as (uow, webex):
             result = apply_tags(uow, [thread_id], edit, archive=webex)
@@ -498,6 +521,7 @@ def editing_router(database: Database, *, archive: bool = True) -> APIRouter:
             )[0]
 
     @router.post("/api/corrections/{thread_id}/undo", dependencies=writes)
+    @in_write_budget
     def undo_tags(thread_id: str) -> Thread:
         previous: Thread | None = None
 
@@ -544,27 +568,32 @@ def editing_router(database: Database, *, archive: bool = True) -> APIRouter:
         return ContextDictionary(database, archive=None).dismissed_pairs()
 
     @router.post("/api/dictionary/dismissed", dependencies=writes)
+    @in_write_budget
     def dismiss(edit: DismissPair) -> dict[str, bool]:
         with unit(*DICTIONARY_LOCKS) as (uow, webex):
             ContextDictionary(uow, archive=webex).dismiss_pair(edit.a, edit.b)
         return {"dismissed": True}
 
     @router.patch("/api/dictionary", dependencies=writes)
+    @in_write_budget
     def patch_entry(edit: EntryEdit) -> dict[str, str]:
         with unit(*DICTIONARY_LOCKS) as (uow, webex):
             return edit_entry(uow, edit, archive=webex)
 
     @router.post("/api/dictionary/aliases", dependencies=writes)
+    @in_write_budget
     def post_alias(edit: AliasEdit) -> dict[str, str]:
         with unit(*DICTIONARY_LOCKS) as (uow, webex):
             return add_alias(uow, edit, archive=webex)
 
     @router.delete("/api/dictionary/aliases", dependencies=writes)
+    @in_write_budget
     def delete_alias(edit: AliasEdit) -> dict[str, str]:
         with unit(*DICTIONARY_LOCKS) as (uow, webex):
             return remove_alias(uow, edit, archive=webex)
 
     @router.post("/api/dictionary/merge", dependencies=writes)
+    @in_write_budget
     def post_merge(edit: MergeEdit) -> dict[str, str]:
         with unit(*DICTIONARY_LOCKS) as (uow, webex):
             return merge(uow, edit, archive=webex)

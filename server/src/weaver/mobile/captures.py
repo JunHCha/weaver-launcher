@@ -19,6 +19,7 @@ from pathlib import Path
 import anyio.to_thread
 from pydantic import ValidationError
 
+from weaver.api.limits import run_write
 from weaver.archive import ArchiveIndex, ArchiveStore, CaptureConflict, PayloadMismatch
 from weaver.db.database import Database
 from weaver.fsio import fsync_directory
@@ -36,6 +37,27 @@ _CHUNK = 1 << 20
 
 
 INDEX_LOCKS = ("archive", "mobile")
+
+
+def _create(path: Path) -> int:
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+
+
+def _write(descriptor: int, data: bytes, digest: "hashlib._Hash") -> None:
+    digest.update(data)
+    view = memoryview(data)
+    while view:
+        view = view[os.write(descriptor, view) :]
+
+
+def _publish(descriptor: int, temporary: Path, final: Path, directory: Path) -> None:
+    """fsync and close the staged body, then move it to its final name."""
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.replace(temporary, final)
+    fsync_directory(directory)
 
 
 class CaptureService:
@@ -83,31 +105,46 @@ class CaptureService:
         known = await anyio.to_thread.run_sync(self._known_payload, capture_id, sha256)
         if known is not None:
             return 200, {"capture_id": capture_id, "state": known}
+        # Every file system call runs on a worker thread: this event loop also
+        # serves the web UI and the other listeners. The body is streamed in
+        # bounded buffers, never held whole in memory.
         temporary = self.staging / f".{capture_id}.{os.urandom(8).hex()}.part"
         digest = hashlib.sha256()
         size = 0
+        descriptor: int | None = None
         try:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "wb") as out:
-                async for chunk in body:
-                    size += len(chunk)
-                    # Bound by what is actually read, not by the header alone.
-                    if size > declared or size > self.max_payload_bytes:
-                        raise ApiError(400, "length_mismatch")
-                    digest.update(chunk)
-                    out.write(chunk)
-                if size != declared:
-                    raise ApiError(400, "length_mismatch", retryable=True)
-                if digest.hexdigest() != sha256:
-                    raise ApiError(422, "sha256_mismatch")
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(temporary, self._path(capture_id))
-            fsync_directory(self.staging)
+            descriptor = await anyio.to_thread.run_sync(_create, temporary)
+            pending = bytearray()
+            async for chunk in body:
+                size += len(chunk)
+                # Bound by what is actually read, not by the header alone.
+                if size > declared or size > self.max_payload_bytes:
+                    raise ApiError(400, "length_mismatch")
+                pending.extend(chunk)
+                if len(pending) >= _CHUNK:
+                    await anyio.to_thread.run_sync(
+                        _write, descriptor, bytes(pending), digest
+                    )
+                    pending.clear()
+            if pending:
+                await anyio.to_thread.run_sync(
+                    _write, descriptor, bytes(pending), digest
+                )
+            if size != declared:
+                raise ApiError(400, "length_mismatch", retryable=True)
+            if digest.hexdigest() != sha256:
+                raise ApiError(422, "sha256_mismatch")
+            done, descriptor = descriptor, None
+            await anyio.to_thread.run_sync(
+                _publish, done, temporary, self._path(capture_id), self.staging
+            )
         except BaseException:
+            # Also on cancellation (a dropped client), so no await here.
+            if descriptor is not None:
+                os.close(descriptor)
             temporary.unlink(missing_ok=True)
             raise
-        await anyio.to_thread.run_sync(self._stage, capture_id, device_id, sha256, size)
+        await run_write(self._stage, capture_id, device_id, sha256, size)
         return 201, {"capture_id": capture_id, "state": "staged"}
 
     def _known_payload(self, capture_id: str, sha256: str) -> str | None:
@@ -204,16 +241,27 @@ class CaptureService:
         """Drop uncommitted staging older than ``staging_days``; archives stay.
 
         Age is measured on the store's clock, the same clock that stamped the
-        staging rows.
+        staging rows. A staged body file without a row (the process died
+        between the index commit and removing the file) is dropped once its
+        modification time is older than the same cutoff. Uploads in progress
+        write dot-prefixed ``.part`` files, which are never touched here.
         """
-        cutoff = (
-            (self.store.clock() - timedelta(days=self.staging_days))
-            .astimezone(UTC)
-            .isoformat(timespec="microseconds")
-        )
+        moment = self.store.clock() - timedelta(days=self.staging_days)
+        cutoff = moment.astimezone(UTC).isoformat(timespec="microseconds")
         removed = []
         for capture_id in self.store.expired_staged(cutoff):
             if self.archive.stored_capture(capture_id) is None:
                 self._release(capture_id)
+                removed.append(capture_id)
+        for path in sorted(self.staging.glob("cap_*.bin")):
+            capture_id = path.name.removesuffix(".bin")
+            if not CAPTURE_ID.fullmatch(capture_id) or capture_id in removed:
+                continue
+            try:
+                old = path.stat().st_mtime < moment.timestamp()
+            except FileNotFoundError:
+                continue
+            if old and self.store.staged(capture_id) is None:
+                path.unlink(missing_ok=True)
                 removed.append(capture_id)
         return removed

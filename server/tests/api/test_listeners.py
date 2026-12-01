@@ -265,9 +265,24 @@ def test_the_collector_listener_accepts_capture_routes_only(setup):
 
 
 def free_port() -> int:
+    """A port for a child process to bind (it may be taken again meanwhile;
+    in-process listeners use ``bound()`` instead)."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return int(probe.getsockname()[1])
+
+
+def bound() -> tuple[socket.socket, int]:
+    """A socket already bound to a free loopback port, and that port."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    return sock, int(sock.getsockname()[1])
+
+
+def ui_listener(api: Api) -> Listener:
+    sock, port = bound()
+    return Listener("ui", api.ui(), "127.0.0.1", port, sock=sock)
 
 
 def wait_listening(port: int, timeout: float = 10.0) -> None:
@@ -372,14 +387,15 @@ def test_three_listeners_on_real_sockets_are_isolated_and_stop_together(
     phone = h.pair("read", "capture")
     capture = collector_token(h.store, tmp_path)
     tls = ensure_certificates(tmp_path / "tls", "127.0.0.1")
-    tailnet, ui, collector = free_port(), free_port(), free_port()
+    (tailnet_sock, tailnet), (ui_sock, ui) = bound(), bound()
+    collector_sock, collector = bound()
     stopping = threading.Event()
     api = build_api(
         h.config,
         h.database,
         static_dir=static_dir(tmp_path),
         store=h.store,
-        stopping=stopping.is_set,
+        stopping=stopping,
         keepalive_seconds=0.2,
     )
     listeners = [
@@ -390,10 +406,15 @@ def test_three_listeners_on_real_sockets_are_isolated_and_stop_together(
             tailnet,
             ssl_certfile=str(tls.server_cert),
             ssl_keyfile=str(tls.server_key),
+            sock=tailnet_sock,
         ),
-        Listener("ui", api.ui(), "127.0.0.1", ui),
+        Listener("ui", api.ui(), "127.0.0.1", ui, sock=ui_sock),
         Listener(
-            "collector", api.collector(("127.0.0.1", collector)), "127.0.0.1", collector
+            "collector",
+            api.collector(("127.0.0.1", collector)),
+            "127.0.0.1",
+            collector,
+            sock=collector_sock,
         ),
     ]
     trusted = ssl.create_default_context(cafile=str(tls.ca_cert))
@@ -444,11 +465,12 @@ def test_the_event_stream_delivers_resumes_and_releases_its_connection(
         h.config,
         h.database,
         store=h.store,
-        stopping=stopping.is_set,
+        stopping=stopping,
         keepalive_seconds=0.2,
     )
-    port = free_port()
-    with running([Listener("ui", api.ui(), "127.0.0.1", port)], stopping):
+    listener = ui_listener(api)
+    port = listener.port
+    with running([listener], stopping):
         url = f"http://127.0.0.1:{port}/api/events"
         baseline = listen_connections(h.database)
         stream = Frames(url)
@@ -479,11 +501,12 @@ def test_a_subscriber_that_disconnects_releases_its_listen_connection(
         h.config,
         h.database,
         store=h.store,
-        stopping=stopping.is_set,
+        stopping=stopping,
         keepalive_seconds=0.2,
     )
-    port = free_port()
-    with running([Listener("ui", api.ui(), "127.0.0.1", port)], stopping):
+    listener = ui_listener(api)
+    port = listener.port
+    with running([listener], stopping):
         baseline = listen_connections(h.database)
         with httpx.stream("GET", f"http://127.0.0.1:{port}/api/events") as response:
             assert response.status_code == 200
@@ -599,10 +622,10 @@ def test_weaver_api_stops_on_sigterm_after_finishing_a_request_in_flight(
 
 
 def test_weaver_api_starts_nothing_when_a_port_is_taken(database, tmp_path):
-    tailnet, web_port, collector = free_port(), free_port(), free_port()
+    taken, collector = bound()
+    tailnet, web_port = free_port(), free_port()
     config = api_config(tmp_path, tailnet, collector)
-    with socket.socket() as taken:
-        taken.bind(("127.0.0.1", collector))
+    with taken:
         taken.listen()
         process = start_api(
             tmp_path, database.url, config, web_port, static_dir(tmp_path)
@@ -627,6 +650,8 @@ def test_without_a_phone_bind_the_api_serves_the_ui_and_collector(database, tmp_
         assert httpx.get(f"http://127.0.0.1:{web_port}/").content == UI_TEXT
         process.send_signal(signal.SIGINT)
         assert process.wait(15) == 0
+        log = (tmp_path / "log" / "weaver-api.log").read_text()
+        assert "phone listener disabled" in log
     finally:
         if process.poll() is None:
             process.kill()
