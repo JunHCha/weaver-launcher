@@ -79,5 +79,6 @@
       "batched": false
     }
   ],
-  "next_cursor": null
+  "next_cursor": null,
+  "total": 13
 }

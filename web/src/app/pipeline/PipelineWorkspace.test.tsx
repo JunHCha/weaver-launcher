@@ -1,10 +1,13 @@
 // The pipeline view answers "where is everything now": the first screen shows
 // every pipe with its jobs, prompts and five counts, where sources, Verdicts
-// and Threads are; a click opens a source's trace, a Thread's lineage or a
-// prompt; bodies load only on "원문 보기"; events reload once per burst and a
-// refused stream falls back to polling; imported history (no LLM calls) and a
-// server without the API still render. fetch and EventSource are the only
-// doubles; responses are the server-generated examples.
+// and Threads are (stopped ones asked for on their own, so a busy pipeline
+// never hides them, and a list says when it shows only its newest part); a
+// click opens a source's trace, a Thread's lineage or a prompt; source bodies
+// load only on "원문 보기"; events reload once per burst, a slow server still
+// gets to answer while events keep coming, and a refused stream falls back to
+// polling; imported history (no LLM calls, no times) and a server without the
+// API still render. fetch and EventSource are the only doubles; responses are
+// the server-generated examples (filtered like the server for list queries).
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -20,6 +23,7 @@ import {
   sourcesLastPage,
   summary,
   threadLineage,
+  threadLineageHumanEdit,
   threadLineageImported,
   verdicts,
 } from "../../test/fixtures/pipeline";
@@ -35,22 +39,46 @@ const SOURCE = "src_01JF0000000000000000000001";
 const IMPORTED = "src_01JF0000000000000000000009";
 const THREAD = threadLineage.thread.thread_id;
 const IMPORTED_THREAD = threadLineageImported.thread.thread_id;
+const ALL_SOURCES = [...sources.items, ...sourcesLastPage.items];
+
+/** A list query answered like the server: filter on `current`, then a page. */
+function filtered(url: string): unknown {
+  const { pathname, searchParams } = new URL(url, "http://local");
+  const states = searchParams.getAll("state");
+  const stage = searchParams.get("stage");
+  const limit = Number(searchParams.get("limit") ?? 50);
+  const page = <T,>(rows: T[]) => ({
+    items: rows.slice(0, limit),
+    next_cursor: rows.length > limit ? "cur_next" : null,
+    total: rows.length,
+  });
+  if (pathname === "/api/pipeline/sources")
+    return page(
+      ALL_SOURCES.filter(
+        (r) =>
+          r.current &&
+          (!stage || r.current.stage === stage) &&
+          (!states.length || states.includes(r.current.state)),
+      ),
+    );
+  if (pathname === "/api/pipeline/verdicts")
+    return page(
+      verdicts.items.filter((v) => !states.length || states.includes(v.state)),
+    );
+  return undefined;
+}
+
+const stub = (extra: Record<string, Route> = {}) =>
+  stubFetch({ ...routes(), ...extra }, filtered);
 
 const routes = (): Record<string, Route> => ({
-  "/api/threads?include_executions=true": [],
   "/api/pipeline/summary": summary,
-  "/api/pipeline/sources": sources,
-  "/api/pipeline/sources?limit=100": {
-    items: [...sources.items, ...sourcesLastPage.items],
-    next_cursor: null,
-  },
-  "/api/pipeline/verdicts": verdicts,
   "/api/pipeline/prompts": prompts,
   [`/api/pipeline/sources/${SOURCE}`]: sourceTrace,
   [`/api/pipeline/sources/${IMPORTED}`]: sourceTraceImported,
   [`/api/pipeline/threads/${THREAD}`]: threadLineage,
   [`/api/pipeline/threads/${IMPORTED_THREAD}`]: threadLineageImported,
-  "/api/pipeline/prompts/loom.summary.call": promptDetail,
+  "/api/pipeline/prompts/loom.approve": promptDetail,
   "/api/session": { token: "synthetic-token" },
   [`/api/pipeline/sources/${SOURCE}/content`]: (init?: RequestInit) =>
     new Headers(init?.headers).get("X-Weaver-Token") === "synthetic-token" &&
@@ -124,29 +152,46 @@ it("shows where each Verdict and recent Thread is", async () => {
   const applied = within(lanes).getByRole("region", { name: /^반영됨/ });
   expect(within(applied).getAllByRole("link")).toHaveLength(3);
 
+  // A Verdict taken in on the web keeps no time and says so.
+  const rejected = within(applied).getByRole("link", { name: /외부 행사/ });
+  expect(within(rejected).getByText("시각 모름")).toBeVisible();
+
   const recent = screen.getByRole("region", { name: "최근 Thread" });
   const schedule = within(recent).getByRole("link", { name: /일정 #43/ });
   expect(within(schedule).getByText("기록됨")).toBeVisible();
-  // The Wiki state comes from the source row, beyond the first request.
-  expect(within(schedule).getByText("Wiki 상태 모름")).toBeVisible();
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: "원본 더 불러오기" }));
-  });
-  await settle();
-  expect(within(schedule).getByText("Wiki 반영됨")).toBeVisible();
-  // A refresh after an event keeps the widened list.
-  act(() => FakeEventSource.instances[0].emit("stage.changed"));
-  await act(() => vi.advanceTimersByTimeAsync(300));
   expect(within(schedule).getByText("Wiki 반영됨")).toBeVisible();
   const rejection = within(recent).getByRole("link", { name: /거절 #46/ });
   expect(within(rejection).getByText("Wiki 반영 전")).toBeVisible();
+});
+
+it("asks for stopped items on their own and says when a list is cut", async () => {
+  const fetch = stub({
+    "/api/pipeline/sources?stage=summarize&state=failed&state=held&limit=20": {
+      items: ALL_SOURCES.filter((r) => r.error_code === "schema_mismatch"),
+      next_cursor: "cur_next",
+      total: 35,
+    },
+  });
+  await show();
+  const asked = calledPaths(fetch);
+  // No unfiltered list: every board and lane request names what it wants.
+  expect(asked).not.toContain("/api/pipeline/sources");
+  expect(asked).not.toContain("/api/pipeline/verdicts");
+  expect(asked).toContain("/api/pipeline/verdicts?state=held&limit=20");
+  expect(asked).toContain("/api/pipeline/verdicts?state=stopped&limit=20");
+  const board = screen.getByRole("region", { name: "단계별 현황" });
+  const summarize = within(board).getByRole("region", { name: "요약" });
+  const stopped = within(summarize).getByRole("list", {
+    name: "요약 단계의 멈춘 원본",
+  });
+  expect(within(stopped).getByText("schema_mismatch")).toBeVisible();
   expect(
-    screen.queryByRole("button", { name: "원본 더 불러오기" }),
-  ).not.toBeInTheDocument();
+    within(summarize).getByText("멈춘 원본 35건 중 최근 1건만 표시"),
+  ).toBeVisible();
 });
 
 it("opens a source's trace and loads its bodies only on request", async () => {
-  const fetch = stubFetch(routes());
+  const fetch = stub();
   await show();
   const lanes = screen.getByRole("region", { name: "Verdict 위치" });
   await act(async () => {
@@ -205,6 +250,10 @@ it("draws a Thread's lineage with its nodes and connections", async () => {
     /^Verdict편집/,
   ])
     expect(within(diagram).getByRole("link", { name: label })).toBeVisible();
+  // A review node opens the source it reviews.
+  expect(
+    within(diagram).getByRole("link", { name: /^Verdict편집/ }),
+  ).toHaveAttribute("href", `/pipeline?source=${SOURCE}`);
   expect(
     within(diagram).getByRole("link", { name: /^LLM 호출loom\.summary\.call/ }),
   ).toHaveAttribute("href", "/pipeline?prompt=loom.summary.call");
@@ -222,17 +271,40 @@ it("draws a Thread's lineage with its nodes and connections", async () => {
 
   await act(async () => {
     fireEvent.click(
-      within(diagram).getByRole("link", {
-        name: /^LLM 호출loom\.summary\.call/,
-      }),
+      within(diagram).getByRole("link", { name: /^LLM 호출loom\.approve#/ }),
     );
   });
   await settle();
   expect(
-    screen.getByRole("heading", { level: 2, name: "loom.summary.call" }),
+    screen.getByRole("heading", { level: 2, name: "loom.approve" }),
   ).toBeVisible();
-  expect(screen.getByText("server/src/weaver/loom/summary.py")).toBeVisible();
+  expect(screen.getByText(promptDetail.path)).toBeVisible();
+  // Only the named slot is marked; other braces are the template's own text.
   expect(screen.getByText("{{dictionary_tag_rules}}").tagName).toBe("MARK");
+  const template = screen.getByText(/출력 예:/);
+  expect(template.tagName).toBe("PRE");
+  expect(template.querySelectorAll("mark")).toHaveLength(1);
+});
+
+it("draws two kinds of link between the same two nodes", async () => {
+  const [first] = threadLineageHumanEdit.lineage.edges;
+  const id = threadLineageHumanEdit.thread.thread_id;
+  stub({
+    [`/api/pipeline/threads/${id}`]: {
+      ...threadLineageHumanEdit,
+      lineage: {
+        ...threadLineageHumanEdit.lineage,
+        edges: [first, { ...first, kind: "recorded" }],
+      },
+    },
+  });
+  const { container } = await show({ kind: "thread", id });
+  expect(
+    [...container.querySelectorAll("path[data-edge]")].map((p) =>
+      p.getAttribute("data-edge"),
+    ),
+  ).toEqual(["retracts", "recorded"]);
+  expect(screen.getByText(/연결 목록 \(2\)/)).toBeInTheDocument();
 });
 
 it("marks the inferred links of imported history and keeps it readable", async () => {
@@ -266,7 +338,7 @@ it("shows an imported source without jobs or LLM calls", async () => {
 });
 
 it("reloads the summary and open detail once per burst of events", async () => {
-  const fetch = stubFetch(routes());
+  const fetch = stub();
   await show({ kind: "source", id: SOURCE });
   const count = (path: string) =>
     calledPaths(fetch).filter((p) => p === path).length;
@@ -284,8 +356,35 @@ it("reloads the summary and open detail once per burst of events", async () => {
   expect(screen.getByText("실시간 갱신 중")).toBeVisible();
 });
 
+it("keeps updating while events come faster than the server answers", async () => {
+  let served = 0;
+  stub({
+    // Each answer takes longer than the reload interval and carries a later time.
+    "/api/pipeline/summary": () =>
+      new Promise((resolve) =>
+        setTimeout(() => {
+          served += 1;
+          resolve({
+            ...summary,
+            generated_at: `2026-12-01T15:${String(served).padStart(2, "0")}:00+09:00`,
+          });
+        }, 3000),
+      ),
+  });
+  render(<Harness start={{ kind: "overview" }} />);
+  const stream = FakeEventSource.instances[0];
+  act(() => stream.open());
+  for (let t = 0; t < 10000; t += 200) {
+    act(() => stream.emit("stage.changed"));
+    await act(() => vi.advanceTimersByTimeAsync(200));
+  }
+  // Answers kept arriving and reached the screen despite the steady stream.
+  expect(served).toBeGreaterThanOrEqual(3);
+  expect(screen.getByText(/기준/)).not.toHaveTextContent("15:01");
+});
+
 it("polls instead when the event stream is refused", async () => {
-  const fetch = stubFetch(routes());
+  const fetch = stub();
   await show();
   const count = () =>
     calledPaths(fetch).filter((p) => p === "/api/pipeline/summary").length;
@@ -300,7 +399,7 @@ it("polls instead when the event stream is refused", async () => {
 });
 
 it("tells the server lacks the API rather than showing an empty pipeline", async () => {
-  stubFetch({ "/api/threads?include_executions=true": [] });
+  stubFetch({});
   await show();
   expect(screen.getByRole("alert")).toHaveTextContent(
     "서버가 이 기능을 아직 제공하지 않을 수 있습니다",
@@ -319,19 +418,22 @@ it("says so when nothing has been collected yet", async () => {
       counts: { waiting: 0, running: 0, done: 0, failed: 0, held: 0 },
       oldest_waiting_at: null,
     })),
+    flows: {
+      reviews_open: 0,
+      verdicts: { received: 0, applying: 0, held: 0, stopped: 0, applied: 0 },
+    },
     recent_threads: [],
   };
-  stubFetch({
-    ...routes(),
-    "/api/pipeline/summary": empty,
-    "/api/pipeline/sources": { items: [], next_cursor: null },
-    "/api/pipeline/verdicts": { items: [], next_cursor: null },
-  });
+  const fetch = stub({ "/api/pipeline/summary": empty });
   await show();
   expect(screen.getByText(/아직 수집된 원본이 없습니다/)).toBeVisible();
   expect(screen.getByText("아직 기록된 Thread가 없습니다.")).toBeVisible();
+  // Nothing to show, so no list is asked for.
+  expect(
+    calledPaths(fetch).filter((p) => /\/(sources|verdicts)\?/.test(p)),
+  ).toEqual([]);
 });
 
 beforeEach(() => {
-  stubFetch(routes());
+  stub();
 });

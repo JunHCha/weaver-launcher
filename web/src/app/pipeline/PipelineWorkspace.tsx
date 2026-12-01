@@ -17,8 +17,15 @@ import { ThreadLineage } from "../../components/pipeline/ThreadLineage";
 import { useLoad } from "../../components/pipeline/useLoad";
 import styles from "../../components/pipeline/pipeline.module.css";
 import { usePipelineEvents } from "../../hooks/events";
-import { api } from "../../lib/api";
-import type { PipelineSummary, PipelineView } from "../../lib/pipeline";
+import {
+  BOARD_LIMIT,
+  boardRequests,
+  verdictRequests,
+  type Board,
+  type PipelineSummary,
+  type PipelineView,
+  type VerdictLanes,
+} from "../../lib/pipeline";
 import { pipelineApi } from "../../lib/pipelineApi";
 
 /** Summary, the open view and the event stream; details open by query. */
@@ -37,7 +44,6 @@ export function PipelineWorkspace({
   );
   const stream = usePipelineEvents(refresh);
   const summary = useLoad("summary", pipelineApi.summary, version.any);
-  const threads = useThreadCount();
   const heading = useRef<HTMLHeadingElement>(null);
   const viewKey = view.kind === "overview" ? "overview" : view.kind + view.id;
   const first = useRef(true);
@@ -49,7 +55,7 @@ export function PipelineWorkspace({
     <div className={styles.workspace}>
       <AppShell
         screen="pipeline"
-        count={threads}
+        count={summary.value?.threads_total ?? 0}
         waiting={summary.value?.flows.reviews_open ?? 0}
       >
         <section className={styles.screen} aria-labelledby="pipeline-title">
@@ -127,23 +133,6 @@ export function PipelineWorkspace({
   );
 }
 
-/** Fabric's Thread count for the rail, read once (the summary has no total). */
-function useThreadCount() {
-  const [count, setCount] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    api.threads(controller.signal).then(
-      (rows) => setCount(rows.length),
-      () => undefined,
-    );
-    return () => controller.abort();
-  }, []);
-  return count;
-}
-
-const PAGE = 50;
-const PAGE_MAX = 200;
-
 function Overview({
   summary,
   version,
@@ -153,19 +142,49 @@ function Overview({
   version: { any: number; full: number };
   navigate: Navigate;
 }) {
-  // "더 불러오기" widens one request (up to the API's 200) instead of
-  // appending cursor pages, so a refresh after an event keeps what is shown.
-  const [limit, setLimit] = useState(PAGE);
-  const list = useLoad(
-    "sources",
-    (signal) => pipelineApi.sources(limit === PAGE ? {} : { limit }, signal),
-    `${version.any}:${limit}`,
+  // Each stage's stopped and moving sources, and each Verdict lane, are asked
+  // for with the server's filters, so an old stopped item is never pushed off
+  // a page by newer ones; the counts say how many match in all.
+  const requests = boardRequests(summary.stages);
+  const board = useLoad(
+    "board",
+    async (signal) => {
+      const pages = await Promise.all(
+        requests.map((r) =>
+          pipelineApi.sources(
+            { stage: r.stage, state: r.states, limit: BOARD_LIMIT },
+            signal,
+          ),
+        ),
+      );
+      const result: Board = {};
+      requests.forEach((r, i) => {
+        (result[r.stage] ??= {})[r.group] = {
+          rows: pages[i].items,
+          total: pages[i].total,
+        };
+      });
+      return result;
+    },
+    `${version.any}:${requests.map((r) => r.stage + r.group).join()}`,
     "원본 목록을",
   );
+  const lanes = verdictRequests(summary.flows.verdicts);
   const verdicts = useLoad(
     "verdicts",
-    (signal) => pipelineApi.verdicts({}, signal),
-    version.any,
+    async (signal) => {
+      const pages = await Promise.all(
+        lanes.map((state) =>
+          pipelineApi.verdicts({ state, limit: BOARD_LIMIT }, signal),
+        ),
+      );
+      const result: VerdictLanes = {};
+      lanes.forEach((state, i) => {
+        result[state] = { rows: pages[i].items, total: pages[i].total };
+      });
+      return result;
+    },
+    `${version.any}:${lanes.join()}`,
     "Verdict 목록을",
   );
   const prompts = useLoad(
@@ -177,16 +196,8 @@ function Overview({
   return (
     <PipelineScreen
       summary={summary}
-      sources={{
-        value: list.value && {
-          items: list.value.items,
-          more: list.value.next_cursor !== null && limit < PAGE_MAX,
-          capped: list.value.next_cursor !== null && limit >= PAGE_MAX,
-        },
-        error: list.error,
-      }}
-      moreSources={() => setLimit((n) => Math.min(n + PAGE, PAGE_MAX))}
-      verdicts={{ value: verdicts.value?.items ?? null, error: verdicts.error }}
+      board={{ value: board.value, error: board.error }}
+      verdicts={{ value: verdicts.value, error: verdicts.error }}
       prompts={{ value: prompts.value?.items ?? null, error: prompts.error }}
       navigate={navigate}
     />

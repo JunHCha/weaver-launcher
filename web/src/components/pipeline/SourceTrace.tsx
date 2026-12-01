@@ -1,6 +1,6 @@
 import { useState } from "react";
 import {
-  CHANNEL_LABEL,
+  channelLabel,
   HOLD_REASON_LABEL,
   VERDICT_ACTION_LABEL,
   formatDuration,
@@ -71,11 +71,12 @@ function TraceBody({
       <header className={styles.detailHead}>
         <p className={styles.small}>원본</p>
         <h2 id="detail-title">
-          {source.title ?? `제목 없는 ${CHANNEL_LABEL[source.channel]}`}
+          {source.title ?? `제목 없는 ${channelLabel(source.channel)}`}
         </h2>
         <p className={styles.small}>
-          {CHANNEL_LABEL[source.channel]} · 수집{" "}
-          <Time at={source.captured_at} /> · <Mono>{source.source_id}</Mono>
+          {channelLabel(source.channel)} · 수집{" "}
+          <Time at={source.captured_at} unknown="시각 모름" /> ·{" "}
+          <Mono>{source.source_id}</Mono>
           {source.imported && " · 이전된 기록"}
         </p>
         {stale && (
@@ -270,7 +271,7 @@ function TraceBody({
                 <li key={revision.revision}>
                   <b>revision {revision.revision}</b>{" "}
                   <span className={styles.muted}>
-                    작성 <Time at={revision.created_at} />
+                    작성 <Time at={revision.created_at} unknown="시각 모름" />
                   </span>
                   {revision.verdict ? (
                     <p className={styles.itemMeta}>
@@ -279,7 +280,11 @@ function TraceBody({
                       </span>
                       <VerdictBadge state={revision.verdict.state} />
                       <span>
-                        접수 <Time at={revision.verdict.received_at} />
+                        접수{" "}
+                        <Time
+                          at={revision.verdict.received_at}
+                          unknown="시각 모름"
+                        />
                       </span>
                       {revision.verdict.applied_at && (
                         <span>

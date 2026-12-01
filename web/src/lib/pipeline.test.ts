@@ -1,5 +1,6 @@
 // The server-generated dashboard examples use only the enum values the
-// client types declare (tsc checks their shape; JSON imports widen enums).
+// client types declare (tsc checks their shape; JSON imports widen enums),
+// and the topics the dashboard listens for are the server's.
 import { describe, expect, it } from "vitest";
 import {
   promptDetail,
@@ -8,6 +9,7 @@ import {
   sourceTraces,
   summaries,
   threadDetails,
+  topics,
   verdicts,
 } from "../test/fixtures/pipeline";
 import {
@@ -18,6 +20,7 @@ import {
   JOB_STATES,
   LLM_CALL_CONFIDENCES,
   NODE_KINDS,
+  PIPELINE_TOPICS,
   REVIEW_CONFIDENCES,
   STAGE_GROUPS,
   STAGE_KEYS,
@@ -111,6 +114,12 @@ describe("pipeline examples", () => {
       }
       for (const edge of detail.lineage.edges) within(EDGE_KINDS, edge.kind);
     }
+  });
+
+  it("listens for exactly the server's topics", () => {
+    expect([...PIPELINE_TOPICS]).toEqual(topics.topics);
+    for (const topic of topics.not_yet_published)
+      expect(PIPELINE_TOPICS).toContain(topic);
   });
 
   it("verdicts use known actions, states and hold reasons", () => {

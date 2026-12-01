@@ -1,6 +1,8 @@
 // Client for GET /api/pipeline/*. Every list and trace omits bodies; only
 // `content` returns source text, Script, drafts and verdict inputs, so it
 // sends the session token and opts out of the HTTP cache like the server does.
+// (`thread` also returns the opened Thread's own Fabric record, as the
+// existing /api/threads does.)
 import type {
   PipelineSummary,
   PromptDetail,
@@ -31,11 +33,15 @@ async function get<T>(
   return response.json() as Promise<T>;
 }
 
-function query(params: Record<string, string | number | null | undefined>) {
+type Param = string | number | null | undefined;
+
+/** A repeated parameter (`state=a&state=b`) matches any of its values. */
+function query(params: Record<string, Param | readonly Param[]>) {
   const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params))
-    if (value !== null && value !== undefined && value !== "")
-      search.set(key, String(value));
+  for (const [key, given] of Object.entries(params))
+    for (const value of Array.isArray(given) ? given : [given])
+      if (value !== null && value !== undefined && value !== "")
+        search.append(key, String(value));
   const text = search.toString();
   return text ? "?" + text : "";
 }
@@ -47,7 +53,7 @@ export const pipelineApi = {
   sources: (
     filter: {
       stage?: StageKey;
-      state?: StageState;
+      state?: StageState | readonly StageState[];
       cursor?: string | null;
       limit?: number;
     },
@@ -56,7 +62,7 @@ export const pipelineApi = {
   source: (sourceId: string, signal?: AbortSignal) =>
     get<SourceTrace>(`/sources/${id(sourceId)}`, signal),
   async content(sourceId: string, signal?: AbortSignal) {
-    const session = await fetch("/api/session", { signal });
+    const session = await fetch("/api/session", { signal, cache: "no-store" });
     if (!session.ok) throw new PipelineApiError(session.status);
     const { token } = (await session.json()) as { token: string };
     return get<SourceContent>(`/sources/${id(sourceId)}/content`, signal, {
@@ -70,7 +76,11 @@ export const pipelineApi = {
   thread: (threadId: string, signal?: AbortSignal) =>
     get<ThreadDetail>(`/threads/${id(threadId)}`, signal),
   verdicts: (
-    filter: { state?: VerdictState; cursor?: string | null; limit?: number },
+    filter: {
+      state?: VerdictState | readonly VerdictState[];
+      cursor?: string | null;
+      limit?: number;
+    },
     signal?: AbortSignal,
   ) => get<VerdictPage>("/verdicts" + query(filter), signal),
 };

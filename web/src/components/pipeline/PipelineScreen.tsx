@@ -5,14 +5,12 @@ import {
   HOLD_REASON_LABEL,
   STAGE_STATES,
   STAGE_STATE_LABEL,
-  flowingByStage,
   groupStages,
   stageTotals,
-  wikiStateOf,
+  type Board,
   type PipelineSummary,
   type PromptRow,
-  type SourceRow,
-  type VerdictRow,
+  type VerdictLanes,
 } from "../../lib/pipeline";
 import { Badge, Mono, Notice, Time, ViewLink, type Navigate } from "./common";
 import { PromptTable } from "./PromptTable";
@@ -87,27 +85,19 @@ export function StatusStrip({
 /** First screen: the whole pipeline, what each pipe runs, and what moves in it. */
 export function PipelineScreen({
   summary,
-  sources,
-  moreSources,
+  board,
   verdicts,
   prompts,
   navigate,
 }: {
   summary: PipelineSummary;
-  sources: Loaded<{
-    items: SourceRow[];
-    /** More sources exist and one wider request can bring them. */
-    more: boolean;
-    /** More exist beyond the widest request (200). */
-    capped: boolean;
-  }>;
-  moreSources: () => void;
-  verdicts: Loaded<VerdictRow[]>;
+  /** Per stage, its stopped and moving sources (filtered on the server). */
+  board: Loaded<Board>;
+  /** Per Verdict state, that lane's newest Verdicts. */
+  verdicts: Loaded<VerdictLanes>;
   prompts: Loaded<PromptRow[]>;
   navigate: Navigate;
 }) {
-  const rows = sources.value?.items ?? [];
-  const flowing = flowingByStage(rows);
   const totals = stageTotals(summary.stages);
   const nothing = STAGE_STATES.every((s) => totals[s] === 0);
   return (
@@ -142,7 +132,7 @@ export function PipelineScreen({
                   <StageColumn
                     key={stage.key}
                     stage={stage}
-                    flowing={flowing[stage.key]}
+                    shown={board.value?.[stage.key]}
                     navigate={navigate}
                   />
                 ))}
@@ -150,18 +140,8 @@ export function PipelineScreen({
             </section>
           ))}
         </div>
-        {sources.error ? (
-          <Notice role="alert">원본 목록: {sources.error}</Notice>
-        ) : sources.value?.more ? (
-          <button type="button" className={styles.more} onClick={moreSources}>
-            원본 더 불러오기
-          </button>
-        ) : (
-          sources.value?.capped && (
-            <p className={styles.small}>
-              최근 원본 200건까지만 단계 아래에 보여 줍니다.
-            </p>
-          )
+        {board.error && (
+          <Notice role="alert">원본 목록: {board.error}</Notice>
         )}
       </section>
 
@@ -177,7 +157,7 @@ export function PipelineScreen({
           <Notice role="alert">Verdict 목록: {verdicts.error}</Notice>
         ) : (
           <VerdictList
-            rows={verdicts.value ?? []}
+            lanes={verdicts.value ?? {}}
             counts={summary.flows.verdicts}
             navigate={navigate}
           />
@@ -192,7 +172,7 @@ export function PipelineScreen({
         {summary.recent_threads.length ? (
           <ul className={styles.threads}>
             {summary.recent_threads.map((ref) => {
-              const wiki = wikiStateOf(ref, rows);
+              const wiki = ref.wiki_compiled;
               return (
                 <li key={ref.thread_id}>
                   <ViewLink
@@ -206,14 +186,10 @@ export function PipelineScreen({
                     <span className={styles.itemMeta}>
                       <Badge tone="ok">기록됨</Badge>
                       <span aria-hidden="true">→</span>
-                      {wiki === "done" ? (
+                      {wiki === true ? (
                         <Badge tone="ok">Wiki 반영됨</Badge>
-                      ) : wiki ? (
-                        <Badge tone={wiki === "failed" ? "fail" : "wait"}>
-                          Wiki {STAGE_STATE_LABEL[wiki]}
-                        </Badge>
-                      ) : wiki === null ? (
-                        <span className={styles.muted}>Wiki 반영 전</span>
+                      ) : wiki === false ? (
+                        <Badge tone="wait">Wiki 반영 전</Badge>
                       ) : (
                         <span className={styles.muted}>Wiki 상태 모름</span>
                       )}

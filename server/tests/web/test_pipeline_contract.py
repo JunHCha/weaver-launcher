@@ -3,9 +3,14 @@
 The dashboard's JSON is fixed by ``weaver.web.pipeline_models``; the example
 responses under ``web/src/test/fixtures/pipeline/`` are generated from those
 models and are what the UI's tests and types are checked against. Lists,
-traces and lineage never carry a source text, Script, summary draft or verdict
-body (only ``SourceContent`` does), and no response carries a failure text.
-Event topics are named in one place and carry identifiers only.
+traces, lineage, prompts and the summary never carry a source text, Script,
+summary draft, verdict body or a Thread's content: only ``SourceContent``
+and the opened Thread's own record in ``ThreadDetail`` do, and a lineage
+label is never a body. No response carries a failure text, and a time the
+database does not keep is ``None`` rather than made up. Prompt templates
+reach the screen with named slots. Event topics are named in one place, the
+web UI's copy is checked against it, and the ones no code publishes yet are
+listed as such.
 
 Regenerate the examples after an intentional contract change:
     WEAVER_UPDATE_FIXTURES=1 uv run --project server pytest \
@@ -24,10 +29,11 @@ from pydantic import BaseModel
 
 from weaver.events import topics
 from weaver.jobs.worker import EXHAUSTION_UNHANDLED
-from weaver.llm.prompts import REGISTRY
+from weaver.llm.prompts import REGISTRY, SLOT
 from weaver.schema import Thread
 from weaver.tracking.stages import STAGES
 from weaver.web import pipeline_models as contract
+from weaver.work import collect, sources
 
 from .pipeline_examples import documents
 
@@ -110,17 +116,74 @@ def test_every_route_has_an_example_that_its_model_reads_back():
             assert model.model_validate_json(dump(example)) == example, route
 
 
-def test_only_the_content_response_carries_bodies():
-    stop = {contract.SourceContent, Thread}
+def test_only_the_content_response_and_the_thread_detail_carry_bodies():
     for route, model in contract.RESPONSES.items():
         if model is contract.SourceContent:
             continue
-        for part in reachable(model, stop=stop):
+        for part in reachable(model, stop={Thread}):
             assert not set(part.model_fields) & BODY_FIELDS, (route, part.__name__)
 
 
-def test_thread_detail_shows_the_fabric_record_served_by_api_threads():
+def test_the_thread_record_is_reached_only_through_thread_detail_thread():
+    for route, model in contract.RESPONSES.items():
+        for part in reachable(model, stop={Thread}):
+            for name, hint in get_type_hints(part).items():
+                if Thread in models_in(hint):
+                    assert (part, name) == (contract.ThreadDetail, "thread"), route
     assert get_type_hints(contract.ThreadDetail)["thread"] is Thread
+
+
+def test_lineage_labels_are_fixed_by_kind_and_never_a_thread_body():
+    examples = documents()
+    bodies = {
+        text
+        for e in examples.values()
+        if isinstance(e, contract.ThreadDetail)
+        for text in (e.thread.content, e.thread.counterpart)
+        if text
+    }
+    for name, example in examples.items():
+        if not isinstance(example, contract.ThreadDetail):
+            continue
+        for n in example.lineage.nodes:
+            assert n.label not in bodies, (name, n.id)
+            fixed = contract.LINEAGE_LABELS[n.kind]
+            if fixed is not None:
+                assert n.label == fixed, (name, n.id)
+            if n.kind == "thread":
+                assert n.label == n.thread_kind, (name, n.id)
+            if n.kind == "package_revision":
+                assert n.label == f"revision {n.revision}", (name, n.id)
+            if n.kind == "verdict":
+                assert n.action is not None
+                assert n.label == contract.VERDICT_ACTION_LABELS[n.action], name
+            if n.kind == "llm_call":
+                assert n.label == n.prompt_id, (name, n.id)
+            if n.kind in ("package_revision", "verdict"):
+                assert n.source_id is not None, (name, n.id)
+    assert set(contract.LINEAGE_LABELS) == set(get_args(contract.NodeKind))
+
+
+def test_times_the_database_does_not_keep_are_none_not_made_up():
+    # summary_package and summary_review have no time column; a web or an
+    # imported verdict has no mobile_operation row either.
+    for model, field in (
+        (contract.ReviewRevision, "created_at"),
+        (contract.VerdictRef, "received_at"),
+        (contract.VerdictRow, "received_at"),
+        (contract.LineageNode, "at"),
+    ):
+        annotation = model.model_fields[field].annotation
+        assert type(None) in get_args(annotation), (model.__name__, field)
+    examples = documents()
+    imported = examples["source_trace_imported"]
+    assert isinstance(imported, contract.SourceTrace) and imported.review
+    revision = imported.review.revisions[0]
+    assert revision.created_at is None
+    assert revision.verdict and revision.verdict.received_at is None
+    verdicts = examples["verdicts"]
+    assert isinstance(verdicts, contract.VerdictPage)
+    assert any(v.received_at is None and v.operation_id is None for v in verdicts.items)
 
 
 def test_the_content_response_holds_every_body():
@@ -213,10 +276,72 @@ def test_imported_history_has_no_call_link():
     assert trace.source.imported and not trace.llm_calls and not trace.jobs
 
 
-def test_topics_are_named_once_and_match_what_is_published():
+def test_every_prompt_template_reaches_the_screen_with_named_slots():
+    registered = {p.prompt_id for p in REGISTRY}
+    assert set(contract.PROMPT_SLOTS) <= registered
+    for spec in REGISTRY:
+        template = spec.template()
+        names = contract.PROMPT_SLOTS.get(spec.prompt_id, ())
+        assert template.count(SLOT) == len(names), spec.prompt_id
+        rendered = contract.render_template(spec.prompt_id, template)
+        assert SLOT not in rendered, spec.prompt_id
+        for name in names:
+            assert "{{" + name + "}}" in rendered, spec.prompt_id
+    with pytest.raises(ValueError):
+        contract.render_template("loom.summary", f"a{SLOT}b")
+    detail = documents()["prompt_detail"]
+    assert isinstance(detail, contract.PromptDetail)
+    assert detail.slots == list(contract.PROMPT_SLOTS[detail.prompt_id])
+    assert SLOT not in detail.template
+
+
+def test_lists_have_a_fixed_order_a_total_and_filter_on_the_current_stage():
+    examples = documents()
+    first, last = examples["sources"], examples["sources_last_page"]
+    assert isinstance(first, contract.SourcePage)
+    assert isinstance(last, contract.SourcePage)
+    assert first.total == last.total == len(first.items) + len(last.items)
+    blocked = examples["sources_blocked"]
+    assert isinstance(blocked, contract.SourcePage)
+    assert blocked.items and blocked.total == len(blocked.items)
+    for row in blocked.items:
+        assert row.current is not None and row.current.state in ("failed", "held")
+    verdicts = examples["verdicts"]
+    assert isinstance(verdicts, contract.VerdictPage)
+    assert verdicts.next_cursor is not None and verdicts.total > len(verdicts.items)
+    assert (contract.PAGE_LIMIT_DEFAULT, contract.PAGE_LIMIT_MAX) == (50, 200)
+
+
+def test_topics_are_named_once_and_match_the_publishers_names():
     assert len(set(topics.TOPICS)) == len(topics.TOPICS)
     assert set(topics.PAYLOADS) == set(topics.TOPICS)
     assert topics.JOB_EXHAUSTION_UNHANDLED == EXHAUSTION_UNHANDLED
+    assert topics.SOURCE_COLLECTED == collect.SOURCE_COLLECTED
+    assert topics.SOURCE_INTERPRETED == sources.SOURCE_INTERPRETED
+    assert topics.REVIEW_CREATED == sources.REVIEW_CREATED
+    assert topics.NOT_YET_PUBLISHED <= set(topics.TOPICS)
+
+
+def test_topics_listed_as_unpublished_are_published_nowhere_yet():
+    # Once code publishes one, drop it from NOT_YET_PUBLISHED (and the
+    # module docstring) in the same change; the web copy follows via topics.json.
+    names = {
+        value: name
+        for name, value in vars(topics).items()
+        if name.isupper() and isinstance(value, str)
+    }
+    own = {
+        Path(topics.__file__).resolve(),
+        Path(contract.__file__).resolve(),
+    }
+    package = Path(topics.__file__).resolve().parents[1]
+    for path in package.rglob("*.py"):
+        if path.resolve() in own:
+            continue
+        text = path.read_text()
+        for topic in topics.NOT_YET_PUBLISHED:
+            assert f'"{topic}"' not in text, (topic, path)
+            assert names[topic] not in text, (topic, path)
 
 
 def test_event_payloads_carry_identifiers_and_states_only():

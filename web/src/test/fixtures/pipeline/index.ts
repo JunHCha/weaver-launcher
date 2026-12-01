@@ -22,6 +22,7 @@ import sourceTraceBatchedJson from "./source_trace_batched.json";
 import sourceTraceImportedJson from "./source_trace_imported.json";
 import sourceTraceRetryingJson from "./source_trace_retrying.json";
 import sourcesJson from "./sources.json";
+import sourcesBlockedJson from "./sources_blocked.json";
 import sourcesLastPageJson from "./sources_last_page.json";
 import summaryJson from "./summary.json";
 import summaryGateClosedJson from "./summary_gate_closed.json";
@@ -30,6 +31,7 @@ import threadLineageExecutionJson from "./thread_lineage_execution.json";
 import threadLineageHumanEditJson from "./thread_lineage_human_edit.json";
 import threadLineageImportedJson from "./thread_lineage_imported.json";
 import threadLineageRejectionJson from "./thread_lineage_rejection.json";
+import topicsJson from "./topics.json";
 import verdictsJson from "./verdicts.json";
 
 type ObjectPart<T> = Exclude<Extract<T, object>, readonly unknown[]>;
@@ -83,6 +85,7 @@ export const summaryGateClosed = example<PipelineSummary>()(
 );
 export const sources = example<SourcePage>()(sourcesJson);
 export const sourcesLastPage = example<SourcePage>()(sourcesLastPageJson);
+export const sourcesBlocked = example<SourcePage>()(sourcesBlockedJson);
 export const sourceTrace = example<SourceTrace>()(sourceTraceJson);
 export const sourceTraceRetrying = example<SourceTrace>()(
   sourceTraceRetryingJson,
@@ -110,9 +113,12 @@ export const threadLineageRejection = example<ThreadDetail>()(
   threadLineageRejectionJson,
 );
 export const verdicts = example<VerdictPage>()(verdictsJson);
+/** The server's topic names (weaver.events.topics), not a response. */
+export const topics: { topics: string[]; not_yet_published: string[] } =
+  topicsJson;
 
 export const summaries = [summary, summaryGateClosed];
-export const sourcePages = [sources, sourcesLastPage];
+export const sourcePages = [sources, sourcesLastPage, sourcesBlocked];
 export const sourceTraces = [
   sourceTrace,
   sourceTraceRetrying,

@@ -16,9 +16,13 @@ type Listener = {
 
 export const EVENTS_URL = "/api/events";
 export const EVENT_BATCH_MS = 300;
+/** Reloads after events are at least this far apart, however busy the stream. */
+export const REFRESH_MIN_MS = 2000;
 export const POLL_MS = 15000;
 export const RETRY_MIN_MS = 2000;
 export const RETRY_MAX_MS = 60000;
+/** A stream must stay open this long before the retry delay starts over. */
+export const STABLE_MS = 10000;
 
 /** One EventSource per tab, shared by every subscriber and closed with the last. */
 class EventHub {
@@ -26,6 +30,7 @@ class EventHub {
   private source: EventSource | null = null;
   private retry: ReturnType<typeof setTimeout> | undefined;
   private poll: ReturnType<typeof setInterval> | undefined;
+  private stable: ReturnType<typeof setTimeout> | undefined;
   private delay = RETRY_MIN_MS;
   private gap = false;
   private current: StreamMode = "connecting";
@@ -59,7 +64,8 @@ class EventHub {
   private close() {
     clearTimeout(this.retry);
     clearInterval(this.poll);
-    this.retry = this.poll = undefined;
+    clearTimeout(this.stable);
+    this.retry = this.poll = this.stable = undefined;
     this.source?.close();
     this.source = null;
   }
@@ -77,7 +83,12 @@ class EventHub {
       if (this.source !== source) return;
       clearInterval(this.poll);
       this.poll = undefined;
-      this.delay = RETRY_MIN_MS;
+      // A stream the server drops right after opening keeps backing off.
+      clearTimeout(this.stable);
+      this.stable = setTimeout(() => {
+        this.stable = undefined;
+        this.delay = RETRY_MIN_MS;
+      }, STABLE_MS);
       this.setMode("live");
       if (this.gap) this.emit(true);
       this.gap = false;
@@ -92,6 +103,8 @@ class EventHub {
   private fail() {
     this.source?.close();
     this.source = null;
+    clearTimeout(this.stable);
+    this.stable = undefined;
     this.gap = true;
     if (this.poll === undefined)
       this.poll = setInterval(() => this.emit(false), POLL_MS);
@@ -118,8 +131,10 @@ class EventHub {
 let hub: EventHub | null = null;
 
 /**
- * Calls `refresh` once per burst of events (300 ms), with `full` when any of
- * them meant a gap; returns how the screen is being kept fresh.
+ * Calls `refresh` once per burst of events (300 ms after the first), never
+ * sooner than REFRESH_MIN_MS after the previous refresh, with `full` when any
+ * of them meant a gap; skips a refresh that falls due while the tab is hidden
+ * (showing it reloads everything). Returns how the screen is kept fresh.
  */
 export function usePipelineEvents(
   refresh: (full: boolean) => void,
@@ -134,16 +149,23 @@ export function usePipelineEvents(
     if (!enabled) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let full = false;
+    let last = -Infinity;
     const listener: Listener = {
       notify(gap) {
         full ||= gap;
         if (timer !== undefined) return;
+        const wait = Math.max(
+          EVENT_BATCH_MS,
+          last + REFRESH_MIN_MS - Date.now(),
+        );
         timer = setTimeout(() => {
-          const wasFull = full;
           timer = undefined;
+          if (document.hidden) return;
+          const wasFull = full;
           full = false;
+          last = Date.now();
           latest.current(wasFull);
-        }, EVENT_BATCH_MS);
+        }, wait);
       },
       mode: setMode,
     };

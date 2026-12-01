@@ -16,11 +16,13 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
+from weaver.events import topics
 from weaver.jobs.queue import JobHoldReason, JobState
-from weaver.llm.prompts import REGISTRY
+from weaver.llm.prompts import REGISTRY, SLOT
 from weaver.schema import Thread
 from weaver.tracking.stages import STAGES, Stage, StageState
 from weaver.web.pipeline_models import (
+    PROMPT_SLOTS,
     STAGE_TABLE,
     BatchRef,
     Channel,
@@ -65,6 +67,7 @@ from weaver.web.pipeline_models import (
     VerdictState,
     WikiPageRef,
     WorkerStatus,
+    render_template,
 )
 
 ZONE = ZoneInfo("Asia/Seoul")
@@ -531,14 +534,37 @@ def row(source: Source) -> SourceRow:
     )
 
 
+def newest_first() -> list[Source]:
+    """The list order: collected order (``archive_source.row_id``) reversed."""
+    return sorted(SOURCES, key=lambda s: s.captured_at, reverse=True)
+
+
 def sources_page() -> SourcePage:
-    ordered = sorted(SOURCES, key=lambda s: s.captured_at, reverse=True)
-    return SourcePage(items=[row(s) for s in ordered[:10]], next_cursor="cur_0001")
+    ordered = newest_first()
+    return SourcePage(
+        items=[row(s) for s in ordered[:10]],
+        next_cursor="cur_0001",
+        total=len(ordered),
+    )
 
 
 def sources_last_page() -> SourcePage:
-    ordered = sorted(SOURCES, key=lambda s: s.captured_at, reverse=True)
-    return SourcePage(items=[row(s) for s in ordered[10:]], next_cursor=None)
+    ordered = newest_first()
+    return SourcePage(
+        items=[row(s) for s in ordered[10:]], next_cursor=None, total=len(ordered)
+    )
+
+
+def sources_blocked() -> SourcePage:
+    """``?state=failed&state=held``: stopped sources in any stage."""
+    matching = [
+        s
+        for s in newest_first()
+        if (now := current(s)) is not None and now.state in ("failed", "held")
+    ]
+    return SourcePage(
+        items=[row(s) for s in matching], next_cursor=None, total=len(matching)
+    )
 
 
 # --- threads ------------------------------------------------------------------------
@@ -644,6 +670,12 @@ T_REJECTED = thread(
 )
 
 
+#: The Wiki compiler's bookmark: Threads up to this seq are compiled.
+WIKI_BOOKMARK = 44
+#: Every Fabric Thread of this world (the summary's rail count).
+THREADS_TOTAL = 46
+
+
 def ref(t: Thread) -> ThreadRef:
     return ThreadRef(
         thread_id=t.thread_id,
@@ -651,6 +683,7 @@ def ref(t: Thread) -> ThreadRef:
         kind=t.kind,
         source_id=t.source_id,
         recorded_at=t.recorded_at,
+        wiki_compiled=t.seq <= WIKI_BOOKMARK,
     )
 
 
@@ -681,21 +714,10 @@ def stage_summaries() -> list[StageSummary]:
     return result
 
 
-VERDICT_STATES: dict[int, VerdictState] = {
-    1: "applied",
-    7: "applying",
-    8: "held",
-    9: "applied",
-    11: "stopped",
-    12: "received",
-    13: "applied",
-}
-
-
 def summary(*, gate_closed: bool = False) -> PipelineSummary:
     counts = dict.fromkeys(("received", "applying", "held", "stopped", "applied"), 0)
-    for state in VERDICT_STATES.values():
-        counts[state] += 1
+    for verdict in all_verdicts():
+        counts[verdict.state] += 1
     gate = (
         GateStatus(
             state="closed",
@@ -712,6 +734,7 @@ def summary(*, gate_closed: bool = False) -> PipelineSummary:
     held = HoldCounts(gate=2 if gate_closed else 0, policy=2, manual=0, exhaust=0)
     return PipelineSummary(
         generated_at=NOW,
+        threads_total=THREADS_TOTAL,
         gate=gate,
         worker=WorkerStatus(
             state="running",
@@ -979,12 +1002,13 @@ def trace_imported() -> SourceTrace:
             revisions=[
                 ReviewRevision(
                     revision=1,
-                    created_at=at(12, 15, 20),
+                    # Imported: no job, no phone operation, so no times.
+                    created_at=None,
                     verdict=VerdictRef(
                         action="approve",
                         state="applied",
-                        received_at=at(12, 18, 0),
-                        applied_at=at(12, 18, 0),
+                        received_at=None,
+                        applied_at=None,
                         operation_id=None,
                         edited=False,
                         has_feedback=False,
@@ -1088,14 +1112,18 @@ def prompts() -> PromptList:
 
 
 def prompt_detail() -> PromptDetail:
+    """A synthetic stand-in for ``loom.approve``'s template, one slot in it."""
+    code_template = (
+        "승인된 요약에서 Thread를 추출합니다.\n"
+        f"사전 규칙:\n{SLOT}\n"
+        '출력 예: {{"threads": []}}\n'
+        "할 일, 결정, 일정을 나눠 적습니다."
+    )
     return PromptDetail(
-        **prompt_row("loom.summary.call").model_dump(),
-        template=(
-            "당신은 통화 기록을 요약합니다.\n"
-            "사전 규칙:\n{{dictionary_tag_rules}}\n"
-            "아래 Script를 읽고 할 일, 결정, 일정을 나눠 적습니다."
-        ),
-        recent_calls=[S1_CALLS[1]],
+        **prompt_row("loom.approve").model_dump(),
+        template=render_template("loom.approve", code_template),
+        slots=list(PROMPT_SLOTS["loom.approve"]),
+        recent_calls=[S1_CALLS[3]],
     )
 
 
@@ -1105,7 +1133,11 @@ def prompt_detail() -> PromptDetail:
 def node(
     kind: str, ref: str, label: str, at: datetime | None, **extra: Any
 ) -> LineageNode:
-    suffix = f":{extra['revision']}" if kind in ("package_revision", "verdict") else ""
+    suffix = ""
+    if kind in ("package_revision", "verdict"):
+        suffix = f":{extra['revision']}"
+        # pkg(n) is the package of sid(n).
+        extra.setdefault("source_id", sid(int(ref.removeprefix("pkg_"), 16)))
     return LineageNode.model_validate(
         {
             "id": f"{kind}:{ref}{suffix}",
@@ -1213,12 +1245,12 @@ def lineage_reviewed() -> ThreadDetail:
 
 def lineage_imported() -> ThreadDetail:
     source = node("source", sid(9), "지난달 운영 회의", at(12, 15))
-    rev = node("package_revision", pkg(9), "revision 1", at(12, 15, 20), revision=1)
+    rev = node("package_revision", pkg(9), "revision 1", None, revision=1)
     verdict = node(
         "verdict",
         pkg(9),
         "승인",
-        at(12, 18),
+        None,
         revision=1,
         action="approve",
         state="applied",
@@ -1280,7 +1312,7 @@ def lineage_rejection() -> ThreadDetail:
         "verdict",
         pkg(13),
         "거절",
-        at(29, 12, 10),
+        None,  # rejected on the web: no mobile_operation row
         revision=1,
         action="reject",
         state="applied",
@@ -1310,13 +1342,14 @@ def verdict_row(
     revision: int,
     action: str,
     state: VerdictState,
-    received: datetime,
+    received: datetime | None,
     *,
     applied: datetime | None = None,
     job_ref: JobRef | None = None,
     hold: JobHoldReason | None = None,
     threads: int = 0,
     operation: int | None = None,
+    web: bool = False,
 ) -> VerdictRow:
     return VerdictRow.model_validate(
         {
@@ -1329,7 +1362,9 @@ def verdict_row(
             "hold_reason": hold,
             "received_at": received,
             "applied_at": applied,
-            "operation_id": op(operation if operation is not None else n),
+            "operation_id": None
+            if web
+            else op(operation if operation is not None else n),
             "job": job_ref,
             "thread_count": threads,
         }
@@ -1354,81 +1389,96 @@ def jref(
     )
 
 
+def all_verdicts() -> list[VerdictRow]:
+    """Every verdict, newest first; the first page shows all but the last."""
+    return [
+        verdict_row(
+            12,
+            12,
+            1,
+            "approve",
+            "received",
+            at(30, 14, 55),
+            job_ref=jref(195, "queued"),
+        ),
+        verdict_row(
+            8,
+            8,
+            1,
+            "edit",
+            "held",
+            at(30, 9, 45),
+            job_ref=jref(166, "held", hold="policy", error="PolicyBlocked"),
+            hold="policy",
+        ),
+        verdict_row(
+            7,
+            7,
+            1,
+            "approve",
+            "applying",
+            at(30, 9, 40),
+            job_ref=jref(165, "running"),
+        ),
+        verdict_row(
+            11,
+            11,
+            1,
+            "approve",
+            "stopped",
+            at(29, 13, 0),
+            job_ref=jref(185, "failed", attempts=5, error="SchemaMismatch"),
+        ),
+        # Rejected on the web: no mobile_operation, so no times.
+        verdict_row(13, 13, 1, "reject", "applied", None, threads=1, web=True),
+        verdict_row(
+            1,
+            1,
+            2,
+            "approve",
+            "applied",
+            at(28, 11, 5),
+            applied=at(28, 11, 6, 10),
+            job_ref=jref(104, "succeeded"),
+            threads=3,
+            operation=2,
+        ),
+        verdict_row(
+            1,
+            1,
+            1,
+            "edit",
+            "applied",
+            at(28, 10, 15),
+            applied=at(28, 10, 16, 30),
+            job_ref=jref(103, "succeeded"),
+            operation=1,
+        ),
+        # Imported from the old state: no job, no phone operation.
+        verdict_row(9, 9, 1, "approve", "applied", None, threads=1, web=True),
+    ]
+
+
 def verdicts() -> VerdictPage:
-    return VerdictPage(
-        items=[
-            verdict_row(
-                12,
-                12,
-                1,
-                "approve",
-                "received",
-                at(30, 14, 55),
-                job_ref=jref(195, "queued"),
-            ),
-            verdict_row(
-                8,
-                8,
-                1,
-                "edit",
-                "held",
-                at(30, 9, 45),
-                job_ref=jref(166, "held", hold="policy", error="PolicyBlocked"),
-                hold="policy",
-            ),
-            verdict_row(
-                7,
-                7,
-                1,
-                "approve",
-                "applying",
-                at(30, 9, 40),
-                job_ref=jref(165, "running"),
-            ),
-            verdict_row(
-                11,
-                11,
-                1,
-                "approve",
-                "stopped",
-                at(29, 13, 0),
-                job_ref=jref(185, "failed", attempts=5, error="SchemaMismatch"),
-            ),
-            verdict_row(
-                13,
-                13,
-                1,
-                "reject",
-                "applied",
-                at(29, 12, 10),
-                applied=at(29, 12, 10),
-                threads=1,
-            ),
-            verdict_row(
-                1,
-                1,
-                2,
-                "approve",
-                "applied",
-                at(28, 11, 5),
-                applied=at(28, 11, 6, 10),
-                job_ref=jref(104, "succeeded"),
-                threads=3,
-                operation=2,
-            ),
-            verdict_row(
-                1,
-                1,
-                1,
-                "edit",
-                "applied",
-                at(28, 10, 15),
-                applied=at(28, 10, 16, 30),
-                job_ref=jref(103, "succeeded"),
-                operation=1,
-            ),
-        ],
-        next_cursor="cur_0002",
+    rows = all_verdicts()
+    return VerdictPage(items=rows[:-1], next_cursor="cur_0002", total=len(rows))
+
+
+# --- event topics -----------------------------------------------------------------
+
+
+class TopicCatalog(BaseModel):
+    """``topics.json``: the topic names the web UI must listen for."""
+
+    topics: list[str]
+    #: Named but not published by any server code yet.
+    not_yet_published: list[str]
+
+
+def topic_catalog() -> TopicCatalog:
+    return TopicCatalog(
+        topics=list(topics.TOPICS),
+        not_yet_published=[t for t in topics.TOPICS if t in topics.NOT_YET_PUBLISHED],
     )
 
 
@@ -1442,6 +1492,7 @@ def documents() -> dict[str, BaseModel]:
         "summary_gate_closed": summary(gate_closed=True),
         "sources": sources_page(),
         "sources_last_page": sources_last_page(),
+        "sources_blocked": sources_blocked(),
         "source_trace": trace_reviewed(),
         "source_trace_retrying": trace_retrying(),
         "source_trace_batched": trace_batched(),
@@ -1455,4 +1506,5 @@ def documents() -> dict[str, BaseModel]:
         "thread_lineage_execution": lineage_execution(),
         "thread_lineage_rejection": lineage_rejection(),
         "verdicts": verdicts(),
+        "topics": topic_catalog(),
     }

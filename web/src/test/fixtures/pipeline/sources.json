@@ -261,5 +261,6 @@
       "batched": false
     }
   ],
-  "next_cursor": "cur_0001"
+  "next_cursor": "cur_0001",
+  "total": 13
 }

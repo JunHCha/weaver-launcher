@@ -1,14 +1,17 @@
 // A tab keeps one event stream however many screens listen, reloads once per
-// burst of events, gives the stream back while hidden and reloads everything
-// when shown again, and falls back to polling (with a backed-off retry) when
-// the stream fails or the server refuses it.
+// burst of events and at most every REFRESH_MIN_MS under a steady stream,
+// gives the stream back while hidden and reloads everything when shown again,
+// and falls back to polling (with a backed-off retry) when the stream fails,
+// the server refuses it or drops it right after opening.
 import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { FakeEventSource } from "../test/pipelineDoubles";
 import {
   EVENTS_URL,
   POLL_MS,
+  REFRESH_MIN_MS,
   RETRY_MIN_MS,
+  STABLE_MS,
   usePipelineEvents,
   type StreamMode,
 } from "./events";
@@ -74,6 +77,35 @@ it("reloads once for a burst of topic events", async () => {
   expect(refresh).toHaveBeenCalledTimes(1);
 });
 
+it("reloads at most every REFRESH_MIN_MS while events keep coming", async () => {
+  const refresh = vi.fn();
+  render(<Listener refresh={refresh} />);
+  const stream = FakeEventSource.instances[0];
+  act(() => stream.open());
+  // An event every 100 ms for 10 seconds.
+  for (let t = 0; t < 10000; t += 100) {
+    act(() => stream.emit("stage.changed"));
+    await act(() => vi.advanceTimersByTimeAsync(100));
+  }
+  await act(() => vi.advanceTimersByTimeAsync(REFRESH_MIN_MS));
+  const calls = refresh.mock.calls.length;
+  expect(calls).toBeGreaterThanOrEqual(4);
+  expect(calls).toBeLessThanOrEqual(10000 / REFRESH_MIN_MS + 1);
+});
+
+it("skips a reload that falls due while the tab is hidden", async () => {
+  const refresh = vi.fn();
+  render(<Listener refresh={refresh} />);
+  const stream = FakeEventSource.instances[0];
+  act(() => {
+    stream.open();
+    stream.emit("stage.changed");
+  });
+  setHidden(true);
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(refresh).not.toHaveBeenCalled();
+});
+
 it("reloads everything after a truncated notice", async () => {
   const refresh = vi.fn();
   render(<Listener refresh={refresh} />);
@@ -107,6 +139,26 @@ it("does not open a stream for a tab that starts hidden", () => {
   const view = render(<Listener refresh={vi.fn()} />);
   expect(FakeEventSource.instances).toHaveLength(0);
   expect(view.getByText("paused")).toBeInTheDocument();
+});
+
+it("keeps backing off when the stream drops right after opening", async () => {
+  render(<Listener refresh={vi.fn()} />);
+  act(() => FakeEventSource.instances[0].fail());
+  await act(() => vi.advanceTimersByTimeAsync(RETRY_MIN_MS));
+  act(() => {
+    FakeEventSource.instances[1].open();
+    FakeEventSource.instances[1].fail();
+  });
+  await act(() => vi.advanceTimersByTimeAsync(RETRY_MIN_MS * 2 - 1));
+  expect(FakeEventSource.instances).toHaveLength(2);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(FakeEventSource.instances).toHaveLength(3);
+  // A stream that stays open starts the delay over.
+  act(() => FakeEventSource.instances[2].open());
+  await act(() => vi.advanceTimersByTimeAsync(STABLE_MS));
+  act(() => FakeEventSource.instances[2].fail());
+  await act(() => vi.advanceTimersByTimeAsync(RETRY_MIN_MS));
+  expect(FakeEventSource.instances).toHaveLength(4);
 });
 
 it("polls while the stream is refused and retries it with a growing delay", async () => {

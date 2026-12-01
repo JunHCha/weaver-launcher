@@ -108,13 +108,20 @@ export function JobBadge({ state }: { state: JobState }) {
   return <Badge tone={JOB_TONE[state]}>{JOB_STATE_LABEL[state]}</Badge>;
 }
 
-export function Time({ at }: { at: string | null }) {
+/** A time, or `unknown` (default "—") where the server keeps none. */
+export function Time({
+  at,
+  unknown = "—",
+}: {
+  at: string | null;
+  unknown?: string;
+}) {
   return at ? (
     <time dateTime={at} title={at}>
       {mdhm(at)}
     </time>
   ) : (
-    <span className={styles.muted}>—</span>
+    <span className={styles.muted}>{unknown}</span>
   );
 }
 

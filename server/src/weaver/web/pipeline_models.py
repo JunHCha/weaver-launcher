@@ -3,34 +3,55 @@
 These models fix the JSON the loopback UI reads; the router that fills them
 lives elsewhere. Every endpoint is a GET on the web app only (never the phone
 app). Timestamps are ISO 8601 with an offset, in the server's configured zone,
-like the other ``/api`` views.
+like the other ``/api`` views. A time the database does not hold is ``None``,
+never made up (see ``ReviewRevision.created_at``, ``VerdictRef.received_at``).
 
 | Endpoint | Query | Response |
 |---|---|---|
 | ``/api/pipeline/summary`` | | ``PipelineSummary`` |
-| ``/api/pipeline/sources`` | ``stage``, ``state``, ``cursor``, ``limit`` | ``SourcePage`` |
+| ``/api/pipeline/sources`` | ``stage``, ``state``*, ``cursor``, ``limit`` | ``SourcePage`` |
 | ``/api/pipeline/sources/{source_id}`` | | ``SourceTrace`` |
 | ``/api/pipeline/sources/{source_id}/content`` | | ``SourceContent`` |
 | ``/api/pipeline/prompts`` | | ``PromptList`` |
 | ``/api/pipeline/prompts/{prompt_id}`` | | ``PromptDetail`` |
 | ``/api/pipeline/threads/{thread_id}`` | | ``ThreadDetail`` |
-| ``/api/pipeline/verdicts`` | ``state``, ``cursor``, ``limit`` | ``VerdictPage`` |
+| ``/api/pipeline/verdicts`` | ``state``*, ``cursor``, ``limit`` | ``VerdictPage`` |
+
+``*`` may repeat (``?state=failed&state=held``): a row matches any of them.
 
 Rules every model here keeps:
 
-- **Bodies only in ``SourceContent``.** Lists, traces and lineage carry
-  identifiers, states, times and the short LLM-made ``title``; never the
-  source text, the Script, a summary draft or a verdict's edited body,
-  answers or feedback. ``SourceContent`` is served with
+- **Bodies only in ``SourceContent`` and the Thread detail.** Lists, traces,
+  lineage, prompts and the summary carry identifiers, states, times and the
+  short LLM-made ``title``; never the source text, the Script, a summary
+  draft, a verdict's edited body, answers or feedback, nor a Thread's
+  ``content``, ``counterpart`` or ``value``. ``SourceContent`` is served with
   ``Cache-Control: no-store`` and requires the session token
-  (``x-weaver-token``). ``ThreadDetail.thread`` is the Fabric record already
-  served by ``/api/threads``.
+  (``x-weaver-token``). The one other exception is ``ThreadDetail.thread``:
+  the Fabric record of the opened Thread (its ``content``, ``counterpart`` and
+  ``value`` included), the detail the user asked the Thread view to show
+  (decision (나): summaries and bodies appear in detail views only). It is the
+  record ``/api/threads`` already serves at the same access level; no other
+  response reaches the ``Thread`` model.
+- **Fixed lineage labels.** ``LineageNode.label`` is chosen by kind from
+  fields that are not bodies (see ``LineageNode``); a Thread's ``content`` or
+  ``counterpart`` never becomes a label.
 - **Failures as codes.** A failure is an ``error_code`` (stage attempts, a
   short code such as ``timeout``) or an ``error_type`` (jobs, the error's
   class as in ``weaver.events.sse.public_payload``); message texts never leave
   the server. The gate exposes ``reason_code``, not the provider's message.
-- **Cursor pages.** ``cursor`` is opaque; ``next_cursor`` is ``None`` on the
-  last page. ``limit`` defaults to 50 and is at most 200.
+- **Cursor pages.** Each list has one fixed order and its ``cursor`` (opaque)
+  encodes the position in that order: ``/sources`` is newest collected first,
+  by ``archive_source.row_id`` descending; ``/verdicts`` newest verdict
+  first, by ``summary_review.row_id`` descending. ``next_cursor`` is ``None``
+  on the last page; ``total`` counts every row matching the filter on all
+  pages. ``limit`` defaults to 50 and must be 1..200; a ``limit`` outside it,
+  an unknown ``stage``/``state`` value or an unreadable ``cursor`` is a 422.
+- **Source filters are on ``current``.** ``stage`` and ``state`` match the
+  source's ``current`` stage (the furthest stage it has an attempt in) and
+  that stage's newest attempt; a source without any attempt (``current`` is
+  ``None``) matches no ``stage`` or ``state`` filter. Without filters every
+  source is listed.
 """
 
 from datetime import datetime
@@ -39,6 +60,7 @@ from typing import Literal, get_args
 from pydantic import BaseModel, ConfigDict
 
 from weaver.jobs.queue import JobHoldReason, JobState
+from weaver.llm.prompts import SLOT
 from weaver.schema import Thread
 from weaver.tracking.llm import GateState
 from weaver.tracking.stages import Stage, StageState
@@ -215,11 +237,17 @@ class CurrentStage(PipelineModel):
 
 
 class ThreadRef(PipelineModel):
+    """A Thread by identity only (no ``content``, ``counterpart`` or ``value``)."""
+
     thread_id: str
     seq: int
     kind: ThreadKind
     source_id: str
     recorded_at: datetime
+    #: Whether the Wiki compiler has taken this Thread in: ``True`` once the
+    #: compiler's bookmark (a Thread ``seq``) has reached ``seq``, ``False``
+    #: before; ``None`` when unknown (no bookmark kept for its scope).
+    wiki_compiled: bool | None
 
 
 class JobRef(PipelineModel):
@@ -316,6 +344,9 @@ class JobsSummary(PipelineModel):
 
 class PipelineSummary(PipelineModel):
     generated_at: datetime
+    #: Every Fabric Thread, executions included (the rail count; the same
+    #: rows ``/api/threads?include_executions=true`` lists).
+    threads_total: int
     gate: GateStatus
     worker: WorkerStatus
     #: All seven stages in pipeline order.
@@ -331,8 +362,10 @@ class PipelineSummary(PipelineModel):
 
 class SourceRow(PipelineModel):
     source_id: str
-    channel: Channel
-    captured_at: datetime
+    #: ``archive_source.channel``; ``None`` for an unreadable imported row.
+    channel: Channel | None
+    #: From ``source_json``; ``None`` when it cannot be read.
+    captured_at: datetime | None
     #: The LLM-made short title (as on the phone map); ``None`` before one exists.
     title: str | None
     current: CurrentStage | None
@@ -349,8 +382,12 @@ class SourceRow(PipelineModel):
 
 
 class SourcePage(PipelineModel):
+    """Newest collected first (``archive_source.row_id`` descending)."""
+
     items: list[SourceRow]
     next_cursor: str | None
+    #: Sources matching the filter, on all pages.
+    total: int
 
 
 # --- GET /api/pipeline/sources/{source_id} --------------------------------------
@@ -358,8 +395,8 @@ class SourcePage(PipelineModel):
 
 class SourceInfo(PipelineModel):
     source_id: str
-    channel: Channel
-    captured_at: datetime
+    channel: Channel | None
+    captured_at: datetime | None
     title: str | None
     #: Carried over by ``weaver db import-sqlite``: stage rows without jobs,
     #: start times or LLM call links.
@@ -403,8 +440,16 @@ class BatchRef(PipelineModel):
 class VerdictRef(PipelineModel):
     action: VerdictAction
     state: VerdictState
-    received_at: datetime
+    #: When the server took the verdict in. ``summary_review`` has no time
+    #: column: this is the ``mobile_operation(kind='verdict')`` row's time for
+    #: a phone verdict and ``None`` otherwise (web verdicts, imported rows),
+    #: unless a later migration adds the column.
+    received_at: datetime | None
+    #: The ``review.apply`` job's ``finished_at`` once applied; for a reject
+    #: (applied inside its request, no job) ``received_at``; ``None`` when
+    #: neither is known.
     applied_at: datetime | None
+    #: The phone's ``mobile_operation`` id; ``None`` for a web verdict.
     operation_id: str | None
     edited: bool
     has_feedback: bool
@@ -413,7 +458,11 @@ class VerdictRef(PipelineModel):
 
 class ReviewRevision(PipelineModel):
     revision: int
-    created_at: datetime
+    #: ``summary_package`` has no time column: the finish of the job that
+    #: wrote the revision when it is linked (the ``summarize`` attempt for
+    #: revision 1, the edit's ``review.apply`` job for later ones), a column a
+    #: later migration adds, or ``None`` (imported rows).
+    created_at: datetime | None
     verdict: VerdictRef | None
 
 
@@ -508,8 +557,12 @@ class PromptList(PipelineModel):
 
 
 class PromptDetail(PromptRow):
-    #: The current code template, slots shown as ``{{name}}``.
+    #: The current code template with each ``weaver.llm.prompts.SLOT`` replaced
+    #: by ``{{name}}`` (``render_template``); never contains ``\x00``.
     template: str
+    #: The slot names in the order they appear in ``template``
+    #: (``PROMPT_SLOTS``); only these ``{{...}}`` are slots.
+    slots: list[str]
     #: Newest first, at most 20.
     recent_calls: list[LlmCallRow]
 
@@ -520,13 +573,27 @@ class PromptDetail(PromptRow):
 class LineageNode(PipelineModel):
     """``id`` is unique within one lineage (``<kind>:<ref>``); ``ref`` is the
     entity to open (source_id, package_id, llm_call id, thread_id, Wiki page
-    path, action_id). Kind-specific fields are ``None`` on other kinds."""
+    path, action_id). Kind-specific fields are ``None`` on other kinds.
+
+    ``label`` is fixed by kind (``LINEAGE_LABELS``), never a body:
+    source: its ``title``, or ``""`` before one exists; script: ``"Script"``;
+    package_revision: ``"revision <n>"``; verdict: the action's screen name
+    (``승인``, ``편집``, ``거절``); llm_call: its ``prompt_id``, or its
+    ``purpose`` when unmatched; thread: its ``thread_kind``; wiki_page: the
+    page ``title``; action: the Action's kind (``calendar.register``).
+
+    ``at``: source: captured; script: interpreted; package_revision: as
+    ``ReviewRevision.created_at``; verdict: as ``VerdictRef.received_at``;
+    llm_call: started; thread: recorded; wiki_page, action: last change.
+    ``None`` when the database holds no such time."""
 
     id: str
     kind: NodeKind
     ref: str
     label: str
     at: datetime | None
+    #: package_revision, verdict: the reviewed source (the trace to open).
+    source_id: str | None = None
     #: package_revision, verdict
     revision: int | None = None
     #: verdict
@@ -559,6 +626,8 @@ class LineageConfidence(PipelineModel):
 
 
 class ThreadDetail(PipelineModel):
+    #: The Fabric record as ``/api/threads`` serves it, body fields included:
+    #: the only response besides ``SourceContent`` that carries them.
     thread: Thread
     origin: ThreadOrigin
     lineage: Lineage
@@ -577,7 +646,8 @@ class VerdictRow(PipelineModel):
     state: VerdictState
     #: Set while ``state`` is ``held``.
     hold_reason: JobHoldReason | None
-    received_at: datetime
+    #: As ``VerdictRef.received_at``.
+    received_at: datetime | None
     applied_at: datetime | None
     operation_id: str | None
     #: The ``review.apply`` job; ``None`` for a reject.
@@ -586,8 +656,63 @@ class VerdictRow(PipelineModel):
 
 
 class VerdictPage(PipelineModel):
+    """Newest verdict first (``summary_review.row_id`` descending)."""
+
     items: list[VerdictRow]
     next_cursor: str | None
+    #: Verdicts matching the filter, on all pages.
+    total: int
+
+
+# --- page limits, labels and prompt slots ---------------------------------------
+
+PAGE_LIMIT_DEFAULT = 50
+PAGE_LIMIT_MAX = 200
+
+#: ``LineageNode.label`` per kind, as documented on ``LineageNode``. ``None``:
+#: the label is the named non-body field of the entity, not a fixed text.
+LINEAGE_LABELS: dict[NodeKind, str | None] = {
+    "source": None,  # the source's title, or ""
+    "script": "Script",
+    "package_revision": None,  # "revision <n>"
+    "verdict": None,  # VERDICT_ACTION_LABELS[action]
+    "llm_call": None,  # prompt_id, or purpose
+    "thread": None,  # thread_kind
+    "wiki_page": None,  # the page title
+    "action": None,  # the Action's kind
+}
+VERDICT_ACTION_LABELS: dict[VerdictAction, str] = {
+    "approve": "승인",
+    "edit": "편집",
+    "reject": "거절",
+}
+
+#: The names of each prompt's ``weaver.llm.prompts.SLOT``s, in template order.
+#: A prompt not listed has no slot. A test checks every registered template
+#: has exactly this many slots.
+PROMPT_SLOTS: dict[str, tuple[str, ...]] = {
+    "loom.approve": ("dictionary_tag_rules",),
+    "loom.approve.edit": ("dictionary_tag_rules",),
+}
+
+
+def render_template(prompt_id: str, template: str) -> str:
+    """``PromptDetail.template``: each slot replaced by ``{{name}}`` in order.
+
+    Raises ``ValueError`` when the template's slot count is not the declared
+    one, so a new slot cannot reach the screen as a raw control character.
+    """
+    names = PROMPT_SLOTS.get(prompt_id, ())
+    parts = template.split(SLOT)
+    if len(parts) != len(names) + 1:
+        raise ValueError(
+            f"{prompt_id}: {len(parts) - 1} slots in the template, "
+            f"{len(names)} named in PROMPT_SLOTS"
+        )
+    rendered = parts[0]
+    for name, part in zip(names, parts[1:], strict=True):
+        rendered += "{{" + name + "}}" + part
+    return rendered
 
 
 # Literal value lists for consumers that enumerate them (filters, tests).

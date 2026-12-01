@@ -1,24 +1,22 @@
 // The dashboard places what it is given without guessing: every lineage edge
 // points right (a node sits one column past its furthest parent), siblings
 // share a column in response order, links the server could only infer are
-// marked, sources still moving sit under the stage they are in, and a view
-// round-trips through its URL.
+// marked, the board asks for each stage's stopped and moving sources and each
+// Verdict lane on its own, and a view round-trips through its URL.
 import { describe, expect, it } from "vitest";
 import {
-  sources,
   summary,
   threadLineage,
   threadLineageHumanEdit,
   threadLineageImported,
-  verdicts,
 } from "../test/fixtures/pipeline";
 import {
   LINEAGE_SIZE,
-  flowingByStage,
+  boardRequests,
   formatDuration,
   layoutLineage,
   stageTotals,
-  verdictLanes,
+  verdictRequests,
   viewFromParams,
   viewHref,
   type Lineage,
@@ -180,24 +178,23 @@ describe("edge certainty", () => {
 });
 
 describe("overview grouping", () => {
-  it("places moving sources under their current stage and leaves finished ones out", () => {
-    const lanes = flowingByStage(sources.items);
-    const titles = (key: keyof typeof lanes) =>
-      lanes[key].map((r) => r.title ?? r.source_id.slice(-2));
-    expect(titles("interpret")).toEqual(["03", "자재 납품 일정 확인", "10"]);
-    expect(titles("summarize")).toEqual([
-      "주간 운영 점검",
-      "신규 협력사 견적 비교",
-    ]);
-    expect(titles("review")).toEqual(["사내 교육 일정 공유"]);
-    expect(titles("approve")).toEqual([
-      "월말 정산 확인",
-      "보안 교육 안내",
-      "장비 점검 결과 공유",
-      "협력사 계약 갱신",
-    ]);
-    expect(titles("collect")).toEqual([]);
-    expect(titles("wiki")).toEqual([]);
+  it("asks for each stage's stopped and moving sources only where it has some", () => {
+    const asked = boardRequests(summary.stages).map(
+      (r) => `${r.stage}:${r.states.join("+")}`,
+    );
+    const expected = summary.stages.flatMap((stage) =>
+      [
+        ["failed", "held"],
+        ["waiting", "running"],
+      ]
+        .filter((states) =>
+          states.some((s) => stage.counts[s as keyof typeof stage.counts] > 0),
+        )
+        .map((states) => `${stage.key}:${states.join("+")}`),
+    );
+    expect(asked).toEqual(expected);
+    expect(asked).toContain("summarize:failed+held");
+    expect(asked.some((r) => r.startsWith("collect:"))).toBe(false);
   });
 
   it("sums the five counts over every stage", () => {
@@ -216,13 +213,23 @@ describe("overview grouping", () => {
     });
   });
 
-  it("puts each Verdict in the lane of its state", () => {
-    const lanes = verdictLanes(verdicts.items);
+  it("asks for each Verdict lane that has any on its own", () => {
+    expect(verdictRequests(summary.flows.verdicts)).toEqual([
+      "received",
+      "applying",
+      "held",
+      "stopped",
+      "applied",
+    ]);
     expect(
-      Object.fromEntries(
-        Object.entries(lanes).map(([state, rows]) => [state, rows.length]),
-      ),
-    ).toEqual({ received: 1, applying: 1, held: 1, stopped: 1, applied: 3 });
+      verdictRequests({
+        received: 0,
+        applying: 0,
+        held: 2,
+        stopped: 0,
+        applied: 9,
+      }),
+    ).toEqual(["held", "applied"]);
   });
 });
 

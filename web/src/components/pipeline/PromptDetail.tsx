@@ -5,12 +5,16 @@ import { LlmCallTable, Mono, Notice, Time, type Navigate } from "./common";
 import { useLoad } from "./useLoad";
 import styles from "./pipeline.module.css";
 
-/** `{{slot}}` placeholders marked so the inputs stand out from the text. */
-export function Template({ text }: { text: string }) {
+/**
+ * The template with its named slots (`{{name}}` for a name in `slots`) marked
+ * so the inputs stand out; any other `{{...}}` is the template's own text.
+ */
+export function Template({ text, slots }: { text: string; slots: string[] }) {
+  const marks = new Set(slots.map((name) => `{{${name}}}`));
   return (
     <pre className={styles.template}>
-      {text.split(/(\{\{[^}]+\}\})/).map((part, i) =>
-        /^\{\{[^}]+\}\}$/.test(part) ? (
+      {text.split(/(\{\{[^{}]+\}\})/).map((part, i) =>
+        marks.has(part) ? (
           <mark key={i} className={styles.slot}>
             {part}
           </mark>
@@ -96,7 +100,7 @@ export function PromptDetail({
           <mark className={styles.slot}>{"{{…}}"}</mark>는 호출할 때 채워지는
           입력입니다.
         </p>
-        <Template text={prompt.template} />
+        <Template text={prompt.template} slots={prompt.slots} />
       </section>
       <section className={styles.section} aria-labelledby="versions-title">
         <h3 id="versions-title">버전 이력</h3>

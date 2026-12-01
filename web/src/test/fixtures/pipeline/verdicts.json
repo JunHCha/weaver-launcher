@@ -92,9 +92,9 @@
       "action": "reject",
       "state": "applied",
       "hold_reason": null,
-      "received_at": "2026-11-29T12:10:00+09:00",
-      "applied_at": "2026-11-29T12:10:00+09:00",
-      "operation_id": "op_0000000000000000000000000000000d",
+      "received_at": null,
+      "applied_at": null,
+      "operation_id": null,
       "job": null,
       "thread_count": 1
     },
@@ -141,5 +141,6 @@
       "thread_count": 0
     }
   ],
-  "next_cursor": "cur_0002"
+  "next_cursor": "cur_0002",
+  "total": 8
 }

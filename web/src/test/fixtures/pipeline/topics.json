@@ -1,0 +1,18 @@
+{
+  "topics": [
+    "source.collected",
+    "source.interpreted",
+    "review.created",
+    "review.decided",
+    "review.applied",
+    "stage.changed",
+    "llm.gate",
+    "job.exhaustion_unhandled"
+  ],
+  "not_yet_published": [
+    "review.decided",
+    "review.applied",
+    "stage.changed",
+    "llm.gate"
+  ]
+}

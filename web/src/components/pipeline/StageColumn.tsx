@@ -1,8 +1,11 @@
 import {
-  CHANNEL_LABEL,
+  BOARD_GROUPS,
   STAGE_STATES,
   STAGE_STATE_LABEL,
+  channelLabel,
+  type Board,
   type SourceRow,
+  type StageKey,
   type StageSummary,
 } from "../../lib/pipeline";
 import {
@@ -23,14 +26,19 @@ const TONE = {
   held: "stop",
 } as const;
 
-/** One pipe: its job kinds, prompts, five counts and the sources inside it now. */
+const GROUP_TEXT = { blocked: "멈춘 원본", moving: "진행 중인 원본" } as const;
+
+/**
+ * One pipe: its job kinds, prompts, five counts and the sources inside it now
+ * (stopped ones first), each list saying when it shows only the newest part.
+ */
 export function StageColumn({
   stage,
-  flowing,
+  shown,
   navigate,
 }: {
   stage: StageSummary;
-  flowing: SourceRow[];
+  shown: Board[StageKey];
   navigate: Navigate;
 }) {
   const id = `stage-${stage.key}`;
@@ -81,15 +89,28 @@ export function StageColumn({
           가장 오래 대기 <Time at={stage.oldest_waiting_at} />
         </p>
       )}
-      {flowing.length > 0 && (
-        <ul className={styles.flow} aria-label={`${stage.label} 중인 원본`}>
-          {flowing.map((row) => (
-            <li key={row.source_id}>
-              <SourceItem row={row} navigate={navigate} />
-            </li>
-          ))}
-        </ul>
-      )}
+      {BOARD_GROUPS.map(({ name }) => {
+        const list = shown?.[name];
+        if (!list?.rows.length) return null;
+        const label = `${stage.label} 단계의 ${GROUP_TEXT[name]}`;
+        return (
+          <div key={name}>
+            <ul className={styles.flow} aria-label={label}>
+              {list.rows.map((row) => (
+                <li key={row.source_id}>
+                  <SourceItem row={row} navigate={navigate} />
+                </li>
+              ))}
+            </ul>
+            {list.total > list.rows.length && (
+              <p className={styles.small}>
+                {GROUP_TEXT[name]} {list.total}건 중 최근 {list.rows.length}건만
+                표시
+              </p>
+            )}
+          </div>
+        );
+      })}
     </section>
   );
 }
@@ -108,7 +129,7 @@ export function SourceItem({
       className={styles.item}
     >
       <span className={styles.itemTitle}>
-        {row.title ?? `제목 없는 ${CHANNEL_LABEL[row.channel]}`}
+        {row.title ?? `제목 없는 ${channelLabel(row.channel)}`}
       </span>
       <span className={styles.itemMeta}>
         <StageBadge state={row.current?.state ?? null} />

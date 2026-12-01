@@ -6,6 +6,7 @@ import {
   ORIGIN_LABEL,
   VERDICT_ACTION_LABEL,
   layoutLineage,
+  type LineageEdge,
   type LineageNode,
   type PipelineView,
   type ThreadDetail,
@@ -128,6 +129,9 @@ export function ThreadLineage({
   );
 }
 
+/** Two nodes may be joined by edges of different kinds (retracts, recorded). */
+const edgeKey = (e: LineageEdge) => `${e.from_id}>${e.to_id}:${e.kind}`;
+
 function nodeView(
   node: LineageNode,
   detail: ThreadDetail,
@@ -139,7 +143,7 @@ function nodeView(
       return { kind: "source", id: node.ref };
     case "package_revision":
     case "verdict":
-      return { kind: "source", id: sourceId };
+      return { kind: "source", id: node.source_id ?? sourceId };
     case "llm_call":
       return node.prompt_id ? { kind: "prompt", id: node.prompt_id } : null;
     case "thread":
@@ -245,7 +249,7 @@ function LineageDiagram({
             </defs>
             {layout.edges.map((e) => (
               <path
-                key={`${e.edge.from_id}>${e.edge.to_id}`}
+                key={edgeKey(e.edge)}
                 d={e.path}
                 data-edge={e.edge.kind}
                 data-inferred={e.inferred || undefined}
@@ -261,7 +265,7 @@ function LineageDiagram({
           </svg>
           {inferred.map((e) => (
             <span
-              key={`${e.edge.from_id}>${e.edge.to_id}`}
+              key={edgeKey(e.edge)}
               className={styles.edgeLabel}
               style={{ left: e.mid.x, top: e.mid.y }}
             >
@@ -307,7 +311,7 @@ function LineageDiagram({
         <summary>연결 목록 ({layout.edges.length})</summary>
         <ol>
           {layout.edges.map((e) => (
-            <li key={`${e.edge.from_id}>${e.edge.to_id}`}>
+            <li key={edgeKey(e.edge)}>
               {name(e.edge.from_id)} → {name(e.edge.to_id)}:{" "}
               {EDGE_KIND_LABEL[e.edge.kind]}
               {e.label && ` (${e.label})`}

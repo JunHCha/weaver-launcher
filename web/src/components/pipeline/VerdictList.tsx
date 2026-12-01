@@ -2,24 +2,26 @@ import {
   HOLD_REASON_LABEL,
   VERDICT_ACTION_LABEL,
   VERDICT_STATES,
-  verdictLanes,
   type VerdictCounts,
-  type VerdictRow,
+  type VerdictLanes,
 } from "../../lib/pipeline";
 import { Mono, Time, VerdictBadge, ViewLink, type Navigate } from "./common";
 import styles from "./pipeline.module.css";
 
-/** Where each Verdict is: received → applying → held / failed → applied. */
+/**
+ * Where each Verdict is: received → applying → held / failed → applied. Each
+ * lane is its own filtered request, so held and failed ones are never pushed
+ * out by the many applied ones.
+ */
 export function VerdictList({
-  rows,
+  lanes,
   counts,
   navigate,
 }: {
-  rows: VerdictRow[];
+  lanes: VerdictLanes;
   counts: VerdictCounts;
   navigate: Navigate;
 }) {
-  const lanes = verdictLanes(rows);
   return (
     <div className={styles.lanes}>
       {VERDICT_STATES.map((state) => (
@@ -31,9 +33,9 @@ export function VerdictList({
           <h3 id={`verdict-${state}`}>
             <VerdictBadge state={state} /> <b>{counts[state]}건</b>
           </h3>
-          {lanes[state].length ? (
+          {lanes[state]?.rows.length ? (
             <ul className={styles.flow}>
-              {lanes[state].map((row) => (
+              {lanes[state].rows.map((row) => (
                 <li key={`${row.package_id}:${row.revision}`}>
                   <ViewLink
                     view={{ kind: "source", id: row.source_id }}
@@ -55,7 +57,10 @@ export function VerdictList({
                       {row.thread_count > 0 && (
                         <span>Thread {row.thread_count}개</span>
                       )}
-                      <Time at={row.applied_at ?? row.received_at} />
+                      <Time
+                        at={row.applied_at ?? row.received_at}
+                        unknown="시각 모름"
+                      />
                     </span>
                   </ViewLink>
                 </li>
@@ -63,6 +68,12 @@ export function VerdictList({
             </ul>
           ) : (
             <p className={styles.small}>없음</p>
+          )}
+          {(lanes[state]?.total ?? 0) > (lanes[state]?.rows.length ?? 0) && (
+            <p className={styles.small}>
+              {lanes[state]!.total}건 중 최근 {lanes[state]!.rows.length}건만
+              표시
+            </p>
           )}
         </section>
       ))}

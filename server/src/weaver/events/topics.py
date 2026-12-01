@@ -19,8 +19,20 @@ missed events (a ``truncated`` notice, a reconnect) reloads everything.
 | ``llm.gate`` | ``None`` | ``GatePayload`` |
 | ``job.exhaustion_unhandled`` | job id | ``ExhaustionPayload`` |
 
-``stage.changed`` is published by every ``pipeline_stage_run`` transition in
-the same Unit of Work, so a dashboard needs no other topic to follow stages.
+Published today: ``source.collected`` (``weaver.work.collect``),
+``source.interpreted`` and ``review.created`` (``weaver.work.sources``) and
+``job.exhaustion_unhandled`` (``weaver.jobs.worker``). The rest are named
+here so the dashboard can listen for them, but **nothing publishes them yet**
+(``NOT_YET_PUBLISHED``): ``stage.changed`` is to be published by every
+``pipeline_stage_run`` transition in the same Unit of Work (then a dashboard
+needs no other topic to follow stages), ``llm.gate`` when the gate opens or
+closes, and ``review.decided``/``review.applied`` when a verdict is taken in
+and applied. Until then the dashboard sees those changes only through the
+other topics and its reloads. A test fails once code publishes one of them,
+so this list is shortened in the same change.
+
+The web UI keeps its own copy of ``TOPICS`` (``web/src/lib/pipeline.ts``); a
+generated ``web/src/test/fixtures/pipeline/topics.json`` ties the two.
 """
 
 from typing import Final, Literal, TypedDict
@@ -56,6 +68,11 @@ TOPICS: Final[tuple[Topic, ...]] = (
     STAGE_CHANGED,
     LLM_GATE,
     JOB_EXHAUSTION_UNHANDLED,
+)
+
+#: Topics no server code publishes yet (see the module docstring).
+NOT_YET_PUBLISHED: Final[frozenset[Topic]] = frozenset(
+    {STAGE_CHANGED, LLM_GATE, REVIEW_DECIDED, REVIEW_APPLIED}
 )
 
 
