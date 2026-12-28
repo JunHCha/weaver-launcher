@@ -238,6 +238,22 @@ Release signing reads the key from `~/.config/weaver/android/` and passwords fro
 Version rationale and signing procedures are in `docs/guides/android-development.md` and
 `docs/guides/android-signing.md` (local only).
 
+## Launcher
+
+`launcher/` is the Weaver home screen app for the Fold. It is a standalone Gradle project: it shares
+no settings, version catalog or code with `android/` or anything else in the repository, and must
+stay that way. Same toolchain needs as Android (JDK 21, `platforms;android-36`). Run from `launcher/`:
+
+```sh
+./gradlew assembleDebug lint testDebugUnitTest
+```
+
+List, switch and calendar rules are plain Kotlin (`apps/AppModel.kt`, `dock/Dock.kt`,
+`calendar/CalendarModel.kt`) with JVM tests. `ui/LauncherScreenTest` renders the real screens under
+Robolectric with fake app and calendar sources; add `-Dweaver.screenshotDir=<dir>` to save a PNG of
+each screen. The UI text is English. It has no release signing config; never add keys or passwords.
+CI does not build it.
+
 ## CI
 
 PR validation relies on the worker passing the local checks above before opening a PR.

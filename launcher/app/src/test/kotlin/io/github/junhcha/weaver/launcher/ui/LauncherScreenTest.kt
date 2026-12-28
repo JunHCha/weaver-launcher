@@ -1,0 +1,385 @@
+package io.github.junhcha.weaver.launcher.ui
+
+import android.app.Application
+import android.content.ComponentName
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
+import androidx.activity.ComponentActivity
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import io.github.junhcha.weaver.launcher.LauncherViewModel
+import io.github.junhcha.weaver.launcher.apps.AppEntry
+import io.github.junhcha.weaver.launcher.apps.AppSource
+import io.github.junhcha.weaver.launcher.apps.appKey
+import io.github.junhcha.weaver.launcher.calendar.CalendarInfo
+import io.github.junhcha.weaver.launcher.calendar.CalendarSource
+import io.github.junhcha.weaver.launcher.calendar.EventItem
+import io.github.junhcha.weaver.launcher.data.Store
+import io.github.junhcha.weaver.launcher.dock.Dock
+import io.github.junhcha.weaver.launcher.dock.SwitchPos
+import io.github.junhcha.weaver.launcher.theme.WeaverTheme
+import java.io.File
+import java.time.LocalDate
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TestWatcher
+import org.junit.runner.Description
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+private const val COVER = "w416dp-h656dp-420dpi"
+private const val UNFOLDED = "w868dp-h656dp-land-420dpi"
+private const val SWITCHES = "App switches. Touch to see the app, slide up or down for the others."
+
+private fun app(label: String, removable: Boolean = true) =
+    AppEntry(appKey("pkg.$label", "Main", 0), label, "pkg.$label", "Main", 0, removable)
+
+private class FakeApps : AppSource {
+    val all = listOf(
+        "Calculator", "Calendar", "Camera", "Chrome", "Clock", "Contacts", "Files", "Gallery", "Gmail", "KakaoTalk",
+        "Maps", "Messages", "Notes", "Notion", "Phone", "Recorder", "YouTube", "카카오뱅크", "토스",
+    ).map { app(it) } + app("Settings", removable = false)
+    val launched = ArrayList<String>()
+    val uninstalled = ArrayList<String>()
+    val infoShown = ArrayList<String>()
+
+    fun key(label: String) = all.first { it.label == label }.key
+
+    override fun load() = all
+    override fun onChange(listener: () -> Unit) = Unit
+    override fun stop() = Unit
+    override fun launch(app: AppEntry): Boolean = launched.add(app.label)
+    override fun showInfo(app: AppEntry) { infoShown += app.label }
+    override fun uninstall(app: AppEntry) { uninstalled += app.label }
+    override fun defaultDock(apps: List<AppEntry>): Dock = Dock()
+        .assign(key("Contacts"), 0, SwitchPos.UP).assign(key("Phone"), 0, SwitchPos.TAP).assign(key("Recorder"), 0, SwitchPos.DOWN)
+        .assign(key("Messages"), 1, SwitchPos.TAP).assign(key("Camera"), 3, SwitchPos.TAP).assign(key("Chrome"), 4, SwitchPos.TAP)
+}
+
+private class FakeCalendar(var granted: Boolean = true) : CalendarSource {
+    val calendarList = listOf(
+        CalendarInfo(1, "Personal", "me@example.com", primary = true),
+        CalendarInfo(2, "Work", "me@example.com", primary = false),
+        CalendarInfo(3, "My calendar", "Phone", primary = false),
+    )
+    val stored = arrayListOf(
+        event(10, "Dentist", "2026-12-08"),
+        event(11, "Jeju trip", "2026-12-11", "2026-12-14"),
+        event(12, "Launch", "2026-12-09"),
+        event(13, "Standup", "2026-12-02").copy(recurring = true),
+    )
+    val inserted = ArrayList<EventItem>()
+    val deleted = ArrayList<Long>()
+
+    override fun hasPermission() = granted
+    override fun onChange(listener: () -> Unit) = Unit
+    override fun stop() = Unit
+    override fun calendars() = calendarList
+    override fun events(from: LocalDate, to: LocalDate, hot: Set<Long>) =
+        stored.filter { !it.end.isBefore(from) && !it.start.isAfter(to) }.map { it.copy(hot = it.eventId in hot) }
+
+    override fun insert(calendarId: Long, title: String, start: LocalDate, end: LocalDate): Long {
+        val item = EventItem(100L + inserted.size, title, start, end, true, 0, 0, calendarId)
+        inserted += item
+        stored += item
+        return item.eventId
+    }
+
+    override fun update(event: EventItem, title: String, start: LocalDate, end: LocalDate): Boolean {
+        stored.replaceAll { if (it.eventId == event.eventId) it.copy(title = title, start = start, end = end) else it }
+        return true
+    }
+
+    override fun delete(eventId: Long): Boolean {
+        deleted += eventId
+        return stored.removeIf { it.eventId == eventId }
+    }
+
+    companion object {
+        fun event(id: Long, title: String, start: String, end: String = start) =
+            EventItem(id, title, LocalDate.parse(start), LocalDate.parse(end), true, 0, 0, 1)
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [36], qualifiers = COVER)
+class LauncherScreenTest {
+    /** The compose rule hosts the screen in a plain activity, which the test manifest has to know. */
+    @get:Rule(order = 0)
+    val registerActivity = object : TestWatcher() {
+        override fun starting(description: Description) {
+            val context = ApplicationProvider.getApplicationContext<Application>()
+            shadowOf(context.packageManager).addActivityIfNotPresent(ComponentName(context.packageName, ComponentActivity::class.java.name))
+        }
+    }
+
+    @get:Rule(order = 1)
+    val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private val apps = FakeApps()
+    private val calendar = FakeCalendar()
+    private lateinit var vm: LauncherViewModel
+
+    private fun show() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        vm = LauncherViewModel(context, apps, calendar, Store(context)) { LocalDate.of(2026, 12, 9) }
+        compose.setContent { WeaverTheme { Home(vm, onSetAsHome = {}) } }
+        waitFor { vm.apps.isNotEmpty() && vm.dock.pinned.isNotEmpty() && (!calendar.granted || vm.calendars.isNotEmpty()) }
+        compose.mainClock.advanceTimeBy(3_000)
+        compose.waitForIdle()
+    }
+
+    /** Background loads finish off the main thread; their results land when the main looper is idled. */
+    private fun waitFor(condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 5_000
+        while (!condition()) {
+            check(System.currentTimeMillis() < deadline) { "condition not met within 5 s" }
+            Thread.sleep(10)
+            compose.waitForIdle()
+        }
+    }
+
+    private fun shot(name: String) {
+        val dir = System.getProperty("weaver.screenshotDir") ?: return
+        compose.mainClock.advanceTimeBy(500)
+        File(dir).mkdirs()
+        compose.waitForIdle()
+        val window = compose.activity.window
+        val bitmap = Bitmap.createBitmap(window.decorView.width, window.decorView.height, Bitmap.Config.ARGB_8888)
+        PixelCopy.request(window, bitmap, {}, Handler(Looper.getMainLooper()))
+        shadowOf(Looper.getMainLooper()).idle()
+        File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    @Test
+    fun `cover shows the list, search and switches, and a tap opens the app`() {
+        show()
+        compose.onNodeWithText("Search apps").assertIsDisplayed()
+        compose.onNodeWithContentDescription(SWITCHES).assertIsDisplayed()
+        compose.onAllNodesWithText("RECENT").assertCountEquals(0)
+        shot("cover")
+
+        compose.onNodeWithText("Calculator").performClick()
+        compose.waitForIdle()
+
+        assertEquals(listOf("Calculator"), apps.launched)
+        compose.onNodeWithText("RECENT").assertIsDisplayed()
+        compose.onAllNodesWithText("Calculator").assertCountEquals(2)
+        shot("cover-recent")
+    }
+
+    @Test
+    fun `apps on a switch stay out of recent`() {
+        show()
+        compose.onNodeWithText("Camera").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("Camera"), apps.launched)
+        compose.onAllNodesWithText("RECENT").assertCountEquals(0)
+    }
+
+    @Test
+    fun `holding a switch shows its three apps and sliding up opens the upper one`() {
+        show()
+        val bar = compose.onNodeWithContentDescription(SWITCHES)
+        bar.performTouchInput { down(Offset(width * 0.1f, height / 2f)) }
+        compose.mainClock.advanceTimeBy(300)
+        compose.onNodeWithText("Recorder").assertIsDisplayed()
+        compose.onNodeWithText("Phone").assertIsDisplayed()
+        shot("switch-hold")
+
+        bar.performTouchInput { moveBy(Offset(0f, -24.dp.toPx())) }
+        compose.mainClock.advanceTimeBy(300)
+        shot("switch-up")
+        bar.performTouchInput { up() }
+        compose.waitForIdle()
+
+        assertEquals(listOf("Contacts"), apps.launched)
+        compose.onAllNodesWithText("Recorder").assertCountEquals(0)
+    }
+
+    @Test
+    fun `lifting on a switch opens its tap app and sliding away sideways opens nothing`() {
+        show()
+        val bar = compose.onNodeWithContentDescription(SWITCHES)
+        bar.performTouchInput {
+            down(Offset(width * 0.3f, height / 2f))
+            moveBy(Offset(60.dp.toPx(), 0f))
+            up()
+        }
+        compose.waitForIdle()
+        assertTrue(apps.launched.isEmpty())
+
+        bar.performTouchInput { click(Offset(width * 0.3f, height / 2f)) }
+        compose.waitForIdle()
+        assertEquals(listOf("Messages"), apps.launched)
+
+        // The middle switch is empty: nothing happens.
+        bar.performTouchInput { click(Offset(width * 0.5f, height / 2f)) }
+        compose.waitForIdle()
+        assertEquals(listOf("Messages"), apps.launched)
+    }
+
+    @Test
+    fun `long press offers assign, info and uninstall, and assigning fills the chosen slot`() {
+        show()
+        compose.onNodeWithText("Clock").performTouchInput { longClick() }
+        compose.waitForIdle()
+        assertTrue(apps.launched.isEmpty())
+        compose.onNodeWithText("App info").assertIsDisplayed()
+        compose.onNodeWithText("Uninstall").assertIsDisplayed()
+        shot("row-menu")
+
+        compose.onNodeWithText("Assign to switch").performClick()
+        compose.onNodeWithText("Put Clock on a switch").assertIsDisplayed()
+        shot("assign")
+        compose.onNodeWithContentDescription("Switch 3, tap. Now empty").performClick()
+        compose.waitForIdle()
+
+        assertEquals(apps.key("Clock"), vm.dock[2, SwitchPos.TAP])
+        compose.onAllNodesWithText("Put Clock on a switch").assertCountEquals(0)
+
+        compose.onNodeWithContentDescription(SWITCHES).performTouchInput { click(Offset(width * 0.5f, height / 2f)) }
+        compose.waitForIdle()
+        assertEquals(listOf("Clock"), apps.launched)
+    }
+
+    @Test
+    fun `uninstall and app info go to the system for that app`() {
+        show()
+        compose.onNodeWithText("Chrome").performTouchInput { longClick() }
+        compose.onNodeWithText("Uninstall").performClick()
+        compose.onNodeWithText("Chrome").performTouchInput { longClick() }
+        compose.onNodeWithText("App info").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("Chrome"), apps.uninstalled)
+        assertEquals(listOf("Chrome"), apps.infoShown)
+        compose.onAllNodesWithText("App info").assertCountEquals(0)
+    }
+
+    @Test
+    fun `search narrows the list and go opens the first match`() {
+        show()
+        compose.onNodeWithContentDescription("Search apps").performTextInput("not")
+        compose.waitForIdle()
+        compose.onNodeWithText("2 RESULTS").assertIsDisplayed()
+        compose.onNodeWithText("Notes").assertIsDisplayed()
+        shot("search")
+        compose.onNodeWithContentDescription("Search apps").performImeAction()
+        compose.waitForIdle()
+        assertEquals(listOf("Notes"), apps.launched)
+        assertEquals("", vm.query)
+    }
+
+    @Test
+    @Config(qualifiers = "w416dp-h656dp-night-420dpi")
+    fun `dark cover`() {
+        show()
+        compose.onNodeWithText("Search apps").assertIsDisplayed()
+        shot("cover-dark")
+    }
+
+    @Test
+    @Config(qualifiers = UNFOLDED)
+    fun `unfolded shows the month with event titles beside the app list`() {
+        show()
+        compose.onNodeWithText("December 2026").assertIsDisplayed()
+        compose.onNodeWithText("Dentist").assertIsDisplayed()
+        compose.onNodeWithText("Launch").assertIsDisplayed()
+        compose.onAllNodesWithText("Jeju trip").assertCountEquals(2)
+        compose.onNodeWithText("Search apps").assertIsDisplayed()
+        shot("unfolded")
+
+        compose.onNodeWithContentDescription("Next month").performClick()
+        waitFor { vm.events.isEmpty() }
+        compose.onNodeWithText("January 2027").assertIsDisplayed()
+        compose.onNodeWithText("Today").performClick()
+        compose.onNodeWithText("December 2026").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = UNFOLDED)
+    fun `tapping a day adds an event with dates and a chosen calendar`() {
+        show()
+        compose.onNodeWithText("16").performTouchInput { click() }
+        compose.waitForIdle()
+        compose.onNodeWithText("Starts").assertIsDisplayed()
+        compose.onAllNodesWithText("Wed, Dec 16").assertCountEquals(2)
+        compose.onNodeWithText("Personal").assertIsDisplayed()
+
+        compose.onNodeWithContentDescription("Event title").performTextInput("Offsite")
+        compose.onNodeWithContentDescription("Ends one day later").performClick()
+        compose.onNodeWithContentDescription("Ends one day later").performClick()
+        compose.onNodeWithText("Fri, Dec 18").assertIsDisplayed()
+        compose.onNodeWithText("Personal").performClick()
+        shot("editor-calendars")
+        compose.onNodeWithText("Work").performClick()
+        shot("editor")
+        compose.onNodeWithText("Save").performClick()
+        waitFor { calendar.inserted.isNotEmpty() && vm.events.any { it.title == "Offsite" } }
+
+        val saved = calendar.inserted.single()
+        assertEquals("Offsite", saved.title)
+        assertEquals(LocalDate.of(2026, 12, 16) to LocalDate.of(2026, 12, 18), saved.start to saved.end)
+        assertEquals(2L, saved.calendarId)
+        assertNull(vm.editor)
+        compose.onNodeWithText("Offsite").assertIsDisplayed()
+        shot("unfolded-saved")
+    }
+
+    @Test
+    @Config(qualifiers = UNFOLDED)
+    fun `tapping an event bar edits or deletes that event`() {
+        show()
+        compose.onNodeWithText("Dentist").performTouchInput { click() }
+        compose.waitForIdle()
+        compose.onAllNodesWithText("Tue, Dec 8").assertCountEquals(2)
+        shot("editor-existing")
+        compose.onNodeWithText("Delete").performClick()
+        waitFor { calendar.deleted.isNotEmpty() && vm.events.none { it.eventId == 10L } }
+        assertEquals(listOf(10L), calendar.deleted)
+        compose.onAllNodesWithText("Dentist").assertCountEquals(0)
+    }
+
+    @Test
+    @Config(qualifiers = UNFOLDED)
+    fun `a repeating event can be renamed but keeps its dates and cannot be deleted here`() {
+        show()
+        compose.onNodeWithText("Standup").performTouchInput { click() }
+        compose.waitForIdle()
+        compose.onNodeWithText("Change dates in Calendar").assertIsDisplayed()
+        compose.onAllNodesWithText("Delete").assertCountEquals(0)
+        compose.onAllNodesWithText("Starts one day later").assertCountEquals(0)
+    }
+
+    @Test
+    @Config(qualifiers = UNFOLDED)
+    fun `without calendar access the month asks for it`() {
+        calendar.granted = false
+        show()
+        compose.onNodeWithText("Allow calendar access").assertIsDisplayed()
+        compose.onAllNodesWithText("Dentist").assertCountEquals(0)
+        shot("unfolded-no-access")
+    }
+}
