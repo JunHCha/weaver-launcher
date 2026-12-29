@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -26,6 +27,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.rules.ActivityScenarioRule
 import io.github.junhcha.weaver.launcher.LauncherViewModel
 import io.github.junhcha.weaver.launcher.apps.AppEntry
 import io.github.junhcha.weaver.launcher.apps.AppSource
@@ -60,12 +62,12 @@ private const val UNFOLDED = "w868dp-h656dp-land-420dpi"
 /** Unfolded and turned upright, and folded lying on its side, less what the system bars take there. */
 private const val STACKED = "w704dp-h884dp-port-420dpi"
 private const val DESK = "w720dp-h420dp-land-420dpi"
-private const val SWITCHES = "App switches. Touch to see the app, slide up or down for the others."
+internal const val SWITCHES = "App switches. Touch to see the app, slide up or down for the others."
 
-private fun app(label: String, removable: Boolean = true) =
+internal fun app(label: String, removable: Boolean = true) =
     AppEntry(appKey("pkg.$label", "Main", 0), label, "pkg.$label", "Main", 0, removable)
 
-private class FakeApps : AppSource {
+internal class FakeApps : AppSource {
     val all = listOf(
         "Calculator", "Calendar", "Camera", "Chrome", "Clock", "Contacts", "Files", "Gallery", "Gmail", "KakaoTalk",
         "Maps", "Messages", "Notes", "Notion", "Phone", "Recorder", "YouTube", "카카오뱅크", "토스",
@@ -87,7 +89,7 @@ private class FakeApps : AppSource {
         .assign(key("Messages"), 1, SwitchPos.TAP).assign(key("Camera"), 3, SwitchPos.TAP).assign(key("Chrome"), 4, SwitchPos.TAP)
 }
 
-private class FakeCalendar(var granted: Boolean = true) : CalendarSource {
+internal class FakeCalendar(var granted: Boolean = true) : CalendarSource {
     val calendarList = listOf(
         CalendarInfo(1, "Personal", "me@example.com", primary = true, color = 0xFF4285F4.toInt()),
         CalendarInfo(2, "Work", "work@example.com", primary = false, color = 0xFF4285F4.toInt()),
@@ -134,7 +136,7 @@ private class FakeCalendar(var granted: Boolean = true) : CalendarSource {
     }
 }
 
-private class FakePods(var granted: Boolean = true) : PodsSource {
+internal class FakePods(var granted: Boolean = true) : PodsSource {
     private var listener: ((PodsBattery?) -> Unit)? = null
 
     override val supported = true
@@ -144,6 +146,21 @@ private class FakePods(var granted: Boolean = true) : PodsSource {
     override fun stop() = Unit
     fun report(battery: PodsBattery?) = listener!!(battery)
 }
+
+/** Saves the screen as a PNG when the build was started with -Dweaver.screenshotDir=<dir>. */
+internal fun ComponentRule.savePng(name: String) {
+    val dir = System.getProperty("weaver.screenshotDir") ?: return
+    mainClock.advanceTimeBy(500)
+    File(dir).mkdirs()
+    waitForIdle()
+    val window = activity.window
+    val bitmap = Bitmap.createBitmap(window.decorView.width, window.decorView.height, Bitmap.Config.ARGB_8888)
+    PixelCopy.request(window, bitmap, {}, Handler(Looper.getMainLooper()))
+    shadowOf(Looper.getMainLooper()).idle()
+    File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+}
+
+internal typealias ComponentRule = AndroidComposeTestRule<ActivityScenarioRule<ComponentActivity>, ComponentActivity>
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -185,17 +202,7 @@ class LauncherScreenTest {
         }
     }
 
-    private fun shot(name: String) {
-        val dir = System.getProperty("weaver.screenshotDir") ?: return
-        compose.mainClock.advanceTimeBy(500)
-        File(dir).mkdirs()
-        compose.waitForIdle()
-        val window = compose.activity.window
-        val bitmap = Bitmap.createBitmap(window.decorView.width, window.decorView.height, Bitmap.Config.ARGB_8888)
-        PixelCopy.request(window, bitmap, {}, Handler(Looper.getMainLooper()))
-        shadowOf(Looper.getMainLooper()).idle()
-        File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-    }
+    private fun shot(name: String) = compose.savePng(name)
 
     @Test
     fun `cover shows the list, search and switches, and a tap opens the app`() {
