@@ -5,10 +5,13 @@ import android.content.Intent
 import android.provider.CalendarContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -38,11 +41,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -55,6 +60,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -83,7 +89,10 @@ import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle as DayStyle
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.max
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 private val MonthTitle = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ENGLISH)
 private val DayText = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.ENGLISH)
@@ -170,109 +179,119 @@ fun CalendarPane(vm: LauncherViewModel, modifier: Modifier = Modifier) {
             val ed = vm.editor
             val t = { clock.value }
 
-            // Chosen range, then the grid lines.
-            Canvas(Modifier.fillMaxSize()) {
-                val cw = size.width / 7
-                val rh = size.height / 6
-                if (ed != null) {
-                    cells.forEachIndexed { i, day ->
-                        if (!day.isBefore(ed.start) && !day.isAfter(ed.end)) {
-                            drawRect(p.soft, Offset(cw * (i % 7), rh * (i / 7)), Size(cw, rh))
+            // The month moves with the finger while it is swiped sideways.
+            var pull by remember { mutableFloatStateOf(0f) }
+            Box(Modifier.fillMaxSize().clipToBounds().graphicsLayer { translationX = pull }) {
+                // Chosen range, then the grid lines.
+                Canvas(Modifier.fillMaxSize()) {
+                    val cw = size.width / 7
+                    val rh = size.height / 6
+                    if (ed != null) {
+                        cells.forEachIndexed { i, day ->
+                            if (!day.isBefore(ed.start) && !day.isAfter(ed.end)) {
+                                drawRect(p.soft, Offset(cw * (i % 7), rh * (i / 7)), Size(cw, rh))
+                            }
                         }
                     }
-                }
-                val stroke = Hair.toPx()
-                for (i in 0..6) {
-                    val drawn = if (unfold) span(t(), 0.3f + i * 0.05f, 0.8f) else span(t(), i * 0.05f * sp, 0.7f * sp)
-                    if (drawn <= 0f) continue
-                    val y = (rh * i).coerceAtMost(size.height - stroke / 2)
-                    if (unfold) {
-                        drawLine(p.gridLine, Offset(size.width, y), Offset(size.width * (1f - drawn), y), stroke)
-                    } else {
-                        drawLine(p.gridLine, Offset(0f, y), Offset(size.width * drawn, y), stroke)
+                    val stroke = Hair.toPx()
+                    for (i in 0..6) {
+                        val drawn = if (unfold) span(t(), 0.3f + i * 0.05f, 0.8f) else span(t(), i * 0.05f * sp, 0.7f * sp)
+                        if (drawn <= 0f) continue
+                        val y = (rh * i).coerceAtMost(size.height - stroke / 2)
+                        if (unfold) {
+                            drawLine(p.gridLine, Offset(size.width, y), Offset(size.width * (1f - drawn), y), stroke)
+                        } else {
+                            drawLine(p.gridLine, Offset(0f, y), Offset(size.width * drawn, y), stroke)
+                        }
+                    }
+                    for (i in 1..6) {
+                        val drawn = if (unfold) span(t(), 0.4f + (6 - i) * 0.06f, 0.7f) else span(t(), (0.2f + i * 0.05f) * sp, 0.7f * sp)
+                        if (drawn > 0f) drawLine(p.gridLine, Offset(cw * i, 0f), Offset(cw * i, size.height * drawn), stroke)
                     }
                 }
-                for (i in 1..6) {
-                    val drawn = if (unfold) span(t(), 0.4f + (6 - i) * 0.06f, 0.7f) else span(t(), (0.2f + i * 0.05f) * sp, 0.7f * sp)
-                    if (drawn > 0f) drawLine(p.gridLine, Offset(cw * i, 0f), Offset(cw * i, size.height * drawn), stroke)
-                }
-            }
 
-            // Day numbers.
-            cells.forEachIndexed { i, day ->
-                val col = i % 7
-                val isToday = day == vm.today
-                val inMonth = YearMonth.from(day) == vm.month
-                Box(
-                    Modifier
-                        .offset(x = colW * col, y = rowH * (i / 7))
-                        .size(colW, rowH)
-                        .graphicsLayer { alpha = if (unfold) span(t(), 0.5f + (6 - col) * 0.06f, 0.5f) else 1f },
-                ) {
+                // Day numbers.
+                cells.forEachIndexed { i, day ->
+                    val col = i % 7
+                    val isToday = day == vm.today
+                    val inMonth = YearMonth.from(day) == vm.month
                     Box(
                         Modifier
-                            .padding(start = 5.dp, top = 5.dp)
-                            .size(22.dp)
-                            .background(if (isToday) p.accent else Color.Transparent, CircleShape),
-                        contentAlignment = Alignment.Center,
+                            .offset(x = colW * col, y = rowH * (i / 7))
+                            .size(colW, rowH)
+                            .graphicsLayer { alpha = if (unfold) span(t(), 0.5f + (6 - col) * 0.06f, 0.5f) else 1f },
+                    ) {
+                        Box(
+                            Modifier
+                                .padding(start = 5.dp, top = 5.dp)
+                                .size(22.dp)
+                                .background(if (isToday) p.accent else Color.Transparent, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Txt(
+                                day.dayOfMonth.toString(),
+                                size = 13.sp,
+                                weight = if (isToday) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isToday) p.onAccent else if (inMonth) p.ink else p.muted,
+                                family = Grotesk,
+                            )
+                        }
+                        val more = layout.hidden[i]
+                        if (more > 0) {
+                            Txt(
+                                "+$more",
+                                Modifier.align(Alignment.TopEnd).padding(top = 9.dp, end = 6.dp),
+                                size = 11.sp,
+                                weight = FontWeight.Medium,
+                                color = p.muted,
+                            )
+                        }
+                    }
+                }
+
+                // Event bars. A run spans its days in one piece, so a long event reads as one bar.
+                for (run in layout.runs) {
+                    val left = if (run.head) 4.dp else 0.dp
+                    val right = if (run.tail) 4.dp else 0.dp
+                    val inMonth = YearMonth.from(run.event.start) == vm.month || YearMonth.from(run.event.end) == vm.month
+                    val shape = RoundedCornerShape(
+                        topStart = if (run.head) 3.dp else 0.dp,
+                        bottomStart = if (run.head) 3.dp else 0.dp,
+                        topEnd = if (run.tail) 3.dp else 0.dp,
+                        bottomEnd = if (run.tail) 3.dp else 0.dp,
+                    )
+                    val tone = vm.calendarColors[run.event.calendarId]?.let { Color(it) }
+                    val delay = ((if (unfold) 1.05f else 0.5f) + (run.row * 7 + run.colStart) * 0.012f) * sp
+                    Box(
+                        Modifier
+                            .offset(x = colW * run.colStart + left, y = rowH * run.row + BarTop + BarPitch * run.lane)
+                            .width(colW * (run.colEnd - run.colStart + 1) - left - right)
+                            .height(16.dp)
+                            .clip(shape)
+                            .drawWithContent {
+                                val drawn = span(t(), delay, 0.4f * sp)
+                                if (drawn > 0f) clipRect(right = size.width * drawn) { this@drawWithContent.drawContent() }
+                            }
+                            .background(if (run.event.hot) p.accent else tone?.let(p::tint) ?: p.softSolid, shape)
+                            // A solid edge where the event begins, in the full color of its calendar.
+                            .drawBehind { if (tone != null && run.head) drawRect(tone, size = Size(3.dp.toPx(), size.height)) }
+                            .padding(start = if (tone != null && run.head) 6.dp else 4.dp, end = 4.dp),
+                        contentAlignment = Alignment.CenterStart,
                     ) {
                         Txt(
-                            day.dayOfMonth.toString(),
-                            size = 13.sp,
-                            weight = if (isToday) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isToday) p.onAccent else if (inMonth) p.ink else p.muted,
-                            family = Grotesk,
-                        )
-                    }
-                    val more = layout.hidden[i]
-                    if (more > 0) {
-                        Txt(
-                            "+$more",
-                            Modifier.align(Alignment.TopEnd).padding(top = 9.dp, end = 6.dp),
+                            run.event.title,
                             size = 11.sp,
                             weight = FontWeight.Medium,
-                            color = p.muted,
+                            color = if (run.event.hot) p.onAccent else if (inMonth) p.ink else p.muted,
+                            lineHeight = 16.sp,
                         )
                     }
                 }
+
             }
 
-            // Event bars. A run spans its days in one piece, so a long event reads as one bar.
-            for (run in layout.runs) {
-                val left = if (run.head) 4.dp else 0.dp
-                val right = if (run.tail) 4.dp else 0.dp
-                val inMonth = YearMonth.from(run.event.start) == vm.month || YearMonth.from(run.event.end) == vm.month
-                val shape = RoundedCornerShape(
-                    topStart = if (run.head) 3.dp else 0.dp,
-                    bottomStart = if (run.head) 3.dp else 0.dp,
-                    topEnd = if (run.tail) 3.dp else 0.dp,
-                    bottomEnd = if (run.tail) 3.dp else 0.dp,
-                )
-                val delay = ((if (unfold) 1.05f else 0.5f) + (run.row * 7 + run.colStart) * 0.012f) * sp
-                Box(
-                    Modifier
-                        .offset(x = colW * run.colStart + left, y = rowH * run.row + BarTop + BarPitch * run.lane)
-                        .width(colW * (run.colEnd - run.colStart + 1) - left - right)
-                        .height(16.dp)
-                        .drawWithContent {
-                            val drawn = span(t(), delay, 0.4f * sp)
-                            if (drawn > 0f) clipRect(right = size.width * drawn) { this@drawWithContent.drawContent() }
-                        }
-                        .background(if (run.event.hot) p.accent else p.softSolid, shape)
-                        .padding(horizontal = 4.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Txt(
-                        run.event.title,
-                        size = 11.sp,
-                        weight = FontWeight.Medium,
-                        color = if (run.event.hot) p.onAccent else if (inMonth) p.ink else p.muted,
-                        lineHeight = 16.sp,
-                    )
-                }
-            }
-
-            // One tap layer for the whole grid: a bar opens its event, anywhere else picks the day.
+            // One touch layer for the whole grid. Lifting in place is a tap: a bar opens its event, anywhere
+            // else picks the day. Moving sideways turns the month, and any movement at all is never a tap.
             val onTap by rememberUpdatedState { at: Offset, w: Int, h: Int ->
                 if (!vm.calendarGranted) {
                     askAccess()
@@ -287,7 +306,58 @@ fun CalendarPane(vm: LauncherViewModel, modifier: Modifier = Modifier) {
                     vm.pickDay(row * 7 + col, hit?.event)
                 }
             }
-            Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onTap(it, size.width, size.height) } })
+            val scope = rememberCoroutineScope()
+            Box(
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    val fling = 400.dp.toPx()
+                    var settling: Job? = null
+                    fun settle() {
+                        settling = scope.launch { animate(pull, 0f, animationSpec = tween(220)) { v, _ -> pull = v } }
+                    }
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        val velocity = VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
+                        var moved = false
+                        var turning = false
+                        var turn = 0
+                        try {
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                val d = change.position - down.position
+                                velocity.addPosition(change.uptimeMillis, change.position)
+                                if (!moved && d.getDistance() > viewConfiguration.touchSlop) {
+                                    moved = true
+                                    // An open card keeps its month, so a swipe cannot throw away what was typed.
+                                    turning = abs(d.x) > abs(d.y) && vm.editor == null
+                                    if (turning) settling?.cancel()
+                                }
+                                if (turning) pull = d.x
+                                if (moved) change.consume()
+                                if (!change.pressed) {
+                                    if (!moved) {
+                                        change.consume()
+                                        onTap(down.position, size.width, size.height)
+                                    } else if (turning) {
+                                        val v = velocity.calculateVelocity().x
+                                        val flung = abs(v) > fling && v * d.x > 0f
+                                        if (flung || abs(d.x) > size.width * 0.2f) turn = if (d.x < 0f) 1 else -1
+                                    }
+                                    break
+                                }
+                            }
+                        } finally {
+                            if (turning) {
+                                if (turn != 0) {
+                                    vm.shiftMonth(turn.toLong())
+                                    // The next month comes in from the side the finger pulled it from.
+                                    pull = turn * size.width * 0.3f
+                                }
+                                settle()
+                            }
+                        }
+                    }
+                },
+            )
 
             if (!vm.calendarGranted) {
                 Txt(
@@ -424,6 +494,7 @@ private fun EventCard(vm: LauncherViewModel, ed: EditorState, modifier: Modifier
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     FieldLabel("Calendar")
+                    calendar?.let { CalendarDot(vm, it.id, Modifier.padding(end = 7.dp)) }
                     Txt(
                         calendar?.name ?: if (isNew) "No calendar to add to" else "Read from the phone",
                         Modifier.weight(1f, fill = false),
@@ -443,7 +514,7 @@ private fun EventCard(vm: LauncherViewModel, ed: EditorState, modifier: Modifier
                         Modifier.fillMaxWidth().height(40.dp).tap { vm.edit { it.copy(calendarId = c.id, pickingCalendar = false) } },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.size(6.dp).background(if (on) p.accent else Color.Transparent, CircleShape))
+                        CalendarDot(vm, c.id)
                         Txt(
                             c.name,
                             Modifier.padding(start = 8.dp).weight(1f, fill = false),
@@ -483,6 +554,12 @@ private fun EventCard(vm: LauncherViewModel, ed: EditorState, modifier: Modifier
             }
         }
     }
+}
+
+@Composable
+private fun CalendarDot(vm: LauncherViewModel, calendarId: Long, modifier: Modifier = Modifier) {
+    val color = vm.calendarColors[calendarId] ?: return
+    Box(modifier.size(8.dp).background(Color(color), CircleShape))
 }
 
 @Composable

@@ -10,7 +10,41 @@ import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 
-data class CalendarInfo(val id: Long, val name: String, val account: String, val primary: Boolean)
+/** [color] is the one the phone's calendar app uses. [writable] calendars can take new events. */
+data class CalendarInfo(
+    val id: Long,
+    val name: String,
+    val account: String,
+    val primary: Boolean,
+    val color: Int = 0,
+    val visible: Boolean = true,
+    val writable: Boolean = true,
+)
+
+/** The colors a calendar can have here. Orange is left out: it marks today and highlighted events. */
+val CALENDAR_COLORS = listOf(
+    0xFF3B78C2, 0xFF3F9A5B, 0xFF8A5CC4, 0xFFD0455A, 0xFFC9A227,
+    0xFF1F9AA0, 0xFFD06AA8, 0xFF8A9A3B, 0xFF94705A, 0xFF6F7780,
+).map { it.toInt() }
+
+/**
+ * One color per calendar. Phones often give several accounts the same color, so each calendar takes the
+ * free color nearest to its own; only past ten calendars do colors repeat. Shown calendars choose first.
+ */
+fun calendarColors(calendars: List<CalendarInfo>): Map<Long, Int> {
+    val free = ArrayList<Int>()
+    return calendars.sortedWith(compareByDescending<CalendarInfo> { it.visible }.thenBy { it.id }).associate { c ->
+        if (free.isEmpty()) free += CALENDAR_COLORS
+        val pick = free.minBy { distance(it, c.color) }
+        free -= pick
+        c.id to pick
+    }
+}
+
+private fun distance(a: Int, b: Int): Int = listOf(16, 8, 0).sumOf { shift ->
+    val d = (a shr shift and 0xFF) - (b shr shift and 0xFF)
+    d * d
+}
 
 /** One occurrence of an event, already reduced to the days it covers. */
 data class EventItem(

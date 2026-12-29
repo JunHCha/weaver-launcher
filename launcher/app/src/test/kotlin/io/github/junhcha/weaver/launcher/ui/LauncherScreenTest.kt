@@ -20,6 +20,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import io.github.junhcha.weaver.launcher.LauncherViewModel
@@ -59,7 +60,7 @@ private class FakeApps : AppSource {
     val all = listOf(
         "Calculator", "Calendar", "Camera", "Chrome", "Clock", "Contacts", "Files", "Gallery", "Gmail", "KakaoTalk",
         "Maps", "Messages", "Notes", "Notion", "Phone", "Recorder", "YouTube", "카카오뱅크", "토스",
-    ).map { app(it) } + app("Settings", removable = false)
+    ).mapTo(ArrayList()) { app(it) }.also { it += app("Settings", removable = false) }
     val launched = ArrayList<String>()
     val uninstalled = ArrayList<String>()
     val infoShown = ArrayList<String>()
@@ -79,15 +80,17 @@ private class FakeApps : AppSource {
 
 private class FakeCalendar(var granted: Boolean = true) : CalendarSource {
     val calendarList = listOf(
-        CalendarInfo(1, "Personal", "me@example.com", primary = true),
-        CalendarInfo(2, "Work", "me@example.com", primary = false),
-        CalendarInfo(3, "My calendar", "Phone", primary = false),
+        CalendarInfo(1, "Personal", "me@example.com", primary = true, color = 0xFF4285F4.toInt()),
+        CalendarInfo(2, "Work", "work@example.com", primary = false, color = 0xFF4285F4.toInt()),
+        CalendarInfo(3, "My calendar", "Phone", primary = false, color = 0xFF33B679.toInt()),
+        CalendarInfo(4, "Holidays", "me@example.com", primary = false, color = 0xFF4285F4.toInt(), writable = false),
     )
     val stored = arrayListOf(
         event(10, "Dentist", "2026-12-08"),
         event(11, "Jeju trip", "2026-12-11", "2026-12-14"),
-        event(12, "Launch", "2026-12-09"),
-        event(13, "Standup", "2026-12-02").copy(recurring = true),
+        event(12, "Launch", "2026-12-09").copy(calendarId = 2),
+        event(14, "Christmas", "2026-12-25").copy(calendarId = 4, editable = false),
+        event(13, "Standup", "2026-12-02").copy(recurring = true, calendarId = 3),
     )
     val inserted = ArrayList<EventItem>()
     val deleted = ArrayList<Long>()
@@ -316,6 +319,107 @@ class LauncherScreenTest {
         compose.onNodeWithText("January 2027").assertIsDisplayed()
         compose.onNodeWithText("Today").performClick()
         compose.onNodeWithText("December 2026").assertIsDisplayed()
+    }
+
+    private val letters = "Letters. Slide along them to move through the list."
+
+    @Test
+    fun `search sits below the switches`() {
+        show()
+        val search = compose.onNodeWithContentDescription("Search apps").fetchSemanticsNode().boundsInRoot
+        val switches = compose.onNodeWithContentDescription(SWITCHES).fetchSemanticsNode().boundsInRoot
+        assertTrue(switches.bottom <= search.top)
+    }
+
+    @Test
+    fun `holding the letters moves the list and steps them in from under the finger`() {
+        show()
+        val resting = compose.onNodeWithContentDescription("Jump to M").fetchSemanticsNode().boundsInRoot
+        val strip = compose.onNodeWithContentDescription(letters)
+        strip.performTouchInput { down(Offset(width * 0.6f, height * 0.5f)) }
+        compose.mainClock.advanceTimeBy(400)
+        shot("letters-held")
+        val held = compose.onNodeWithContentDescription("Jump to M").fetchSemanticsNode().boundsInRoot
+        assertTrue("moved ${resting.right - held.right}", resting.center.x - held.center.x > with(compose.density) { 38.dp.toPx() })
+        strip.performTouchInput { up() }
+        compose.waitForIdle()
+        assertTrue(apps.launched.isEmpty())
+    }
+
+    @Test
+    fun `a full alphabet still fits beside the list`() {
+        apps.all += ('A'..'Z').map { app("$it app") } + "가나다라마바사아자차하".map { app("$it 앱") }
+        show()
+        compose.onNodeWithContentDescription("Jump to A").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Jump to ㅎ").assertIsDisplayed()
+        shot("letters-many")
+        val strip = compose.onNodeWithContentDescription(letters)
+        strip.performTouchInput { down(Offset(width * 0.6f, height * 0.4f)) }
+        compose.mainClock.advanceTimeBy(400)
+        shot("letters-many-held")
+        strip.performTouchInput { up() }
+    }
+
+    @Test
+    @Config(qualifiers = UNFOLDED)
+    fun `swiping the month turns it and never opens the event card`() {
+        show()
+        val day = compose.onNodeWithText("16")
+        day.performTouchInput { swipe(center, center - Offset(180.dp.toPx(), 0f), 200) }
+        compose.waitForIdle()
+        assertNull(vm.editor)
+        compose.onNodeWithText("January 2027").assertIsDisplayed()
+
+        day.performTouchInput { swipe(center, center + Offset(180.dp.toPx(), 10.dp.toPx()), 200) }
+        compose.waitForIdle()
+        assertNull(vm.editor)
+        compose.onNodeWithText("December 2026").assertIsDisplayed()
+
+        // Going out and coming back to the same spot is still not a tap.
+        day.performTouchInput {
+            down(center)
+            moveBy(Offset(-90.dp.toPx(), 0f))
+        }
+        compose.mainClock.advanceTimeBy(50)
+        shot("month-pulled")
+        day.performTouchInput {
+            moveBy(Offset(90.dp.toPx(), 0f), delayMillis = 300)
+            up()
+        }
+        compose.waitForIdle()
+        assertNull(vm.editor)
+        compose.onNodeWithText("December 2026").assertIsDisplayed()
+
+        // A short, slow or upright drag changes nothing at all.
+        day.performTouchInput { swipe(center, center + Offset(30.dp.toPx(), 0f), 1_500) }
+        day.performTouchInput { swipe(center, center + Offset(0f, 120.dp.toPx()), 200) }
+        compose.waitForIdle()
+        assertNull(vm.editor)
+        compose.onNodeWithText("December 2026").assertIsDisplayed()
+
+        // With the card open the month stays, so nothing typed is lost.
+        day.performTouchInput { click() }
+        compose.waitForIdle()
+        day.performTouchInput { swipe(center, center - Offset(180.dp.toPx(), 0f), 200) }
+        compose.waitForIdle()
+        assertTrue(vm.editor != null)
+        compose.onNodeWithText("December 2026").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = UNFOLDED)
+    fun `each calendar has its own color and read-only ones cannot take events`() {
+        show()
+        assertEquals(4, vm.calendarColors.values.toSet().size)
+        assertEquals(listOf(1L, 2L, 3L), vm.calendars.map { it.id })
+    }
+
+    @Test
+    @Config(qualifiers = "w868dp-h656dp-land-night-420dpi")
+    fun `dark unfolded`() {
+        show()
+        compose.onNodeWithText("Christmas").assertIsDisplayed()
+        shot("unfolded-dark")
     }
 
     @Test

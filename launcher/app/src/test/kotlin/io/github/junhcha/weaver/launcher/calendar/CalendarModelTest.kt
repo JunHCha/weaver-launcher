@@ -121,4 +121,15 @@ class CalendarModelTest {
         assertEquals(2, layout.hidden[10])
         assertEquals(2, layout.hidden.sum())
     }
+
+    @Test
+    fun `calendars sharing a color are told apart, and shown ones choose first`() {
+        val blue = 0xFF4285F4.toInt()
+        val hidden = CalendarInfo(1, "Old", "a", false, blue, visible = false)
+        val shown = List(9) { CalendarInfo(2L + it, "c$it", "b", false, blue) }
+        val colors = calendarColors(listOf(hidden) + shown)
+        assertEquals(10, colors.values.toSet().size)
+        assertEquals(0xFF3B78C2.toInt(), colors[2L])
+        assertEquals(11, calendarColors(shown + hidden + CalendarInfo(20, "x", "c", false, blue)).size)
+    }
 }
