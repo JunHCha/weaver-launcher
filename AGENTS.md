@@ -1,9 +1,7 @@
 # Development
 
 This repository holds one thing: `launcher/`, the Weaver home screen app. It is made for and checked
-on the Galaxy Z Fold8; layouts are chosen by screen size, not by model. The earlier Weaver server,
-web UI, desktop panel and phone app were removed; their last state is on the `legacy` branch and is
-not maintained.
+on the Galaxy Z Fold8; layouts are chosen by screen size, not by model.
 
 ## Launcher
 
