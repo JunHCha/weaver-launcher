@@ -19,7 +19,8 @@ each screen. Tests must not read the real app list or the real calendar.
 
 The pictures in the root README are screens from `ui/ReadmeShotsTest` set into a drawn phone by
 `launcher/images/mockup.js` (commands in `launcher/README.md`). Renew them when a pictured screen
-changes. They show made-up data only: never commit a capture from a real phone, and do not use the
+changes. The root README is the front page: one line, the pictures and the download link. Features
+and behaviour belong in `launcher/README.md`. The pictures show made-up data only: never commit a capture from a real phone, and do not use the
 maker's product pictures.
 
 The UI text is English. The app asks for no network permission; keep it that way unless a feature

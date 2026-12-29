@@ -167,19 +167,6 @@ class ReadmeShotsTest {
     }
 
     @Test
-    @Config(qualifiers = UNFOLDED)
-    fun editor() {
-        show()
-        compose.onNodeWithText("Planning").performTouchInput {
-            down(center)
-            up()
-        }
-        compose.waitForIdle()
-        compose.onNodeWithText("Save").assertIsDisplayed()
-        shot("editor")
-    }
-
-    @Test
     @Config(qualifiers = UPRIGHT)
     fun upright() {
         show()
