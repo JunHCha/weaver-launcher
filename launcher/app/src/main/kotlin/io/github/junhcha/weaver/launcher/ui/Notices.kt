@@ -62,20 +62,23 @@ private fun spoken(count: Int) = "$count notification" + if (count == 1) "" else
 fun waitingOpening(vm: LauncherViewModel): State<Float> =
     animateFloatAsState(if (vm.waitingOpen) 1f else 0f, tween(320, easing = FastOutSlowInEasing), label = "waiting")
 
-/** A bell and how many notifications wait in all. A tap leads to which apps they are from. */
+/**
+ * A bell and how many apps have something waiting: as many as a tap leads to. Not a sum of their notifications, which a
+ * single busy messenger would keep past 99 for good.
+ */
 @Composable
 fun BellMark(vm: LauncherViewModel, modifier: Modifier = Modifier, numberAlpha: () -> Float = { 1f }, onClick: () -> Unit) {
-    val all = vm.waiting.sumOf { it.count }
+    val apps = vm.waiting.size
     Row(
         modifier.tap(onClick = onClick).clearAndSetSemantics {
-            contentDescription = spoken(all)
+            contentDescription = if (apps == 1) "1 app with notifications" else "$apps apps with notifications"
             onClick(label = "Show the apps") { onClick(); true }
         },
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Bell()
-        Box(Modifier.graphicsLayer { alpha = numberAlpha() }) { Number(count(all), 15.sp) }
+        Box(Modifier.graphicsLayer { alpha = numberAlpha() }) { Number("$apps", 15.sp) }
     }
 }
 

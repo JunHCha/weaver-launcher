@@ -20,11 +20,14 @@ data class Notice(
 /** An app of one user of the phone: a second copy of an app has the same package but another user. */
 data class NoticeOwner(val packageName: String, val userSerial: Long)
 
-/** How many notifications wait for each app, counted the way Android's own launcher counts them for its badges. */
+/**
+ * How many notifications wait for each app. Which ones count follows Android's own launcher. Many apps put all that is
+ * unread on each notification, so the numbers on them are not added up: the largest stands for the app.
+ */
 fun countNotices(notices: List<Notice>): Map<NoticeOwner, Int> = notices
     .filter { it.badge && !it.ongoing && !it.summary && !it.blank }
-    .groupingBy { it.owner }
-    .fold(0) { sum, notice -> sum + notice.number.coerceAtLeast(1) }
+    .groupBy { it.owner }
+    .mapValues { (_, those) -> maxOf(those.size, those.maxOf { it.number }) }
 
 /**
  * One count for each app: the one it reports itself where there is one, since only the app knows what is still unread,

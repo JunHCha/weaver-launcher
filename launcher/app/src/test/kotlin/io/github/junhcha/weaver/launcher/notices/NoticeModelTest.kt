@@ -12,8 +12,10 @@ class NoticeModelTest {
     private fun app(label: String, pkg: String = label, user: Long = 0, activity: String = "Main") = AppEntry(appKey(pkg, activity, user), label, pkg, activity, user)
 
     @Test
-    fun `each notification counts once, or as many as it says it stands for`() {
-        assertEquals(mapOf(chat to 5, mail to 1), countNotices(listOf(Notice(chat), Notice(chat, number = 4), Notice(mail, number = 1))))
+    fun `an app has as many as its notifications, or as the largest number on one of them`() {
+        assertEquals(mapOf(chat to 4, mail to 2), countNotices(listOf(Notice(chat), Notice(chat, number = 4), Notice(mail, number = 1), Notice(mail))))
+        // Each one carries all that is unread so far.
+        assertEquals(mapOf(chat to 3), countNotices(listOf(Notice(chat, number = 1), Notice(chat, number = 2), Notice(chat, number = 3))))
     }
 
     @Test

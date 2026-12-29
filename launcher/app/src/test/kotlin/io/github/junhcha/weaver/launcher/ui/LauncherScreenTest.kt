@@ -413,7 +413,7 @@ class LauncherScreenTest {
         val top = firstApp()
         many()
         settle { vm.waiting.isNotEmpty() }
-        val bell = bounds("27 notifications")
+        val bell = bounds("6 apps with notifications")
         assertTrue(clock().right < bell.left)
         assertEquals(bounds(SWITCHES).right, bell.right, 1f)
         assertEquals(top, firstApp())
@@ -423,7 +423,7 @@ class LauncherScreenTest {
         // More apps, or none any more, change the bell and still not the list.
         notices.report("KakaoTalk" to 2, "Gmail" to 1)
         settle { vm.waiting.size == 2 }
-        compose.onNodeWithContentDescription("3 notifications").assertIsDisplayed()
+        compose.onNodeWithContentDescription("2 apps with notifications").assertIsDisplayed()
         assertEquals(top, firstApp())
         notices.report()
         settle { vm.waiting.isEmpty() }
@@ -440,11 +440,11 @@ class LauncherScreenTest {
         val top = firstApp()
         compose.onNodeWithText("Calculator").performTouchInput { swipe(center, center.copy(y = center.y - 900f), 200) }
         compose.waitForIdle()
-        compose.onNodeWithContentDescription("27 notifications").performClick()
+        compose.onNodeWithContentDescription("6 apps with notifications").performClick()
         pass()
 
         showsNotices(true)
-        compose.onAllNodesWithContentDescription("27 notifications").assertCountEquals(0)
+        compose.onAllNodesWithContentDescription("6 apps with notifications").assertCountEquals(0)
         val rows = listOf("KakaoTalk", "Gmail", "Messages", "Notion", "Gallery", "Phone").map { compose.onAllNodesWithText(it).onFirst().fetchSemanticsNode().boundsInRoot.top }
         assertEquals(rows.sorted(), rows)
         // All six and the start of the letters are on one screen.
@@ -460,7 +460,7 @@ class LauncherScreenTest {
         pass()
         showsNotices(false)
         assertEquals(top, firstApp())
-        compose.onNodeWithContentDescription("27 notifications").performClick()
+        compose.onNodeWithContentDescription("6 apps with notifications").performClick()
         pass()
         showsNotices(true)
         vm.onHidden()
@@ -473,7 +473,7 @@ class LauncherScreenTest {
         compose.onNodeWithText("Calculator").performTouchInput { swipe(center, center.copy(y = center.y + 700f), 200) }
         pass()
         showsNotices(true)
-        compose.onAllNodesWithContentDescription("27 notifications").assertCountEquals(0)
+        compose.onAllNodesWithContentDescription("6 apps with notifications").assertCountEquals(0)
 
         // Read elsewhere meanwhile, they leave the letters behind.
         notices.report()
@@ -497,7 +497,7 @@ class LauncherScreenTest {
         val app = compose.onNodeWithText("Notes").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue(header.top < app.top && app.top - header.top < 60 * compose.density.density)
         showsNotices(false)
-        compose.onNodeWithContentDescription("27 notifications").assertIsDisplayed()
+        compose.onNodeWithContentDescription("6 apps with notifications").assertIsDisplayed()
     }
 
     @Test
@@ -507,7 +507,7 @@ class LauncherScreenTest {
         val all = listOf("KakaoTalk", "Gmail", "Messages", "Notion", "Phone", "Gallery", "Files", "Maps", "Clock")
         notices.report(*all.take(7).mapIndexed { i, app -> app to 20 - i }.toTypedArray())
         settle { vm.waiting.size == 7 }
-        compose.onNodeWithContentDescription("119 notifications").performClick()
+        compose.onNodeWithContentDescription("7 apps with notifications").performClick()
         pass()
         // The seventh alone takes no more room than a line about it.
         compose.onAllNodesWithText("more", substring = true).assertCountEquals(0)
@@ -549,7 +549,7 @@ class LauncherScreenTest {
         vm.onShown()
         many()
         settle { vm.waiting.isNotEmpty() }
-        compose.onNodeWithContentDescription("27 notifications").assertIsDisplayed()
+        compose.onNodeWithContentDescription("6 apps with notifications").assertIsDisplayed()
     }
 
     @Test
@@ -561,7 +561,7 @@ class LauncherScreenTest {
         notices.report("KakaoTalk" to 120, "Gmail" to 88)
         settle { vm.waiting.isNotEmpty() }
         ringsBesideDate()
-        val bell = bounds("208 notifications")
+        val bell = bounds("2 apps with notifications")
         assertTrue(bell.left > clock().right)
         assertEquals(bounds(SWITCHES).right, bell.right, 1f)
         shot("unfolded-bell")
@@ -575,7 +575,7 @@ class LauncherScreenTest {
         many()
         pods.report(PodsBattery(PodCharge(90, false), PodCharge(80, false), PodCharge(60, false)))
         settle { vm.waiting.isNotEmpty() }
-        val bell = bounds("27 notifications")
+        val bell = bounds("6 apps with notifications")
         val battery = bounds("AirPods battery. Left 90%, Right 80%, Case 60%")
         val time = clock()
         assertTrue(bell.top > time.bottom)
@@ -583,7 +583,7 @@ class LauncherScreenTest {
         assertEquals(bell.center.y, battery.center.y, compose.density.density)
         assertTrue(bell.right < battery.left)
         shot("stacked-bell")
-        compose.onNodeWithContentDescription("27 notifications").performClick()
+        compose.onNodeWithContentDescription("6 apps with notifications").performClick()
         pass()
         val title = compose.onNodeWithText("NOTIFICATIONS").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue(title.left > bounds(SWITCHES).right)
@@ -600,10 +600,10 @@ class LauncherScreenTest {
         many()
         pods.report(PodsBattery(PodCharge(90, false), PodCharge(80, false), PodCharge(60, false)))
         settle { vm.waiting.isNotEmpty() }
-        val bell = bounds("27 notifications")
+        val bell = bounds("6 apps with notifications")
         val time = clock()
         shot("desk-bell")
-        compose.onNodeWithContentDescription("27 notifications").performClick()
+        compose.onNodeWithContentDescription("6 apps with notifications").performClick()
         pass()
         val chat = bounds("KakaoTalk, 12 notifications")
         val mail = bounds("Gmail, 8 notifications")
@@ -615,7 +615,7 @@ class LauncherScreenTest {
         compose.onNodeWithContentDescription("Gmail, 8 notifications").performClick()
         assertEquals(listOf("Gmail"), apps.launched)
 
-        compose.onNodeWithContentDescription("27 notifications").performClick()
+        compose.onNodeWithContentDescription("6 apps with notifications").performClick()
         pass()
         compose.onNodeWithContentDescription("AirPods battery", substring = true).assertIsDisplayed()
         compose.onAllNodesWithContentDescription("KakaoTalk, 12 notifications").assertCountEquals(0)
@@ -633,7 +633,7 @@ class LauncherScreenTest {
         vm.onShown()
         many()
         settle { vm.waiting.isNotEmpty() }
-        compose.onNodeWithContentDescription("27 notifications").performClick()
+        compose.onNodeWithContentDescription("6 apps with notifications").performClick()
         pass()
         showsNotices(true)
         shot("cover-notices-dark")
