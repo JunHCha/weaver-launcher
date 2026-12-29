@@ -4,7 +4,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,7 +20,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import io.github.junhcha.weaver.launcher.LauncherViewModel
 import io.github.junhcha.weaver.launcher.dock.SWITCH_COUNT
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
@@ -45,17 +43,18 @@ fun DeskPane(vm: LauncherViewModel, leftRoom: Dp, modifier: Modifier = Modifier)
     BoxWithConstraints(modifier) {
         val paneW = maxWidth
         val clear by animateFloatAsState(if (hold == null) 1f else TipDim, tween(120), label = "clock")
-        Column(
+        ClockColumn(
+            vm,
+            paneW - Side * 2,
+            bell = true,
+            onBell = vm::toggleWaiting,
             Modifier
                 .padding(start = Side, end = Side, bottom = BarBottom + BarHeight)
                 .fillMaxHeight()
                 .wrapContentHeight(ClockHeight)
                 .graphicsLayer { alpha = clear },
-        ) {
-            ClockFace(clockScale(paneW - Side * 2))
-            Box(Modifier.padding(top = 6.dp)) { DateLine(16.sp) }
-            PodsCharge(vm, Modifier.padding(top = 14.dp))
-        }
+            icons = true,
+        )
         SwitchBar(
             hold = hold,
             onHold = { hold = it },

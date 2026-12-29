@@ -5,14 +5,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
@@ -22,7 +18,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -39,7 +34,6 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,83 +46,54 @@ import io.github.junhcha.weaver.launcher.theme.LocalPalette
 
 private enum class Part(val label: String) { LEFT("Left"), RIGHT("Right"), CASE("Case"), WHOLE("AirPods") }
 
-private val RingSize = 26.dp
-private val RingGap = 9.dp
-
-/** The line of numbers under the rings, with the gap above it. */
-private val NumberRoom = 15.dp
+private val RingSize = 17.dp
 
 /** Whether there is a battery to show, or access to it to offer. */
 val LauncherViewModel.showsPods: Boolean get() = pods != null || offerPods
 
-/** The AirPods battery as one small group of rings, the same size wherever it stands. */
-@Composable
-fun PodsCharge(vm: LauncherViewModel, modifier: Modifier = Modifier) {
-    Appearing(vm) { PodsRings(vm, it, modifier) }
-}
-
-/** Makes room for the rings and closes it again, and keeps the last reading on them while they go. */
-@Composable
-private fun Appearing(vm: LauncherViewModel, content: @Composable (PodsBattery?) -> Unit) {
-    val last = remember { arrayOfNulls<PodsBattery>(1) }
-    vm.pods?.let { last[0] = it }
-    AnimatedVisibility(
-        vm.showsPods,
-        enter = expandVertically(tween(260)) + fadeIn(tween(260)),
-        exit = shrinkVertically(tween(260)) + fadeOut(tween(160)),
-    ) { content(vm.pods ?: last[0].takeIf { !vm.offerPods }) }
-}
-
 /**
- * The AirPods battery: a ring each for the left bud, the right bud and the case, with what it stands for drawn inside.
- * A part that does not report keeps its place, empty. AirPods Max have a single ring. Without access yet, all are empty and a tap asks for it.
+ * The AirPods battery on one line: a small ring each for the left bud, the right bud and the case, with what it stands
+ * for drawn inside and the number beside it. A part that does not report keeps its place, empty. AirPods Max have a
+ * single ring. Without access yet, one link asks for it.
  */
 @Composable
-private fun PodsRings(vm: LauncherViewModel, pods: PodsBattery?, modifier: Modifier) {
-    val p = LocalPalette.current
+fun PodsLine(vm: LauncherViewModel, modifier: Modifier = Modifier) {
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         vm.onPodsPermission()
     }
+    // Keeps the last reading on the rings while they fade.
+    val last = remember { arrayOfNulls<PodsBattery>(1) }
+    vm.pods?.let { last[0] = it }
+    AnimatedVisibility(vm.showsPods, modifier, enter = fadeIn(tween(260)), exit = fadeOut(tween(160))) {
+        val pods = vm.pods ?: last[0].takeIf { !vm.offerPods }
+        if (pods == null) {
+            Link("Show battery", 12.sp, spoken = "Show AirPods battery") { permission.launch(PodsRepository.PERMISSIONS) }
+        } else {
+            PodsRings(pods)
+        }
+    }
+}
+
+@Composable
+private fun PodsRings(pods: PodsBattery) {
     val drawn = rememberTimeline(Unit, 1.1f)
-    val parts = if (pods?.whole != null) {
+    val parts = if (pods.whole != null) {
         listOf(Part.WHOLE to pods.whole)
     } else {
-        listOf(Part.LEFT to pods?.left, Part.RIGHT to pods?.right, Part.CASE to pods?.case)
+        listOf(Part.LEFT to pods.left, Part.RIGHT to pods.right, Part.CASE to pods.case)
     }
-    val spoken = if (pods == null) {
-        "Show AirPods battery"
-    } else {
-        "AirPods battery. " + parts.filter { it.second != null }.joinToString { (part, charge) ->
-            "${part.label} ${charge!!.percent}%" + if (charge.charging) " charging" else ""
-        }
+    val spoken = "AirPods battery. " + parts.filter { it.second != null }.joinToString { (part, charge) ->
+        "${part.label} ${charge!!.percent}%" + if (charge.charging) " charging" else ""
     }
-    val ask = { permission.launch(PodsRepository.PERMISSIONS) }
-    Column(
-        (if (pods == null) modifier.tap(onClick = ask) else modifier).clearAndSetSemantics {
-            contentDescription = spoken
-            if (pods == null) onClick { ask(); true }
-        },
-        horizontalAlignment = Alignment.CenterHorizontally,
+    Row(
+        Modifier.clearAndSetSemantics { contentDescription = spoken },
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(RingGap)) {
-            parts.forEachIndexed { i, (part, charge) ->
-                Column(Modifier.width(RingSize), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Ring(part, charge) { span(drawn.value, i * 0.12f, 0.7f) }
-                    if (pods != null) Level(charge)
-                }
-            }
-        }
-        if (pods == null) {
-            Box(Modifier.height(NumberRoom), contentAlignment = Alignment.BottomCenter) {
-                Txt(
-                    "Show battery",
-                    Modifier.drawBehind {
-                        drawLine(p.accent, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx())
-                    },
-                    size = 11.sp,
-                    weight = FontWeight.Medium,
-                    lineHeight = 13.sp,
-                )
+        parts.forEachIndexed { i, (part, charge) ->
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Ring(part, charge) { span(drawn.value, i * 0.12f, 0.7f) }
+                Level(charge)
             }
         }
     }
@@ -140,7 +105,7 @@ private fun Ring(part: Part, charge: PodCharge?, drawn: () -> Float) {
     val p = LocalPalette.current
     val level by animateFloatAsState((charge?.percent ?: 0) / 100f, tween(500), label = "charge")
     Canvas(Modifier.size(RingSize)) {
-        val pen = 1.75.dp.toPx()
+        val pen = 1.4.dp.toPx()
         val radius = (size.minDimension - pen) / 2
         drawCircle(p.ink.copy(alpha = if (charge == null) 0.3f else 0.45f), radius, style = Stroke(Hair.toPx()))
         val sweep = 360f * level * drawn()
@@ -159,32 +124,30 @@ private fun Ring(part: Part, charge: PodCharge?, drawn: () -> Float) {
     }
 }
 
+/** The number, and a small bolt after it while charging. */
 @Composable
 private fun Level(charge: PodCharge?) {
     val p = LocalPalette.current
-    // Centered on the number alone: the bolt hangs beside it.
-    Box(Modifier.height(NumberRoom), contentAlignment = Alignment.BottomCenter) {
+    Row(horizontalArrangement = Arrangement.spacedBy(1.5.dp), verticalAlignment = Alignment.CenterVertically) {
         Txt(
             charge?.let { "${it.percent}" } ?: "–",
-            Modifier.drawBehind {
-                if (charge?.charging != true) return@drawBehind
-                val w = 4.dp.toPx()
-                val h = 7.dp.toPx()
-                val at = Offset(size.width + 1.5.dp.toPx(), (size.height - h) / 2)
-                val bolt = Path().apply {
-                    moveTo(at.x + w * 0.65f, at.y)
-                    lineTo(at.x, at.y + h * 0.58f)
-                    lineTo(at.x + w, at.y + h * 0.42f)
-                    lineTo(at.x + w * 0.35f, at.y + h)
-                }
-                drawPath(bolt, p.muted, style = Stroke(0.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-            },
             size = 10.sp,
             weight = FontWeight.Medium,
             family = Grotesk,
             color = p.muted,
             lineHeight = 12.sp,
         )
+        if (charge?.charging == true) {
+            Canvas(Modifier.size(4.dp, 7.dp)) {
+                val bolt = Path().apply {
+                    moveTo(size.width * 0.65f, 0f)
+                    lineTo(0f, size.height * 0.58f)
+                    lineTo(size.width, size.height * 0.42f)
+                    lineTo(size.width * 0.35f, size.height)
+                }
+                drawPath(bolt, p.muted, style = Stroke(0.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+        }
     }
 }
 

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -42,6 +43,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,10 +62,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
@@ -74,11 +75,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import io.github.junhcha.weaver.launcher.LauncherViewModel
+import io.github.junhcha.weaver.launcher.WAITING_SHOWN
 import io.github.junhcha.weaver.launcher.apps.AppEntry
 import io.github.junhcha.weaver.launcher.apps.ListRow
 import io.github.junhcha.weaver.launcher.apps.Section
@@ -88,8 +89,6 @@ import io.github.junhcha.weaver.launcher.dock.SwitchPos
 import io.github.junhcha.weaver.launcher.theme.Grotesk
 import io.github.junhcha.weaver.launcher.theme.Inter
 import io.github.junhcha.weaver.launcher.theme.LocalPalette
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sign
@@ -113,6 +112,11 @@ private val ListPadding = 14.dp
 /** How far the edge letters step in from under the finger while they are held, and how much more the nearest one does. */
 private val StripShift = 40.dp
 private val StripBulge = 24.dp
+
+private const val NoticesKey = "notifications"
+
+/** Less than this of the notifications left in view, at the top of the list, counts as having left them. */
+private val NoticesGone = 40.dp
 
 /** Letter spacing along the edge: at most, at least while still drawing every letter, and around the finger. */
 private val LetterMax = 30.dp
@@ -169,6 +173,21 @@ fun AppPane(
 
     val runner = remember(listState, scope) { ListRunner(listState, scope) }
 
+    // The notifications stand above the first letter, where the list rests: out of view until the bell or a finger goes there.
+    // Rows are kept in place by their keys, so what comes and goes up there does not move the apps.
+    val lead = if (vm.waiting.isNotEmpty() && !list.searching) 1 else 0
+    val currentLead by rememberUpdatedState(lead)
+    val inNotices by remember(listState, density) {
+        derivedStateOf {
+            val top = listState.layoutInfo.visibleItemsInfo.firstOrNull()
+            top != null && top.key == NoticesKey && top.offset + top.size > with(density) { NoticesGone.toPx() }
+        }
+    }
+    val toNotices = {
+        act = 0
+        runner.goTo(0)
+    }
+
     // The highlighted letter follows the list while it is scrolled by hand.
     val currentSections by rememberUpdatedState(sections)
     LaunchedEffect(listState) {
@@ -176,15 +195,17 @@ fun AppPane(
             .collect { (index, moving, more) ->
                 val s = currentSections
                 if (moving && scrub == null && !runner.running && s.isNotEmpty()) {
-                    act = if (!more && index > 0) s.lastIndex else sectionAt(s, index)
+                    act = if (!more && index > currentLead) s.lastIndex else sectionAt(s, index - currentLead)
                 }
             }
     }
     LaunchedEffect(sections.size) { act = act.coerceIn(0, (sections.size - 1).coerceAtLeast(0)) }
     LaunchedEffect(vm.homeTick, vm.query) {
-        listState.scrollToItem(0)
+        listState.scrollToItem(currentLead)
         act = 0
     }
+    // Coming back from another app starts from the letters again, not from what was waiting then.
+    LaunchedEffect(vm.hiddenTick) { if (vm.hiddenTick > 0 && listState.firstVisibleItemIndex < currentLead) listState.scrollToItem(currentLead) }
     LaunchedEffect(vm.homeTick) { if (vm.homeTick > 0) focus.clearFocus() }
     DisposableEffect(Unit) { onDispose { onSearching(false) } }
     // Putting the keyboard away ends the search field's turn, which brings the month back.
@@ -215,30 +236,13 @@ fun AppPane(
             } else {
                 Modifier.padding(start = padL, top = 28.dp)
             }
-            Row(place.width(paneW - padL * 2).graphicsLayer { alpha = clear }) {
-                Column(if (split) Modifier.weight(1f) else Modifier) {
-                    ClockFace(if (split) clockScale(paneW - padL * 2) else 1f)
-                    Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        DateLine(if (split) 16.sp else 14.sp)
-                        // The narrow pane has room for one of the two.
-                        if (!vm.isDefaultHome && !(compact && vm.showsPods)) {
-                            Txt(
-                                "Set as home",
-                                Modifier
-                                    .padding(start = 12.dp)
-                                    .drawBehind {
-                                        drawLine(p.accent, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx())
-                                    }
-                                    .tap(onClick = onSetAsHome),
-                                size = 14.sp,
-                                weight = FontWeight.Medium,
-                            )
-                        }
-                    }
-                    // The AirPods battery goes under the large clock, and to the far side of the small one.
-                    if (split) PodsCharge(vm, Modifier.padding(top = 14.dp))
-                }
-                if (!split) Box(Modifier.weight(1f).padding(top = 11.dp), Alignment.TopEnd) { PodsCharge(vm) }
+            val head = place.graphicsLayer { alpha = clear }
+            val headW = paneW - padL * 2
+            val bell = !list.searching && !inNotices
+            if (split) {
+                ClockColumn(vm, headW, bell, toNotices, head, onSetAsHome = onSetAsHome)
+            } else {
+                ClockHead(vm, headW, bell, toNotices, onSetAsHome, head)
             }
         }
 
@@ -252,11 +256,12 @@ fun AppPane(
                 .fadeEdges(14.dp, 28.dp),
             contentPadding = PaddingValues(start = if (split) 12.dp else padL, end = 10.dp, top = ListPadding, bottom = if (split) 40.dp else 100.dp),
         ) {
+            if (lead > 0) item(NoticesKey) { WaitingSection(vm, active = inNotices, open) }
             itemsIndexed(list.rows, key = { _, row -> row.id }, contentType = { _, row -> row is ListRow.Header }) { index, row ->
                 when (row) {
                     is ListRow.Header -> SectionHeader(
                         title = row.title,
-                        active = !list.searching && row.section == act,
+                        active = !list.searching && row.section == act && !inNotices,
                         first = index == 0,
                         drawn = { if (list.searching) 1f else span(intro.value, 0.1f + minOf(row.section, 8) * 0.05f, 0.7f) },
                     )
@@ -281,7 +286,7 @@ fun AppPane(
             if (i !in sections.indices) return
             if (i != act) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             act = i
-            runner.goTo(sections[i].firstRow)
+            runner.goTo(sections[i].firstRow + currentLead)
         }
         Column(
             modifier = Modifier
@@ -324,7 +329,7 @@ fun AppPane(
             sections.forEachIndexed { i, section ->
                 EdgeMark(
                     section,
-                    on = i == act,
+                    on = i == act && !inNotices,
                     rests = edge.rests(i, act),
                     itemH = with(density) { edge.pitch.toDp() },
                     restY = edge.restY(i),
@@ -349,7 +354,7 @@ fun AppPane(
             ) {
                 Txt(
                     current.label,
-                    size = if (current.recent) 16.sp else 26.sp,
+                    size = 26.sp,
                     weight = FontWeight.Bold,
                     color = p.onAccent,
                     family = Grotesk,
@@ -452,6 +457,25 @@ fun AppPane(
     }
 }
 
+/** The apps with notifications waiting, the most first, as a section like those of the letters. */
+@Composable
+private fun WaitingSection(vm: LauncherViewModel, active: Boolean, open: (AppEntry) -> Unit) {
+    val waiting = vm.waiting
+    // One app left over takes the place of the line that would stand for it.
+    val shown = if (vm.waitingAll || waiting.size <= WAITING_SHOWN + 1) waiting.size else WAITING_SHOWN
+    Column {
+        SectionHeader("NOTIFICATIONS", active, first = true, drawn = { 1f })
+        waiting.take(shown).forEach { AppRow(vm, ListRow.App(it.app, "n"), open) { WaitingEnd(vm, it) } }
+        if (waiting.size > shown) {
+            Box(
+                Modifier.fillMaxWidth().heightIn(min = 44.dp).tap(onClick = vm::showAllWaiting),
+                contentAlignment = Alignment.CenterStart,
+            ) { Txt("${waiting.size - shown} more", size = 14.sp, color = LocalPalette.current.muted) }
+        }
+        Spacer(Modifier.height(18.dp))
+    }
+}
+
 @Composable
 private fun SectionHeader(title: String, active: Boolean, first: Boolean, drawn: () -> Float) {
     val p = LocalPalette.current
@@ -476,12 +500,12 @@ private fun SectionHeader(title: String, active: Boolean, first: Boolean, drawn:
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AppRow(vm: LauncherViewModel, row: ListRow.App, open: (AppEntry) -> Unit) {
+private fun AppRow(vm: LauncherViewModel, row: ListRow.App, open: (AppEntry) -> Unit, end: (@Composable () -> Unit)? = null) {
     val p = LocalPalette.current
     val view = LocalView.current
     val app = row.app
     Column {
-        Box(
+        Row(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = if (row.large) 46.dp else 44.dp)
@@ -496,14 +520,16 @@ private fun AppRow(vm: LauncherViewModel, row: ListRow.App, open: (AppEntry) -> 
                     },
                     onClick = { if (vm.menuRow != null) vm.menuRow = null else open(app) },
                 ),
-            contentAlignment = Alignment.CenterStart,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Txt(
                 app.label,
+                Modifier.weight(1f),
                 size = if (row.large) 20.sp else 17.sp,
                 weight = if (row.large) FontWeight.Medium else FontWeight.Normal,
                 spacing = (-0.015).em,
             )
+            end?.invoke()
         }
         if (vm.menuRow == row.id) {
             Row(
@@ -571,22 +597,13 @@ private fun EdgeMark(
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.requiredSize(24.dp), contentAlignment = Alignment.Center) {
-            if (section.recent) {
-                Canvas(Modifier.size(15.dp)) {
-                    val u = size.minDimension / 14f
-                    drawCircle(color, 5.2f * u, style = Stroke(1.6f * u))
-                    drawLine(color, Offset(7f * u, 4.2f * u), Offset(7f * u, 7f * u), 1.6f * u, StrokeCap.Round)
-                    drawLine(color, Offset(7f * u, 7f * u), Offset(8.9f * u, 8.4f * u), 1.6f * u, StrokeCap.Round)
-                }
-            } else {
-                Txt(
-                    section.label,
-                    size = with(LocalDensity.current) { 14.dp.toSp() },
-                    weight = if (on) FontWeight.Bold else FontWeight.Medium,
-                    color = color,
-                    family = Grotesk,
-                )
-            }
+            Txt(
+                section.label,
+                size = with(LocalDensity.current) { 14.dp.toSp() },
+                weight = if (on) FontWeight.Bold else FontWeight.Medium,
+                color = color,
+                family = Grotesk,
+            )
         }
     }
 }
@@ -634,12 +651,4 @@ private class ListRunner(private val list: LazyListState, private val scope: Cor
     private companion object {
         const val MAX_SCREENS_PER_SECOND = 22f
     }
-}
-
-private val DateText = DateTimeFormatter.ofPattern("EEEE, MMMM d", Locale.ENGLISH)
-
-@Composable
-fun DateLine(size: TextUnit = 14.sp) {
-    val now by rememberNow(60_000L)
-    Txt(now.format(DateText), size = size, color = LocalPalette.current.muted, lineHeight = 20.sp)
 }

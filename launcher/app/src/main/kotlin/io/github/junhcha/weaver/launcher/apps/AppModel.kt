@@ -50,22 +50,18 @@ sealed interface ListRow {
 }
 
 /** A stop on the edge index. [firstRow] is the position of its header in [AppList.rows]. */
-data class Section(val label: String, val recent: Boolean, val firstRow: Int)
+data class Section(val label: String, val firstRow: Int)
 
 data class AppList(val rows: List<ListRow>, val sections: List<Section>, val searching: Boolean)
-
-const val RECENT_LIMIT = 5
 
 private fun squash(text: String) = text.lowercase().filterNot(Char::isWhitespace)
 
 /**
- * Builds the scrollable list: RECENT (launch history without the apps on a switch), then every app by letter.
+ * Builds the scrollable list: every app by letter.
  * With a query the list is a flat result set, names that start with the query first.
  */
 fun buildAppList(
     apps: List<AppEntry>,
-    recent: List<String>,
-    pinned: Set<String>,
     query: String,
     labelOrder: Comparator<String> = String.CASE_INSENSITIVE_ORDER,
 ): AppList {
@@ -89,19 +85,12 @@ fun buildAppList(
 
     val rows = ArrayList<ListRow>(sorted.size + 32)
     val sections = ArrayList<Section>()
-    val byKey = apps.associateBy { it.key }
-    val recentApps = recent.asSequence().filter { it !in pinned }.mapNotNull { byKey[it] }.take(RECENT_LIMIT).toList()
-    if (recentApps.isNotEmpty()) {
-        sections += Section("Recent", recent = true, firstRow = 0)
-        rows += ListRow.Header("RECENT", 0)
-        recentApps.forEach { rows += ListRow.App(it, "r") }
-    }
     var current: String? = null
     for (app in sorted) {
         val letter = sectionOf(app.label)
         if (letter != current) {
             current = letter
-            sections += Section(letter, recent = false, firstRow = rows.size)
+            sections += Section(letter, firstRow = rows.size)
             rows += ListRow.Header(letter, sections.lastIndex)
         }
         rows += ListRow.App(app, "a")
@@ -115,7 +104,3 @@ fun sectionAt(sections: List<Section>, rowIndex: Int): Int {
     sections.forEachIndexed { i, s -> if (s.firstRow <= rowIndex) found = i }
     return found
 }
-
-/** Moves [key] to the front of the launch history, capped so the stored list stays small. */
-fun pushRecent(recent: List<String>, key: String, cap: Int = 40): List<String> =
-    (listOf(key) + recent.filter { it != key }).take(cap)

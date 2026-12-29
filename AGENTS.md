@@ -12,10 +12,11 @@ on the Galaxy Z Fold8; layouts are chosen by screen size, not by model.
 ./gradlew assembleDebug lint testDebugUnitTest
 ```
 
-List, switch and calendar rules are plain Kotlin (`apps/AppModel.kt`, `dock/Dock.kt`,
-`calendar/CalendarModel.kt`) with JVM tests. `ui/LauncherScreenTest` renders the real screens under
-Robolectric with fake app and calendar sources; add `-Dweaver.screenshotDir=<dir>` to save a PNG of
-each screen. Tests must not read the real app list or the real calendar.
+List, switch, calendar and notification rules are plain Kotlin (`apps/AppModel.kt`, `dock/Dock.kt`,
+`calendar/CalendarModel.kt`, `notices/NoticeModel.kt`) with JVM tests. `ui/LauncherScreenTest` renders
+the real screens under Robolectric with fake sources; add `-Dweaver.screenshotDir=<dir>` to save a PNG
+of each screen. Tests must not read the real app list, calendar or notifications. The launcher only
+counts notifications: never keep or log what they say.
 
 The pictures in the root README are screens from `ui/ReadmeShotsTest` set into a drawn phone by
 `launcher/images/mockup.js` (commands in `launcher/README.md`). Renew them when a pictured screen
