@@ -42,15 +42,10 @@
 
 ## 설치
 
-아직 배포용 파일이 없어 직접 빌드합니다. JDK 21과 Android SDK(`platforms;android-36`)가 필요합니다.
+1. 폰에서 [최신 릴리스](https://github.com/JunHCha/weaver-launcher/releases/latest)의 APK를 내려받아 엽니다. 브라우저에서 앱 설치를 허용할지 물으면 허용합니다.
+2. 앱을 열어 시계 아래의 Set as home을 누르면 기본 홈 앱으로 지정할 수 있습니다.
 
-```sh
-cd launcher
-./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-설치 후 앱을 열어 시계 아래의 Set as home을 누르면 기본 홈 앱으로 지정할 수 있습니다.
+자동 업데이트는 없습니다. 새 버전은 릴리스에서 받아 그대로 덮어 설치하면 설정이 유지됩니다. 직접 빌드하는 방법은 [launcher/README.md](launcher/README.md)에 있습니다.
 
 화면별 자세한 동작, 권한, 바탕화면은 [launcher/README.md](launcher/README.md)에 있습니다.
 
@@ -63,6 +58,8 @@ cd launcher
 
 같은 검사를 GitHub Actions에서 수동 실행하거나 `v*` 태그를 올릴 때 돌립니다. 작업 규칙은 [AGENTS.md](AGENTS.md)에 있습니다.
 
-글꼴은 [Inter](launcher/licenses/OFL-Inter.txt)와 [Space Grotesk](launcher/licenses/OFL-SpaceGrotesk.txt)입니다(SIL Open Font License).
+## 라이선스
+
+코드는 [MIT 라이선스](LICENSE)입니다. 앱에 들어 있는 글꼴 [Inter](launcher/licenses/OFL-Inter.txt)와 [Space Grotesk](launcher/licenses/OFL-SpaceGrotesk.txt)는 SIL Open Font License를 따릅니다.
 
 <sub>Galaxy와 Galaxy Z Fold는 삼성전자의, AirPods는 Apple의 상표입니다. 이 프로젝트는 두 회사와 관련이 없습니다.</sub>
