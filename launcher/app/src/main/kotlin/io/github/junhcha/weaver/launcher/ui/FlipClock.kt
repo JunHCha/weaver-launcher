@@ -9,11 +9,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -74,7 +71,7 @@ fun rememberNow(stepMillis: Long): State<LocalDateTime> {
 
 /** The clock: hours and minutes as plain large digits, and beside them the seconds on small cards that turn over. */
 @Composable
-fun ClockFace(scale: Float = 1f, seconds: Boolean = true) {
+fun ClockFace(scale: Float = 1f) {
     val p = LocalPalette.current
     val context = LocalContext.current
     val now by rememberNow(1_000L)
@@ -103,39 +100,41 @@ fun ClockFace(scale: Float = 1f, seconds: Boolean = true) {
         }
         Digits(mm, scale)
         // Lifted so the cards stand on the same line as the digits.
-        if (seconds) SecondCards(ss, Modifier.padding(start = 9.dp, bottom = 13.dp))
+        SecondCards(ss, secondScale(scale), Modifier.padding(bottom = 13.dp * scale))
     }
 }
 
-/** The clock as large as the width allows, for the screen standing on a desk. */
+/** The seconds grow half as fast as the digits, so they stay the small part of a large clock. */
+private fun secondScale(scale: Float) = 1f + (scale - 1f) / 2f
+
+/**
+ * How far [ClockFace] can grow with its seconds still beside it in [width]. It holds from one minute to the next.
+ * With [fill] a one-digit hour uses the room of the missing digit; otherwise the size is the same all day.
+ */
 @Composable
-fun DeskClock(modifier: Modifier = Modifier) {
+fun clockScale(width: Dp, fill: Boolean): Float {
     val measurer = rememberTextMeasurer()
-    val context = LocalContext.current
-    val now by rememberNow(1_000L)
-    val hourDigits = if (DateFormat.is24HourFormat(context) || (now.hour + 11) % 12 + 1 >= 10) 2 else 1
-    Column(modifier) {
-        BoxWithConstraints {
-            // Measured with zeros, the widest digits, so the size holds from one minute to the next.
-            val natural = with(LocalDensity.current) {
-                measurer.measure("0".repeat(hourDigits), DigitStyle).size.width.toDp() + measurer.measure("00", DigitStyle).size.width.toDp() + 15.dp
-            }
-            ClockFace(scale = (maxWidth / natural).coerceIn(1f, 2f), seconds = false)
-        }
-        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            DateLine()
-            Spacer(Modifier.weight(1f))
-            SecondCards("%02d".format(now.second))
-        }
+    val density = LocalDensity.current
+    val now by rememberNow(60_000L)
+    val hour = if (fill && !DateFormat.is24HourFormat(LocalContext.current) && (now.hour + 11) % 12 < 9) 1 else 2
+    return remember(width, density, measurer, hour) {
+        // Zeros are the widest digits.
+        fun zeros(n: Int) = with(density) { measurer.measure("0".repeat(n), DigitStyle).size.width.toDp() }
+        val digits = zeros(hour) + zeros(2) + 15.dp
+        // digits * s + SecondsWidth * (1 + s) / 2 = width
+        ((width - SecondsWidth / 2) / (digits + SecondsWidth / 2)).coerceIn(1f, 2.4f)
     }
 }
 
 @Composable
-private fun SecondCards(digits: String, modifier: Modifier = Modifier) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        digits.forEach { FlipCard(it, 15.dp, 23.dp, 18.dp) }
+private fun SecondCards(digits: String, scale: Float, modifier: Modifier = Modifier) {
+    Row(modifier.padding(start = 9.dp * scale), horizontalArrangement = Arrangement.spacedBy(2.dp * scale)) {
+        digits.forEach { FlipCard(it, 15.dp * scale, 23.dp * scale, 18.dp * scale) }
     }
 }
+
+/** Two cards, the gap between them and the gap before them. */
+private val SecondsWidth = 41.dp
 
 @Composable
 private fun Digits(text: String, scale: Float) {
