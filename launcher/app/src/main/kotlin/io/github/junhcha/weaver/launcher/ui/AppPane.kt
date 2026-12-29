@@ -101,10 +101,14 @@ import kotlinx.coroutines.launch
 private val SearchBottom = 14.dp
 private val SearchHeight = 44.dp
 private val SwitchBottom = SearchBottom + SearchHeight + 12.dp
-private val SwitchHeight = 48.dp
-private val ListBottom = SwitchBottom + SwitchHeight + 6.dp
+
+/** Tall enough for a switch to look like one that rocks up and down: nearly as tall as it is wide. */
+private fun switchHeight(layout: HomeLayout) = when (layout) {
+    HomeLayout.COVER -> 66.dp
+    HomeLayout.SIDE -> 60.dp
+    else -> 56.dp
+}
 private val ListPadding = 14.dp
-private val AboveSwitches = SwitchBottom + SwitchHeight + 10.dp
 
 /** How far the edge letters step in from under the finger while they are held, and how much more the nearest one does. */
 private val StripShift = 40.dp
@@ -143,7 +147,9 @@ fun AppPane(
     val keyboard = WindowInsets.ime.getBottom(density) > 0
     val imeOpen = keyboard && !split
     val listTop = if (split) 6.dp else if (imeOpen) 16.dp else 112.dp
-    val listBottom = if (split) 6.dp else ListBottom
+    val switchH = switchHeight(layout)
+    val aboveSwitches = SwitchBottom + switchH + 10.dp
+    val listBottom = if (split) 6.dp else SwitchBottom + switchH + 6.dp
 
     val list = vm.appList
     val sections = list.sections
@@ -205,7 +211,7 @@ fun AppPane(
             // Beside the list there is a whole column for the clock, so it grows to the width and stands in the middle.
             val clear by animateFloatAsState(if (split && hold != null) TipDim else 1f, tween(120), label = "clock")
             val place = if (split) {
-                Modifier.padding(start = padL, bottom = SwitchBottom + SwitchHeight).fillMaxHeight().wrapContentHeight(ClockHeight)
+                Modifier.padding(start = padL, bottom = SwitchBottom + switchH).fillMaxHeight().wrapContentHeight(ClockHeight)
             } else {
                 Modifier.padding(start = padL, top = 28.dp)
             }
@@ -422,14 +428,14 @@ fun AppPane(
                 .align(Alignment.BottomStart)
                 .padding(start = padL, bottom = SwitchBottom)
                 .width(paneW - padL * 2)
-                .height(SwitchHeight),
+                .height(switchH),
         )
 
         AssignPanel(
             vm,
             Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = padL, bottom = AboveSwitches)
+                .padding(start = padL, bottom = aboveSwitches)
                 .width(paneW - padL * 2),
         )
 
@@ -440,7 +446,7 @@ fun AppPane(
                     active = h.pos.ordinal,
                     centerX = padL + (paneW - padL * 2) / SWITCH_COUNT * (h.switch + 0.5f),
                     leftRoom = leftRoom,
-                    bottom = AboveSwitches,
+                    bottom = aboveSwitches,
                 )
             }
         }

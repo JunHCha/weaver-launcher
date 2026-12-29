@@ -27,7 +27,7 @@ import io.github.junhcha.weaver.launcher.dock.SWITCH_COUNT
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
 
 private val Side = 22.dp
-private val BarHeight = 56.dp
+private val BarHeight = 62.dp
 
 /** Kept off the bottom edge, where the system takes upward swipes. */
 private val BarBottom = 30.dp
