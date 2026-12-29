@@ -3,6 +3,7 @@ package io.github.junhcha.weaver.launcher.pods
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
@@ -29,7 +30,7 @@ interface PodsSource {
     val supported: Boolean
     fun hasPermission(): Boolean
 
-    /** Reports the battery while AirPods are connected to this phone, and null once they are not. */
+    /** Reports the battery of AirPods heard nearby, and null once they fall silent. */
     fun start(listener: (PodsBattery?) -> Unit)
 
     /** The launcher left the screen. */
@@ -38,17 +39,20 @@ interface PodsSource {
 }
 
 /**
- * Listens to the status AirPods broadcast over Bluetooth LE. It listens only while AirPods are connected to this
- * phone and the launcher is on screen, so there is no background work and no notification.
+ * Listens to the status AirPods broadcast over Bluetooth LE. They do so whenever they are out of a closed case, also
+ * while they play from another device such as a Mac, so being paired with this phone is enough. It listens only while
+ * the launcher is on screen: there is no background work and no notification.
  */
 @SuppressLint("MissingPermission", "InlinedApi") // start() does nothing without the permissions, and the rest runs only after it.
 class PodsRepository(private val context: Context) : PodsSource {
     private val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
     private val handler = Handler(Looper.getMainLooper())
     private val end = Runnable(::stop)
+    private val silence = Runnable { if (!connected) listener?.invoke(null) }
 
     private var listener: ((PodsBattery?) -> Unit)? = null
     private var headphones: BluetoothProfile? = null
+    private var connected = false
     private var scanner: BluetoothLeScanner? = null
     private var nearest = NearestPods()
     private var heardAt = 0L
@@ -68,10 +72,11 @@ class PodsRepository(private val context: Context) : PodsSource {
         if (SystemClock.elapsedRealtime() - heardAt > STALE_MS) listener(null)
         // Bluetooth sends this under its own user id, which a receiver that is not exported would never hear.
         // Only the system can send it, and it is used as a nudge to look again, not for what it carries.
-        ContextCompat.registerReceiver(
-            context, connection, IntentFilter(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED,
-        )
+        val changes = IntentFilter(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+        changes.addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        ContextCompat.registerReceiver(context, connection, changes, ContextCompat.RECEIVER_EXPORTED)
         adapter?.getProfileProxy(context, profile, BluetoothProfile.A2DP)
+        refresh()
     }
 
     /** Stops a little later: Android refuses an app that starts scanning more than five times in 30 seconds. */
@@ -82,6 +87,7 @@ class PodsRepository(private val context: Context) : PodsSource {
 
     override fun stop() {
         handler.removeCallbacks(end)
+        handler.removeCallbacks(silence)
         if (listener == null) return
         listener = null
         stopScan()
@@ -111,12 +117,21 @@ class PodsRepository(private val context: Context) : PodsSource {
     }
 
     private fun refresh() {
-        if (headphones?.connectedDevices.orEmpty().any(::isAirPods)) {
+        if (listener == null) return
+        connected = headphones?.connectedDevices.orEmpty().any(::isAirPods)
+        // Nothing is bonded while Bluetooth is off.
+        if (adapter?.bondedDevices.orEmpty().any(::isAirPods)) {
             startScan()
+            waitForSilence()
         } else {
             stopScan()
             listener?.invoke(null)
         }
+    }
+
+    private fun waitForSilence() {
+        handler.removeCallbacks(silence)
+        handler.postDelayed(silence, SILENCE_MS)
     }
 
     private fun isAirPods(device: BluetoothDevice) = device.uuids.orEmpty().any { it in ServiceIds }
@@ -151,8 +166,9 @@ class PodsRepository(private val context: Context) : PodsSource {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val battery = result.scanRecord?.getManufacturerSpecificData(APPLE_COMPANY_ID)?.let(::decodePods) ?: return
             val now = SystemClock.elapsedRealtime()
-            if (!nearest.hear(result.device.address, result.rssi, now)) return
+            if (!nearest.hear(result.device.address, result.rssi, now, connected)) return
             heardAt = now
+            waitForSilence()
             listener?.invoke(battery)
         }
 
@@ -170,6 +186,9 @@ class PodsRepository(private val context: Context) : PodsSource {
             ParcelUuid.fromString("2a72e02b-7b99-778f-014d-ad0b7221ec74"),
         )
         private const val LINGER_MS = 10_000L
+
+        /** AirPods that are not connected here and were not heard for this long are back in their case, or gone. */
+        private const val SILENCE_MS = 30_000L
 
         /** A reading older than this is not shown again while waiting for a new one. */
         private const val STALE_MS = 10 * 60_000L

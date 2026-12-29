@@ -66,16 +66,20 @@ class NearestPods {
 
     private val heard = ArrayDeque<Heard>()
 
-    /** Notes a broadcast heard at [at] milliseconds. True when it comes from the nearest pair. */
-    fun hear(address: String, rssi: Int, at: Long): Boolean {
+    /**
+     * Notes a broadcast heard at [at] milliseconds. True when it comes from the nearest pair and that is near enough.
+     * Pairs that are not [connected] to this phone have to be closer, as they may well be a neighbor's.
+     */
+    fun hear(address: String, rssi: Int, at: Long, connected: Boolean): Boolean {
         heard.removeAll { at - it.at > WINDOW_MS }
         heard += Heard(address, rssi, at)
         val nearest = heard.maxBy { it.rssi }
-        return nearest.address == address && nearest.rssi >= MIN_RSSI
+        return nearest.address == address && nearest.rssi >= if (connected) CONNECTED_RSSI else NEARBY_RSSI
     }
 
     private companion object {
         const val WINDOW_MS = 10_000L
-        const val MIN_RSSI = -70
+        const val CONNECTED_RSSI = -75
+        const val NEARBY_RSSI = -62
     }
 }

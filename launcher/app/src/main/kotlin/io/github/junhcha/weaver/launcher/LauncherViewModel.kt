@@ -202,7 +202,7 @@ class LauncherViewModel(
 
     // AirPods
 
-    /** Battery of the AirPods connected to this phone, or null while there are none. */
+    /** Battery of the AirPods in use nearby, or null while there are none. */
     var pods by mutableStateOf<PodsBattery?>(null)
         private set
 

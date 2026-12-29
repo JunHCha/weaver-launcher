@@ -57,14 +57,21 @@ class PodsModelTest {
     @Test
     fun `a stranger farther away is ignored until the own pair has been quiet`() {
         val nearest = NearestPods()
-        assertTrue(nearest.hear("mine", -50, 0))
-        assertFalse(nearest.hear("theirs", -60, 1_000))
+        assertTrue(nearest.hear("mine", -50, 0, connected = true))
+        assertFalse(nearest.hear("theirs", -60, 1_000, connected = true))
         // One weak broadcast from the own pair does not hand over to the stranger.
-        assertTrue(nearest.hear("mine", -68, 2_000))
-        assertFalse(nearest.hear("theirs", -60, 3_000))
+        assertTrue(nearest.hear("mine", -68, 2_000, connected = true))
+        assertFalse(nearest.hear("theirs", -60, 3_000, connected = true))
         // The own pair changed its address, as it does every few minutes.
-        assertTrue(nearest.hear("mine again", -49, 4_000))
-        assertTrue(nearest.hear("theirs", -60, 20_000))
-        assertFalse(nearest.hear("far away", -80, 40_000))
+        assertTrue(nearest.hear("mine again", -49, 4_000, connected = true))
+        assertTrue(nearest.hear("theirs", -60, 20_000, connected = true))
+        assertFalse(nearest.hear("far away", -80, 40_000, connected = true))
+    }
+
+    @Test
+    fun `a pair that is not connected to this phone has to be closer`() {
+        assertTrue(NearestPods().hear("pair", -70, 0, connected = true))
+        assertFalse(NearestPods().hear("pair", -70, 0, connected = false))
+        assertTrue(NearestPods().hear("pair", -55, 0, connected = false))
     }
 }
