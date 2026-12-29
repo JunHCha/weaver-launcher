@@ -15,22 +15,21 @@ const font = (name) => fs.readFileSync(path.join(__dirname, '../app/src/main/res
 const shot = (name) => `data:image/png;base64,${fs.readFileSync(path.join(shots, `readme-${name}.png`)).toString('base64')}`
 
 const MM = 5 // CSS pixels per millimetre before a phone is scaled into its picture
+const EDGE = 3 // CSS pixels of metal frame around the black
 
-// Size of the body and the panel in mm and of the panel in dp; the status bar above the shot and the camera cutout to its left, in dp, as read from the phone.
-// The gesture bar below the shot is 15 dp.
+// mm: size of the body. pad: from the body's edge to the lit panel, top right bottom left. round: corners of the body and of the panel. All in millimetres.
+// dp: size of the panel; top: status bar above the shot; left: camera cutout beside it. In dp, as the phone reports them; the gesture bar below is 15 dp.
+// hole: where the front camera sits, as a share of the panel. The turned phones have their top edge on the left, so the folded one has its hinge below.
 const PANEL = {
-  open: { mm: [161.4, 123.9], screen: [153.9, 116.2], dp: [933, 704], top: 30, left: 0 },
-  upright: { mm: [123.9, 161.4], screen: [116.2, 153.9], dp: [704, 933], top: 30, left: 0 },
-  cover: { mm: [81.9, 123.9], screen: [74.1, 117], dp: [475, 751], top: 42, left: 0 },
-  desk: { mm: [123.9, 81.9], screen: [117, 74.1], dp: [751, 475], top: 30, left: 40 },
+  open: { mm: [161.4, 123.9], pad: [3.5, 3.3, 3.5, 3.3], round: ['3.3mm', 1.15], dp: [933, 704], top: 30, left: 0, hole: [0.76, 0.032] },
+  upright: { mm: [123.9, 161.4], pad: [3.3, 3.5, 3.3, 3.5], round: ['3.3mm', 1.15], dp: [704, 933], top: 30, left: 0, hole: [0.032, 0.24] },
+  cover: { mm: [81.9, 123.9], pad: [3.6, 3.4, 3.4, 4.5], round: ['.8mm 3.3mm 3.3mm .8mm', 1.55], dp: [475, 751], top: 42, left: 0, hole: [0.5, 0.031] },
+  desk: { mm: [123.9, 81.9], pad: [3.4, 3.4, 4.5, 3.6], round: ['3.3mm 3.3mm .8mm .8mm', 1.55], dp: [751, 475], top: 30, left: 40, hole: [0.031, 0.5] },
 }
-// Where the front cameras sit, as a share of the panel. The turned phones have their top edge on the left.
-const HOLE = { open: [0.75, 0.024], upright: [0.024, 0.25], cover: [0.5, 0.028], desk: [0.028, 0.5] }
 
 function screen(kind, name, dark) {
-  const { dp, top, left } = PANEL[kind]
+  const { dp, top, left, hole } = PANEL[kind]
   const ink = dark ? '#F1EFE9' : '#151515'
-  const [hx, hy] = HOLE[kind]
   const u = (n) => `calc(${n} * var(--dp))`
   return `<div class="screen" style="background:${dark ? '#131312' : '#F4F2EC'};color:${ink}">
     <div class="status" style="height:${u(top)};font-size:${u(12.5)};padding:0 ${u(kind === 'cover' || kind === 'desk' ? 26 : 30)}">
@@ -43,17 +42,18 @@ function screen(kind, name, dark) {
     </div>
     <img src="${shot(name)}" style="width:${u(dp[0] - left)};margin-left:${u(left)};display:block">
     <i class="pill" style="width:${u(108)};height:${u(3.5)};bottom:${u(6)};background:${ink}"></i>
-    <i class="hole" style="left:${hx * 100}%;top:${hy * 100}%;width:${u(15)};height:${u(15)}"></i>
+    <i class="hole" style="left:${hole[0] * 100}%;top:${hole[1] * 100}%;width:${u(20.5)};height:${u(20.5)}"></i>
   </div>`
 }
 
-/** One flat phone. [fold] draws the soft line where the inner screen bends. */
+/** One flat phone. The inner screen gets the soft line where it bends, the folded phone the strip of its hinge. */
 function body(kind, name, dark) {
-  const { mm, screen: s, dp } = PANEL[kind]
-  const inner = kind === 'open' || kind === 'upright'
-  const style = `width:${mm[0] * MM}px;height:${mm[1] * MM}px;--dp:${(s[0] * MM) / dp[0]}px;--bx:${((mm[0] - s[0]) / 2) * MM}px;--by:${((mm[1] - s[1]) / 2) * MM}px`
-  const crease = inner ? `<b class="crease ${kind}"></b>` : `<b class="spine ${kind}"></b>`
-  return `<div class="phone" style="${style}">${screen(kind, name, dark)}${crease}</div>`
+  const { mm, pad, round, dp } = PANEL[kind]
+  const px = (n) => `${n * MM}px`
+  const corners = round[0].replace(/([\d.]+)mm/g, (_, n) => px(n))
+  const style = `width:${px(mm[0])};height:${px(mm[1])};border-radius:${corners};--dp:${((mm[0] - pad[1] - pad[3]) * MM) / dp[0]}px;--pad:${pad.map((n) => `${n * MM - EDGE}px`).join(' ')};--panel:${px(round[1])}`
+  const line = kind === 'open' || kind === 'upright' ? 'crease' : 'spine'
+  return `<div class="phone" style="${style}">${screen(kind, name, dark)}<b class="${line} ${kind}"></b></div>`
 }
 
 /** An inner screen held not quite flat: the two halves lean toward the viewer from the fold, like an open book. */
@@ -82,23 +82,23 @@ const css = `
 body{position:relative;overflow:hidden;font-family:Inter;color:#151515;background:radial-gradient(120% 130% at 50% 0%,#E6E2D8 0%,#D6D1C5 100%)}
 body.night{background:radial-gradient(120% 130% at 50% 0%,#3A3936 0%,#232220 100%);color:#F1EFE9}
 .place{position:absolute;transform-origin:0 0}
-.phone{position:relative;border-radius:${10.5 * MM}px;padding:var(--by) var(--bx);
+.phone{position:relative;
   background:linear-gradient(#0B0B0B,#0B0B0B) padding-box,linear-gradient(135deg,#8E8C88,#4B4A48 28%,#77756F 52%,#3A3937 78%,#8A8883) border-box;
-  border:3px solid transparent;background-clip:padding-box,border-box;
+  border:${EDGE}px solid transparent;background-clip:padding-box,border-box;
   box-shadow:0 0 0 1px #2B2A28,0 60px 90px -30px rgba(40,34,22,.5),0 24px 36px -14px rgba(40,34,22,.35)}
-.phone .screen{position:absolute;left:calc(var(--bx) - 3px);right:calc(var(--bx) - 3px);top:calc(var(--by) - 3px);bottom:calc(var(--by) - 3px);border-radius:${7.4 * MM}px;overflow:hidden}
+.phone .screen{position:absolute;inset:var(--pad);border-radius:var(--panel);overflow:hidden}
 .status{display:flex;justify-content:space-between;align-items:center;font-family:Inter;font-weight:600}
 .pill{position:absolute;left:50%;transform:translateX(-50%);border-radius:9px;opacity:.75}
 .hole{position:absolute;border-radius:50%;transform:translate(-50%,-50%);background:radial-gradient(circle at 45% 40%,#23262B 0 22%,#060606 40%)}
 .crease,.spine{position:absolute;pointer-events:none}
 .crease.open{left:50%;top:0;bottom:0;width:26px;margin-left:-13px;background:linear-gradient(90deg,transparent,rgba(0,0,0,.035) 46%,rgba(255,255,255,.08) 54%,transparent)}
 .crease.upright{top:50%;left:0;right:0;height:26px;margin-top:-13px;background:linear-gradient(transparent,rgba(0,0,0,.035) 46%,rgba(255,255,255,.08) 54%,transparent)}
-.spine.cover{left:-3px;top:${9 * MM}px;bottom:${9 * MM}px;width:4px;background:linear-gradient(transparent,#A5A39E 12%,#8C8A85 88%,transparent)}
-.spine.desk{bottom:-3px;left:${9 * MM}px;right:${9 * MM}px;height:4px;background:linear-gradient(90deg,transparent,#A5A39E 12%,#8C8A85 88%,transparent)}
+.spine.cover{left:-${EDGE}px;top:${0.2 * MM}px;bottom:${0.2 * MM}px;width:${1.15 * MM}px;border-radius:${0.5 * MM}px 0 0 ${0.5 * MM}px;background:linear-gradient(90deg,#4B4A48,#9C9A95 45%,#6E6C68 80%,#1A1A19)}
+.spine.desk{bottom:-${EDGE}px;left:${0.2 * MM}px;right:${0.2 * MM}px;height:${1.15 * MM}px;border-radius:0 0 ${0.5 * MM}px ${0.5 * MM}px;background:linear-gradient(#1A1A19,#6E6C68 20%,#9C9A95 55%,#4B4A48)}
 .bent{position:relative;perspective:2600px}
 .half{position:absolute;overflow:hidden}
 .half .phone{box-shadow:none}
-.ground{position:absolute;inset:3% 2.5% 0;border-radius:${11 * MM}px;box-shadow:0 60px 90px -20px rgba(40,34,22,.55),0 24px 40px -6px rgba(40,34,22,.35)}
+.ground{position:absolute;inset:3% 2.5% 0;border-radius:${4 * MM}px;box-shadow:0 60px 90px -20px rgba(40,34,22,.55),0 24px 40px -6px rgba(40,34,22,.35)}
 .night .ground{box-shadow:0 60px 90px -20px rgba(0,0,0,.7)}
 .shade{position:absolute;inset:0;pointer-events:none}
 .half.open:nth-of-type(1) .shade{background:linear-gradient(90deg,transparent 60%,rgba(30,24,10,.055))}
