@@ -24,7 +24,8 @@ maker's product pictures.
 
 The UI text is English. The app asks for no network permission; keep it that way unless a feature
 is decided that needs one. It has no release signing config; never commit keys, passwords or their
-copies.
+copies. Releases are made by hand, with an APK signed outside the build (steps in
+`launcher/README.md`); there is no release pipeline.
 
 Keep the adaptive icon in `res/mipmap-anydpi-v26`: moving it to `mipmap-anydpi`, as lint suggests,
 breaks resource processing.
