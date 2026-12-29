@@ -52,9 +52,9 @@ fun DeskPane(vm: LauncherViewModel, leftRoom: Dp, modifier: Modifier = Modifier)
                 .wrapContentHeight(ClockHeight)
                 .graphicsLayer { alpha = clear },
         ) {
-            ClockFace(clockScale(paneW - Side * 2, fill = false))
+            ClockFace(clockScale(paneW - Side * 2))
             Box(Modifier.padding(top = 6.dp)) { DateLine(16.sp) }
-            PodsBelow(vm, 54.dp, Modifier.padding(top = 22.dp))
+            PodsCharge(vm, Modifier.padding(top = 14.dp))
         }
         SwitchBar(
             hold = hold,

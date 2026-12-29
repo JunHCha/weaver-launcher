@@ -107,22 +107,16 @@ fun ClockFace(scale: Float = 1f) {
 /** The seconds grow half as fast as the digits, so they stay the small part of a large clock. */
 private fun secondScale(scale: Float) = 1f + (scale - 1f) / 2f
 
-/**
- * How far [ClockFace] can grow with its seconds still beside it in [width]. It holds from one minute to the next.
- * With [fill] a one-digit hour uses the room of the missing digit; otherwise the size is the same all day.
- */
+/** The size of the clock on a turned screen: large, but never too wide for its seconds to stay beside it in [width]. */
 @Composable
-fun clockScale(width: Dp, fill: Boolean): Float {
+fun clockScale(width: Dp): Float {
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
-    val now by rememberNow(60_000L)
-    val hour = if (fill && !DateFormat.is24HourFormat(LocalContext.current) && (now.hour + 11) % 12 < 9) 1 else 2
-    return remember(width, density, measurer, hour) {
-        // Zeros are the widest digits.
-        fun zeros(n: Int) = with(density) { measurer.measure("0".repeat(n), DigitStyle).size.width.toDp() }
-        val digits = zeros(hour) + zeros(2) + 15.dp
+    return remember(width, density, measurer) {
+        // Zeros are the widest digits, and two for the hour keep the size the same all day.
+        val digits = with(density) { measurer.measure("0000", DigitStyle).size.width.toDp() } + 15.dp
         // digits * s + SecondsWidth * (1 + s) / 2 = width
-        ((width - SecondsWidth / 2) / (digits + SecondsWidth / 2)).coerceIn(1f, 2.4f)
+        ((width - SecondsWidth / 2) / (digits + SecondsWidth / 2)).coerceIn(1f, 1.6f)
     }
 }
 

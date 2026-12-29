@@ -505,7 +505,9 @@ class LauncherScreenTest {
         val rings = compose.onNodeWithContentDescription("AirPods battery", substring = true).fetchSemanticsNode().boundsInRoot
         assertTrue(rings.left > clock().right)
         assertTrue(rings.bottom < compose.onNodeWithText("Calculator").fetchSemanticsNode().boundsInRoot.top)
-        assertTrue(rings.height > 45 * compose.density.density)
+        // One small group, no taller than the clock.
+        assertTrue(rings.width < 110 * compose.density.density)
+        assertTrue(rings.height < 48 * compose.density.density)
     }
 
     @Test
@@ -585,8 +587,8 @@ class LauncherScreenTest {
         val switches = bounds(SWITCHES)
         assertTrue(line.bottom < switches.top)
         assertTrue(line.top > clock().bottom)
-        assertEquals(switches.left, line.left, 1f)
-        assertEquals(switches.right, line.right, 1f)
+        assertEquals(clock().left, line.left, 1f)
+        assertTrue(line.width < switches.width / 2)
         assertEquals(top, compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y)
         shot("stacked-airpods")
 

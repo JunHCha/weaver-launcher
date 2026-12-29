@@ -208,18 +208,16 @@ fun AppPane(
         }
 
         if (!imeOpen) {
-            // Beside the list there is a whole column for the clock, so it grows to the width and stands in the middle.
+            // Beside the list there is a whole column for the clock, so it is larger and stands near the middle.
             val clear by animateFloatAsState(if (split && hold != null) TipDim else 1f, tween(120), label = "clock")
             val place = if (split) {
                 Modifier.padding(start = padL, bottom = SwitchBottom + switchH).fillMaxHeight().wrapContentHeight(ClockHeight)
             } else {
                 Modifier.padding(start = padL, top = 28.dp)
             }
-            // The AirPods rings go beside the small clock, and under the large one, which gives up some size for them.
-            val scale by animateFloatAsState(if (split) clockScale(paneW - padL * 2, fill = !vm.showsPods) else 1f, tween(260), label = "clockScale")
             Row(place.width(paneW - padL * 2).graphicsLayer { alpha = clear }) {
                 Column(if (split) Modifier.weight(1f) else Modifier) {
-                    ClockFace(scale)
+                    ClockFace(if (split) clockScale(paneW - padL * 2) else 1f)
                     Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         DateLine(if (split) 16.sp else 14.sp)
                         // The narrow pane has room for one of the two.
@@ -237,9 +235,10 @@ fun AppPane(
                             )
                         }
                     }
-                    if (split) PodsBelow(vm, 46.dp, Modifier.padding(top = 14.dp))
+                    // The AirPods battery goes under the large clock, and to the far side of the small one.
+                    if (split) PodsCharge(vm, Modifier.padding(top = 14.dp))
                 }
-                if (!split) PodsBeside(vm, 74.dp, Modifier.padding(start = 16.dp).weight(1f))
+                if (!split) Box(Modifier.weight(1f).padding(top = 11.dp), Alignment.TopEnd) { PodsCharge(vm) }
             }
         }
 
