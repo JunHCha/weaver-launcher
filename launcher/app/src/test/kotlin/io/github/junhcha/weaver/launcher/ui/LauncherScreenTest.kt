@@ -416,13 +416,29 @@ class LauncherScreenTest {
     fun `a full alphabet still fits beside the list`() {
         apps.all += ('A'..'Z').map { app("$it app") } + "가나다라마바사아자차하".map { app("$it 앱") }
         show()
-        compose.onNodeWithContentDescription("Jump to A").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Jump to ㅎ").assertIsDisplayed()
-        shot("letters-many")
         val strip = compose.onNodeWithContentDescription(letters)
-        strip.performTouchInput { down(Offset(width * 0.6f, height * 0.4f)) }
-        compose.mainClock.advanceTimeBy(400)
+        val column = strip.fetchSemanticsNode().boundsInRoot
+        val firstRow = compose.onNodeWithText("A app").fetchSemanticsNode().boundsInRoot
+        val bar = compose.onNodeWithContentDescription(SWITCHES).fetchSemanticsNode().boundsInRoot
+        assertTrue("the letters start below the clock, with the list", column.top > firstRow.top - with(compose.density) { 72.dp.toPx() })
+        assertTrue(column.bottom <= bar.top)
+        shot("letters-many")
+
+        // The list runs to the letter, it does not appear there.
+        compose.mainClock.autoAdvance = false
+        strip.performTouchInput { down(Offset(width * 0.6f, height * 0.5f)) }
+        compose.mainClock.advanceTimeBy(64)
+        compose.onAllNodesWithText("U app").assertCountEquals(0)
+        compose.onAllNodesWithText("A app").assertCountEquals(0)
+        shot("letters-many-running")
+        compose.mainClock.advanceTimeBy(1_500)
+        compose.onNodeWithText("U app").assertIsDisplayed()
+        compose.mainClock.autoAdvance = true
         shot("letters-many-held")
+        strip.performTouchInput { moveTo(Offset(width * 0.6f, height * 0.02f)) }
+        compose.waitForIdle()
+        compose.onNodeWithText("A app").assertIsDisplayed()
+        shot("letters-many-top")
         strip.performTouchInput { up() }
     }
 

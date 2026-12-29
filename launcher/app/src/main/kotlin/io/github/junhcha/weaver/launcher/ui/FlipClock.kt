@@ -45,6 +45,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -67,7 +69,7 @@ fun rememberNow(stepMillis: Long): State<LocalDateTime> {
     }
 }
 
-/** The clock, as split cards that turn over: hours and minutes large, seconds small beside them. */
+/** The clock: hours and minutes as plain large digits, and beside them the seconds on small cards that turn over. */
 @Composable
 fun ClockFace() {
     val p = LocalPalette.current
@@ -88,24 +90,25 @@ fun ClockFace() {
             },
         verticalAlignment = Alignment.Bottom,
     ) {
-        Cards(hh, 33.dp, 52.dp, 44.dp)
+        Digits(hh)
+        // Two drawn dots, so the colon sits level with the digits in any font size.
         Column(
-            Modifier.padding(horizontal = 6.dp).align(Alignment.CenterVertically),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            Modifier.padding(start = 5.5.dp, end = 4.dp).align(Alignment.CenterVertically),
+            verticalArrangement = Arrangement.spacedBy(9.5.dp),
         ) {
             repeat(2) { Box(Modifier.size(5.5.dp).background(p.accent, CircleShape)) }
         }
-        Cards(mm, 33.dp, 52.dp, 44.dp)
-        Box(Modifier.size(width = 7.dp, height = 1.dp))
-        Cards(ss, 15.dp, 23.dp, 18.dp)
+        Digits(mm)
+        // Lifted so the cards stand on the same line as the digits.
+        Row(Modifier.padding(start = 9.dp, bottom = 13.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            ss.forEach { FlipCard(it, 15.dp, 23.dp, 18.dp) }
+        }
     }
 }
 
 @Composable
-private fun Cards(digits: String, width: Dp, height: Dp, text: Dp) {
-    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        digits.forEach { FlipCard(it, width, height, text) }
-    }
+private fun Digits(text: String) {
+    Txt(text, size = 48.sp, weight = FontWeight.Medium, family = Grotesk, spacing = (-0.04).em, lineHeight = 48.sp)
 }
 
 /**
