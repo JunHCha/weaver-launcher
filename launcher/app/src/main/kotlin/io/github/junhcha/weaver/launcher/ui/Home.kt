@@ -58,8 +58,15 @@ fun Home(vm: LauncherViewModel, onSetAsHome: () -> Unit) {
 
             HomeLayout.SIDE, HomeLayout.DESK -> {
                 val calendarW = maxWidth * (if (layout == HomeLayout.DESK) DESK_CALENDAR_SHARE else CALENDAR_SHARE)
-                // Unfolding starts with one line down the divide; the calendar is then drawn out from it.
+                // Unfolding starts with one line down the divide; the calendar is then drawn out from it. It lies under the
+                // panes, so that nothing they open is cut by it.
                 val hinge = rememberTimeline(layout, 0.6f)
+                Canvas(Modifier.fillMaxSize()) {
+                    val x = calendarW.toPx()
+                    val top = (if (layout == HomeLayout.DESK) 14.dp else 28.dp).toPx()
+                    val length = (size.height - top * 2) * span(hinge.value, 0f, 0.6f)
+                    if (length > 0f) drawLine(p.ink, Offset(x, top), Offset(x, top + length), Hair.toPx())
+                }
                 Row(Modifier.fillMaxSize()) {
                     CalendarPane(vm, layout, Modifier.width(calendarW).fillMaxHeight())
                     val rest = Modifier.weight(1f).fillMaxHeight()
@@ -69,12 +76,6 @@ fun Home(vm: LauncherViewModel, onSetAsHome: () -> Unit) {
                         AppPane(vm, listState, layout, leftRoom = calendarW, { searching = it }, onSetAsHome, rest)
                     }
                 }
-                Canvas(Modifier.fillMaxSize()) {
-                    val x = calendarW.toPx()
-                    val top = (if (layout == HomeLayout.DESK) 14.dp else 28.dp).toPx()
-                    val length = (size.height - top * 2) * span(hinge.value, 0f, 0.6f)
-                    if (length > 0f) drawLine(p.ink, Offset(x, top), Offset(x, top + length), Hair.toPx())
-                }
             }
 
             HomeLayout.STACKED -> {
@@ -83,17 +84,17 @@ fun Home(vm: LauncherViewModel, onSetAsHome: () -> Unit) {
                 val away = searching || vm.query.isNotBlank()
                 val calendarH by animateDpAsState(if (away) 0.dp else full, tween(240), label = "calendar")
                 val hinge = rememberTimeline(layout, 0.6f)
-                Column(Modifier.fillMaxSize()) {
-                    Box(Modifier.fillMaxWidth().height(calendarH).clipToBounds()) {
-                        CalendarPane(vm, layout, Modifier.wrapContentHeight(Alignment.Bottom, unbounded = true).height(full).fillMaxWidth())
-                    }
-                    AppPane(vm, listState, layout, leftRoom = 0.dp, { searching = it }, onSetAsHome, Modifier.weight(1f).fillMaxWidth())
-                }
                 Canvas(Modifier.fillMaxSize()) {
                     val y = calendarH.toPx()
                     val side = 28.dp.toPx()
                     val length = (size.width - side * 2) * span(hinge.value, 0f, 0.6f)
                     if (length > 0f && y > 0f) drawLine(p.ink, Offset(side, y), Offset(side + length, y), Hair.toPx())
+                }
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.fillMaxWidth().height(calendarH).clipToBounds()) {
+                        CalendarPane(vm, layout, Modifier.wrapContentHeight(Alignment.Bottom, unbounded = true).height(full).fillMaxWidth())
+                    }
+                    AppPane(vm, listState, layout, leftRoom = 0.dp, { searching = it }, onSetAsHome, Modifier.weight(1f).fillMaxWidth())
                 }
             }
         }

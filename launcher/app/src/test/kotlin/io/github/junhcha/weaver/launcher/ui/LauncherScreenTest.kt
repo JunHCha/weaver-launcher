@@ -12,6 +12,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
@@ -54,7 +55,7 @@ private const val COVER = "w416dp-h656dp-420dpi"
 private const val UNFOLDED = "w868dp-h656dp-land-420dpi"
 /** Unfolded and turned upright, and folded lying on its side, less what the system bars take there. */
 private const val STACKED = "w704dp-h884dp-port-420dpi"
-private const val DESK = "w640dp-h372dp-land-420dpi"
+private const val DESK = "w720dp-h420dp-land-420dpi"
 private const val SWITCHES = "App switches. Touch to see the app, slide up or down for the others."
 
 private fun app(label: String, removable: Boolean = true) =
@@ -428,6 +429,16 @@ class LauncherScreenTest {
 
     private fun bounds(description: String) = compose.onNodeWithContentDescription(description).fetchSemanticsNode().boundsInRoot
 
+    /** The clock is large, stays within the switches' width with its seconds, and keeps clear of both ends. */
+    private fun clockFills(top: Float) {
+        val clock = compose.onNode(hasContentDescription(":", substring = true)).fetchSemanticsNode().boundsInRoot
+        val switches = bounds(SWITCHES)
+        assertTrue(clock.height > 60 * compose.density.density)
+        assertTrue(clock.right <= switches.right + 1f)
+        assertTrue(clock.top - top > 30 * compose.density.density)
+        assertTrue(switches.top - clock.bottom > 40 * compose.density.density)
+    }
+
     @Test
     @Config(qualifiers = STACKED)
     fun `unfolded and upright puts the month above the apps`() {
@@ -438,6 +449,7 @@ class LauncherScreenTest {
         assertTrue(compose.onNodeWithText("31").fetchSemanticsNode().boundsInRoot.bottom < row.top)
         // The list stands beside the switches, so it keeps its height.
         assertTrue(bounds(SWITCHES).right <= row.left)
+        clockFills(month.bottom)
         shot("stacked")
 
         compose.onNodeWithText("16").performTouchInput { click() }
@@ -477,6 +489,7 @@ class LauncherScreenTest {
         compose.onNodeWithText("Dentist").assertIsDisplayed()
         compose.onAllNodesWithText("Search apps").assertCountEquals(0)
         compose.onAllNodesWithText("Calculator").assertCountEquals(0)
+        clockFills(0f)
         shot("desk")
 
         compose.onNodeWithContentDescription(SWITCHES).performTouchInput { down(Offset(width * 0.1f, height / 2f)) }

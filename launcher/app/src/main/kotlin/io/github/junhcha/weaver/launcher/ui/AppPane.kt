@@ -30,11 +30,12 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -200,10 +202,17 @@ fun AppPane(
         }
 
         if (!imeOpen) {
-            Column(Modifier.padding(start = padL, top = if (split) 20.dp else 28.dp, end = padL).width(paneW - padL * 2)) {
-                ClockFace()
+            // Beside the list there is a whole column for the clock, so it grows to the width and stands in the middle.
+            val clear by animateFloatAsState(if (split && hold != null) TipDim else 1f, tween(120), label = "clock")
+            val place = if (split) {
+                Modifier.padding(start = padL, bottom = SwitchBottom + SwitchHeight).fillMaxHeight().wrapContentHeight(ClockHeight)
+            } else {
+                Modifier.padding(start = padL, top = 28.dp)
+            }
+            Column(place.width(paneW - padL * 2).graphicsLayer { alpha = clear }) {
+                ClockFace(if (split) clockScale(paneW - padL * 2, fill = true) else 1f)
                 Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    DateLine()
+                    DateLine(if (split) 16.sp else 14.sp)
                     if (!vm.isDefaultHome) {
                         Txt(
                             "Set as home",
@@ -618,7 +627,7 @@ private class ListRunner(private val list: LazyListState, private val scope: Cor
 private val DateText = DateTimeFormatter.ofPattern("EEEE, MMMM d", Locale.ENGLISH)
 
 @Composable
-fun DateLine() {
+fun DateLine(size: TextUnit = 14.sp) {
     val now by rememberNow(60_000L)
-    Txt(now.format(DateText), size = 14.sp, color = LocalPalette.current.muted, lineHeight = 20.sp)
+    Txt(now.format(DateText), size = size, color = LocalPalette.current.muted, lineHeight = 20.sp)
 }
