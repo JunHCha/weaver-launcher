@@ -27,7 +27,7 @@ import io.github.junhcha.weaver.launcher.dock.SWITCH_COUNT
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
 
 private val Side = 22.dp
-private val BarHeight = 56.dp
+private val BarHeight = 62.dp
 
 /** Kept off the bottom edge, where the system takes upward swipes. */
 private val BarBottom = 30.dp
@@ -52,8 +52,9 @@ fun DeskPane(vm: LauncherViewModel, leftRoom: Dp, modifier: Modifier = Modifier)
                 .wrapContentHeight(ClockHeight)
                 .graphicsLayer { alpha = clear },
         ) {
-            ClockFace(clockScale(paneW - Side * 2, fill = false))
+            ClockFace(clockScale(paneW - Side * 2))
             Box(Modifier.padding(top = 6.dp)) { DateLine(16.sp) }
+            PodsCharge(vm, Modifier.padding(top = 14.dp))
         }
         SwitchBar(
             hold = hold,
