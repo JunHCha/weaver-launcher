@@ -50,6 +50,7 @@ fun Txt(
     family: FontFamily = Inter,
     spacing: TextUnit = TextUnit.Unspecified,
     lineHeight: TextUnit = TextUnit.Unspecified,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
 ) {
     BasicText(
         text = text,
@@ -63,7 +64,8 @@ fun Txt(
             lineHeight = lineHeight,
         ),
         maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
+        overflow = overflow,
+        softWrap = overflow != TextOverflow.Clip,
     )
 }
 

@@ -19,9 +19,13 @@ import io.github.junhcha.weaver.launcher.calendar.CalendarInfo
 import io.github.junhcha.weaver.launcher.calendar.CalendarRepository
 import io.github.junhcha.weaver.launcher.calendar.CalendarSource
 import io.github.junhcha.weaver.launcher.calendar.EventItem
+import io.github.junhcha.weaver.launcher.calendar.calendarColors
 import io.github.junhcha.weaver.launcher.calendar.monthCells
 import io.github.junhcha.weaver.launcher.data.Store
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
+import io.github.junhcha.weaver.launcher.pods.PodsBattery
+import io.github.junhcha.weaver.launcher.pods.PodsRepository
+import io.github.junhcha.weaver.launcher.pods.PodsSource
 import java.text.Collator
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -57,10 +61,11 @@ class LauncherViewModel(
     app: Application,
     private val appRepo: AppSource,
     private val calendarRepo: CalendarSource,
+    private val podsRepo: PodsSource,
     private val store: Store,
     private val clock: () -> LocalDate = LocalDate::now,
 ) : AndroidViewModel(app) {
-    constructor(app: Application) : this(app, AppRepository(app), CalendarRepository(app), Store(app))
+    constructor(app: Application) : this(app, AppRepository(app), CalendarRepository(app), PodsRepository(app), Store(app))
 
     private val collator = Collator.getInstance().apply { strength = Collator.SECONDARY }
     private val labelOrder = Comparator<String> { a, b -> collator.compare(a, b) }
@@ -91,7 +96,11 @@ class LauncherViewModel(
         private set
     var events by mutableStateOf<List<EventItem>>(emptyList())
         private set
+    /** Calendars events can be added to. */
     var calendars by mutableStateOf<List<CalendarInfo>>(emptyList())
+        private set
+    /** Color of every calendar by id, read-only ones included. */
+    var calendarColors by mutableStateOf<Map<Long, Int>>(emptyMap())
         private set
     var calendarGranted by mutableStateOf(calendarRepo.hasPermission())
         private set
@@ -109,6 +118,7 @@ class LauncherViewModel(
     override fun onCleared() {
         appRepo.stop()
         calendarRepo.stop()
+        podsRepo.stop()
     }
 
     // Apps
@@ -190,6 +200,29 @@ class LauncherViewModel(
         onCalendarPermission()
     }
 
+    // AirPods
+
+    /** Battery of the AirPods in use nearby, or null while there are none. */
+    var pods by mutableStateOf<PodsBattery?>(null)
+        private set
+
+    /** Whether to offer the AirPods battery: only until its permission was asked for once. */
+    var offerPods by mutableStateOf(podsRepo.supported && !podsRepo.hasPermission() && !store.podsAsked)
+        private set
+
+    fun onShown() {
+        if (podsRepo.hasPermission()) offerPods = false
+        podsRepo.start { pods = it }
+    }
+
+    fun onHidden() = podsRepo.pause()
+
+    fun onPodsPermission() {
+        store.podsAsked = true
+        offerPods = false
+        onShown()
+    }
+
     // Calendar
 
     fun onCalendarPermission() {
@@ -209,7 +242,8 @@ class LauncherViewModel(
                 calendarRepo.calendars() to calendarRepo.events(range.first(), range.last(), hot)
             }
             if (shown == month) {
-                calendars = cals
+                calendars = cals.filter { it.writable }
+                calendarColors = calendarColors(cals)
                 events = list
             }
         }

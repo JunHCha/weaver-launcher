@@ -91,6 +91,8 @@ fun SwitchBar(
                 val h = size.height
                 val key = w / SWITCH_COUNT
                 val px = 1.dp.toPx()
+                // The shadow the bar's edge throws on a side that is pressed in.
+                val lip = h * 0.16f
                 drawRect(Brush.verticalGradient(listOf(p.capTop, p.capBottom)))
                 drawRect(white.copy(alpha = if (dark) 0.16f else 0.95f), size = Size(w, px))
                 drawRect(black.copy(alpha = if (dark) 0.4f else 0.1f), topLeft = Offset(0f, h - px), size = Size(w, px))
@@ -112,7 +114,7 @@ fun SwitchBar(
                             ),
                             left, cell, alpha = up,
                         )
-                        drawRect(Brush.verticalGradient(listOf(deep, Color.Transparent), 0f, 7.dp.toPx()), left, Size(key, 7.dp.toPx()), alpha = up)
+                        drawRect(Brush.verticalGradient(listOf(deep, Color.Transparent), 0f, lip), left, Size(key, lip), alpha = up)
                     }
                     if (down > 0f) {
                         drawRect(
@@ -124,15 +126,14 @@ fun SwitchBar(
                             ),
                             left, cell, alpha = down,
                         )
-                        val band = 7.dp.toPx()
                         drawRect(
-                            Brush.verticalGradient(listOf(Color.Transparent, deep), h - band, h),
-                            Offset(left.x, h - band), Size(key, band), alpha = down,
+                            Brush.verticalGradient(listOf(Color.Transparent, deep), h - lip, h),
+                            Offset(left.x, h - lip), Size(key, lip), alpha = down,
                         )
                     }
                     if (mid > 0f) {
                         drawRect(black.copy(alpha = if (dark) 0.22f else 0.09f), left, cell, alpha = mid)
-                        drawRect(Brush.verticalGradient(listOf(deep, Color.Transparent), 0f, 5.dp.toPx()), left, Size(key, 5.dp.toPx()), alpha = mid * 0.7f)
+                        drawRect(Brush.verticalGradient(listOf(deep, Color.Transparent), 0f, lip * 0.7f), left, Size(key, lip * 0.7f), alpha = mid * 0.7f)
                     }
                     if (i > 0) {
                         // A crease between neighbours: one dark line and its lit edge.

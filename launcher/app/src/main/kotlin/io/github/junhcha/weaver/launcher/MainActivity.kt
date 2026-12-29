@@ -27,6 +27,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        vm.onShown()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        vm.onHidden()
+    }
+
     override fun onResume() {
         super.onResume()
         vm.onResume()

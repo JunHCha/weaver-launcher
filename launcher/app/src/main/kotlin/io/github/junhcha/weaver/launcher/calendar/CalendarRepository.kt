@@ -55,19 +55,24 @@ class CalendarRepository(private val context: Context) : CalendarSource {
         observer = null
     }
 
-    /** Calendars events can be added to. */
+    /** Every calendar on the phone, including read-only ones such as holidays. */
     override fun calendars(): List<CalendarInfo> {
         val out = ArrayList<CalendarInfo>()
-        val projection = arrayOf(Calendars._ID, Calendars.CALENDAR_DISPLAY_NAME, Calendars.ACCOUNT_NAME, Calendars.IS_PRIMARY)
-        val selection = "${Calendars.CALENDAR_ACCESS_LEVEL} >= ${Calendars.CAL_ACCESS_CONTRIBUTOR}"
+        val projection = arrayOf(
+            Calendars._ID, Calendars.CALENDAR_DISPLAY_NAME, Calendars.ACCOUNT_NAME, Calendars.IS_PRIMARY,
+            Calendars.CALENDAR_COLOR, Calendars.VISIBLE, Calendars.CALENDAR_ACCESS_LEVEL,
+        )
         try {
-            resolver.query(Calendars.CONTENT_URI, projection, selection, null, Calendars.CALENDAR_DISPLAY_NAME)?.use { c ->
+            resolver.query(Calendars.CONTENT_URI, projection, null, null, Calendars.CALENDAR_DISPLAY_NAME)?.use { c ->
                 while (c.moveToNext()) {
                     out += CalendarInfo(
                         id = c.getLong(0),
                         name = c.getString(1).orEmpty().ifEmpty { "Calendar" },
                         account = c.getString(2).orEmpty(),
                         primary = c.getInt(3) == 1,
+                        color = c.getInt(4),
+                        visible = c.getInt(5) == 1,
+                        writable = c.getInt(6) >= Calendars.CAL_ACCESS_CONTRIBUTOR,
                     )
                 }
             }

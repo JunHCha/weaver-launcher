@@ -28,6 +28,9 @@ data class Palette(
     val gridLine: Color = ink.copy(alpha = 0.42f)
     val soft: Color = ink.copy(alpha = if (dark) 0.14f else 0.07f)
     val softSolid: Color = lerp(paper, ink, if (dark) 0.15f else 0.08f)
+    /** Fill of an event bar in its calendar's [color], quiet enough for ink text on top. */
+    fun tint(color: Color): Color = lerp(paper, color, if (dark) 0.42f else 0.3f)
+
     val capTop: Color = if (dark) Color(0xFF4C4C48) else Color(0xFFF8F6F1)
     val capBottom: Color = if (dark) Color(0xFF3A3A37) else Color(0xFFE5E2DA)
 }
