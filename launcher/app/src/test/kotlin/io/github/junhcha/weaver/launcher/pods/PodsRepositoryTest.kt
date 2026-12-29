@@ -61,7 +61,7 @@ class PodsRepositoryTest {
             ScanRecord::class.java, "parseFromBytes", ClassParameter.from(ByteArray::class.java, bytes),
         )
         val result = ScanResult(adapter.getRemoteDevice("66:55:44:33:22:11"), 0, 1, 0, 0, 0, rssi, 0, record, SystemClock.elapsedRealtimeNanos())
-        scanner.scanCallbacks.forEach { it.onScanResult(1, result) }
+        scanner.scanCallbacks.forEach { it.onBatchScanResults(listOf(result)) }
     }
 
     private fun pass(seconds: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(seconds))
@@ -69,7 +69,8 @@ class PodsRepositoryTest {
     @Test
     fun `paired AirPods are read while they play from another device`() {
         start(airPods, speaker)
-        assertEquals(1, scanner.scanCallbacks.size)
+        // Without a report delay the phone this was built for delivers nothing.
+        assertTrue(scanner.activeScans.single().scanSettings()!!.reportDelayMillis > 0)
         broadcast(rssi = -50)
         assertEquals(PodsBattery(left = PodCharge(80, false), right = PodCharge(90, false)), reports.last())
 

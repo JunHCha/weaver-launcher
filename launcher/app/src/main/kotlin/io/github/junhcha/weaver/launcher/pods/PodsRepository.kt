@@ -22,7 +22,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
+import java.util.concurrent.TimeUnit
 
 /** What the launcher needs to show the AirPods battery. Tests swap in a fake. */
 interface PodsSource {
@@ -143,11 +145,16 @@ class PodsRepository(private val context: Context) : PodsSource {
         // Compares the first two bytes only: the mask is zero after them.
         val mask = ByteArray(PodsMessageStart.size) { -1 }.copyOf(PODS_MESSAGE_SIZE)
         val filter = ScanFilter.Builder().setManufacturerData(APPLE_COMPANY_ID, PodsMessageStart.copyOf(PODS_MESSAGE_SIZE), mask).build()
-        // Not the fastest mode: that one keeps the radio busy enough to disturb the music on the same AirPods.
-        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build()
+        // Results have to come in batches: a scan that reports each one at once, in balanced mode, heard nothing in
+        // twelve minutes on a Galaxy Z Fold while AndroPods, set up like this, heard the same AirPods throughout.
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setReportDelay(BATCH_MS)
+            .build()
         try {
             found.startScan(listOf(filter), settings, broadcasts)
             scanner = found
+            log { "scan started, connected=$connected" }
         } catch (_: IllegalStateException) {
             // Bluetooth was switched off in between.
         }
@@ -163,21 +170,35 @@ class PodsRepository(private val context: Context) : PodsSource {
     }
 
     private val broadcasts = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val battery = result.scanRecord?.getManufacturerSpecificData(APPLE_COMPANY_ID)?.let(::decodePods) ?: return
-            val now = SystemClock.elapsedRealtime()
-            if (!nearest.hear(result.device.address, result.rssi, now, connected)) return
-            heardAt = now
-            waitForSilence()
-            listener?.invoke(battery)
-        }
+        override fun onBatchScanResults(results: List<ScanResult>) = results.sortedBy { it.timestampNanos }.forEach(::heard)
+
+        override fun onScanResult(callbackType: Int, result: ScanResult) = heard(result)
 
         override fun onScanFailed(errorCode: Int) {
+            log { "scan failed: $errorCode" }
             scanner = null
         }
     }
 
+    private fun heard(result: ScanResult) {
+        val battery = result.scanRecord?.getManufacturerSpecificData(APPLE_COMPANY_ID)?.let(::decodePods)
+        val at = TimeUnit.NANOSECONDS.toMillis(result.timestampNanos)
+        val mine = battery != null && nearest.hear(result.device.address, result.rssi, at, connected)
+        log { "heard rssi=${result.rssi} connected=$connected shown=$mine $battery" }
+        if (!mine) return
+        heardAt = at
+        waitForSilence()
+        listener?.invoke(battery)
+    }
+
+    /** Silent unless turned on for a phone with `adb shell setprop log.tag.WeaverPods DEBUG`. */
+    private inline fun log(message: () -> String) {
+        if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, message())
+    }
+
     companion object {
+        private const val TAG = "WeaverPods"
+
         val PERMISSIONS = arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
 
         /** Services that AirPods list and ordinary headphones do not. */
@@ -186,6 +207,9 @@ class PodsRepository(private val context: Context) : PodsSource {
             ParcelUuid.fromString("2a72e02b-7b99-778f-014d-ad0b7221ec74"),
         )
         private const val LINGER_MS = 10_000L
+
+        /** Android raises this to its own minimum, about five seconds. */
+        private const val BATCH_MS = 1_000L
 
         /** AirPods that are not connected here and were not heard for this long are back in their case, or gone. */
         private const val SILENCE_MS = 30_000L
