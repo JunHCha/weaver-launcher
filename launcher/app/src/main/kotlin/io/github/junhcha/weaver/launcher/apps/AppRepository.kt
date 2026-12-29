@@ -6,12 +6,18 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.UserHandle
 import android.os.UserManager
 import android.provider.MediaStore
+import androidx.core.graphics.createBitmap
 import androidx.core.net.toUri
 import io.github.junhcha.weaver.launcher.dock.Dock
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
@@ -25,6 +31,9 @@ interface AppSource {
     fun showInfo(app: AppEntry)
     fun uninstall(app: AppEntry)
     fun defaultDock(apps: List<AppEntry>): Dock
+
+    /** The app's icon as a plain square, [size] pixels wide. Not for the main thread. */
+    fun icon(app: AppEntry, size: Int): Bitmap?
 }
 
 /** Reads installed apps and performs the actions the launcher offers on them. */
@@ -110,6 +119,18 @@ class AppRepository(private val context: Context) : AppSource {
         }
     }
 
+    /** Without the phone's own mask, so every icon gets the same corners here. */
+    override fun icon(app: AppEntry, size: Int): Bitmap? {
+        val user = user(app) ?: return null
+        return try {
+            val component = ComponentName(app.packageName, app.className)
+            val icon = launcherApps.getActivityList(app.packageName, user).firstOrNull { it.componentName == component }?.getIcon(0)
+            icon?.let { squareIcon(it, size) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** First-run switches: the phone's own dialer, messages, camera and browser on the tap position. */
     override fun defaultDock(apps: List<AppEntry>): Dock {
         val pm = context.packageManager
@@ -127,4 +148,24 @@ class AppRepository(private val context: Context) : AppSource {
         }
         return dock
     }
+}
+
+/** Draws [icon] over the whole square. Layered icons fill it; older ones keep their own outline and stand on a light tile. */
+internal fun squareIcon(icon: Drawable, size: Int): Bitmap {
+    val bitmap = createBitmap(size, size)
+    val canvas = Canvas(bitmap)
+    if (icon is AdaptiveIconDrawable) {
+        // The layers reach past what is shown, for the phone's moving effects.
+        val past = (size * AdaptiveIconDrawable.getExtraInsetFraction()).toInt()
+        for (layer in listOfNotNull(icon.background, icon.foreground)) {
+            layer.setBounds(-past, -past, size + past, size + past)
+            layer.draw(canvas)
+        }
+    } else {
+        canvas.drawColor(Color.rgb(236, 236, 236))
+        val inset = size / 10
+        icon.setBounds(inset, inset, size - inset, size - inset)
+        icon.draw(canvas)
+    }
+    return bitmap
 }

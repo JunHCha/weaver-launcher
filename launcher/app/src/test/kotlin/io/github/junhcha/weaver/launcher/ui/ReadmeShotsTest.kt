@@ -65,6 +65,7 @@ class ReadmeShotsTest {
     private val apps = FakeApps()
     private val calendar = FakeCalendar()
     private val pods = FakePods()
+    private val notices = FakeNotices()
     private lateinit var vm: LauncherViewModel
 
     /** Moves the time zone, seconds included, to where it is just past 10:09, which is how clocks are pictured and what the drawn status bar says. */
@@ -82,7 +83,7 @@ class ReadmeShotsTest {
         val today = LocalDate.now()
         fill(YearMonth.from(today))
         val context = ApplicationProvider.getApplicationContext<Application>()
-        vm = LauncherViewModel(context, apps, calendar, pods, Store(context)) { today }
+        vm = LauncherViewModel(context, apps, calendar, pods, notices, Store(context)) { today }
         compose.setContent { WeaverTheme { Home(vm, onSetAsHome = {}) } }
         val deadline = System.currentTimeMillis() + 5_000
         while (vm.apps.isEmpty() || vm.dock.pinned.isEmpty() || vm.calendars.isEmpty()) {
@@ -90,9 +91,14 @@ class ReadmeShotsTest {
             Thread.sleep(10)
             compose.waitForIdle()
         }
-        listOf("Maps", "Notes", "YouTube").forEach { label -> vm.launch(vm.apps.first { it.label == label }) }
         vm.onShown()
         pods.report(battery)
+        notices.report("Messages" to 5, "Gmail" to 3, "Notes" to 1)
+        while (vm.waiting.isEmpty()) {
+            check(System.currentTimeMillis() < deadline) { "the badges did not come within 5 s" }
+            Thread.sleep(10)
+            compose.waitForIdle()
+        }
         compose.mainClock.advanceTimeBy(4_000)
         compose.waitForIdle()
     }
@@ -121,7 +127,6 @@ class ReadmeShotsTest {
     @Test
     fun cover() {
         show()
-        compose.onNodeWithText("RECENT").assertIsDisplayed()
         shot("cover")
     }
 

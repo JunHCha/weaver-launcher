@@ -8,13 +8,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.junhcha.weaver.launcher.apps.AppEntry
 import io.github.junhcha.weaver.launcher.apps.AppRepository
 import io.github.junhcha.weaver.launcher.apps.AppSource
 import io.github.junhcha.weaver.launcher.apps.buildAppList
-import io.github.junhcha.weaver.launcher.apps.pushRecent
 import io.github.junhcha.weaver.launcher.calendar.CalendarInfo
 import io.github.junhcha.weaver.launcher.calendar.CalendarRepository
 import io.github.junhcha.weaver.launcher.calendar.CalendarSource
@@ -23,6 +24,11 @@ import io.github.junhcha.weaver.launcher.calendar.calendarColors
 import io.github.junhcha.weaver.launcher.calendar.monthCells
 import io.github.junhcha.weaver.launcher.data.Store
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
+import io.github.junhcha.weaver.launcher.notices.NoticeOwner
+import io.github.junhcha.weaver.launcher.notices.NoticeRepository
+import io.github.junhcha.weaver.launcher.notices.NoticeSource
+import io.github.junhcha.weaver.launcher.notices.Waiting
+import io.github.junhcha.weaver.launcher.notices.waitingApps
 import io.github.junhcha.weaver.launcher.pods.PodsBattery
 import io.github.junhcha.weaver.launcher.pods.PodsRepository
 import io.github.junhcha.weaver.launcher.pods.PodsSource
@@ -34,9 +40,19 @@ import java.time.temporal.WeekFields
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 enum class DateField { START, END }
+
+/** Badges that may stand beside the clock by themselves; past it the others are counted together. */
+const val BADGES_SHOWN = 3
+
+/** Sent to the setting this often, the person knows the way or does not want it. The first time an APK from the web may be refused there. */
+private const val BADGE_ASKS = 2
+
+private const val ICON_PIXELS = 96
 
 private fun later(a: LocalDate, b: LocalDate) = if (a.isAfter(b)) a else b
 
@@ -62,10 +78,11 @@ class LauncherViewModel(
     private val appRepo: AppSource,
     private val calendarRepo: CalendarSource,
     private val podsRepo: PodsSource,
+    private val noticeRepo: NoticeSource,
     private val store: Store,
     private val clock: () -> LocalDate = LocalDate::now,
 ) : AndroidViewModel(app) {
-    constructor(app: Application) : this(app, AppRepository(app), CalendarRepository(app), PodsRepository(app), Store(app))
+    constructor(app: Application) : this(app, AppRepository(app), CalendarRepository(app), PodsRepository(app), NoticeRepository(app), Store(app))
 
     private val collator = Collator.getInstance().apply { strength = Collator.SECONDARY }
     private val labelOrder = Comparator<String> { a, b -> collator.compare(a, b) }
@@ -73,8 +90,6 @@ class LauncherViewModel(
     var apps by mutableStateOf<List<AppEntry>>(emptyList())
         private set
     var dock by mutableStateOf(store.dock)
-        private set
-    var recent by mutableStateOf(store.recent)
         private set
     var query by mutableStateOf("")
     var menuRow by mutableStateOf<String?>(null)
@@ -87,7 +102,7 @@ class LauncherViewModel(
         private set
 
     val appsByKey by derivedStateOf { apps.associateBy { it.key } }
-    val appList by derivedStateOf { buildAppList(apps, recent, dock.pinned, query, labelOrder) }
+    val appList by derivedStateOf { buildAppList(apps, query, labelOrder) }
 
     val firstDay: DayOfWeek = WeekFields.of(Locale.getDefault()).firstDayOfWeek
     var today: LocalDate by mutableStateOf(clock())
@@ -108,6 +123,22 @@ class LauncherViewModel(
         private set
     val cells by derivedStateOf { monthCells(month, firstDay) }
 
+    private var notices by mutableStateOf<Map<NoticeOwner, Int>>(emptyMap())
+    private var icons by mutableStateOf<Map<String, ImageBitmap>>(emptyMap())
+    private val noticeLock = Mutex()
+
+    /** Apps with notifications waiting, the most first. */
+    val waiting: List<Waiting> by derivedStateOf { waitingApps(apps, notices) }
+
+    /** Whether all of [waiting] is listed, not only the first few. */
+    var waitingOpen by mutableStateOf(false)
+        private set
+
+    /** Whether to offer the badges, which need an access that is off at first. */
+    var offerBadges by mutableStateOf(!noticeRepo.hasAccess() && store.badgesAsked < BADGE_ASKS)
+        private set
+
+    // Loading can come back before the constructor is through: whatever it sets has to stand above this.
     init {
         appRepo.onChange(::loadApps)
         loadApps()
@@ -119,6 +150,7 @@ class LauncherViewModel(
         appRepo.stop()
         calendarRepo.stop()
         podsRepo.stop()
+        noticeRepo.pause()
     }
 
     // Apps
@@ -127,6 +159,8 @@ class LauncherViewModel(
         viewModelScope.launch {
             val list = withContext(Dispatchers.IO) { appRepo.load() }
             apps = list
+            // An update may have brought a new icon.
+            loadNotices(freshIcons = true)
             if (!store.dockSeeded && list.isNotEmpty()) {
                 val seeded = withContext(Dispatchers.IO) { appRepo.defaultDock(list) }
                 store.dockSeeded = true
@@ -140,8 +174,6 @@ class LauncherViewModel(
 
     fun launch(app: AppEntry) {
         if (!appRepo.launch(app)) return
-        recent = pushRecent(recent, app.key)
-        store.recent = recent
         query = ""
         menuRow = null
         assigning = null
@@ -177,6 +209,7 @@ class LauncherViewModel(
             menuRow != null -> menuRow = null
             editor != null -> editor = null
             query.isNotEmpty() -> query = ""
+            waitingOpen -> waitingOpen = false
             else -> return false
         }
         return true
@@ -187,6 +220,7 @@ class LauncherViewModel(
         menuRow = null
         assigning = null
         editor = null
+        waitingOpen = false
         homeTick++
     }
 
@@ -213,14 +247,51 @@ class LauncherViewModel(
     fun onShown() {
         if (podsRepo.hasPermission()) offerPods = false
         podsRepo.start { pods = it }
+        offerBadges = !noticeRepo.hasAccess() && store.badgesAsked < BADGE_ASKS
+        noticeRepo.start { loadNotices() }
     }
 
-    fun onHidden() = podsRepo.pause()
+    fun onHidden() {
+        podsRepo.pause()
+        noticeRepo.pause()
+        waitingOpen = false
+    }
 
     fun onPodsPermission() {
         store.podsAsked = true
         offerPods = false
         onShown()
+    }
+
+    // Notifications
+
+    fun iconOf(app: AppEntry): ImageBitmap? = icons[app.key]
+
+    private fun loadNotices(freshIcons: Boolean = false) {
+        viewModelScope.launch {
+            // One after the other, so that the last count read is the one that stays.
+            noticeLock.withLock {
+                val counts = withContext(Dispatchers.IO) { noticeRepo.counts() }
+                val known = if (freshIcons) emptyMap() else icons
+                val missing = waitingApps(apps, counts).map { it.app }.filter { it.key !in known }
+                val loaded = withContext(Dispatchers.IO) {
+                    missing.mapNotNull { app -> appRepo.icon(app, ICON_PIXELS)?.let { app.key to it.asImageBitmap() } }
+                }
+                // The icons first, so that no badge shows without one.
+                icons = known + loaded
+                notices = counts
+                if (waiting.isEmpty()) waitingOpen = false
+            }
+        }
+    }
+
+    fun toggleWaiting() {
+        waitingOpen = !waitingOpen && waiting.isNotEmpty()
+    }
+
+    fun askForBadges() {
+        store.badgesAsked++
+        noticeRepo.askAccess()
     }
 
     // Calendar

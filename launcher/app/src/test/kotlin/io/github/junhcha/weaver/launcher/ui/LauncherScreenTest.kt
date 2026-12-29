@@ -18,6 +18,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -38,6 +39,8 @@ import io.github.junhcha.weaver.launcher.calendar.EventItem
 import io.github.junhcha.weaver.launcher.data.Store
 import io.github.junhcha.weaver.launcher.dock.Dock
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
+import io.github.junhcha.weaver.launcher.notices.NoticeOwner
+import io.github.junhcha.weaver.launcher.notices.NoticeSource
 import io.github.junhcha.weaver.launcher.pods.PodCharge
 import io.github.junhcha.weaver.launcher.pods.PodsBattery
 import io.github.junhcha.weaver.launcher.pods.PodsSource
@@ -84,6 +87,7 @@ internal class FakeApps : AppSource {
     override fun launch(app: AppEntry): Boolean = launched.add(app.label)
     override fun showInfo(app: AppEntry) { infoShown += app.label }
     override fun uninstall(app: AppEntry) { uninstalled += app.label }
+    override fun icon(app: AppEntry, size: Int): Bitmap = sampleIcon(app.label, size)
     override fun defaultDock(apps: List<AppEntry>): Dock = Dock()
         .assign(key("Contacts"), 0, SwitchPos.UP).assign(key("Phone"), 0, SwitchPos.TAP).assign(key("Recorder"), 0, SwitchPos.DOWN)
         .assign(key("Messages"), 1, SwitchPos.TAP).assign(key("Camera"), 3, SwitchPos.TAP).assign(key("Chrome"), 4, SwitchPos.TAP)
@@ -147,6 +151,23 @@ internal class FakePods(var granted: Boolean = true) : PodsSource {
     fun report(battery: PodsBattery?) = listener!!(battery)
 }
 
+internal class FakeNotices(var access: Boolean = true) : NoticeSource {
+    private var listener: (() -> Unit)? = null
+    private var waiting = emptyMap<NoticeOwner, Int>()
+    var asked = 0
+
+    override fun hasAccess() = access
+    override fun askAccess() { asked++ }
+    override fun start(listener: () -> Unit) { this.listener = listener }
+    override fun pause() { listener = null }
+    override fun counts() = if (access) waiting else emptyMap()
+
+    fun report(vararg counts: Pair<String, Int>) {
+        waiting = counts.associate { (label, count) -> NoticeOwner("pkg.$label", 0) to count }
+        listener!!()
+    }
+}
+
 /** Saves the screen as a PNG when the build was started with -Dweaver.screenshotDir=<dir>. */
 internal fun ComponentRule.savePng(name: String) {
     val dir = System.getProperty("weaver.screenshotDir") ?: return
@@ -181,11 +202,12 @@ class LauncherScreenTest {
     private val apps = FakeApps()
     private val calendar = FakeCalendar()
     private val pods = FakePods()
+    private val notices = FakeNotices()
     private lateinit var vm: LauncherViewModel
 
     private fun show() {
         val context = ApplicationProvider.getApplicationContext<Application>()
-        vm = LauncherViewModel(context, apps, calendar, pods, Store(context)) { LocalDate.of(2026, 12, 9) }
+        vm = LauncherViewModel(context, apps, calendar, pods, notices, Store(context)) { LocalDate.of(2026, 12, 9) }
         compose.setContent { WeaverTheme { Home(vm, onSetAsHome = {}) } }
         waitFor { vm.apps.isNotEmpty() && vm.dock.pinned.isNotEmpty() && (!calendar.granted || vm.calendars.isNotEmpty()) }
         compose.mainClock.advanceTimeBy(3_000)
@@ -209,25 +231,12 @@ class LauncherScreenTest {
         show()
         compose.onNodeWithText("Search apps").assertIsDisplayed()
         compose.onNodeWithContentDescription(SWITCHES).assertIsDisplayed()
-        compose.onAllNodesWithText("RECENT").assertCountEquals(0)
         shot("cover")
 
         compose.onNodeWithText("Calculator").performClick()
         compose.waitForIdle()
 
         assertEquals(listOf("Calculator"), apps.launched)
-        compose.onNodeWithText("RECENT").assertIsDisplayed()
-        compose.onAllNodesWithText("Calculator").assertCountEquals(2)
-        shot("cover-recent")
-    }
-
-    @Test
-    fun `apps on a switch stay out of recent`() {
-        show()
-        compose.onNodeWithText("Camera").performClick()
-        compose.waitForIdle()
-        assertEquals(listOf("Camera"), apps.launched)
-        compose.onAllNodesWithText("RECENT").assertCountEquals(0)
     }
 
     @Test
@@ -324,7 +333,7 @@ class LauncherScreenTest {
     }
 
     @Test
-    fun `airpods battery stands beside the clock and leaves the list where it is`() {
+    fun `airpods battery stands beside the date and leaves the list where it is`() {
         show()
         vm.onShown()
         compose.onAllNodesWithContentDescription("Show AirPods battery").assertCountEquals(0)
@@ -334,7 +343,7 @@ class LauncherScreenTest {
         compose.mainClock.advanceTimeBy(1_500)
         compose.onNodeWithContentDescription("AirPods battery. Left 80%, Right 20%, Case 100% charging").assertIsDisplayed()
         assertEquals(top, compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y)
-        ringsBesideClock()
+        ringsBesideDate()
         shot("cover-airpods")
 
         // Both buds out of the case: the case no longer reports.
@@ -373,8 +382,177 @@ class LauncherScreenTest {
         pods.report(PodsBattery(PodCharge(100, true), PodCharge(100, true), PodCharge(100, true)))
         compose.mainClock.advanceTimeBy(1_500)
         compose.onNodeWithContentDescription("AirPods battery", substring = true).assertIsDisplayed()
-        ringsBesideClock()
+        ringsBesideDate()
         shot("unfolded-airpods")
+    }
+
+    private fun many() = notices.report("KakaoTalk" to 12, "Gmail" to 8, "Messages" to 3, "Notion" to 2, "Phone" to 1, "Gallery" to 1, "Gone" to 40)
+
+    private fun settle(condition: () -> Boolean) {
+        waitFor(condition)
+        compose.mainClock.advanceTimeBy(600)
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun `badges stand beside the clock, the most first, and open the app`() {
+        show()
+        vm.onShown()
+        val top = compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y
+        many()
+        settle { vm.waiting.isNotEmpty() }
+
+        val chat = bounds("KakaoTalk, 12 notifications")
+        val mail = bounds("Gmail, 8 notifications")
+        val messages = bounds("Messages, 3 notifications")
+        val more = bounds("Show all 6 apps with notifications")
+        assertTrue(clock().right < chat.left)
+        assertTrue(chat.right < mail.left && mail.right < messages.left && messages.right < more.left)
+        assertEquals(bounds(SWITCHES).right, more.right, 1f)
+        compose.onAllNodesWithContentDescription("Notion, 2 notifications").assertCountEquals(0)
+        assertEquals(top, compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y)
+        shot("cover-badges")
+
+        compose.onNodeWithContentDescription("Gmail, 8 notifications").performClick()
+        assertEquals(listOf("Gmail"), apps.launched)
+
+        notices.report()
+        settle { vm.waiting.isEmpty() }
+        compose.onAllNodesWithContentDescription("notification", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun `the rest of the badges opens as a section on top of the list and closes again`() {
+        show()
+        vm.onShown()
+        many()
+        settle { vm.waiting.isNotEmpty() }
+        val top = compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y
+        // Also from further down the list.
+        compose.onNodeWithText("Calculator").performTouchInput { swipe(center, center.copy(y = center.y - 900f), 200) }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Show all 6 apps with notifications").performClick()
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.waitForIdle()
+
+        compose.onNodeWithText("NOTIFICATIONS").assertIsDisplayed()
+        val rows = listOf("KakaoTalk", "Gmail", "Messages", "Notion", "Gallery", "Phone").map { compose.onAllNodesWithText(it).onFirst().fetchSemanticsNode().boundsInRoot.top }
+        assertEquals(rows.sorted(), rows)
+        assertTrue(compose.onNodeWithText("Calculator").fetchSemanticsNode().boundsInRoot.top > rows.last())
+        shot("cover-badges-open")
+
+        compose.onNodeWithText("Notion").performClick()
+        assertEquals(listOf("Notion"), apps.launched)
+
+        compose.onNodeWithContentDescription("Close the list of notifications").performClick()
+        compose.mainClock.advanceTimeBy(600)
+        compose.waitForIdle()
+        compose.onAllNodesWithText("NOTIFICATIONS").assertCountEquals(0)
+        assertEquals(top, compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y)
+
+        compose.mainClock.autoAdvance = false
+        vm.toggleWaiting()
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(150)
+        shot("cover-badges-opening")
+        compose.mainClock.autoAdvance = true
+        vm.onHomePressed()
+        assertTrue(!vm.waitingOpen)
+        vm.toggleWaiting()
+        assertTrue(vm.dismiss())
+        assertTrue(!vm.waitingOpen)
+        // It does not stay open behind another app, nor over nothing.
+        vm.toggleWaiting()
+        vm.onHidden()
+        assertTrue(!vm.waitingOpen)
+        vm.onShown()
+        vm.toggleWaiting()
+        notices.report()
+        settle { vm.waiting.isEmpty() }
+        assertTrue(!vm.waitingOpen)
+    }
+
+    @Test
+    fun `badges are offered until the access is on, or the person was sent to its setting twice`() {
+        notices.access = false
+        show()
+        vm.onShown()
+        compose.waitForIdle()
+        shot("cover-badges-offer")
+        compose.onNodeWithContentDescription("Show notification badges").performClick()
+        assertEquals(1, notices.asked)
+        // Back without having turned it on.
+        vm.onHidden()
+        vm.onShown()
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Show notification badges").performClick()
+        vm.onHidden()
+        vm.onShown()
+        compose.waitForIdle()
+        compose.onAllNodesWithContentDescription("Show notification badges").assertCountEquals(0)
+
+        notices.access = true
+        vm.onHidden()
+        vm.onShown()
+        many()
+        settle { vm.waiting.isNotEmpty() }
+        compose.onNodeWithContentDescription("KakaoTalk, 12 notifications").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = UNFOLDED)
+    fun `badges and battery fit the narrower unfolded list`() {
+        show()
+        vm.onShown()
+        pods.report(PodsBattery(PodCharge(100, true), PodCharge(100, true), PodCharge(100, true)))
+        notices.report("KakaoTalk" to 120, "Gmail" to 88, "Messages" to 30, "Notion" to 20, "Phone" to 10)
+        settle { vm.waiting.isNotEmpty() }
+        ringsBesideDate()
+        val first = bounds("KakaoTalk, 120 notifications")
+        assertTrue(first.left > clock().right)
+        assertEquals(bounds(SWITCHES).right, bounds("Show all 5 apps with notifications").right, 1f)
+        shot("unfolded-badges")
+    }
+
+    @Test
+    @Config(qualifiers = STACKED)
+    fun `upright, the badges stand under the date and the section opens in the list`() {
+        show()
+        vm.onShown()
+        many()
+        pods.report(PodsBattery(PodCharge(90, false), PodCharge(80, false), PodCharge(60, false)))
+        settle { vm.waiting.isNotEmpty() }
+        val badge = bounds("KakaoTalk, 12 notifications")
+        assertTrue(badge.top > clock().bottom)
+        assertEquals(clock().left, badge.left, 1f)
+        assertTrue(badge.bottom < bounds("AirPods battery. Left 90%, Right 80%, Case 60%").top)
+        compose.onNodeWithContentDescription("Show all 6 apps with notifications").performClick()
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.waitForIdle()
+        val title = compose.onNodeWithText("NOTIFICATIONS").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(title.left > bounds(SWITCHES).right)
+        compose.onNodeWithContentDescription("AirPods battery", substring = true).assertIsDisplayed()
+        shot("stacked-badges-open")
+    }
+
+    @Test
+    @Config(qualifiers = DESK)
+    fun `on the desk the rest of the badges takes the line of the battery`() {
+        show()
+        vm.onShown()
+        many()
+        pods.report(PodsBattery(PodCharge(90, false), PodCharge(80, false), PodCharge(60, false)))
+        settle { vm.waiting.isNotEmpty() }
+        val battery = bounds("AirPods battery. Left 90%, Right 80%, Case 60%")
+        shot("desk-badges")
+        compose.onNodeWithContentDescription("Show all 6 apps with notifications").performClick()
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.waitForIdle()
+        assertEquals(battery.center.y, bounds("Notion, 2 notifications").center.y, 3 * compose.density.density)
+        compose.onNodeWithContentDescription("Gallery, 1 notification").assertIsDisplayed()
+        shot("desk-badges-open")
+        compose.onNodeWithContentDescription("Phone, 1 notification").performClick()
+        assertEquals(listOf("Phone"), apps.launched)
     }
 
     @Test
@@ -383,6 +561,13 @@ class LauncherScreenTest {
         show()
         compose.onNodeWithText("Search apps").assertIsDisplayed()
         shot("cover-dark")
+        vm.onShown()
+        many()
+        settle { vm.waiting.isNotEmpty() }
+        compose.onNodeWithContentDescription("Show all 6 apps with notifications").performClick()
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.onNodeWithText("NOTIFICATIONS").assertIsDisplayed()
+        shot("cover-badges-dark")
     }
 
     @Test
@@ -508,13 +693,16 @@ class LauncherScreenTest {
 
     private fun clock() = compose.onNode(hasContentDescription(":", substring = true)).fetchSemanticsNode().boundsInRoot
 
-    private fun ringsBesideClock() {
+    /** At the far end of the date's line, clear of the date and of the list. */
+    private fun ringsBesideDate() {
         val rings = compose.onNodeWithContentDescription("AirPods battery", substring = true).fetchSemanticsNode().boundsInRoot
-        assertTrue(rings.left > clock().right)
+        val date = compose.onAllNodesWithText(", December", substring = true).onFirst().fetchSemanticsNode().boundsInRoot
+        assertTrue(rings.top > clock().center.y)
+        assertTrue("date ${date.right}, rings ${rings.left}", rings.left > date.right)
+        assertEquals(date.center.y, rings.center.y, 2 * compose.density.density)
+        assertEquals(bounds(SWITCHES).right, rings.right, 1f)
         assertTrue(rings.bottom < compose.onNodeWithText("Calculator").fetchSemanticsNode().boundsInRoot.top)
-        // One small group, no taller than the clock.
-        assertTrue(rings.width < 110 * compose.density.density)
-        assertTrue(rings.height < 48 * compose.density.density)
+        assertTrue(rings.height < 24 * compose.density.density)
     }
 
     @Test
@@ -595,7 +783,8 @@ class LauncherScreenTest {
         assertTrue(line.bottom < switches.top)
         assertTrue(line.top > clock().bottom)
         assertEquals(clock().left, line.left, 1f)
-        assertTrue(line.width < switches.width / 2)
+        // All three full and charging is as wide as it gets: still gathered at the start of the line.
+        assertTrue(line.width < switches.width * 0.6f)
         assertEquals(top, compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y)
         shot("stacked-airpods")
 

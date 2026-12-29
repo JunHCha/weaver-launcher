@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
@@ -26,6 +27,8 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -72,6 +75,21 @@ fun Txt(
 /** A plain tap target. The launcher shows no press ripple. */
 fun Modifier.tap(enabled: Boolean = true, onClick: () -> Unit): Modifier =
     clickable(interactionSource = null, indication = null, enabled = enabled, onClick = onClick)
+
+/** Something to tap in a line of text, underlined in orange. */
+@Composable
+fun Link(text: String, size: TextUnit, modifier: Modifier = Modifier, spoken: String = text, onClick: () -> Unit) {
+    val p = LocalPalette.current
+    Txt(
+        text,
+        modifier
+            .drawBehind { drawLine(p.accent, Offset(0f, this.size.height), Offset(this.size.width, this.size.height), 1.dp.toPx()) }
+            .tap(onClick = onClick)
+            .semantics { contentDescription = spoken },
+        size = size,
+        weight = FontWeight.Medium,
+    )
+}
 
 enum class Glyph { LEFT, RIGHT, DOWN, CLOSE, SEARCH }
 
