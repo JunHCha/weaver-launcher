@@ -19,6 +19,7 @@ import io.github.junhcha.weaver.launcher.calendar.CalendarInfo
 import io.github.junhcha.weaver.launcher.calendar.CalendarRepository
 import io.github.junhcha.weaver.launcher.calendar.CalendarSource
 import io.github.junhcha.weaver.launcher.calendar.EventItem
+import io.github.junhcha.weaver.launcher.calendar.calendarColors
 import io.github.junhcha.weaver.launcher.calendar.monthCells
 import io.github.junhcha.weaver.launcher.data.Store
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
@@ -91,7 +92,11 @@ class LauncherViewModel(
         private set
     var events by mutableStateOf<List<EventItem>>(emptyList())
         private set
+    /** Calendars events can be added to. */
     var calendars by mutableStateOf<List<CalendarInfo>>(emptyList())
+        private set
+    /** Color of every calendar by id, read-only ones included. */
+    var calendarColors by mutableStateOf<Map<Long, Int>>(emptyMap())
         private set
     var calendarGranted by mutableStateOf(calendarRepo.hasPermission())
         private set
@@ -209,7 +214,8 @@ class LauncherViewModel(
                 calendarRepo.calendars() to calendarRepo.events(range.first(), range.last(), hot)
             }
             if (shown == month) {
-                calendars = cals
+                calendars = cals.filter { it.writable }
+                calendarColors = calendarColors(cals)
                 events = list
             }
         }

@@ -1,15 +1,14 @@
 package io.github.junhcha.weaver.launcher.ui
 
-import android.content.Intent
-import android.provider.AlarmClock
-import android.text.format.DateFormat
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.ScrollScope
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -27,42 +26,44 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -86,25 +88,44 @@ import io.github.junhcha.weaver.launcher.dock.SwitchPos
 import io.github.junhcha.weaver.launcher.theme.Grotesk
 import io.github.junhcha.weaver.launcher.theme.Inter
 import io.github.junhcha.weaver.launcher.theme.LocalPalette
-import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.exp
-import kotlinx.coroutines.delay
+import kotlin.math.sign
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-private val ListBottom = 124.dp
+/** Search apps is the lowest thing: the switches slide up and down, so they stay clear of the system's home swipe. */
+private val SearchBottom = 14.dp
+private val SearchHeight = 44.dp
+private val SwitchBottom = SearchBottom + SearchHeight + 12.dp
+private val SwitchHeight = 48.dp
+private val ListBottom = SwitchBottom + SwitchHeight + 6.dp
+private val ListPadding = 14.dp
+private val AboveSwitches = SwitchBottom + SwitchHeight + 10.dp
+
+/** How far the edge letters step in from under the finger while they are held, and how much more the nearest one does. */
+private val StripShift = 40.dp
+private val StripBulge = 24.dp
+
+/** Letter spacing along the edge: at most, at least while still drawing every letter, and around the finger. */
+private val LetterMax = 30.dp
+private val LetterReadable = 20.dp
+private val LetterOpen = 24.dp
 
 /**
- * The app side of the launcher, bottom up: the switch bar, Search apps, then the scrolling list
+ * The app side of the launcher, bottom up: Search apps, the switch bar, then the scrolling list
  * with the edge letters. It is the whole cover screen and the right pane when unfolded.
  */
 @Composable
 fun AppPane(
     vm: LauncherViewModel,
     listState: LazyListState,
-    compact: Boolean,
+    layout: HomeLayout,
     leftRoom: Dp,
+    onSearching: (Boolean) -> Unit,
     onSetAsHome: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -113,10 +134,16 @@ fun AppPane(
     val focus = LocalFocusManager.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val compact = layout == HomeLayout.SIDE
+    // Under the month the pane is wide and low: the list goes beside the clock and the switches, not between them.
+    val split = layout == HomeLayout.STACKED
+    var searchFocused by remember { mutableStateOf(false) }
     val padL = if (compact) 24.dp else 28.dp
     val stripW = if (compact) 44.dp else 48.dp
-    val imeOpen = WindowInsets.ime.getBottom(density) > 0
-    val listTop = if (imeOpen) 16.dp else 112.dp
+    val keyboard = WindowInsets.ime.getBottom(density) > 0
+    val imeOpen = keyboard && !split
+    val listTop = if (split) 6.dp else if (imeOpen) 16.dp else 112.dp
+    val listBottom = if (split) 6.dp else ListBottom
 
     val list = vm.appList
     val sections = list.sections
@@ -128,12 +155,13 @@ fun AppPane(
     var lastScrub by remember { mutableFloatStateOf(0f) }
     val fish = remember { Animatable(0f) }
     var hold by remember { mutableStateOf<SwitchHold?>(null) }
-    var searchFocused by remember { mutableStateOf(false) }
 
     val open: (AppEntry) -> Unit = {
         focus.clearFocus()
         vm.launch(it)
     }
+
+    val runner = remember(listState, scope) { ListRunner(listState, scope) }
 
     // The highlighted letter follows the list while it is scrolled by hand.
     val currentSections by rememberUpdatedState(sections)
@@ -141,7 +169,7 @@ fun AppPane(
         snapshotFlow { Triple(listState.firstVisibleItemIndex, listState.isScrollInProgress, listState.canScrollForward) }
             .collect { (index, moving, more) ->
                 val s = currentSections
-                if (moving && scrub == null && s.isNotEmpty()) {
+                if (moving && scrub == null && !runner.running && s.isNotEmpty()) {
                     act = if (!more && index > 0) s.lastIndex else sectionAt(s, index)
                 }
             }
@@ -152,19 +180,39 @@ fun AppPane(
         act = 0
     }
     LaunchedEffect(vm.homeTick) { if (vm.homeTick > 0) focus.clearFocus() }
+    DisposableEffect(Unit) { onDispose { onSearching(false) } }
+    // Putting the keyboard away ends the search field's turn, which brings the month back.
+    var hadKeyboard by remember { mutableStateOf(false) }
+    LaunchedEffect(keyboard) {
+        if (hadKeyboard && !keyboard && split && searchFocused) focus.clearFocus()
+        hadKeyboard = keyboard
+    }
 
-    BoxWithConstraints(modifier.imePadding()) {
-        val paneW = maxWidth
-        val stripH = (maxHeight - listTop - ListBottom).coerceAtLeast(0.dp)
+    // Stacked, the keyboard of the event card may cover this pane: only its own search moves it up.
+    BoxWithConstraints(if (split && !searchFocused) modifier else modifier.imePadding()) {
+        val paneW = if (split) maxWidth / 2 else maxWidth
+        val listW = maxWidth - (if (split) paneW else 0.dp)
+        // The letters take the height of the list and no more: higher up is out of a thumb's reach.
+        val stripTop = listTop + ListPadding
+        val stripBottom = listBottom + 8.dp
+        val stripH = (maxHeight - stripTop - stripBottom).coerceAtLeast(0.dp)
         val n = sections.size
-        val itemH = if (n == 0) 26.dp else (stripH / n).coerceAtMost(26.dp)
-        val stripTop = (stripH - itemH * n) / 2
+        val edge = remember(n, stripH, density) {
+            with(density) { EdgeLayout(n, stripH.toPx(), LetterMax.toPx(), LetterReadable.toPx(), LetterOpen.toPx()) }
+        }
 
         if (!imeOpen) {
-            Column(Modifier.padding(start = padL, top = 28.dp, end = padL)) {
-                ClockFace()
+            // Beside the list there is a whole column for the clock, so it grows to the width and stands in the middle.
+            val clear by animateFloatAsState(if (split && hold != null) TipDim else 1f, tween(120), label = "clock")
+            val place = if (split) {
+                Modifier.padding(start = padL, bottom = SwitchBottom + SwitchHeight).fillMaxHeight().wrapContentHeight(ClockHeight)
+            } else {
+                Modifier.padding(start = padL, top = 28.dp)
+            }
+            Column(place.width(paneW - padL * 2).graphicsLayer { alpha = clear }) {
+                ClockFace(if (split) clockScale(paneW - padL * 2, fill = true) else 1f)
                 Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    DateLine()
+                    DateLine(if (split) 16.sp else 14.sp)
                     if (!vm.isDefaultHome) {
                         Txt(
                             "Set as home",
@@ -185,11 +233,12 @@ fun AppPane(
         LazyColumn(
             state = listState,
             modifier = Modifier
-                .padding(top = listTop, bottom = ListBottom)
-                .width(paneW - stripW)
+                .align(Alignment.TopEnd)
+                .padding(top = listTop, bottom = listBottom, end = stripW)
+                .width(listW - stripW)
                 .fillMaxHeight()
                 .fadeEdges(14.dp, 28.dp),
-            contentPadding = PaddingValues(start = padL, end = 10.dp, top = 14.dp, bottom = 100.dp),
+            contentPadding = PaddingValues(start = if (split) 12.dp else padL, end = 10.dp, top = ListPadding, bottom = if (split) 40.dp else 100.dp),
         ) {
             itemsIndexed(list.rows, key = { _, row -> row.id }, contentType = { _, row -> row is ListRow.Header }) { index, row ->
                 when (row) {
@@ -204,36 +253,46 @@ fun AppPane(
             }
         }
 
+        // Paper behind the letters while they are pulled in over the list.
+        Box(
+            Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = listTop, bottom = listBottom)
+                .width(stripW + StripShift + StripBulge + 28.dp)
+                .fillMaxHeight()
+                .graphicsLayer { alpha = fish.value }
+                .background(Brush.horizontalGradient(0f to p.paper.copy(alpha = 0f), 0.35f to p.paper, 1f to p.paper)),
+        )
+
         // Edge letters. Dragging along them scrubs through the list.
-        val itemHPx = with(density) { itemH.toPx() }
         fun jump(i: Int) {
             if (i !in sections.indices) return
             if (i != act) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             act = i
-            scope.launch { listState.scrollToItem(sections[i].firstRow) }
+            runner.goTo(sections[i].firstRow)
         }
         Column(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = listTop, bottom = ListBottom)
+                .padding(top = stripTop, bottom = stripBottom)
                 .width(stripW)
+                .semantics { contentDescription = "Letters. Slide along them to move through the list." }
                 .fillMaxHeight()
                 .alpha(if (list.searching) 0.28f else 1f)
                 // The letters sit on the screen edge: keep the system's edge swipe from taking the drag.
                 .systemGestureExclusion()
-                .pointerInput(n, itemHPx, list.searching) {
+                .pointerInput(edge, list.searching) {
                     if (list.searching || n == 0) return@pointerInput
                     awaitEachGesture {
                         val down = awaitFirstDown()
                         down.consume()
                         fun at(y: Float) {
-                            val top = (size.height - n * itemHPx) / 2f
-                            val f = ((y - top) / itemHPx).coerceIn(0f, n - 0.001f)
+                            val f = edge.at(y)
                             scrub = f
                             lastScrub = f
                             jump(f.toInt())
                         }
-                        scope.launch { fish.snapTo(1f) }
+                        scope.launch { fish.animateTo(1f, tween(110)) }
                         at(down.position.y)
                         try {
                             while (true) {
@@ -251,10 +310,15 @@ fun AppPane(
             verticalArrangement = Arrangement.Center,
         ) {
             sections.forEachIndexed { i, section ->
-                EdgeMark(section, on = i == act, itemH = itemH) {
-                    val d = i + 0.5f - lastScrub
-                    fish.value * exp(-(d * d) / 5f)
-                }
+                EdgeMark(
+                    section,
+                    on = i == act,
+                    rests = edge.rests(i, act),
+                    itemH = with(density) { edge.pitch.toDp() },
+                    restY = edge.restY(i),
+                    held = { fish.value },
+                    spot = { edge.held(i, lastScrub) },
+                )
             }
         }
 
@@ -264,7 +328,7 @@ fun AppPane(
             Box(
                 Modifier
                     .align(Alignment.TopEnd)
-                    .offset(x = -(stripW + 16.dp), y = listTop + stripTop + itemH * f - 28.dp)
+                    .offset(x = -(stripW + StripShift + StripBulge + 10.dp), y = stripTop + with(density) { edge.center(f).toDp() } - 28.dp)
                     .height(56.dp)
                     .widthIn(min = 56.dp)
                     .background(p.accent, RoundedCornerShape(28.dp))
@@ -285,9 +349,9 @@ fun AppPane(
         Row(
             Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = padL, end = padL, bottom = 72.dp)
-                .fillMaxWidth()
-                .height(44.dp)
+                .padding(start = padL, bottom = SearchBottom)
+                .width(paneW - padL * 2)
+                .height(SearchHeight)
                 .drawBehind {
                     val drawn = span(intro.value, 0.3f, 0.7f)
                     val stroke = if (searchFocused) 1.dp.toPx() else Hair.toPx()
@@ -303,7 +367,10 @@ fun AppPane(
                 modifier = Modifier
                     .padding(start = 10.dp)
                     .weight(1f)
-                    .onFocusChanged { searchFocused = it.isFocused }
+                    .onFocusChanged {
+                        searchFocused = it.isFocused
+                        onSearching(it.isFocused)
+                    }
                     .semantics { contentDescription = "Search apps" },
                 singleLine = true,
                 textStyle = TextStyle(color = p.ink, fontSize = 17.sp, fontFamily = Inter),
@@ -346,17 +413,17 @@ fun AppPane(
             },
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = padL, end = padL, bottom = 14.dp)
-                .fillMaxWidth()
-                .height(48.dp),
+                .padding(start = padL, bottom = SwitchBottom)
+                .width(paneW - padL * 2)
+                .height(SwitchHeight),
         )
 
         AssignPanel(
             vm,
             Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = padL, end = padL, bottom = 70.dp)
-                .fillMaxWidth(),
+                .padding(start = padL, bottom = AboveSwitches)
+                .width(paneW - padL * 2),
         )
 
         hold?.let { h ->
@@ -366,8 +433,7 @@ fun AppPane(
                     active = h.pos.ordinal,
                     centerX = padL + (paneW - padL * 2) / SWITCH_COUNT * (h.switch + 0.5f),
                     leftRoom = leftRoom,
-                    // Above the search field, so the thumb on the switch does not cover it.
-                    bottom = 124.dp,
+                    bottom = AboveSwitches,
                 )
             }
         }
@@ -458,32 +524,43 @@ private fun MenuAction(label: String, color: androidx.compose.ui.graphics.Color,
     }
 }
 
-/** One letter on the edge. [bulge] is how far the fisheye pushes it out, 0..1. */
+/**
+ * One letter on the edge. At rest it sits at [restY] and shows only if it [rests]. As [held] goes from 0 to 1
+ * the column slides in from under the finger and the letter moves to its [spot]. No disc behind the current
+ * letter: at this spacing it would run into the neighbours.
+ */
 @Composable
-private fun EdgeMark(section: Section, on: Boolean, itemH: Dp, bulge: () -> Float) {
+private fun EdgeMark(
+    section: Section,
+    on: Boolean,
+    rests: Boolean,
+    itemH: Dp,
+    restY: Float,
+    held: () -> Float,
+    spot: () -> EdgeSpot,
+) {
     val p = LocalPalette.current
-    val chip = (itemH + 2.dp).coerceAtMost(24.dp)
-    val lifted = bulge() > 0.25f
-    val color = if (on) p.onAccent else if (lifted) p.ink else p.muted
+    val color = if (on) p.accent else p.ink
+    val shown by animateFloatAsState(if (rests) 1f else 0f, tween(140), label = "letter")
     Box(
         Modifier
             .fillMaxWidth()
             .height(itemH)
             .graphicsLayer {
-                val g = bulge()
-                translationX = -30.dp.toPx() * g
-                scaleX = 1f + 0.8f * g
-                scaleY = 1f + 0.8f * g
+                val h = held()
+                val s = spot()
+                translationX = -h * (StripShift.toPx() + StripBulge.toPx() * s.grow)
+                translationY = h * (s.y - restY)
+                alpha = shown + (s.alpha - shown) * h
+                scaleX = 1f + 0.8f * s.grow * h
+                scaleY = scaleX
             }
             .semantics { contentDescription = "Jump to ${section.label}" },
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            Modifier.size(chip).background(if (on) p.accent else androidx.compose.ui.graphics.Color.Transparent, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
+        Box(Modifier.requiredSize(24.dp), contentAlignment = Alignment.Center) {
             if (section.recent) {
-                Canvas(Modifier.size(minOf(13.dp, chip * 0.6f))) {
+                Canvas(Modifier.size(15.dp)) {
                     val u = size.minDimension / 14f
                     drawCircle(color, 5.2f * u, style = Stroke(1.6f * u))
                     drawLine(color, Offset(7f * u, 4.2f * u), Offset(7f * u, 7f * u), 1.6f * u, StrokeCap.Round)
@@ -492,7 +569,7 @@ private fun EdgeMark(section: Section, on: Boolean, itemH: Dp, bulge: () -> Floa
             } else {
                 Txt(
                     section.label,
-                    size = minOf(12f, itemH.value * 0.8f).sp,
+                    size = with(LocalDensity.current) { 14.dp.toSp() },
                     weight = if (on) FontWeight.Bold else FontWeight.Medium,
                     color = color,
                     family = Grotesk,
@@ -502,55 +579,55 @@ private fun EdgeMark(section: Section, on: Boolean, itemH: Dp, bulge: () -> Floa
     }
 }
 
-@Composable
-private fun rememberNow(): LocalDateTime {
-    val now by produceState(LocalDateTime.now()) {
+/**
+ * Runs the list to a row fast enough to keep up with the finger, but always by passing the rows on the way,
+ * so it is clear which direction the list went. A new target while running just bends the same run.
+ */
+private class ListRunner(private val list: LazyListState, private val scope: CoroutineScope) {
+    private var target = 0
+    private var job: Job? = null
+    val running: Boolean get() = job?.isActive == true
+
+    fun goTo(row: Int) {
+        target = row
+        if (!running) job = scope.launch { list.scroll { run() } }
+    }
+
+    private suspend fun ScrollScope.run() {
+        var last = withFrameNanos { it }
         while (true) {
-            value = LocalDateTime.now()
-            delay(60_000L - System.currentTimeMillis() % 60_000L + 20L)
+            val now = withFrameNanos { it }
+            val dt = ((now - last) / 1e9f).coerceIn(0.001f, 0.032f)
+            last = now
+            val left = distance()
+            if (abs(left) < 1f) return
+            val top = list.layoutInfo.viewportSize.height * MAX_SCREENS_PER_SECOND * dt
+            val step = (left * (1f - exp(-dt / 0.09f))).coerceIn(-top, top)
+            // At least a pixel, or the last stretch would never close. The list ends where it ends.
+            val asked = if (abs(step) < 1f) sign(left) else step
+            if (scrollBy(asked) == 0f) return
         }
     }
-    return now
-}
 
-/** The clock. The colon is two drawn dots, so it sits level with the digits in any font size. */
-@Composable
-fun ClockFace(size: Int = 48) {
-    val p = LocalPalette.current
-    val context = LocalContext.current
-    val now = rememberNow()
-    val hour = if (DateFormat.is24HourFormat(context)) now.hour else ((now.hour + 11) % 12 + 1)
-    val hh = if (DateFormat.is24HourFormat(context)) "%02d".format(hour) else hour.toString()
-    val mm = "%02d".format(now.minute)
-    val unit = size.dp
-    Row(
-        Modifier
-            .semantics(mergeDescendants = true) { contentDescription = "$hh:$mm" }
-            .tap {
-                try {
-                    context.startActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                } catch (_: Exception) {
-                }
-            },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        val digits: @Composable (String) -> Unit = {
-            Txt(it, size = size.sp, weight = FontWeight.Medium, family = Grotesk, spacing = (-0.04).em, lineHeight = size.sp)
-        }
-        digits(hh)
-        Column(
-            Modifier.padding(start = unit * 0.12f, end = unit * 0.08f),
-            verticalArrangement = Arrangement.spacedBy(unit * 0.2f),
-        ) {
-            repeat(2) { Box(Modifier.size(unit * 0.12f).background(p.accent, CircleShape)) }
-        }
-        digits(mm)
+    /** Pixels to the target row: exact once it is laid out, until then guessed from the rows in view. */
+    private fun distance(): Float {
+        val rows = list.layoutInfo.visibleItemsInfo
+        rows.firstOrNull { it.index == target }?.let { return it.offset.toFloat() }
+        val first = rows.firstOrNull() ?: return 0f
+        val end = rows.last()
+        val each = (end.offset + end.size - first.offset).toFloat() / rows.size
+        return if (target < first.index) first.offset - each * (first.index - target) else end.offset + each * (target - end.index)
+    }
+
+    private companion object {
+        const val MAX_SCREENS_PER_SECOND = 22f
     }
 }
 
 private val DateText = DateTimeFormatter.ofPattern("EEEE, MMMM d", Locale.ENGLISH)
 
 @Composable
-fun DateLine() {
-    Txt(rememberNow().format(DateText), size = 14.sp, color = LocalPalette.current.muted, lineHeight = 20.sp)
+fun DateLine(size: TextUnit = 14.sp) {
+    val now by rememberNow(60_000L)
+    Txt(now.format(DateText), size = size, color = LocalPalette.current.muted, lineHeight = 20.sp)
 }
