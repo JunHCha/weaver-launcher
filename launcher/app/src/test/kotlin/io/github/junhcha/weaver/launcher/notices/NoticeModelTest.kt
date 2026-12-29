@@ -30,6 +30,15 @@ class NoticeModelTest {
     }
 
     @Test
+    fun `what an app says is unread goes before its notifications`() {
+        val bank = NoticeOwner("bank", 0)
+        val merged = mergeCounts(notices = mapOf(chat to 2, mail to 3, bank to 1), own = mapOf(chat to 12, mail to 0))
+        assertEquals(mapOf(chat to 12, mail to 3, bank to 1), merged)
+        // Its notifications were swiped away: the chats are still unread.
+        assertEquals(mapOf(chat to 12), mergeCounts(emptyMap(), mapOf(chat to 12, mail to 0)))
+    }
+
+    @Test
     fun `apps come with the most first, then by name, and only those that can be opened`() {
         val apps = listOf(app("Zoom"), app("chat"), app("Bank"), app("mail"))
         val counts = mapOf(NoticeOwner("Zoom", 0) to 2, chat to 7, NoticeOwner("Bank", 0) to 2, NoticeOwner("android", 0) to 30)

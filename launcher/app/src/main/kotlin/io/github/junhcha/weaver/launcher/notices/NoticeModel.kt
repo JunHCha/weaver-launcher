@@ -26,6 +26,12 @@ fun countNotices(notices: List<Notice>): Map<NoticeOwner, Int> = notices
     .groupingBy { it.owner }
     .fold(0) { sum, notice -> sum + notice.number.coerceAtLeast(1) }
 
+/**
+ * One count for each app: the one it reports itself where there is one, since only the app knows what is still unread,
+ * and otherwise its notifications. An app that reports nothing left can still have notifications of another kind up.
+ */
+fun mergeCounts(notices: Map<NoticeOwner, Int>, own: Map<NoticeOwner, Int>): Map<NoticeOwner, Int> = notices + own.filterValues { it > 0 }
+
 /** An app with notifications waiting. */
 data class Waiting(val app: AppEntry, val count: Int)
 

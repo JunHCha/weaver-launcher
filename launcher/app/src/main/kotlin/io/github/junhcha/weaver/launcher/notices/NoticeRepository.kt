@@ -11,6 +11,7 @@ import android.os.UserManager
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import androidx.core.app.NotificationManagerCompat
 
 /** What the launcher needs to show how many notifications wait. Tests swap in a fake. */
@@ -26,7 +27,7 @@ interface NoticeSource {
     /** The launcher left the screen. */
     fun pause()
 
-    /** How many notifications wait for each app. Not for the main thread. */
+    /** How many notifications wait for each app, or what the app itself says is unread. Not for the main thread. */
     fun counts(): Map<NoticeOwner, Int>
 }
 
@@ -39,6 +40,7 @@ class NoticeRepository(private val context: Context) : NoticeSource {
         listener?.invoke()
     }
 
+    private val own = OwnCounts(context)
     private val service = ComponentName(context, NoticeListener::class.java)
 
     override fun hasAccess(): Boolean = context.packageName in NotificationManagerCompat.getEnabledListenerPackages(context)
@@ -64,13 +66,8 @@ class NoticeRepository(private val context: Context) : NoticeSource {
 
     override fun start(listener: () -> Unit) {
         this.listener = listener
-        NoticeListener.changed = {
-            // Notifications come in bursts, and a download renews its own many times a second.
-            if (!pending) {
-                pending = true
-                handler.postDelayed(nudge, SETTLE_MS)
-            }
-        }
+        NoticeListener.changed = ::settle
+        own.start(handler, ::settle)
         // The phone can leave the service unbound after an update of the app.
         if (NoticeListener.current == null && hasAccess()) {
             try {
@@ -81,16 +78,33 @@ class NoticeRepository(private val context: Context) : NoticeSource {
         listener()
     }
 
+    /** Notifications come in bursts, and a download renews its own many times a second. */
+    private fun settle() {
+        if (pending) return
+        pending = true
+        handler.postDelayed(nudge, SETTLE_MS)
+    }
+
     override fun pause() {
         handler.removeCallbacks(nudge)
         pending = false
         listener = null
         NoticeListener.changed = null
+        own.stop()
     }
 
-    override fun counts(): Map<NoticeOwner, Int> = countNotices(NoticeListener.current?.notices().orEmpty())
+    override fun counts(): Map<NoticeOwner, Int> {
+        val notices = countNotices(NoticeListener.current?.notices().orEmpty())
+        val reported = own.read()
+        // Counts only, and only while someone looks: adb shell setprop log.tag.WeaverNotices DEBUG
+        if (Log.isLoggable(TAG, Log.DEBUG)) {
+            (notices.keys + reported.keys).forEach { Log.d(TAG, "${it.packageName} own=${reported[it]} notifications=${notices[it]}") }
+        }
+        return mergeCounts(notices, reported)
+    }
 
     private companion object {
+        const val TAG = "WeaverNotices"
         const val SETTLE_MS = 200L
     }
 }

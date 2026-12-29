@@ -9,6 +9,8 @@
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
+    <!-- Samsung phones: the unread counts that apps report for their own icons. Granted on install, unknown elsewhere. -->
+    <uses-permission android:name="com.sec.android.provider.badge.permission.READ" />
 
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
@@ -35,6 +37,7 @@
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="https" />
         </intent>
+        <provider android:authorities="com.sec.badge" />
     </queries>
 
     <application
