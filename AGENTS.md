@@ -1,8 +1,9 @@
 # Development
 
-This repository holds one thing: `launcher/`, the Weaver home screen app for the Fold. The earlier
-Weaver server, web UI, desktop panel and phone app were removed; their last state is on the
-`legacy` branch and is not maintained.
+This repository holds one thing: `launcher/`, the Weaver home screen app. It is made for and checked
+on the Galaxy Z Fold8; layouts are chosen by screen size, not by model. The earlier Weaver server,
+web UI, desktop panel and phone app were removed; their last state is on the `legacy` branch and is
+not maintained.
 
 ## Launcher
 
@@ -17,6 +18,11 @@ List, switch and calendar rules are plain Kotlin (`apps/AppModel.kt`, `dock/Dock
 `calendar/CalendarModel.kt`) with JVM tests. `ui/LauncherScreenTest` renders the real screens under
 Robolectric with fake app and calendar sources; add `-Dweaver.screenshotDir=<dir>` to save a PNG of
 each screen. Tests must not read the real app list or the real calendar.
+
+The pictures in the root README are screens from `ui/ReadmeShotsTest` set into a drawn phone by
+`launcher/images/mockup.js` (commands in `launcher/README.md`). Renew them when a pictured screen
+changes. They show made-up data only: never commit a capture from a real phone, and do not use the
+maker's product pictures.
 
 The UI text is English. The app asks for no network permission; keep it that way unless a feature
 is decided that needs one. It has no release signing config; never commit keys, passwords or their

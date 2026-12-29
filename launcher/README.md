@@ -1,7 +1,13 @@
 # Weaver Launcher
 
-폴드용 안드로이드 홈 화면 앱입니다. 종이색 바탕, 잉크색 가는 선, 주황 하나만 씁니다.
+Galaxy Z Fold8에 맞춰 만든 안드로이드 홈 화면 앱입니다. 소개와 그림은 [저장소 README](../README.md)에 있고, 여기에는 화면별 자세한 동작과 빌드 방법을 적습니다.
 이 폴더 하나가 독립된 Gradle 프로젝트입니다.
+
+## 되는 기기
+
+- Android 8.0(API 26) 이상에 설치됩니다. 에어팟 배터리는 Android 12 이상에서만 나옵니다.
+- 기종이 아니라 화면 크기로 배치를 고릅니다. 일반 폰에서는 폴드의 접은 화면과 같은 배치가 나옵니다.
+- 실제 기기로 확인한 것은 Galaxy Z Fold8뿐입니다. 다른 크기는 테스트에서 화면을 그려 깨지지 않는 것까지만 봤습니다.
 
 ## 화면
 
@@ -65,6 +71,13 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ```sh
 ./gradlew testDebugUnitTest -Dweaver.screenshotDir=/tmp/weaver-shots
+```
+
+저장소 README의 그림은 예시 앱과 일정으로 그린 화면을 직접 그린 폴드8 목업에 넣은 것입니다. 화면을 고치면 이렇게 다시 만듭니다(Playwright와 Chromium 필요).
+
+```sh
+./gradlew testDebugUnitTest --tests '*ReadmeShotsTest*' -Dweaver.screenshotDir=/tmp/weaver-shots
+node images/mockup.js /tmp/weaver-shots
 ```
 
 릴리스 서명 설정은 이 프로젝트에 없습니다. 서명 키와 비밀번호는 저장소에 넣지 않습니다.
