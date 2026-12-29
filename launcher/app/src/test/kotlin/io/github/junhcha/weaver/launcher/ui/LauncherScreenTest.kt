@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -33,6 +34,9 @@ import io.github.junhcha.weaver.launcher.calendar.EventItem
 import io.github.junhcha.weaver.launcher.data.Store
 import io.github.junhcha.weaver.launcher.dock.Dock
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
+import io.github.junhcha.weaver.launcher.pods.PodCharge
+import io.github.junhcha.weaver.launcher.pods.PodsBattery
+import io.github.junhcha.weaver.launcher.pods.PodsSource
 import io.github.junhcha.weaver.launcher.theme.WeaverTheme
 import java.io.File
 import java.time.LocalDate
@@ -125,6 +129,17 @@ private class FakeCalendar(var granted: Boolean = true) : CalendarSource {
     }
 }
 
+private class FakePods(var granted: Boolean = true) : PodsSource {
+    private var listener: ((PodsBattery?) -> Unit)? = null
+
+    override val supported = true
+    override fun hasPermission() = granted
+    override fun start(listener: (PodsBattery?) -> Unit) { if (granted) this.listener = listener }
+    override fun pause() = Unit
+    override fun stop() = Unit
+    fun report(battery: PodsBattery?) = listener!!(battery)
+}
+
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [36], qualifiers = COVER)
@@ -143,11 +158,12 @@ class LauncherScreenTest {
 
     private val apps = FakeApps()
     private val calendar = FakeCalendar()
+    private val pods = FakePods()
     private lateinit var vm: LauncherViewModel
 
     private fun show() {
         val context = ApplicationProvider.getApplicationContext<Application>()
-        vm = LauncherViewModel(context, apps, calendar, Store(context)) { LocalDate.of(2026, 12, 9) }
+        vm = LauncherViewModel(context, apps, calendar, pods, Store(context)) { LocalDate.of(2026, 12, 9) }
         compose.setContent { WeaverTheme { Home(vm, onSetAsHome = {}) } }
         waitFor { vm.apps.isNotEmpty() && vm.dock.pinned.isNotEmpty() && (!calendar.granted || vm.calendars.isNotEmpty()) }
         compose.mainClock.advanceTimeBy(3_000)
@@ -293,6 +309,56 @@ class LauncherScreenTest {
         compose.waitForIdle()
         assertEquals(listOf("Notes"), apps.launched)
         assertEquals("", vm.query)
+    }
+
+    @Test
+    fun `airpods battery sits above the list while they are connected`() {
+        show()
+        vm.onShown()
+        compose.onAllNodesWithText("Show AirPods battery").assertCountEquals(0)
+        val top = compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y
+
+        pods.report(PodsBattery(PodCharge(80, false), PodCharge(20, false), PodCharge(100, true)))
+        compose.mainClock.advanceTimeBy(1_500)
+        compose.onNodeWithContentDescription("AirPods battery. Left 80%, Right 20%, Case 100% charging").assertIsDisplayed()
+        assertTrue(compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y > top)
+        shot("cover-airpods")
+
+        // Both buds out of the case: the case no longer reports.
+        pods.report(PodsBattery(PodCharge(80, false), PodCharge(20, false)))
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("AirPods battery. Left 80%, Right 20%").assertIsDisplayed()
+
+        pods.report(null)
+        compose.mainClock.advanceTimeBy(1_500)
+        compose.waitForIdle()
+        compose.onAllNodesWithContentDescription("AirPods battery", substring = true).assertCountEquals(0)
+        assertEquals(top, compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y)
+    }
+
+    @Test
+    fun `airpods battery is offered until its permission was asked for once`() {
+        pods.granted = false
+        show()
+        compose.onNodeWithText("Show AirPods battery").assertIsDisplayed()
+        shot("cover-airpods-offer")
+
+        vm.onPodsPermission()
+        compose.mainClock.advanceTimeBy(1_500)
+        compose.waitForIdle()
+        compose.onAllNodesWithText("Show AirPods battery").assertCountEquals(0)
+        assertTrue(Store(ApplicationProvider.getApplicationContext()).podsAsked)
+    }
+
+    @Test
+    @Config(qualifiers = UNFOLDED)
+    fun `airpods battery fits the narrower unfolded list`() {
+        show()
+        vm.onShown()
+        pods.report(PodsBattery(PodCharge(100, true), PodCharge(100, true), PodCharge(100, true)))
+        compose.mainClock.advanceTimeBy(1_500)
+        compose.onNodeWithContentDescription("AirPods battery", substring = true).assertIsDisplayed()
+        shot("unfolded-airpods")
     }
 
     @Test

@@ -31,11 +31,17 @@ class Store(context: Context) {
         get() = prefs.getStringSet(KEY_HOT, emptySet()).orEmpty().mapNotNull { it.toLongOrNull() }.toSet()
         set(value) = prefs.edit { putStringSet(KEY_HOT, value.map { it.toString() }.toSet()) }
 
+    /** True once the permission for the AirPods battery was asked for, whatever the answer. */
+    var podsAsked: Boolean
+        get() = prefs.getBoolean(KEY_PODS_ASKED, false)
+        set(value) = prefs.edit { putBoolean(KEY_PODS_ASKED, value) }
+
     private companion object {
         const val KEY_DOCK = "dock"
         const val KEY_SEEDED = "dock_seeded"
         const val KEY_RECENT = "recent"
         const val KEY_CALENDAR = "last_calendar"
         const val KEY_HOT = "hot_events"
+        const val KEY_PODS_ASKED = "pods_asked"
     }
 }

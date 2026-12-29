@@ -2,6 +2,7 @@ package io.github.junhcha.weaver.launcher.ui
 
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -122,7 +123,8 @@ fun AppPane(
     val padL = if (compact) 24.dp else 28.dp
     val stripW = if (compact) 44.dp else 48.dp
     val imeOpen = WindowInsets.ime.getBottom(density) > 0
-    val listTop = if (imeOpen) 16.dp else 112.dp
+    val podsRoom by animateDpAsState(if (vm.pods != null || vm.offerPods) PodsLineHeight else 0.dp)
+    val listTop = if (imeOpen) 16.dp else 112.dp + podsRoom
     // The letters run up beside the clock, so that each one gets more height than the list alone would give.
     val stripTopEdge = if (imeOpen) 16.dp else 28.dp
 
@@ -169,7 +171,7 @@ fun AppPane(
         val stripTop = (stripH - itemH * n) / 2
 
         if (!imeOpen) {
-            Column(Modifier.padding(start = padL, top = 28.dp, end = padL)) {
+            Column(Modifier.padding(start = padL, top = 28.dp, end = stripW)) {
                 ClockFace()
                 Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     DateLine()
@@ -187,6 +189,7 @@ fun AppPane(
                         )
                     }
                 }
+                PodsLine(vm, Modifier.padding(top = 4.dp))
             }
         }
 
