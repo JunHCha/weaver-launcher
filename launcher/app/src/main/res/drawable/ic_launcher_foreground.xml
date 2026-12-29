@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Three warp threads and one orange weft passing over, under, over. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M34,38L74,38M34,70L74,70"
+        android:strokeColor="#151515"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.5" />
+    <path
+        android:pathData="M42,32L42,76M54,32L54,50M54,58L54,76M66,32L66,76"
+        android:strokeColor="#151515"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.5" />
+    <path
+        android:pathData="M34,54L38,54M46,54L62,54M70,54L74,54"
+        android:strokeColor="#F05A14"
+        android:strokeLineCap="round"
+        android:strokeWidth="4" />
+</vector>
