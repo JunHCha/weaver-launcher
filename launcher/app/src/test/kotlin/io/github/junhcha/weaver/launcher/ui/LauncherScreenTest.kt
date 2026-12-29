@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
@@ -55,6 +56,9 @@ import org.robolectric.annotation.GraphicsMode
 
 private const val COVER = "w416dp-h656dp-420dpi"
 private const val UNFOLDED = "w868dp-h656dp-land-420dpi"
+/** Unfolded and turned upright, and folded lying on its side, less what the system bars take there. */
+private const val STACKED = "w704dp-h884dp-port-420dpi"
+private const val DESK = "w640dp-h372dp-land-420dpi"
 private const val SWITCHES = "App switches. Touch to see the app, slide up or down for the others."
 
 private fun app(label: String, removable: Boolean = true) =
@@ -486,6 +490,91 @@ class LauncherScreenTest {
         compose.waitForIdle()
         assertTrue(vm.editor != null)
         compose.onNodeWithText("December 2026").assertIsDisplayed()
+    }
+
+    private fun bounds(description: String) = compose.onNodeWithContentDescription(description).fetchSemanticsNode().boundsInRoot
+
+    @Test
+    @Config(qualifiers = STACKED)
+    fun `unfolded and upright puts the month above the apps`() {
+        show()
+        val month = compose.onNodeWithText("December 2026").fetchSemanticsNode().boundsInRoot
+        val row = compose.onNodeWithText("Calculator").fetchSemanticsNode().boundsInRoot
+        assertTrue(month.bottom < row.top)
+        assertTrue(compose.onNodeWithText("31").fetchSemanticsNode().boundsInRoot.bottom < row.top)
+        // The list stands beside the switches, so it keeps its height.
+        assertTrue(bounds(SWITCHES).right <= row.left)
+        shot("stacked")
+
+        compose.onNodeWithText("16").performTouchInput { click() }
+        compose.waitForIdle()
+        compose.onNodeWithText("Save").assertIsDisplayed()
+        shot("stacked-editor")
+        compose.onNodeWithText("Cancel").performClick()
+
+        compose.onNodeWithContentDescription(SWITCHES).performTouchInput { down(Offset(width * 0.1f, height / 2f)) }
+        compose.mainClock.advanceTimeBy(300)
+        shot("stacked-switch")
+        compose.onNodeWithContentDescription(SWITCHES).performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(listOf("Phone"), apps.launched)
+    }
+
+    @Test
+    @Config(qualifiers = STACKED)
+    fun `searching upright gives the apps the whole screen and gives the month back afterwards`() {
+        show()
+        compose.onNodeWithContentDescription("Search apps").performTextInput("not")
+        compose.mainClock.advanceTimeBy(500)
+        compose.onNodeWithText("December 2026").assertIsNotDisplayed()
+        compose.onNodeWithText("Notes").assertIsDisplayed()
+        shot("stacked-search")
+        compose.onNodeWithContentDescription("Search apps").performImeAction()
+        compose.mainClock.advanceTimeBy(500)
+        assertEquals(listOf("Notes"), apps.launched)
+        compose.onNodeWithText("December 2026").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = STACKED)
+    fun `airpods battery upright sits under the date and leaves the list where it is`() {
+        show()
+        vm.onShown()
+        val top = compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y
+        pods.report(PodsBattery(PodCharge(100, true), PodCharge(100, true), PodCharge(100, true)))
+        compose.mainClock.advanceTimeBy(1_500)
+        val line = compose.onNodeWithContentDescription("AirPods battery", substring = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(line.bottom < bounds(SWITCHES).top)
+        assertEquals(top, compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y)
+        shot("stacked-airpods")
+
+        compose.onNodeWithContentDescription(SWITCHES).performTouchInput { down(Offset(width * 0.1f, height / 2f)) }
+        compose.mainClock.advanceTimeBy(300)
+        shot("stacked-airpods-switch")
+    }
+
+    @Test
+    @Config(qualifiers = DESK)
+    fun `folded on its side shows only the month, the clock and the switches`() {
+        show()
+        compose.onNodeWithText("December 2026").assertIsDisplayed()
+        compose.onNodeWithText("Dentist").assertIsDisplayed()
+        compose.onAllNodesWithText("Search apps").assertCountEquals(0)
+        compose.onAllNodesWithText("Calculator").assertCountEquals(0)
+        shot("desk")
+
+        compose.onNodeWithContentDescription(SWITCHES).performTouchInput { down(Offset(width * 0.1f, height / 2f)) }
+        compose.mainClock.advanceTimeBy(300)
+        compose.onNodeWithText("Recorder").assertIsDisplayed()
+        shot("desk-switch")
+        compose.onNodeWithContentDescription(SWITCHES).performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(listOf("Phone"), apps.launched)
+
+        compose.onNodeWithText("Dentist").performTouchInput { click() }
+        compose.waitForIdle()
+        compose.onNodeWithText("Save").assertIsDisplayed()
+        shot("desk-editor")
     }
 
     @Test

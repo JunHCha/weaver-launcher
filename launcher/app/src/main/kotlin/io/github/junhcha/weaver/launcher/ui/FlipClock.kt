@@ -9,8 +9,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -71,7 +74,7 @@ fun rememberNow(stepMillis: Long): State<LocalDateTime> {
 
 /** The clock: hours and minutes as plain large digits, and beside them the seconds on small cards that turn over. */
 @Composable
-fun ClockFace() {
+fun ClockFace(scale: Float = 1f, seconds: Boolean = true) {
     val p = LocalPalette.current
     val context = LocalContext.current
     val now by rememberNow(1_000L)
@@ -90,26 +93,56 @@ fun ClockFace() {
             },
         verticalAlignment = Alignment.Bottom,
     ) {
-        Digits(hh)
+        Digits(hh, scale)
         // Two drawn dots, so the colon sits level with the digits in any font size.
         Column(
-            Modifier.padding(start = 5.5.dp, end = 4.dp).align(Alignment.CenterVertically),
-            verticalArrangement = Arrangement.spacedBy(9.5.dp),
+            Modifier.padding(start = 5.5.dp * scale, end = 4.dp * scale).align(Alignment.CenterVertically),
+            verticalArrangement = Arrangement.spacedBy(9.5.dp * scale),
         ) {
-            repeat(2) { Box(Modifier.size(5.5.dp).background(p.accent, CircleShape)) }
+            repeat(2) { Box(Modifier.size(5.5.dp * scale).background(p.accent, CircleShape)) }
         }
-        Digits(mm)
+        Digits(mm, scale)
         // Lifted so the cards stand on the same line as the digits.
-        Row(Modifier.padding(start = 9.dp, bottom = 13.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            ss.forEach { FlipCard(it, 15.dp, 23.dp, 18.dp) }
+        if (seconds) SecondCards(ss, Modifier.padding(start = 9.dp, bottom = 13.dp))
+    }
+}
+
+/** The clock as large as the width allows, for the screen standing on a desk. */
+@Composable
+fun DeskClock(modifier: Modifier = Modifier) {
+    val measurer = rememberTextMeasurer()
+    val context = LocalContext.current
+    val now by rememberNow(1_000L)
+    val hourDigits = if (DateFormat.is24HourFormat(context) || (now.hour + 11) % 12 + 1 >= 10) 2 else 1
+    Column(modifier) {
+        BoxWithConstraints {
+            // Measured with zeros, the widest digits, so the size holds from one minute to the next.
+            val natural = with(LocalDensity.current) {
+                measurer.measure("0".repeat(hourDigits), DigitStyle).size.width.toDp() + measurer.measure("00", DigitStyle).size.width.toDp() + 15.dp
+            }
+            ClockFace(scale = (maxWidth / natural).coerceIn(1f, 2f), seconds = false)
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            DateLine()
+            Spacer(Modifier.weight(1f))
+            SecondCards("%02d".format(now.second))
         }
     }
 }
 
 @Composable
-private fun Digits(text: String) {
-    Txt(text, size = 48.sp, weight = FontWeight.Medium, family = Grotesk, spacing = (-0.04).em, lineHeight = 48.sp)
+private fun SecondCards(digits: String, modifier: Modifier = Modifier) {
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        digits.forEach { FlipCard(it, 15.dp, 23.dp, 18.dp) }
+    }
 }
+
+@Composable
+private fun Digits(text: String, scale: Float) {
+    Txt(text, size = 48.sp * scale, weight = FontWeight.Medium, family = Grotesk, spacing = (-0.04).em, lineHeight = 48.sp * scale)
+}
+
+private val DigitStyle = TextStyle(fontSize = 48.sp, fontWeight = FontWeight.Medium, fontFamily = Grotesk, letterSpacing = (-0.04).em)
 
 /**
  * One digit on a card split across the middle. When [digit] changes, the upper half falls forward over

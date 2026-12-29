@@ -132,4 +132,16 @@ class CalendarModelTest {
         assertEquals(0xFF3B78C2.toInt(), colors[2L])
         assertEquals(11, calendarColors(shown + hidden + CalendarInfo(20, "x", "c", false, blue)).size)
     }
+
+    @Test
+    fun `a month takes only the weeks it reaches into`() {
+        assertEquals(5, monthWeeks(YearMonth.of(2026, 12), DayOfWeek.SUNDAY))
+        assertEquals(4, monthWeeks(YearMonth.of(2026, 2), DayOfWeek.SUNDAY))
+        assertEquals(6, monthWeeks(YearMonth.of(2026, 8), DayOfWeek.SUNDAY))
+        for (month in 1..12) for (first in listOf(DayOfWeek.SUNDAY, DayOfWeek.MONDAY)) {
+            val ym = YearMonth.of(2027, month)
+            val cells = monthCells(ym, first)
+            assertEquals(cells.indexOf(ym.atEndOfMonth()) / 7 + 1, monthWeeks(ym, first))
+        }
+    }
 }
