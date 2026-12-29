@@ -54,6 +54,7 @@ fun DeskPane(vm: LauncherViewModel, leftRoom: Dp, modifier: Modifier = Modifier)
         ) {
             ClockFace(clockScale(paneW - Side * 2, fill = false))
             Box(Modifier.padding(top = 6.dp)) { DateLine(16.sp) }
+            PodsBelow(vm, 54.dp, Modifier.padding(top = 22.dp))
         }
         SwitchBar(
             hold = hold,

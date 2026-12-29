@@ -317,22 +317,25 @@ class LauncherScreenTest {
     }
 
     @Test
-    fun `airpods battery sits above the list while they are connected`() {
+    fun `airpods battery stands beside the clock and leaves the list where it is`() {
         show()
         vm.onShown()
-        compose.onAllNodesWithText("Show AirPods battery").assertCountEquals(0)
+        compose.onAllNodesWithContentDescription("Show AirPods battery").assertCountEquals(0)
         val top = compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y
 
         pods.report(PodsBattery(PodCharge(80, false), PodCharge(20, false), PodCharge(100, true)))
         compose.mainClock.advanceTimeBy(1_500)
         compose.onNodeWithContentDescription("AirPods battery. Left 80%, Right 20%, Case 100% charging").assertIsDisplayed()
-        assertTrue(compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y > top)
+        assertEquals(top, compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y)
+        ringsBesideClock()
         shot("cover-airpods")
 
         // Both buds out of the case: the case no longer reports.
         pods.report(PodsBattery(PodCharge(80, false), PodCharge(20, false)))
         compose.waitForIdle()
         compose.onNodeWithContentDescription("AirPods battery. Left 80%, Right 20%").assertIsDisplayed()
+        // Its ring keeps its place, empty.
+        shot("cover-airpods-no-case")
 
         pods.report(null)
         compose.mainClock.advanceTimeBy(1_500)
@@ -345,13 +348,13 @@ class LauncherScreenTest {
     fun `airpods battery is offered until its permission was asked for once`() {
         pods.granted = false
         show()
-        compose.onNodeWithText("Show AirPods battery").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Show AirPods battery").assertIsDisplayed()
         shot("cover-airpods-offer")
 
         vm.onPodsPermission()
         compose.mainClock.advanceTimeBy(1_500)
         compose.waitForIdle()
-        compose.onAllNodesWithText("Show AirPods battery").assertCountEquals(0)
+        compose.onAllNodesWithContentDescription("Show AirPods battery").assertCountEquals(0)
         assertTrue(Store(ApplicationProvider.getApplicationContext()).podsAsked)
     }
 
@@ -363,6 +366,7 @@ class LauncherScreenTest {
         pods.report(PodsBattery(PodCharge(100, true), PodCharge(100, true), PodCharge(100, true)))
         compose.mainClock.advanceTimeBy(1_500)
         compose.onNodeWithContentDescription("AirPods battery", substring = true).assertIsDisplayed()
+        ringsBesideClock()
         shot("unfolded-airpods")
     }
 
@@ -495,9 +499,31 @@ class LauncherScreenTest {
 
     private fun bounds(description: String) = compose.onNodeWithContentDescription(description).fetchSemanticsNode().boundsInRoot
 
+    private fun clock() = compose.onNode(hasContentDescription(":", substring = true)).fetchSemanticsNode().boundsInRoot
+
+    private fun ringsBesideClock() {
+        val rings = compose.onNodeWithContentDescription("AirPods battery", substring = true).fetchSemanticsNode().boundsInRoot
+        assertTrue(rings.left > clock().right)
+        assertTrue(rings.bottom < compose.onNodeWithText("Calculator").fetchSemanticsNode().boundsInRoot.top)
+        assertTrue(rings.height > 45 * compose.density.density)
+    }
+
+    @Test
+    @Config(qualifiers = DESK)
+    fun `airpods battery on the desk stands between the clock and the switches`() {
+        show()
+        vm.onShown()
+        pods.report(PodsBattery(PodCharge(100, true), PodCharge(90, false), PodCharge(70, false)))
+        compose.mainClock.advanceTimeBy(2_000)
+        val rings = compose.onNodeWithContentDescription("AirPods battery", substring = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(rings.top > clock().bottom)
+        assertTrue(rings.bottom < bounds(SWITCHES).top)
+        shot("desk-airpods")
+    }
+
     /** The clock is large, stays within the switches' width with its seconds, and keeps clear of both ends. */
     private fun clockFills(top: Float) {
-        val clock = compose.onNode(hasContentDescription(":", substring = true)).fetchSemanticsNode().boundsInRoot
+        val clock = clock()
         val switches = bounds(SWITCHES)
         assertTrue(clock.height > 60 * compose.density.density)
         assertTrue(clock.right <= switches.right + 1f)
@@ -556,7 +582,11 @@ class LauncherScreenTest {
         pods.report(PodsBattery(PodCharge(100, true), PodCharge(100, true), PodCharge(100, true)))
         compose.mainClock.advanceTimeBy(1_500)
         val line = compose.onNodeWithContentDescription("AirPods battery", substring = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-        assertTrue(line.bottom < bounds(SWITCHES).top)
+        val switches = bounds(SWITCHES)
+        assertTrue(line.bottom < switches.top)
+        assertTrue(line.top > clock().bottom)
+        assertEquals(switches.left, line.left, 1f)
+        assertEquals(switches.right, line.right, 1f)
         assertEquals(top, compose.onNodeWithText("Calculator").fetchSemanticsNode().positionInRoot.y)
         shot("stacked-airpods")
 

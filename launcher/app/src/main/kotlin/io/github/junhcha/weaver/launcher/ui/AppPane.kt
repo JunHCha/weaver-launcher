@@ -2,7 +2,6 @@ package io.github.junhcha.weaver.launcher.ui
 
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -143,9 +142,7 @@ fun AppPane(
     val stripW = if (compact) 44.dp else 48.dp
     val keyboard = WindowInsets.ime.getBottom(density) > 0
     val imeOpen = keyboard && !split
-    // The AirPods line pushes the list down where the list is below it.
-    val podsRoom by animateDpAsState(if (vm.pods != null || vm.offerPods) PodsLineHeight else 0.dp)
-    val listTop = if (split) 6.dp else if (imeOpen) 16.dp else 112.dp + podsRoom
+    val listTop = if (split) 6.dp else if (imeOpen) 16.dp else 112.dp
     val listBottom = if (split) 6.dp else ListBottom
 
     val list = vm.appList
@@ -212,25 +209,31 @@ fun AppPane(
             } else {
                 Modifier.padding(start = padL, top = 28.dp)
             }
-            Column(place.width(paneW - padL * 2).graphicsLayer { alpha = clear }) {
-                ClockFace(if (split) clockScale(paneW - padL * 2, fill = true) else 1f)
-                Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    DateLine(if (split) 16.sp else 14.sp)
-                    if (!vm.isDefaultHome) {
-                        Txt(
-                            "Set as home",
-                            Modifier
-                                .padding(start = 12.dp)
-                                .drawBehind {
-                                    drawLine(p.accent, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx())
-                                }
-                                .tap(onClick = onSetAsHome),
-                            size = 14.sp,
-                            weight = FontWeight.Medium,
-                        )
+            // The AirPods rings go beside the small clock, and under the large one, which gives up some size for them.
+            val scale by animateFloatAsState(if (split) clockScale(paneW - padL * 2, fill = !vm.showsPods) else 1f, tween(260), label = "clockScale")
+            Row(place.width(paneW - padL * 2).graphicsLayer { alpha = clear }) {
+                Column(if (split) Modifier.weight(1f) else Modifier) {
+                    ClockFace(scale)
+                    Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        DateLine(if (split) 16.sp else 14.sp)
+                        // The narrow pane has room for one of the two.
+                        if (!vm.isDefaultHome && !(compact && vm.showsPods)) {
+                            Txt(
+                                "Set as home",
+                                Modifier
+                                    .padding(start = 12.dp)
+                                    .drawBehind {
+                                        drawLine(p.accent, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx())
+                                    }
+                                    .tap(onClick = onSetAsHome),
+                                size = 14.sp,
+                                weight = FontWeight.Medium,
+                            )
+                        }
                     }
+                    if (split) PodsBelow(vm, 46.dp, Modifier.padding(top = 14.dp))
                 }
-                PodsLine(vm, Modifier.padding(top = 4.dp))
+                if (!split) PodsBeside(vm, 74.dp, Modifier.padding(start = 16.dp).weight(1f))
             }
         }
 
