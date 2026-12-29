@@ -1,20 +1,11 @@
-# Weaver CI (issue #13).
+# Weaver Launcher CI.
 #
-# - server: Ruff, mypy strict, pytest and the schema/ freshness check on Python 3.12
-#   (the minimum supported version) with a pinned uv and the committed server/uv.lock.
-#   PostgreSQL 17 server binaries are installed so tests can start temporary
-#   clusters (ADR-054).
-# - android: lint, local unit tests (including the schema/ contract tests) and the
-#   debug APK. No release build, so no signing key is needed.
-# - server-macos: the same server checks on a macOS arm64 runner. This is an OS/arch
-#   compatibility check only; it is NOT evidence of M1 Pro performance.
-# - All jobs run on workflow_dispatch and release tag pushes (v*) when preparing
-#   release notes. PRs rely on the worker passing the local checks.
-# - ci-result: always runs and fails if any verification job is skipped, failed
-#   or cancelled.
+# - launcher: lint, local unit tests (including the Robolectric screen tests) and
+#   the debug APK. No release build, so no signing key is needed.
+# - Runs on workflow_dispatch and release tag pushes (v*). PRs rely on the worker
+#   passing the local checks.
 #
-# No secrets are used: no LLM APIs, no Syncthing paths, no private docs and no
-# signing keys. Every action is pinned to a reviewed commit SHA (tag in the comment).
+# No secrets are used. Every action is pinned to a reviewed commit SHA (tag in the comment).
 
 name: CI
 
@@ -31,98 +22,9 @@ concurrency:
   group: ci-run-${{ github.run_id }}
   cancel-in-progress: false
 
-env:
-  # uv CLI version verified with the server scaffold (issue #14).
-  UV_VERSION: "0.9.2"
-  # Minimum supported Python (server/pyproject.toml requires-python >=3.12).
-  UV_PYTHON: "3.12"
-
 jobs:
-  server:
-    name: Server (ubuntu, Python 3.12)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps: &server-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          # Only downloaded packages are cached, keyed on the lockfile.
-          cache-dependency-glob: server/uv.lock
-      - name: Install locked dependencies (dev group, includes test)
-        run: uv sync --project server --locked --group dev
-      - name: Install PostgreSQL 17 server binaries (temporary test clusters)
-        # Tests start their own cluster with initdb/pg_ctl (server/tests/harness/
-        # postgres.py); no database service is started here. Ubuntu uses the
-        # PGDG apt repository, macOS uses Homebrew postgresql@17.
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update -q
-            sudo apt-get install -y -q postgresql-common
-            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-            sudo apt-get install -y -q postgresql-17
-            bindir=/usr/lib/postgresql/17/bin
-          else
-            brew install postgresql@17
-            bindir="$(brew --prefix postgresql@17)/bin"
-          fi
-          "$bindir/initdb" --version
-          echo "WEAVER_TEST_PG_BINDIR=$bindir" >> "$GITHUB_ENV"
-      - name: Confirm Python version
-        run: |
-          uv run --project server --locked python -c \
-            'import sys; print(sys.version); assert sys.version_info[:2] == (3, 12), sys.version'
-      - name: Ruff lint
-        run: uv run --project server --locked ruff check server
-      - name: Ruff format
-        run: uv run --project server --locked ruff format --check server
-      - name: Mypy (strict)
-        run: uv run --project server --locked mypy server/src
-      - name: Pytest
-        # pytest exits with code 5 (failure) when no tests are collected.
-        run: |
-          mkdir -p reports
-          uv run --project server --locked pytest -ra --junitxml=reports/pytest.xml
-      - name: Offline summary evaluation replay
-        run: >-
-          uv run --project server --locked python -m weaver.evals summary
-          --output reports/summary-evals.json
-      - name: Schema export matches committed schema/
-        run: |
-          set -euo pipefail
-          # Compare the full set of *.schema.json files (missing, extra or changed).
-          exported="$RUNNER_TEMP/schema-exported"
-          committed="$RUNNER_TEMP/schema-committed"
-          mkdir -p "$exported" "$committed"
-          uv run --project server --locked python -m weaver.schema.export --output "$exported"
-          cp schema/*.schema.json "$committed"/
-          if ! diff -ru "$committed" "$exported"; then
-            echo "::error::schema/ differs from the server export. Run: uv run --project server python -m weaver.schema.export --output schema"
-            exit 1
-          fi
-          echo "schema/ matches the server export ($(find "$exported" -name '*.schema.json' | wc -l) files)"
-      - name: Upload test report
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: server-reports-${{ runner.os }}
-          path: reports/
-          retention-days: 7
-          if-no-files-found: ignore
-
-  server-macos:
-    # Compatibility only (macOS arm64 runner). Not an M1 Pro performance check.
-    name: Server (macOS arm64, Python 3.12)
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps: *server-steps
-
-  android:
-    name: Android (lint, unit tests, debug APK)
+  launcher:
+    name: Launcher (lint, unit tests, debug APK)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -139,29 +41,29 @@ jobs:
           # gradle-wrapper.properties and libs.versions.toml.
           cache: gradle
           cache-dependency-path: |
-            android/*.gradle*
-            android/**/*.gradle*
-            android/gradle/wrapper/gradle-wrapper.properties
-            android/gradle/libs.versions.toml
+            launcher/*.gradle*
+            launcher/**/*.gradle*
+            launcher/gradle/wrapper/gradle-wrapper.properties
+            launcher/gradle/libs.versions.toml
       - name: Cache Robolectric runtime jars
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository/org/robolectric
-          key: robolectric-${{ runner.os }}-${{ hashFiles('android/gradle/libs.versions.toml', 'android/app/build.gradle.kts') }}
+          key: robolectric-${{ runner.os }}-${{ hashFiles('launcher/gradle/libs.versions.toml', 'launcher/app/build.gradle.kts') }}
       - name: Install Android SDK 36 packages
         run: |
           set -euo pipefail
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdkmanager" --licenses > /dev/null || true
-          "$sdkmanager" --install "platforms;android-36" "build-tools;36.1.0" "platform-tools" > /dev/null
-          "$sdkmanager" --list_installed | grep -E 'platforms;android-36|build-tools;36\.1\.0'
+          "$sdkmanager" --install "platforms;android-36" "build-tools;36.0.0" "platform-tools" > /dev/null
+          "$sdkmanager" --list_installed | grep -E 'platforms;android-36|build-tools;36\.0\.0'
       - name: Lint, unit tests and debug APK
-        working-directory: android
+        working-directory: launcher
         run: ./gradlew --no-daemon lint testDebugUnitTest assembleDebug
       - name: Show APK path
         run: |
           set -euo pipefail
-          apks="$(find android/app/build/outputs/apk/debug -name '*.apk' -print)"
+          apks="$(find launcher/app/build/outputs/apk/debug -name '*.apk' -print)"
           if [ -z "$apks" ]; then
             echo "::error::assembleDebug produced no APK"
             exit 1
@@ -169,69 +71,16 @@ jobs:
           echo "$apks"
           {
             echo "### Debug APK"; echo; echo '```'
-            find android/app/build/outputs/apk/debug -name '*.apk' -exec ls -l {} +
+            find launcher/app/build/outputs/apk/debug -name '*.apk' -exec ls -l {} +
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload test and lint reports
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-reports
+          name: launcher-reports
           path: |
-            android/app/build/reports/
-            android/app/build/test-results/
+            launcher/app/build/reports/
+            launcher/app/build/test-results/
           retention-days: 7
           if-no-files-found: ignore
-
-  web:
-    name: Web (lint, types, tests, export)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
-        with:
-          version: 10.4.0
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - run: pnpm --dir web install --frozen-lockfile
-      - run: pnpm --dir web tokens:check
-      - run: pnpm --dir web lint
-      - run: pnpm --dir web typecheck
-      - run: pnpm --dir web test
-      - run: pnpm --dir web build
-
-  ci-result:
-    # Always evaluate every verification job, including skipped/failed/cancelled jobs.
-    name: CI result
-    if: always()
-    needs: [server, server-macos, android, web]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Evaluate job results
-        env:
-          SERVER: ${{ needs.server.result }}
-          SERVER_MACOS: ${{ needs.server-macos.result }}
-          ANDROID: ${{ needs.android.result }}
-          WEB: ${{ needs.web.result }}
-        run: |
-          set -euo pipefail
-          fail=0
-          check() { # name, result
-            if [ "$2" = "success" ]; then
-              echo "ok    $1: success"
-            else
-              echo "FAIL  $1: $2 (required)"; fail=1
-            fi
-          }
-          check server "$SERVER"
-          check android "$ANDROID"
-          check server-macos "$SERVER_MACOS"
-          check web "$WEB"
-          exit "$fail"

@@ -14,6 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-// Standalone project: nothing here is shared with ../android or the rest of the repository.
 rootProject.name = "weaver-launcher"
 include(":app")

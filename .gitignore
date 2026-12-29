@@ -4,31 +4,13 @@ docs/research
 docs/guides
 docs/evidence
 
-# Python development artifacts
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-dist/
-*.egg-info/
-
-# Android build artifacts and machine-local SDK path
-android/.gradle/
-android/.kotlin/
-android/build/
-android/app/build/
-android/local.properties
-android/captures/
-android/.idea/
+# Android build artifacts and machine-local SDK path (launcher/.gitignore has the rest)
 *.iml
 *.apk
 *.aab
 *.idsig
 
-# Signing material must never be committed (docs/guides/android-signing.md).
-# The real key lives in ~/.config/weaver/android/; these guard accidental copies.
+# Signing material must never be committed.
 *.jks
 *.keystore
 *.p12
@@ -39,17 +21,3 @@ android/.idea/
 keystore.properties
 signing.properties
 signing.env
-
-# Generated local evaluation/test reports
-/reports/
-
-# Web build artifacts
-web/node_modules/
-web/.next/
-web/out/
-web/*.tsbuildinfo
-.playwright-mcp/
-
-# Local compose overrides (database password, reference-profile config)
-/.env
-/.weaver-config/

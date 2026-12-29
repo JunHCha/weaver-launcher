@@ -1,1 +1,0 @@
-"""Weaver server package."""
