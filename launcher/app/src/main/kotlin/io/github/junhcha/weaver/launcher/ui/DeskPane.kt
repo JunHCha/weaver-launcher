@@ -46,12 +46,14 @@ fun DeskPane(vm: LauncherViewModel, leftRoom: Dp, modifier: Modifier = Modifier)
         ClockColumn(
             vm,
             paneW - Side * 2,
-            spill = true,
+            bell = true,
+            onBell = vm::toggleWaiting,
             Modifier
                 .padding(start = Side, end = Side, bottom = BarBottom + BarHeight)
                 .fillMaxHeight()
                 .wrapContentHeight(ClockHeight)
                 .graphicsLayer { alpha = clear },
+            icons = true,
         )
         SwitchBar(
             hold = hold,

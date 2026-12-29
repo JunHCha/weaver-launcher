@@ -37,10 +37,10 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_PODS_ASKED, false)
         set(value) = prefs.edit { putBoolean(KEY_PODS_ASKED, value) }
 
-    /** How often the person was sent to the setting for the notification badges. */
-    var badgesAsked: Int
-        get() = prefs.getInt(KEY_BADGES_ASKED, 0)
-        set(value) = prefs.edit { putInt(KEY_BADGES_ASKED, value) }
+    /** How often the person was sent to the setting for the access to notifications. */
+    var noticesAsked: Int
+        get() = prefs.getInt(KEY_NOTICES_ASKED, 0)
+        set(value) = prefs.edit { putInt(KEY_NOTICES_ASKED, value) }
 
     private companion object {
         const val KEY_DOCK = "dock"
@@ -48,6 +48,6 @@ class Store(context: Context) {
         const val KEY_CALENDAR = "last_calendar"
         const val KEY_HOT = "hot_events"
         const val KEY_PODS_ASKED = "pods_asked"
-        const val KEY_BADGES_ASKED = "badges_asked"
+        const val KEY_NOTICES_ASKED = "notices_asked"
     }
 }

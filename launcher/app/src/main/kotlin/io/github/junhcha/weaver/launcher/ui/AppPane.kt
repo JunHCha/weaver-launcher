@@ -43,7 +43,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -58,7 +57,6 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -81,19 +79,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import io.github.junhcha.weaver.launcher.LauncherViewModel
+import io.github.junhcha.weaver.launcher.WAITING_SHOWN
 import io.github.junhcha.weaver.launcher.apps.AppEntry
 import io.github.junhcha.weaver.launcher.apps.ListRow
 import io.github.junhcha.weaver.launcher.apps.Section
 import io.github.junhcha.weaver.launcher.apps.sectionAt
 import io.github.junhcha.weaver.launcher.dock.SWITCH_COUNT
 import io.github.junhcha.weaver.launcher.dock.SwitchPos
-import io.github.junhcha.weaver.launcher.notices.Waiting
 import io.github.junhcha.weaver.launcher.theme.Grotesk
 import io.github.junhcha.weaver.launcher.theme.Inter
 import io.github.junhcha.weaver.launcher.theme.LocalPalette
 import kotlin.math.abs
 import kotlin.math.exp
-import kotlin.math.roundToInt
 import kotlin.math.sign
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -116,8 +113,10 @@ private val ListPadding = 14.dp
 private val StripShift = 40.dp
 private val StripBulge = 24.dp
 
-/** What stands in the list before its first row: the notifications, which take no height while they are closed. */
-private const val LeadRows = 1
+private const val NoticesKey = "notifications"
+
+/** Less than this of the notifications left in view, at the top of the list, counts as having left them. */
+private val NoticesGone = 40.dp
 
 /** Letter spacing along the edge: at most, at least while still drawing every letter, and around the finger. */
 private val LetterMax = 30.dp
@@ -174,10 +173,20 @@ fun AppPane(
 
     val runner = remember(listState, scope) { ListRunner(listState, scope) }
 
-    val opening = waitingOpening(vm)
-    // While the notifications are open on top of the list, theirs is the orange line, not that of a letter.
-    val noticesOnTop by remember(listState) { derivedStateOf { vm.waitingOpen && listState.firstVisibleItemIndex < LeadRows } }
-    LaunchedEffect(vm.waitingOpen) { if (vm.waitingOpen) listState.animateScrollToItem(0) }
+    // The notifications stand above the first letter, where the list rests: out of view until the bell or a finger goes there.
+    // Rows are kept in place by their keys, so what comes and goes up there does not move the apps.
+    val lead = if (vm.waiting.isNotEmpty() && !list.searching) 1 else 0
+    val currentLead by rememberUpdatedState(lead)
+    val inNotices by remember(listState, density) {
+        derivedStateOf {
+            val top = listState.layoutInfo.visibleItemsInfo.firstOrNull()
+            top != null && top.key == NoticesKey && top.offset + top.size > with(density) { NoticesGone.toPx() }
+        }
+    }
+    val toNotices = {
+        act = 0
+        runner.goTo(0)
+    }
 
     // The highlighted letter follows the list while it is scrolled by hand.
     val currentSections by rememberUpdatedState(sections)
@@ -186,15 +195,17 @@ fun AppPane(
             .collect { (index, moving, more) ->
                 val s = currentSections
                 if (moving && scrub == null && !runner.running && s.isNotEmpty()) {
-                    act = if (!more && index > 0) s.lastIndex else sectionAt(s, index - LeadRows)
+                    act = if (!more && index > currentLead) s.lastIndex else sectionAt(s, index - currentLead)
                 }
             }
     }
     LaunchedEffect(sections.size) { act = act.coerceIn(0, (sections.size - 1).coerceAtLeast(0)) }
     LaunchedEffect(vm.homeTick, vm.query) {
-        listState.scrollToItem(0)
+        listState.scrollToItem(currentLead)
         act = 0
     }
+    // Coming back from another app starts from the letters again, not from what was waiting then.
+    LaunchedEffect(vm.hiddenTick) { if (vm.hiddenTick > 0 && listState.firstVisibleItemIndex < currentLead) listState.scrollToItem(currentLead) }
     LaunchedEffect(vm.homeTick) { if (vm.homeTick > 0) focus.clearFocus() }
     DisposableEffect(Unit) { onDispose { onSearching(false) } }
     // Putting the keyboard away ends the search field's turn, which brings the month back.
@@ -226,7 +237,13 @@ fun AppPane(
                 Modifier.padding(start = padL, top = 28.dp)
             }
             val head = place.graphicsLayer { alpha = clear }
-            if (split) ClockColumn(vm, paneW - padL * 2, spill = false, head, onSetAsHome) else ClockHead(vm, paneW - padL * 2, onSetAsHome, head)
+            val headW = paneW - padL * 2
+            val bell = !list.searching && !inNotices
+            if (split) {
+                ClockColumn(vm, headW, bell, toNotices, head, onSetAsHome = onSetAsHome)
+            } else {
+                ClockHead(vm, headW, bell, toNotices, onSetAsHome, head)
+            }
         }
 
         LazyColumn(
@@ -239,12 +256,12 @@ fun AppPane(
                 .fadeEdges(14.dp, 28.dp),
             contentPadding = PaddingValues(start = if (split) 12.dp else padL, end = 10.dp, top = ListPadding, bottom = if (split) 40.dp else 100.dp),
         ) {
-            item("waiting") { if (!list.searching) WaitingSection(vm, opening, open) }
+            if (lead > 0) item(NoticesKey) { WaitingSection(vm, active = inNotices, open) }
             itemsIndexed(list.rows, key = { _, row -> row.id }, contentType = { _, row -> row is ListRow.Header }) { index, row ->
                 when (row) {
                     is ListRow.Header -> SectionHeader(
                         title = row.title,
-                        active = !list.searching && row.section == act && !noticesOnTop,
+                        active = !list.searching && row.section == act && !inNotices,
                         first = index == 0,
                         drawn = { if (list.searching) 1f else span(intro.value, 0.1f + minOf(row.section, 8) * 0.05f, 0.7f) },
                     )
@@ -269,7 +286,7 @@ fun AppPane(
             if (i !in sections.indices) return
             if (i != act) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             act = i
-            runner.goTo(sections[i].firstRow + LeadRows)
+            runner.goTo(sections[i].firstRow + currentLead)
         }
         Column(
             modifier = Modifier
@@ -312,7 +329,7 @@ fun AppPane(
             sections.forEachIndexed { i, section ->
                 EdgeMark(
                     section,
-                    on = i == act && !noticesOnTop,
+                    on = i == act && !inNotices,
                     rests = edge.rests(i, act),
                     itemH = with(density) { edge.pitch.toDp() },
                     restY = edge.restY(i),
@@ -440,25 +457,20 @@ fun AppPane(
     }
 }
 
-/** Every app with notifications waiting, as a section like those of the letters. It opens by pushing the list down. */
+/** The apps with notifications waiting, the most first, as a section like those of the letters. */
 @Composable
-private fun WaitingSection(vm: LauncherViewModel, opening: State<Float>, open: (AppEntry) -> Unit) {
-    val closed by remember(opening) { derivedStateOf { opening.value == 0f } }
-    if (closed) return
-    // Keeps the rows while the section closes over them.
-    val last = remember { arrayOf(emptyList<Waiting>()) }
-    if (vm.waiting.isNotEmpty()) last[0] = vm.waiting
-    Column(
-        Modifier.clipToBounds().layout { measurable, constraints ->
-            val all = measurable.measure(constraints)
-            layout(all.width, (all.height * opening.value).roundToInt()) { all.place(0, 0) }
-        },
-    ) {
-        SectionHeader("NOTIFICATIONS", active = true, first = true, drawn = { opening.value })
-        last[0].forEachIndexed { i, waiting ->
-            Box(Modifier.graphicsLayer { alpha = (opening.value * 2.2f - minOf(i, 5) * 0.2f).coerceIn(0f, 1f) }) {
-                AppRow(vm, ListRow.App(waiting.app, "n"), open) { BadgeEnd(vm, waiting) }
-            }
+private fun WaitingSection(vm: LauncherViewModel, active: Boolean, open: (AppEntry) -> Unit) {
+    val waiting = vm.waiting
+    // One app left over takes the place of the line that would stand for it.
+    val shown = if (vm.waitingAll || waiting.size <= WAITING_SHOWN + 1) waiting.size else WAITING_SHOWN
+    Column {
+        SectionHeader("NOTIFICATIONS", active, first = true, drawn = { 1f })
+        waiting.take(shown).forEach { AppRow(vm, ListRow.App(it.app, "n"), open) { WaitingEnd(vm, it) } }
+        if (waiting.size > shown) {
+            Box(
+                Modifier.fillMaxWidth().heightIn(min = 44.dp).tap(onClick = vm::showAllWaiting),
+                contentAlignment = Alignment.CenterStart,
+            ) { Txt("${waiting.size - shown} more", size = 14.sp, color = LocalPalette.current.muted) }
         }
         Spacer(Modifier.height(18.dp))
     }

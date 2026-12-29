@@ -46,11 +46,11 @@ import kotlinx.coroutines.withContext
 
 enum class DateField { START, END }
 
-/** Badges that may stand beside the clock by themselves; past it the others are counted together. */
-const val BADGES_SHOWN = 3
+/** Apps listed under NOTIFICATIONS before the rest is folded into one line: as many as fit the folded phone at once. */
+const val WAITING_SHOWN = 6
 
 /** Sent to the setting this often, the person knows the way or does not want it. The first time an APK from the web may be refused there. */
-private const val BADGE_ASKS = 2
+private const val NOTICE_ASKS = 2
 
 private const val ICON_PIXELS = 96
 
@@ -101,6 +101,10 @@ class LauncherViewModel(
     var homeTick by mutableIntStateOf(0)
         private set
 
+    /** Goes up each time the launcher leaves the screen. */
+    var hiddenTick by mutableIntStateOf(0)
+        private set
+
     val appsByKey by derivedStateOf { apps.associateBy { it.key } }
     val appList by derivedStateOf { buildAppList(apps, query, labelOrder) }
 
@@ -130,12 +134,16 @@ class LauncherViewModel(
     /** Apps with notifications waiting, the most first. */
     val waiting: List<Waiting> by derivedStateOf { waitingApps(apps, notices) }
 
-    /** Whether all of [waiting] is listed, not only the first few. */
+    /** Whether the apps behind the bell are out on a screen that has no list to show them in. */
     var waitingOpen by mutableStateOf(false)
         private set
 
-    /** Whether to offer the badges, which need an access that is off at first. */
-    var offerBadges by mutableStateOf(!noticeRepo.hasAccess() && store.badgesAsked < BADGE_ASKS)
+    /** Whether the list shows all of [waiting], also past [WAITING_SHOWN]. */
+    var waitingAll by mutableStateOf(false)
+        private set
+
+    /** Whether to offer the notifications, which need an access that is off at first. */
+    var offerNotices by mutableStateOf(!noticeRepo.hasAccess() && store.noticesAsked < NOTICE_ASKS)
         private set
 
     // Loading can come back before the constructor is through: whatever it sets has to stand above this.
@@ -221,6 +229,7 @@ class LauncherViewModel(
         assigning = null
         editor = null
         waitingOpen = false
+        waitingAll = false
         homeTick++
     }
 
@@ -247,7 +256,7 @@ class LauncherViewModel(
     fun onShown() {
         if (podsRepo.hasPermission()) offerPods = false
         podsRepo.start { pods = it }
-        offerBadges = !noticeRepo.hasAccess() && store.badgesAsked < BADGE_ASKS
+        offerNotices = !noticeRepo.hasAccess() && store.noticesAsked < NOTICE_ASKS
         noticeRepo.start { loadNotices() }
     }
 
@@ -255,6 +264,8 @@ class LauncherViewModel(
         podsRepo.pause()
         noticeRepo.pause()
         waitingOpen = false
+        waitingAll = false
+        hiddenTick++
     }
 
     fun onPodsPermission() {
@@ -277,7 +288,7 @@ class LauncherViewModel(
                 val loaded = withContext(Dispatchers.IO) {
                     missing.mapNotNull { app -> appRepo.icon(app, ICON_PIXELS)?.let { app.key to it.asImageBitmap() } }
                 }
-                // The icons first, so that no badge shows without one.
+                // The icons first, so that no app shows without one.
                 icons = known + loaded
                 notices = counts
                 if (waiting.isEmpty()) waitingOpen = false
@@ -289,8 +300,12 @@ class LauncherViewModel(
         waitingOpen = !waitingOpen && waiting.isNotEmpty()
     }
 
-    fun askForBadges() {
-        store.badgesAsked++
+    fun showAllWaiting() {
+        waitingAll = true
+    }
+
+    fun askForNotices() {
+        store.noticesAsked++
         noticeRepo.askAccess()
     }
 

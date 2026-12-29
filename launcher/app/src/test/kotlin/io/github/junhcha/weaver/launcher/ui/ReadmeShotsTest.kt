@@ -95,7 +95,7 @@ class ReadmeShotsTest {
         pods.report(battery)
         notices.report("Messages" to 5, "Gmail" to 3, "Notes" to 1)
         while (vm.waiting.isEmpty()) {
-            check(System.currentTimeMillis() < deadline) { "the badges did not come within 5 s" }
+            check(System.currentTimeMillis() < deadline) { "the notifications did not come within 5 s" }
             Thread.sleep(10)
             compose.waitForIdle()
         }
