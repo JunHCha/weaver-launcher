@@ -1,7 +1,11 @@
 # Weaver Launcher
 
-Galaxy Z Fold8에 맞춰 만든 안드로이드 홈 화면 앱입니다. 소개와 그림은 [저장소 README](../README.md)에 있고, 여기에는 화면별 자세한 동작과 빌드 방법을 적습니다.
+Galaxy Z Fold8에 맞춰 만든 안드로이드 홈 화면 앱입니다. 소개와 그림은 [저장소 README](../README.md)에 있고, 여기에는 설치, 화면별 자세한 동작, 빌드 방법을 적습니다.
 이 폴더 하나가 독립된 Gradle 프로젝트입니다.
+
+## 설치
+
+폰에서 [최신 릴리스](https://github.com/JunHCha/weaver-launcher/releases/latest)의 APK를 내려받아 열고, 앱에서 시계 아래의 Set as home을 누릅니다. 자동 업데이트는 없습니다. 새 버전을 받아 덮어 설치하면 설정이 유지됩니다.
 
 ## 되는 기기
 

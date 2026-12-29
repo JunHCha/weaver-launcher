@@ -72,8 +72,6 @@ function bent(kind, name, dark, lean) {
 
 const place = (html, x, y, scale, z = 1, extra = '') =>
   `<div class="place" style="left:${x}px;top:${y}px;z-index:${z};transform:scale(${scale}) ${extra}">${html}</div>`
-const caption = (title, text, x, y, width = 320, dark = false) =>
-  `<div class="caption${dark ? ' dark' : ''}" style="left:${x}px;top:${y}px;width:${width}px"><h2>${title}</h2><p>${text}</p></div>`
 
 const css = `
 @font-face{font-family:Grotesk;src:url(data:font/ttf;base64,${font('space_grotesk.ttf')});font-weight:300 700}
@@ -105,30 +103,24 @@ body.night{background:radial-gradient(120% 130% at 50% 0%,#3A3936 0%,#232220 100
 .half.open:nth-of-type(2) .shade{background:linear-gradient(90deg,rgba(255,255,255,.05),transparent 25%)}
 .half.upright:nth-of-type(1) .shade{background:linear-gradient(transparent 65%,rgba(30,24,10,.045))}
 .half.upright:nth-of-type(2) .shade{background:linear-gradient(rgba(255,255,255,.05),transparent 25%)}
-.caption{position:absolute}
-.caption h2{font-family:Grotesk;font-weight:500;font-size:25px;letter-spacing:-.02em}
-.caption p{margin-top:7px;font-size:15.5px;line-height:1.5;color:#5E5A50}
-.night .caption p{color:#A8A49A}
 h1{position:absolute;font-family:Grotesk;font-weight:500;letter-spacing:-.035em;font-size:58px;line-height:1.02}
 h1 em{color:#F05A14;font-style:normal}
-.tag{position:absolute;font-size:19px;color:#5E5A50}
+.tag{position:absolute;font-size:25px;letter-spacing:-.01em}
+.made{position:absolute;font-size:16px;color:#5E5A50}
 `
 
+// The pictures speak for themselves: only the first one carries words.
 const pictures = {
-  hero: [1280, 830, '', () =>
-    `<h1 style="left:72px;top:58px">Weaver Launcher<em>.</em></h1><div class="tag" style="left:76px;top:130px">A quiet home screen. Recommended on Galaxy Z Fold8.</div>` +
-    place(bent('open', 'unfolded', false, 9), 72, 194, 0.93) + place(body('cover', 'cover', false), 874, 262, 0.82, 2)],
+  hero: [1280, 850, '', () =>
+    `<h1 style="left:72px;top:58px">Weaver Launcher<em>.</em></h1><p class="tag" style="left:76px;top:132px">Only what you need.</p>` +
+    `<p class="made" style="right:70px;top:141px">Recommended on Galaxy Z Fold8</p>` +
+    place(bent('open', 'unfolded', false, 9), 72, 212, 0.93) + place(body('cover', 'cover', false), 874, 280, 0.82, 2)],
   turned: [1280, 760, '', () =>
-    place(bent('upright', 'upright', false, 7), 84, 52, 0.8) + place(body('desk', 'desk', false), 652, 118, 0.88) +
-    caption('Upright', 'Month above, apps below.', 652, 566, 250) + caption('On the desk', 'Folded and turned: a month, a large clock and the switches.', 922, 566, 280)],
+    place(bent('upright', 'upright', false, 7), 92, 54, 0.8) + place(body('desk', 'desk', false), 646, 200, 0.88)],
   details: [1280, 760, '', () =>
-    [['letters', 'Rub the edge', 'The list runs to the letter under your thumb.'], ['switches', 'Five rockers', 'Tap, slide up or slide down: fifteen apps in one bar.'], ['cover', 'AirPods at a glance', 'Left, right and case, beside the clock.']]
-      .map(([n, t, d], i) => place(body('cover', n, false), 80 + i * 392, 56, 0.86) + caption(t, d, 84 + i * 392, 628, 330)).join('')],
+    ['letters', 'switches'].map((name, i) => place(body('cover', name, false), 180 + i * 511, 64, 1)).join('')],
   night: [1280, 700, 'night', () =>
     place(bent('open', 'unfolded-dark', true, 9), 60, 62, 0.94) + place(body('cover', 'cover-dark', true), 872, 82, 0.86, 2)],
-  calendar: [1280, 720, '', () =>
-    place(bent('open', 'editor', false, 6), 60, 54, 1) +
-    caption('Edit in place', 'Tap a day to add, tap an event to change it. Swipe for the next month. Every calendar has its own color.', 912, 280, 300)],
 }
 
 ;(async () => {
