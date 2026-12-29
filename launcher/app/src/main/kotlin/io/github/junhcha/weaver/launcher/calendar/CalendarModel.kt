@@ -69,6 +69,12 @@ fun monthCells(month: YearMonth, firstDay: DayOfWeek): List<LocalDate> {
     return List(GRID_DAYS) { start.plusDays(it.toLong()) }
 }
 
+/** How many of those weeks [month] itself reaches into: four to six. */
+fun monthWeeks(month: YearMonth, firstDay: DayOfWeek): Int {
+    val lead = (month.atDay(1).dayOfWeek.value - firstDay.value + 7) % 7
+    return (lead + month.lengthOfMonth() + 6) / 7
+}
+
 /**
  * First and last day an occurrence touches. All-day events are stored as UTC midnights with an
  * exclusive end, timed events are read in [zone]. An end exactly at midnight belongs to the day before.

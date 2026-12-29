@@ -39,6 +39,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -120,8 +121,9 @@ private val LetterOpen = 24.dp
 fun AppPane(
     vm: LauncherViewModel,
     listState: LazyListState,
-    compact: Boolean,
+    layout: HomeLayout,
     leftRoom: Dp,
+    onSearching: (Boolean) -> Unit,
     onSetAsHome: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -130,10 +132,16 @@ fun AppPane(
     val focus = LocalFocusManager.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val compact = layout == HomeLayout.SIDE
+    // Under the month the pane is wide and low: the list goes beside the clock and the switches, not between them.
+    val split = layout == HomeLayout.STACKED
+    var searchFocused by remember { mutableStateOf(false) }
     val padL = if (compact) 24.dp else 28.dp
     val stripW = if (compact) 44.dp else 48.dp
-    val imeOpen = WindowInsets.ime.getBottom(density) > 0
-    val listTop = if (imeOpen) 16.dp else 112.dp
+    val keyboard = WindowInsets.ime.getBottom(density) > 0
+    val imeOpen = keyboard && !split
+    val listTop = if (split) 6.dp else if (imeOpen) 16.dp else 112.dp
+    val listBottom = if (split) 6.dp else ListBottom
 
     val list = vm.appList
     val sections = list.sections
@@ -145,7 +153,6 @@ fun AppPane(
     var lastScrub by remember { mutableFloatStateOf(0f) }
     val fish = remember { Animatable(0f) }
     var hold by remember { mutableStateOf<SwitchHold?>(null) }
-    var searchFocused by remember { mutableStateOf(false) }
 
     val open: (AppEntry) -> Unit = {
         focus.clearFocus()
@@ -171,12 +178,21 @@ fun AppPane(
         act = 0
     }
     LaunchedEffect(vm.homeTick) { if (vm.homeTick > 0) focus.clearFocus() }
+    DisposableEffect(Unit) { onDispose { onSearching(false) } }
+    // Putting the keyboard away ends the search field's turn, which brings the month back.
+    var hadKeyboard by remember { mutableStateOf(false) }
+    LaunchedEffect(keyboard) {
+        if (hadKeyboard && !keyboard && split && searchFocused) focus.clearFocus()
+        hadKeyboard = keyboard
+    }
 
-    BoxWithConstraints(modifier.imePadding()) {
-        val paneW = maxWidth
+    // Stacked, the keyboard of the event card may cover this pane: only its own search moves it up.
+    BoxWithConstraints(if (split && !searchFocused) modifier else modifier.imePadding()) {
+        val paneW = if (split) maxWidth / 2 else maxWidth
+        val listW = maxWidth - (if (split) paneW else 0.dp)
         // The letters take the height of the list and no more: higher up is out of a thumb's reach.
         val stripTop = listTop + ListPadding
-        val stripBottom = ListBottom + 8.dp
+        val stripBottom = listBottom + 8.dp
         val stripH = (maxHeight - stripTop - stripBottom).coerceAtLeast(0.dp)
         val n = sections.size
         val edge = remember(n, stripH, density) {
@@ -184,7 +200,7 @@ fun AppPane(
         }
 
         if (!imeOpen) {
-            Column(Modifier.padding(start = padL, top = 28.dp, end = padL)) {
+            Column(Modifier.padding(start = padL, top = if (split) 20.dp else 28.dp, end = padL).width(paneW - padL * 2)) {
                 ClockFace()
                 Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     DateLine()
@@ -208,11 +224,12 @@ fun AppPane(
         LazyColumn(
             state = listState,
             modifier = Modifier
-                .padding(top = listTop, bottom = ListBottom)
-                .width(paneW - stripW)
+                .align(Alignment.TopEnd)
+                .padding(top = listTop, bottom = listBottom, end = stripW)
+                .width(listW - stripW)
                 .fillMaxHeight()
                 .fadeEdges(14.dp, 28.dp),
-            contentPadding = PaddingValues(start = padL, end = 10.dp, top = ListPadding, bottom = 100.dp),
+            contentPadding = PaddingValues(start = if (split) 12.dp else padL, end = 10.dp, top = ListPadding, bottom = if (split) 40.dp else 100.dp),
         ) {
             itemsIndexed(list.rows, key = { _, row -> row.id }, contentType = { _, row -> row is ListRow.Header }) { index, row ->
                 when (row) {
@@ -231,7 +248,7 @@ fun AppPane(
         Box(
             Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = listTop, bottom = ListBottom)
+                .padding(top = listTop, bottom = listBottom)
                 .width(stripW + StripShift + StripBulge + 28.dp)
                 .fillMaxHeight()
                 .graphicsLayer { alpha = fish.value }
@@ -323,8 +340,8 @@ fun AppPane(
         Row(
             Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = padL, end = padL, bottom = SearchBottom)
-                .fillMaxWidth()
+                .padding(start = padL, bottom = SearchBottom)
+                .width(paneW - padL * 2)
                 .height(SearchHeight)
                 .drawBehind {
                     val drawn = span(intro.value, 0.3f, 0.7f)
@@ -341,7 +358,10 @@ fun AppPane(
                 modifier = Modifier
                     .padding(start = 10.dp)
                     .weight(1f)
-                    .onFocusChanged { searchFocused = it.isFocused }
+                    .onFocusChanged {
+                        searchFocused = it.isFocused
+                        onSearching(it.isFocused)
+                    }
                     .semantics { contentDescription = "Search apps" },
                 singleLine = true,
                 textStyle = TextStyle(color = p.ink, fontSize = 17.sp, fontFamily = Inter),
@@ -384,8 +404,8 @@ fun AppPane(
             },
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = padL, end = padL, bottom = SwitchBottom)
-                .fillMaxWidth()
+                .padding(start = padL, bottom = SwitchBottom)
+                .width(paneW - padL * 2)
                 .height(SwitchHeight),
         )
 
@@ -393,8 +413,8 @@ fun AppPane(
             vm,
             Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = padL, end = padL, bottom = AboveSwitches)
-                .fillMaxWidth(),
+                .padding(start = padL, bottom = AboveSwitches)
+                .width(paneW - padL * 2),
         )
 
         hold?.let { h ->
