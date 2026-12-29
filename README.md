@@ -65,4 +65,4 @@ cd launcher
 
 글꼴은 [Inter](launcher/licenses/OFL-Inter.txt)와 [Space Grotesk](launcher/licenses/OFL-SpaceGrotesk.txt)입니다(SIL Open Font License).
 
-<sub>Galaxy와 Galaxy Z Fold는 삼성전자의, AirPods는 Apple의 상표입니다. 이 프로젝트는 두 회사와 관련이 없습니다. 이 저장소에 있던 예전 Weaver 코드는 `legacy` 브랜치에 있습니다.</sub>
+<sub>Galaxy와 Galaxy Z Fold는 삼성전자의, AirPods는 Apple의 상표입니다. 이 프로젝트는 두 회사와 관련이 없습니다.</sub>
