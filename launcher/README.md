@@ -105,13 +105,14 @@ node images/mockup.js /tmp/weaver-shots
 3. 저장소 밖에 둔 키로 서명하고 확인합니다. 키가 바뀌면 이미 설치한 사람이 업데이트할 수 없으므로 늘 같은 키를 씁니다.
 
    ```sh
+   V=0.2.0
    KEYS=~/.config/weaver-launcher
    apksigner sign --ks "$KEYS/release.jks" --ks-pass "file:$KEYS/release.pass" \
-     --out weaver-launcher-0.1.0.apk app/build/outputs/apk/release/app-release-unsigned.apk
-   apksigner verify --print-certs weaver-launcher-0.1.0.apk
+     --out weaver-launcher-$V.apk app/build/outputs/apk/release/app-release-unsigned.apk
+   apksigner verify --print-certs weaver-launcher-$V.apk
    ```
 
-4. `gh release create v0.1.0 weaver-launcher-0.1.0.apk --target main`으로 올립니다. `v*` 태그가 생기면 CI 검사가 한 번 돕니다.
+4. `gh release create v$V weaver-launcher-$V.apk --target main`으로 올립니다. `v*` 태그가 생기면 CI 검사가 한 번 돕니다.
 
 디버그 빌드는 앱 id가 `.debug`로 끝나서 릴리스 앱과 따로 설치됩니다. 서명 키와 비밀번호는 저장소에 넣지 않습니다.
 
